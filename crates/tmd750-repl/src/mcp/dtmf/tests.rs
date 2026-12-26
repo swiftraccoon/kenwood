@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use kenwood_tmd750::types::Region;
+
 use super::*;
 use crate::mcp::snapshot::tests::{changed_backup, fixture};
 
@@ -37,6 +39,12 @@ fn edit(
     }
 }
 
+/// The channel before and after a change, in words.
+fn change(prepared: &Prepared) -> [String; 2] {
+    let (kind, channel) = (prepared.kind, prepared.channel);
+    [&prepared.before, &prepared.after].map(|memories| show(memories, kind, channel))
+}
+
 fn pages(prepared: &Prepared) -> Vec<u32> {
     prepared
         .replacements
@@ -57,7 +65,10 @@ fn an_edit_stores_one_channel_and_plans_the_pages_it_changes() -> TestResult {
         Some((Some("Office"), Some("555 1212"))),
     )
     .prepare(&snapshot)?;
-    assert_eq!(prepared.before, None);
+    assert_eq!(
+        change(&prepared),
+        ["unused", "code \"555 1212\", name \"Office\""]
+    );
     assert_eq!(pages(&prepared), [0x38, 0x100]);
     assert_eq!(
         description(&prepared).get("dtmf"),
@@ -70,14 +81,32 @@ fn an_edit_stores_one_channel_and_plans_the_pages_it_changes() -> TestResult {
     );
     let node =
         edit(report, Memory::EchoLink, 0, Some((None, Some("12345678")))).prepare(&snapshot)?;
-    assert_eq!(
-        node.after,
-        Some(Stored {
-            name: String::new(),
-            code: "12345678".to_owned()
-        })
-    );
+    assert_eq!(change(&node), ["unused", "code \"12345678\", name \"\""]);
     assert_eq!(pages(&node), [0x200]);
+    Ok(())
+}
+
+#[test]
+fn a_channel_that_cannot_be_read_is_shown_and_can_be_changed() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let report = changed_backup(directory.path(), fixture(), |memory| {
+        DtmfMemories::default().store(memory)?;
+        let code = Region::new(0x210, 0x212)?;
+        memory.bytes_mut(code)?.copy_from_slice(b"1x");
+        Ok(())
+    })?;
+    let snapshot = Snapshot::load(&report)?;
+    let entry = Some((Some("Tür"), Some("1")));
+    let prepared = edit(report, Memory::EchoLink, 2, entry).prepare(&snapshot)?;
+    let [before, after] = change(&prepared);
+    assert!(
+        before.starts_with("cannot be read: ") && before.contains("no code"),
+        "{before}"
+    );
+    assert_eq!(after, "code \"1\", name \"Tür\"");
+    let kind = DtmfMemoryKind::EchoLink;
+    let other = show(&prepared.before, kind, DtmfChannel::new(1)?);
+    assert_eq!(other, "unused", "the reason belongs to one channel");
     Ok(())
 }
 
@@ -102,7 +131,7 @@ fn an_edit_needs_a_name_or_code_or_clear_and_a_radio_channel() -> TestResult {
                 1,
                 Some((Some("Nine char"), None)),
             ),
-            "longer than 8 bytes",
+            "at most 8 bytes",
         ),
     ];
     for (request, expected) in cases {
@@ -114,13 +143,7 @@ fn an_edit_needs_a_name_or_code_or_clear_and_a_radio_channel() -> TestResult {
         );
     }
     let cleared = edit(report.clone(), Memory::Dtmf, 1, None).prepare(&snapshot)?;
-    assert_eq!(
-        cleared.before,
-        Some(Stored {
-            name: "Home".to_owned(),
-            code: "123".to_owned()
-        })
-    );
+    assert_eq!(change(&cleared), ["code \"123\", name \"Home\"", "unused"]);
     assert_eq!(pages(&cleared), [0x38, 0x100]);
     let unchanged = edit(report, Memory::EchoLink, 1, None).prepare(&snapshot)?;
     assert_eq!(unchanged.replacements, Vec::<PageReplacement>::new());

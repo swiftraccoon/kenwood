@@ -67,6 +67,7 @@ fn failed_backup() -> BackupEvidence {
         entry_reply: None,
         segments: Vec::new(),
         position_memory: Vec::new(),
+        access_points: Vec::new(),
         startup_pictures: Vec::new(),
         exit: kenwood_tmd750::McpProbeExit::NotEntered,
         outcome: kenwood_tmd750::McpBackupOutcome::Failed {

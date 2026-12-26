@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use cli_console::aprintln;
 use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::mic_e::{
-    MIC_E_TABLE_ENTRIES, MicEFamily, MicETypeCode, MicETypeCodeTables,
+    MIC_E_TABLE_ENTRIES, MicEFamily, MicETypeCode, MicETypeCodeError, MicETypeCodeTables,
 };
 use kenwood_tmd750::transport::SerialCandidate;
 use serde_json::{Map, Value, json};
@@ -115,20 +115,39 @@ const fn label(family: MicEFamily) -> &'static str {
     }
 }
 
-/// A change, worked out from a backup.
+/// A change of one entry, worked out from a backup.
 struct Prepared {
     family: MicEFamily,
     position: usize,
-    before: Option<MicETypeCode>,
-    after: Option<MicETypeCode>,
+    before: MicETypeCodeTables,
+    after: MicETypeCodeTables,
     replacement: Option<PageReplacement>,
+}
+
+/// The entry in words. The position is counted from 0.
+fn show(tables: &MicETypeCodeTables, family: MicEFamily, position: usize) -> String {
+    if let Some(entry) = tables.get(family, position) {
+        return entry.to_string();
+    }
+    let reason = tables.unreadable().find_map(|error| match error {
+        MicETypeCodeError::Entry {
+            family: of,
+            position: at,
+            source,
+        } if (of, at) == (family, position) => Some(source),
+        _ => None,
+    });
+    reason.map_or_else(
+        || "unused".to_owned(),
+        |reason| format!("cannot be read: {reason}"),
+    )
 }
 
 impl EditRequest {
     /// Work out the change. Fails without one, and for a position or an entry that
     /// cannot be.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
-        let after = match (&self.code, &self.model, self.clear) {
+        let entry = match (&self.code, &self.model, self.clear) {
             (Some(code), Some(model), false) => Some(MicETypeCode::new(*code, model)?),
             (None, None, true) => None,
             _ => {
@@ -148,13 +167,13 @@ impl EditRequest {
                 ))
             })?;
         let family = self.family.library();
-        let mut tables = MicETypeCodeTables::read(snapshot.configuration())?;
-        let before = tables.get(family, position).copied();
-        match after {
-            Some(entry) => tables.set(family, position, entry)?,
-            None => tables.clear(family, position)?,
+        let before = MicETypeCodeTables::read(snapshot.configuration())?;
+        let mut after = before.clone();
+        match entry {
+            Some(entry) => after.set(family, position, entry)?,
+            None => after.clear(family, position)?,
         }
-        let replacements = snapshot.replacements(|memory| tables.store(memory))?;
+        let replacements = snapshot.replacements(|memory| after.store(memory))?;
         Ok(Prepared {
             family,
             position,
@@ -233,11 +252,8 @@ fn print_list(request: &ListRequest) -> AppResult<()> {
     let tables = MicETypeCodeTables::read(snapshot.configuration())?;
     for family in MicEFamily::ALL {
         aprintln!("{family}:");
-        for (position, entry) in (1..).zip(tables.table(family)) {
-            match entry {
-                Some(entry) => aprintln!("  {position}. {entry}"),
-                None => aprintln!("  {position}. unused"),
-            }
+        for position in 0..MIC_E_TABLE_ENTRIES {
+            aprintln!("  {}. {}", position + 1, show(&tables, family, position));
         }
     }
     Ok(())
@@ -255,27 +271,25 @@ fn preview(edit: &EditRequest) -> AppResult<()> {
 }
 
 fn print_edit(prepared: &Prepared) {
-    let show = |entry: Option<MicETypeCode>| {
-        entry.map_or_else(|| "unused".to_owned(), |entry| entry.to_string())
-    };
-    let position = prepared.position + 1;
+    let (family, position) = (prepared.family, prepared.position);
+    let show = |tables| show(tables, family, position);
     aprintln!(
-        "{} {position} before: {}",
-        prepared.family,
-        show(prepared.before)
+        "{family} {} before: {}",
+        position + 1,
+        show(&prepared.before)
     );
     aprintln!(
-        "{} {position} after:  {}",
-        prepared.family,
-        show(prepared.after)
+        "{family} {} after:  {}",
+        position + 1,
+        show(&prepared.after)
     );
 }
 
 /// The change in the journal: the table, the position and the entry before and
 /// after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
-    let entry = |entry: Option<MicETypeCode>| {
-        entry.map_or(
+    let entry = |tables: &MicETypeCodeTables| {
+        tables.get(prepared.family, prepared.position).map_or(
             Value::Null,
             |entry| json!({"code": entry.code().to_string(), "model": entry.model()}),
         )
@@ -286,8 +300,8 @@ fn description(prepared: &Prepared) -> Map<String, Value> {
         json!({
             "family": label(prepared.family),
             "position": prepared.position + 1,
-            "before": entry(prepared.before),
-            "after": entry(prepared.after),
+            "before": entry(&prepared.before),
+            "after": entry(&prepared.after),
         }),
     );
     description

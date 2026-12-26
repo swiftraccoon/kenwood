@@ -230,6 +230,25 @@ fn native_writes_load_only_native_backups_and_learn_their_address() -> TestResul
     Ok(())
 }
 
+/// The limit for a reply was shorter when some of the backups were made.
+#[test]
+fn a_backup_is_read_whichever_reply_limit_it_was_made_with() -> TestResult {
+    let mut document = fixture()?;
+    for milliseconds in [1500, 5000] {
+        let path = "/cat_exchange_timeout_milliseconds";
+        replace(&mut document, path, json!(milliseconds))?;
+        let _snapshot = load(&document)?;
+    }
+    let limit = kenwood_tmd750::radio::DEFAULT_TIMEOUT.as_millis();
+    assert!(
+        super::CAT_EXCHANGE_TIMEOUTS
+            .map(u128::from)
+            .contains(&limit),
+        "reports have {limit} now"
+    );
+    Ok(())
+}
+
 #[test]
 fn native_format_and_lifecycle_policy_are_not_guessed() -> TestResult {
     let source = fixture()?;

@@ -154,13 +154,32 @@ fn describe_tells_what_a_setting_is() -> TestResult {
                 .to_owned()
         )
     );
-    assert!(printed(&["describe", "980"])?.contains(
-        &"With Mass Storage the computer loses the radio; set it at the radio.".to_owned()
-    ));
+    for (menu, value) in [("980", "Mass Storage"), ("650", "Terminal Mode")] {
+        let line = format!("With {value} the computer can lose the radio; set it at the radio.");
+        assert!(printed(&["describe", menu])?.contains(&line), "{line}");
+    }
     let whole_radio = printed(&["describe", "ActiveProfile"])?;
     assert!(
         whole_radio
             .contains(&"One value for the whole radio, whichever profile is in use.".to_owned())
+    );
+    for (name, holds) in [
+        ("145", "Empty in a new radio."),
+        (
+            "902",
+            "A new radio holds HELLO !!, PM 1 in PM1, PM 2 in PM2, PM 3 in PM3, PM 4 in PM4, \
+             PM 5 in PM5.",
+        ),
+    ] {
+        assert!(
+            printed(&["describe", name])?.contains(&holds.to_owned()),
+            "{name}"
+        );
+    }
+    let units = printed(&["describe", "972"])?;
+    assert!(
+        !units.iter().any(|line| line.starts_with("A new radio")),
+        "it depends on the market: {units:?}"
     );
     let sentences = printed(&["describe", "405"])?;
     let titles = sentences.iter().filter(|line| line.starts_with("Menu 405"));
@@ -175,7 +194,7 @@ fn every_menu_number_leads_somewhere() -> TestResult {
     for menu in Menu::ALL {
         let number = menu.number();
         let command = command_of(*menu);
-        if menu.access() == MenuAccess::Settings {
+        if menu.settings().next().is_some() {
             assert_eq!(command, None, "{menu}");
             let listed = printed(&["list", number])?;
             let names: Vec<&str> = listed
@@ -286,6 +305,31 @@ fn compare_lists_each_value_that_differs() -> TestResult {
 }
 
 #[test]
+fn a_kiss_route_from_a_backup_is_only_a_plan() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let report = backup(
+        directory.path(),
+        &[(
+            MenuFieldId::RADIO_KISS_MODE_INTERFACE,
+            Some(Profile::PmOff),
+            0,
+        )],
+    )?;
+    let lines = printed(&[
+        "preview",
+        "--backup",
+        report.to_str().ok_or("report path")?,
+        "984=USB (Panel)",
+    ])?;
+    assert_eq!(
+        lines.get(1).map(String::as_str),
+        Some("Planned change to Menu 984 KISS Interface: from USB (Main Unit) to USB (Panel)."),
+        "preview and apply share the lines printed before opening the radio"
+    );
+    Ok(())
+}
+
+#[test]
 fn preview_shows_what_changes_and_what_stays() -> TestResult {
     let directory = tempfile::tempdir()?;
     let report = beeps(directory.path())?.display().to_string();
@@ -301,8 +345,8 @@ fn preview_shows_what_changes_and_what_stays() -> TestResult {
         ])?,
         [
             source,
-            "Menu 921 Beep Volume: from Level 5 to Level 3.",
-            "Menu 150 VOX: from Off to On (AF).",
+            "Planned change to Menu 921 Beep Volume: from Level 5 to Level 3.",
+            "Planned change to Menu 150 VOX: from Off to On (AF).",
             "With Menu 150 VOX at On (AF) the radio may transmit by itself or call for help.",
             "Preview only; mcp settings apply --apply writes pages 0x50500.",
         ]
@@ -320,9 +364,9 @@ fn preview_shows_what_changes_and_what_stays() -> TestResult {
         ])?,
         [
             source,
-            "PM1 Name: from \"BBBBBBBBBBBBBBBB\" to \"Home\".",
-            "Menu 921 Beep Volume in PM1: Level 1 already.",
-            "Menu 150 VOX in PM1: Off already.",
+            "Planned change to PM1 Name: from \"BBBBBBBBBBBBBBBB\" to \"Home\".",
+            "The backup already holds Menu 921 Beep Volume in PM1 at Level 1.",
+            "The backup already holds Menu 150 VOX in PM1 at Off.",
             "Preview only; mcp settings apply --apply writes pages 0x4F000.",
         ],
         "--profile leaves out what holds for the whole radio"
@@ -331,7 +375,7 @@ fn preview_shows_what_changes_and_what_stays() -> TestResult {
         printed(&["preview", "--backup", &report, "921=5"])?,
         [
             source,
-            "Menu 921 Beep Volume: Level 5 already.",
+            "The backup already holds Menu 921 Beep Volume at Level 5.",
             "The backup already holds these values; apply would write nothing.",
         ]
     );
@@ -342,11 +386,13 @@ fn preview_shows_what_changes_and_what_stays() -> TestResult {
 fn refusals_name_what_helps_here() -> TestResult {
     let directory = tempfile::tempdir()?;
     let first = Some(Profile::Pm1);
+    let gateway = MenuFieldId::DV_DV_GATEWAY_MODE_DV_GATEWAY;
     let report = backup(
         directory.path(),
         &[
             (MenuFieldId::RADIO_VOX, first, 1),
-            (MenuFieldId::DV_DV_GATEWAY_MODE_DV_GATEWAY, first, 0),
+            (gateway, first, 0),
+            (gateway, Some(Profile::PmOff), 0),
         ],
     )?
     .display()
@@ -364,11 +410,16 @@ fn refusals_name_what_helps_here() -> TestResult {
         ),
         (
             &["--allow-transmit", "980=Mass Storage"],
-            "Menu 980 USB Function: with Mass Storage the computer loses the radio; set it at \
-             the radio",
+            "Menu 980 USB Function: with Mass Storage the computer can lose the radio; set it \
+             at the radio",
         ),
         (
             &["650=Terminal Mode"],
+            "Menu 650 DV Gateway Mode: with Terminal Mode the computer can lose the radio; set \
+             it at the radio",
+        ),
+        (
+            &["650=Direct Mode"],
             "Menu 650 DV Gateway Mode cannot be turned on here; turn it on at the radio",
         ),
         (

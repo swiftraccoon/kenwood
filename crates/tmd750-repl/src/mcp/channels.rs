@@ -18,7 +18,7 @@ mod edit;
 #[cfg(test)]
 pub(super) mod tests;
 
-/// List, store and clear memory channels.
+/// List, edit, store and clear memory channels.
 ///
 /// The numbers are 000 to 999, L00 to L49 and U00 to U49 for the limits of a
 /// program scan, and Pri for the priority channel.
@@ -34,7 +34,7 @@ enum ChannelsCommand {
     List(ListRequest),
     /// Show what is stored before and after the change, without a radio.
     Preview(edit::EditSelection),
-    /// Store and clear channels of the radio.
+    /// Edit, store and clear channels of the radio.
     #[command(after_help = super::WRITE_HELP)]
     Apply(edit::ApplyRequest),
 }

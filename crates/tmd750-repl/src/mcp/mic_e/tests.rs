@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use kenwood_tmd750::types::Region;
+
 use super::*;
 use crate::mcp::snapshot::tests::{changed_backup, fixture};
 
@@ -37,14 +39,20 @@ fn edit(
     }
 }
 
+/// The entry before and after a change, in words.
+fn change(prepared: &Prepared) -> [String; 2] {
+    [&prepared.before, &prepared.after]
+        .map(|tables| show(tables, prepared.family, prepared.position))
+}
+
 #[test]
 fn an_edit_stores_one_entry_and_plans_the_tables_page() -> TestResult {
     let directory = tempfile::tempdir()?;
     let report = backup(directory.path())?;
     let snapshot = Snapshot::load(&report)?;
     let prepared = edit(report, Family::Yaesu, 3, Some(('_', "FT-99"))).prepare(&snapshot)?;
-    assert_eq!(prepared.before, None);
-    assert_eq!(prepared.after, Some(MicETypeCode::new('_', "FT-99")?));
+    let new = MicETypeCode::new('_', "FT-99")?.to_string();
+    assert_eq!(change(&prepared), ["unused", &new]);
     let replacement = prepared.replacement.as_ref().ok_or("one changed page")?;
     assert_eq!(replacement.page().address().as_u32(), 0x800);
     assert_eq!(
@@ -56,6 +64,25 @@ fn an_edit_stores_one_entry_and_plans_the_tables_page() -> TestResult {
             "after": {"code": "_", "model": "FT-99"},
         }))
     );
+    Ok(())
+}
+
+#[test]
+fn an_entry_that_cannot_be_read_is_shown_and_can_be_replaced() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let report = changed_backup(directory.path(), fixture(), |memory| {
+        MicETypeCodeTables::default().store(memory)?;
+        let entry = Region::new(0x860, 0x862)?;
+        memory.bytes_mut(entry)?.copy_from_slice(b" X");
+        Ok(())
+    })?;
+    let snapshot = Snapshot::load(&report)?;
+    let prepared = edit(report, Family::KenwoodMobile, 2, Some(('*', "X"))).prepare(&snapshot)?;
+    let [before, after] = change(&prepared);
+    assert!(before.starts_with("cannot be read: "), "{before}");
+    assert_eq!(after, MicETypeCode::new('*', "X")?.to_string());
+    let other = show(&prepared.before, MicEFamily::KenwoodMobile, 0);
+    assert_eq!(other, "unused", "the reason belongs to one entry");
     Ok(())
 }
 
@@ -84,7 +111,8 @@ fn an_edit_needs_an_entry_or_clear_and_a_listed_position() -> TestResult {
         );
     }
     let cleared = edit(report.clone(), Family::KenwoodHandheld, 1, None).prepare(&snapshot)?;
-    assert_eq!(cleared.before, Some(MicETypeCode::new('*', "TM-D750")?));
+    let old = MicETypeCode::new('*', "TM-D750")?.to_string();
+    assert_eq!(change(&cleared), [&old, "unused"]);
     assert!(cleared.replacement.is_some());
     let unchanged = edit(report, Family::KenwoodMobile, 2, None).prepare(&snapshot)?;
     assert!(unchanged.replacement.is_none());

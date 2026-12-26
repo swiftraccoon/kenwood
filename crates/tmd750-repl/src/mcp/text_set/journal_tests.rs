@@ -45,9 +45,13 @@ mod unix {
     }
 
     fn update() -> Result<Pm1NameUpdate, Box<dyn std::error::Error>> {
+        update_for("1.02")
+    }
+
+    fn update_for(firmware: &str) -> Result<Pm1NameUpdate, Box<dyn std::error::Error>> {
         let identity = Identity {
             model: RadioModel::TmD750,
-            firmware: FirmwareIdentity::new("1.02")?,
+            firmware: FirmwareIdentity::new(firmware)?,
             radio_type: RadioType::new("K,2,1")?,
         };
         let mut page = [0xA5; PAGE_SIZE];
@@ -153,6 +157,23 @@ mod unix {
     }
 
     #[test]
+    fn prepared_text_names_the_firmware_from_the_backup() -> TestResult {
+        for firmware in ["1.02", "1.03"] {
+            let mut fixture = Fixture::new()?;
+            fixture.prepare(&update_for(firmware)?)?;
+            let records = records(&fixture.bytes()?)?;
+            let prepared = records.first().ok_or("prepared")?;
+            assert_eq!(
+                prepared.pointer("/event/evidence/qualification"),
+                Some(&Value::from(format!(
+                    "PM1 name on TM-D750 / {firmware} / K,2,1"
+                )))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn complete_history_binds_exact_approved_names_and_both_whole_pages() -> TestResult {
         let mut fixture = Fixture::new()?;
         let mut update = update()?;
@@ -175,7 +196,7 @@ mod unix {
             assert_eq!(record.get("sequence"), Some(&Value::from(sequence)));
             assert_eq!(
                 record.pointer("/event/format_version"),
-                Some(&Value::from(2))
+                Some(&Value::from(3))
             );
             assert!(
                 record

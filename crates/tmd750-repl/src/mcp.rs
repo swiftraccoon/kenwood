@@ -32,6 +32,7 @@ use crate::capture::{
 };
 use reconnect::{Backend, ReadinessVerification, SkipReason, SystemBackend};
 
+mod aprs_history;
 pub(crate) mod backup;
 mod call_channel;
 mod callsign_list;
@@ -63,6 +64,7 @@ mod terminal;
 mod text;
 mod text_set;
 mod vfo;
+mod wifi;
 #[cfg(test)]
 mod workflow_tests;
 
@@ -71,7 +73,7 @@ mod workflow_tests;
 /// `backup` reads the configuration of the radio into a report, and the other
 /// commands work on that report. `apply` and `set` write what changes back to
 /// the radio. `list`, `names`, `describe`, `show`, `preview`, `compare`,
-/// `preflight`, `export` and `dstar-history` need no radio.
+/// `preflight`, `export`, `dstar-history` and `aprs-history` need no radio.
 #[derive(Debug, Parser)]
 #[command(
     name = "mcp",
@@ -88,15 +90,17 @@ struct McpCli {
 
 /// The end of the help of every command that writes to the radio.
 const WRITE_HELP: &str = "\
-Needs --port PATH in front of mcp, with either USB port of the radio; macOS or Linux; \
-firmware 1.02; and DV Gateway Mode Off (Menu 650).
+Use --port PATH before mcp with either USB port on macOS or Linux. USB writes need \
+firmware 1.02 or 1.03, type K,2,1 and DV Gateway Mode Off (Menu 650).
 
 The radio stops receiving for the session and starts again after it. Before the first \
 write, every page is compared with the backup: if one has changed, nothing is written. \
 Every written page is read back. Nothing is undone after a failure.
 
-When the last line says \"possibly written\", do not repeat the command: make a new \
-backup and compare. After a success, too, make a new backup before the next change.";
+If programming mode may still be active, stop sending commands until normal \
+operation is restored. For a possibly written page, do not repeat the command. \
+Once the radio is ready, make a fresh backup and compare. After a success, too, \
+make a new backup before the next change.";
 
 // The help of a command is the documentation of its request: a comment on the
 // variant would take its place.
@@ -106,6 +110,7 @@ pub(crate) enum McpCommand {
     Settings(settings::SettingsRequest),
     Restore(restore::RestoreRequest),
     Channels(channels::ChannelsRequest),
+    Wifi(wifi::WifiRequest),
     ChannelNames(channel_names::ChannelNamesRequest),
     ChannelGroups(channel_groups::ChannelGroupsRequest),
     GroupNames(group_names::GroupNamesRequest),
@@ -119,6 +124,7 @@ pub(crate) enum McpCommand {
     StartupPicture(startup_picture::StartupPictureRequest),
     Export(export::ExportRequest),
     DstarHistory(dstar_history::DstarHistoryRequest),
+    AprsHistory(aprs_history::AprsHistoryRequest),
     Menu(menu::MenuRequest),
     Text(text::TextRequest),
     Terminal(terminal::TerminalRequest),
@@ -147,7 +153,11 @@ impl McpCommand {
             Self::StartupPicture(request) => request.validate_endpoint_selection(explicit_port),
             Self::Restore(request) => request.validate_endpoint_selection(explicit_port),
             Self::Channels(request) => request.validate_endpoint_selection(explicit_port),
-            Self::Terminal(_) | Self::Export(_) | Self::DstarHistory(_) => Ok(()),
+            Self::Wifi(request) => request.validate_endpoint_selection(explicit_port),
+            Self::Terminal(_)
+            | Self::Export(_)
+            | Self::DstarHistory(_)
+            | Self::AprsHistory(_) => Ok(()),
             Self::Probe(_) | Self::Backup(_) | Self::ReentryProbe(_) if explicit_port => Ok(()),
             Self::Probe(_) => Err(Box::new(crate::CommandError(
                 "mcp probe requires an explicit --port before mcp; USB paths are not physical radio identities"
@@ -182,8 +192,10 @@ pub(crate) fn run_offline(request: &McpCommand) -> Option<AppResult<()>> {
         McpCommand::StartupPicture(request) => startup_picture::run_offline(request),
         McpCommand::Restore(request) => restore::run_offline(request),
         McpCommand::Channels(request) => channels::run_offline(request),
+        McpCommand::Wifi(request) => wifi::run_offline(request),
         McpCommand::Export(request) => Some(export::run(request)),
         McpCommand::DstarHistory(request) => Some(dstar_history::run(request)),
+        McpCommand::AprsHistory(request) => Some(aprs_history::run(request)),
         McpCommand::Terminal(request) => Some(terminal::run(request)),
         McpCommand::Probe(_) | McpCommand::ReentryProbe(_) | McpCommand::Backup(_) => None,
     }
@@ -279,11 +291,20 @@ impl From<&Identity> for IdentityEvidence {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct SegmentEvidence {
     address: u32,
     length: usize,
     data: Vec<u8>,
+}
+
+impl std::fmt::Debug for SegmentEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentEvidence")
+            .field("address", &self.address)
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
 }
 
 impl From<&McpProbeSegment> for SegmentEvidence {
@@ -467,8 +488,10 @@ pub(crate) async fn run(
         McpCommand::GroupNames(request) => group_names::run_selected(endpoint, baud, request).await,
         McpCommand::Restore(request) => restore::run_selected(endpoint, baud, request).await,
         McpCommand::Channels(request) => channels::run_selected(endpoint, baud, request).await,
+        McpCommand::Wifi(request) => wifi::run_selected(endpoint, baud, request).await,
         McpCommand::Export(request) => export::run(request),
         McpCommand::DstarHistory(request) => dstar_history::run(request),
+        McpCommand::AprsHistory(request) => aprs_history::run(request),
         McpCommand::Terminal(request) => terminal::run(request),
     }
 }

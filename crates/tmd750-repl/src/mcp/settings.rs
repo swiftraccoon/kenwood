@@ -41,7 +41,8 @@ pub(crate) struct SettingsRequest {
 enum SettingsCommand {
     /// List the settings with the values that each accepts.
     List {
-        /// A menu number or words of a name, to list only what matches.
+        /// A menu number or words of a name, to list only what matches; words
+        /// that no name holds are looked up in the explanations.
         words: Vec<String>,
     },
     /// Explain a setting: what it does, what it accepts, its factory value.
@@ -178,7 +179,7 @@ async fn run_apply(
     let snapshot = Snapshot::load_for_usb_write(&request.selection.backup)?;
     let settings = Settings::new(snapshot.configuration().clone())?;
     let plan = plan(&settings, &changes)?;
-    print(&outcome(&settings, &changes, &plan));
+    print(&planned_changes(&settings, &changes, &plan));
     if plan.replacements().is_empty() {
         return Err(CommandError(
             "the backup already holds these values; nothing was opened".to_owned(),
@@ -212,8 +213,8 @@ fn print(lines: &[String]) {
 }
 
 /// One line for each setting of the menu with the number `text`, or else for
-/// each whose name holds the words of `text`, and for every setting when `text`
-/// is empty.
+/// each that [`Setting::matching`] finds, and for every setting when `text` is
+/// empty.
 fn list(text: &str) -> AppResult<Vec<String>> {
     let mut settings: Vec<Setting> = if text.trim().is_empty() {
         Setting::ALL.to_vec()
@@ -263,11 +264,7 @@ fn about(setting: Setting) -> Vec<String> {
             ));
         }
     }
-    match setting.factory_default() {
-        Some("") => lines.push("Empty in a new radio.".to_owned()),
-        Some(default) => lines.push(format!("A new radio holds {default}.")),
-        None => {}
-    }
+    lines.extend(in_a_new_radio(setting));
     lines.push(if setting.is_per_profile() {
         "Each profile holds a value of its own.".to_owned()
     } else {
@@ -275,6 +272,26 @@ fn about(setting: Setting) -> Vec<String> {
     });
     lines.push(format!("Name for commands: {}.", setting.name()));
     lines
+}
+
+/// What a new radio holds, for each profile where they differ. `None` for a
+/// setting whose description names the value of each market.
+fn in_a_new_radio(setting: Setting) -> Option<String> {
+    let default = setting.factory_default()?;
+    let mut others = Vec::new();
+    for profile in Profile::ALL {
+        let value = setting.factory_default_in(profile)?;
+        if value != default {
+            others.push(format!("{value} in {profile}"));
+        }
+    }
+    Some(if !others.is_empty() {
+        format!("A new radio holds {default}, {}.", others.join(", "))
+    } else if default.is_empty() {
+        "Empty in a new radio.".to_owned()
+    } else {
+        format!("A new radio holds {default}.")
+    })
 }
 
 /// The words that `setting` accepts and that have this effect.
@@ -294,7 +311,7 @@ fn words_with(setting: Setting, effect: Effect) -> Vec<&'static str> {
 }
 
 /// The setting that `text` names, or every one that it may stand for: those of
-/// a menu number, or those whose name holds all its words.
+/// a menu number, or those that [`Setting::matching`] finds.
 fn named(text: &str) -> AppResult<Vec<Setting>> {
     match text.parse() {
         Ok(setting) => Ok(vec![setting]),
@@ -307,7 +324,7 @@ fn named(text: &str) -> AppResult<Vec<Setting>> {
 fn unnamed(text: &str, unknown: &UnknownSetting) -> CommandError {
     let Some(menu) = unknown
         .menu()
-        .filter(|menu| menu.access() != MenuAccess::Settings)
+        .filter(|menu| menu.settings().next().is_none())
     else {
         return CommandError(format!("{text:?}: {unknown}"));
     };
@@ -325,6 +342,7 @@ fn command_of(menu: Menu) -> Option<&'static str> {
     Some(match menu.number() {
         "100" => "mcp vfo",
         "102" => "mode a nfm",
+        "140" | "620" | "621" => "mcp channels preview",
         "163" | "164" => "mcp dtmf",
         "200" => "mcp channels",
         "201" => "mcp group-names",
@@ -332,6 +350,7 @@ fn command_of(menu: Menu) -> Option<&'static str> {
         "210" | "230" => "mcp repeater",
         "220" => "mcp callsign-list",
         "600" => "mcp dstar-history",
+        "711" => "mcp wifi",
         "800" => "mcp export d750",
         "802" => "mcp export repeater-list",
         "803" => "mcp export callsign-list",
@@ -430,7 +449,7 @@ impl ChangeSelection {
         let changes = self.changes()?;
         let settings = load(&self.backup)?;
         let plan = plan(&settings, &changes)?;
-        let mut lines = outcome(&settings, &changes, &plan);
+        let mut lines = planned_changes(&settings, &changes, &plan);
         let pages: Vec<String> = plan
             .replacements()
             .iter()
@@ -449,9 +468,18 @@ impl ChangeSelection {
 }
 
 fn plan(settings: &Settings, changes: &[Change]) -> AppResult<Plan> {
-    settings
+    let plan = settings
         .plan(changes.to_vec())
-        .map_err(|error| CommandError(refusal(&error)).into())
+        .map_err(|error| CommandError(refusal(&error)))?;
+    // `apply` checks the radio after the restart, with the gateway off.
+    let gateway = Setting::DvGatewayMode;
+    if settings.get(gateway).is_off() && !plan.after().get(gateway).is_off() {
+        return Err(CommandError(format!(
+            "{gateway} cannot be turned on here; turn it on at the radio"
+        ))
+        .into());
+    }
+    Ok(plan)
 }
 
 /// Why the changes are refused, naming what accepts them here.
@@ -471,9 +499,6 @@ fn refusal(error: &PlanError) -> String {
             "{profile} sets {setting} to {value}: then {}",
             consequence(*effect)
         ),
-        PlanError::GatewayMode => {
-            "Menu 650 DV Gateway Mode cannot be turned on here; turn it on at the radio".to_owned()
-        }
         other => other.to_string(),
     }
 }
@@ -484,14 +509,18 @@ const fn consequence(effect: Effect) -> &'static str {
         Effect::Transmits => {
             "the radio may transmit by itself or call for help; --allow-transmit accepts that"
         }
-        _ => "the computer loses the radio; set it at the radio",
+        _ => "the computer can lose the radio; set it at the radio",
     }
 }
 
-/// A line for each value that changes, and for each that stays.
-fn outcome(settings: &Settings, changes: &[Change], plan: &Plan) -> Vec<String> {
+/// Values from the backup and the plan, printed before any radio I/O.
+fn planned_changes(settings: &Settings, changes: &[Change], plan: &Plan) -> Vec<String> {
     let mut lines = vec![source(settings)];
-    lines.extend(plan.changed().iter().map(changed));
+    lines.extend(
+        plan.changed()
+            .iter()
+            .map(|difference| format!("Planned change to {}", changed(difference))),
+    );
     for change in changes {
         let setting = change.setting();
         let profile = change
@@ -501,7 +530,7 @@ fn outcome(settings: &Settings, changes: &[Change], plan: &Plan) -> Vec<String> 
         if value == plan.after().get_in(setting, profile) {
             let place = place(change.profile());
             lines.push(format!(
-                "{setting}{place}: {} already.",
+                "The backup already holds {setting}{place} at {}.",
                 shown(setting, &value)
             ));
         } else if change.effect().is_some() {

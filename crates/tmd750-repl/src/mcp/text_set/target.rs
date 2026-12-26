@@ -87,16 +87,13 @@ impl UpdateKind {
         }
     }
 
-    pub(super) const fn qualification(self) -> &'static str {
-        match self {
-            Self::Pm1Name => "PM1 name only; TM-D750 firmware 1.02 and type K,2,1",
-            Self::PmOffMy1 => {
-                "MY1 in PM Off with Gateway Off; TM-D750 firmware 1.02 and type K,2,1"
-            }
-            Self::ChannelName => {
-                "one channel name on its name-table page; TM-D750 firmware 1.02 and type K,2,1"
-            }
-        }
+    pub(super) fn qualification(self, identity: &Identity) -> String {
+        let target = match self {
+            Self::Pm1Name => "PM1 name",
+            Self::PmOffMy1 => "MY1 in PM Off with Gateway Off",
+            Self::ChannelName => "one channel name on its name-table page",
+        };
+        format!("{target} on {identity}")
     }
 
     pub(super) fn verification_succeeded(self, evidence: &PostExit) -> bool {

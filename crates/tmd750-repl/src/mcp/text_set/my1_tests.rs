@@ -557,7 +557,7 @@ fn every_identity_component_and_stored_scope_guard_is_required() -> TestResult {
     let directory = tempfile::tempdir()?;
     for (fault, (field, value)) in [
         ("model", "TH-D75"),
-        ("firmware", "1.03"),
+        ("firmware", "1.00"),
         ("radio_type", "K,2,2"),
     ]
     .into_iter()
@@ -578,7 +578,7 @@ fn every_identity_component_and_stored_scope_guard_is_required() -> TestResult {
             request(&path, "", "KQ4NIT")?
                 .prepare(&endpoint(), DEFAULT_BAUD)
                 .is_err(),
-            "changed {field} must not qualify the pinned MY1 setter"
+            "unsupported {field} {value} must prevent MY1 preparation"
         );
     }
     for (fault, (address, offset, value)) in [

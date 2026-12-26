@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
-use kenwood_schema::StringEncoding;
 use kenwood_tmd750::memory::{Configuration, TextError, TextMetadata, TextPreview, TextSetting};
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::{Identity, Profile};
@@ -169,17 +168,13 @@ fn run(request: &TextRequest) -> AppResult<()> {
 
 fn list() -> AppResult<()> {
     aprintln!(
-        "Offline text settings. A text of each profile needs --profile. Limits are encoded bytes, not character counts."
+        "Offline text settings. A text of each profile needs --profile. A character takes one byte, those after U+00FF take two."
     );
     for setting in TextSetting::all() {
         let metadata = setting.metadata()?;
-        let scope = profile::scope(metadata.per_profile);
-        let encoding = match metadata.encoding {
-            StringEncoding::Utf8 => "UTF-8",
-            StringEncoding::MemoryMap => "printable ASCII",
-        };
         aprintln!(
-            "{setting}: {scope}; maximum {} bytes; {encoding}.",
+            "{setting}: {}; at most {} bytes.",
+            profile::scope(metadata.per_profile),
             metadata.max_bytes
         );
     }
@@ -537,9 +532,9 @@ mod tests {
     }
 
     #[test]
-    fn invalid_utf8_or_control_source_never_creates_a_preview_artifact() -> TestResult {
+    fn a_source_with_a_control_byte_never_creates_a_preview_artifact() -> TestResult {
         let directory = tempfile::tempdir()?;
-        for byte in [0xFF_u8, 0x1B] {
+        for byte in [0x82_u8, 0x1B] {
             let mut document = fixture();
             let segments = document
                 .pointer_mut("/backup/segments")

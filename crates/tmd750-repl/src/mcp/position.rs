@@ -1,24 +1,20 @@
-//! `mcp position`: the GPS position memory.
+//! `mcp position`: the stored positions, and the target point of each profile.
 //!
-//! A change takes the positions of the backup in the order of their list,
-//! removes some, adds others at the end, and stores the result from slot 0 on
-//! without gaps.
+//! A position keeps its number. A change first removes positions, then gives each
+//! new one the lowest free number, and then sets the target points.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
-use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::StoredText;
 use kenwood_tmd750::memory::position::{
-    POSITION_MEMORY_ENTRIES, PositionMemory, PositionMemoryError, PositionSymbol, PositionTime,
+    POSITION_MEMORY_ENTRIES, PositionMemory, PositionMemoryError, PositionNumber, PositionSymbol,
     StoredPosition,
 };
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::{
-    Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere,
-};
+use kenwood_tmd750::types::{ClockComponents, Place, RealTimeClock};
+use kenwood_tmd750::{PageReplacement, Profile};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
@@ -29,10 +25,11 @@ use crate::{AppResult, CommandError};
 #[cfg(test)]
 mod tests;
 
-/// List the GPS position memory, add and remove positions.
+/// List and change the stored positions and the target points.
 ///
-/// The memory holds up to 100 positions. `mcp backup` reads it only with
-/// `--position-memory`.
+/// The radio has room for positions 1 to 100. The navigation of a profile leads to
+/// its target point, which is one of them. `mcp backup` reads the positions only
+/// with `--position-memory`.
 #[derive(Debug, Parser)]
 pub(crate) struct PositionRequest {
     #[command(subcommand)]
@@ -41,7 +38,7 @@ pub(crate) struct PositionRequest {
 
 #[derive(Debug, Subcommand)]
 enum PositionCommand {
-    /// Print the positions in a backup.
+    /// Print the positions and the target points in a backup.
     List(ListRequest),
     /// Show the positions after the change, without a radio.
     Preview(EditRequest),
@@ -64,13 +61,14 @@ struct EditRequest {
     /// one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Remove the position with this number in `list`; repeatable. The numbers are
-    /// those of the backup, however many positions are removed.
+    /// Remove the position with this number; repeatable. The others keep their
+    /// numbers. A profile that led to it has no target point any more.
     #[arg(long = "remove", value_name = "NUMBER", action = clap::ArgAction::Append)]
-    remove: Vec<usize>,
-    /// Add a position at the end, with the present time; repeatable. NAME has at
-    /// most 9 characters. LATITUDE and LONGITUDE are decimal degrees, negative for
-    /// south and west, and are rounded to 0.0001 minute.
+    remove: Vec<u8>,
+    /// Add a position with the present time under the lowest free number;
+    /// repeatable. NAME has at most 9 characters. LATITUDE and LONGITUDE are
+    /// decimal degrees, negative for south and west, and are rounded to 0.0001
+    /// minute.
     #[arg(
         long = "add",
         num_args = 3,
@@ -79,18 +77,22 @@ struct EditRequest {
         allow_hyphen_values = true
     )]
     add: Vec<String>,
-    /// Altitude of the added positions in meters.
-    #[arg(
-        long,
-        value_name = "METERS",
-        default_value_t = 0,
-        allow_negative_numbers = true
-    )]
-    altitude: i32,
+    /// Altitude of the added positions in meters [default: none].
+    #[arg(long, value_name = "METERS", allow_negative_numbers = true)]
+    altitude: Option<i32>,
     /// APRS symbol of the added positions: the character of the table and the one
     /// of the symbol.
     #[arg(long, value_name = "TABLE_CODE", default_value = "\\K")]
     symbol: String,
+    /// Make the position with this number the target point of a profile, pm-off or
+    /// pm1 to pm5; repeatable. `none` in place of the number: no target point.
+    #[arg(
+        long = "target",
+        num_args = 2,
+        value_names = ["PROFILE", "NUMBER"],
+        action = clap::ArgAction::Append
+    )]
+    target: Vec<String>,
 }
 
 /// Arguments of `mcp position apply`.
@@ -126,166 +128,91 @@ fn captured(snapshot: &Snapshot) -> AppResult<PositionMemory> {
     })
 }
 
-/// Which coordinate a number is, and so how large it can be.
-#[derive(Clone, Copy, Debug)]
-enum CoordinateKind {
-    Latitude,
-    Longitude,
+/// Why the position with this number cannot be read; `None` if it can, and if there
+/// is none.
+fn unreadable(memory: &PositionMemory, number: PositionNumber) -> Option<Box<PositionMemoryError>> {
+    memory.unreadable().find_map(|error| match error {
+        PositionMemoryError::Entry { number: of, source } if of == number => Some(source),
+        _ => None,
+    })
 }
 
-impl CoordinateKind {
-    const fn limit(self) -> u64 {
-        match self {
-            Self::Latitude => 90,
-            Self::Longitude => 180,
-        }
-    }
-}
-
-/// Whether decimal degrees are negative, and their size rounded to 0.0001
-/// minute. The text has up to 3 digits before the point and 9 after it.
-fn parse_degrees(text: &str, kind: CoordinateKind) -> AppResult<(bool, Coordinate)> {
-    let invalid = || {
-        CommandError(format!(
-            "{text:?} is not decimal degrees with at most three whole and nine fractional digits"
-        ))
-    };
-    let (negative, digits) = text
-        .strip_prefix('-')
-        .map_or((false, text), |rest| (true, rest));
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    if whole.is_empty()
-        || whole.len() > 3
-        || fraction.len() > 9
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|byte| byte.is_ascii_digit())
-    {
-        return Err(invalid().into());
-    }
-    let whole: u64 = whole.parse().map_err(|_| invalid())?;
-    let mut nanodegrees = whole * 1_000_000_000;
-    for (digit, scale) in fraction.bytes().zip([
-        100_000_000,
-        10_000_000,
-        1_000_000,
-        100_000,
-        10_000,
-        1_000,
-        100,
-        10,
-        1,
-    ]) {
-        nanodegrees += u64::from(digit - b'0') * scale;
-    }
-    if nanodegrees > kind.limit() * 1_000_000_000 {
-        let name = match kind {
-            CoordinateKind::Latitude => "latitude",
-            CoordinateKind::Longitude => "longitude",
-        };
-        return Err(
-            CommandError(format!("{name} degrees {text:?} exceed {}", kind.limit())).into(),
-        );
-    }
-    let units = (nanodegrees * 6 + 5_000) / 10_000;
-    let coordinate = Coordinate::new(
-        u8::try_from(units / 600_000).map_err(|_| invalid())?,
-        u8::try_from(units % 600_000 / 10_000)?,
-        u16::try_from(units % 10_000)?,
-    )?;
-    Ok((negative, coordinate))
+fn degrees(text: &str) -> AppResult<f64> {
+    text.parse()
+        .map_err(|_| CommandError(format!("{text:?} is not a number of degrees")).into())
 }
 
 /// The present time in UTC.
-fn now() -> AppResult<PositionTime> {
+fn now() -> AppResult<RealTimeClock> {
     let time = OffsetDateTime::now_utc();
-    Ok(PositionTime::new(
-        u16::try_from(time.year())?,
-        u8::from(time.month()),
-        time.day(),
-        time.hour(),
-        time.minute(),
-        time.second(),
-    )?)
+    Ok(RealTimeClock::new(ClockComponents {
+        year: u16::try_from(time.year())?,
+        month: u8::from(time.month()),
+        day: time.day(),
+        hour: time.hour(),
+        minute: time.minute(),
+        second: time.second(),
+    })?)
 }
 
 impl EditRequest {
-    /// Work out the change. Fails without one, for a number that the backup does
-    /// not have or that is given twice, for a name, coordinate or symbol that
-    /// cannot be, and for more than 100 positions.
+    /// Work out the change. Fails without one, for the number of no position, for a
+    /// name, place, altitude, symbol or profile that cannot be, and for more than
+    /// 100 positions.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
-        if self.remove.is_empty() && self.add.is_empty() {
+        if self.remove.is_empty() && self.add.is_empty() && self.target.is_empty() {
             return Err(CommandError(
-                "give at least one --add NAME LATITUDE LONGITUDE or --remove NUMBER".to_owned(),
+                "give at least one --add NAME LATITUDE LONGITUDE, --remove NUMBER or --target PROFILE NUMBER"
+                    .to_owned(),
             )
             .into());
         }
         let before = captured(snapshot)?;
-        let mut removed = BTreeSet::new();
-        for &number in &self.remove {
-            if !(1..=before.len()).contains(&number) {
-                return Err(CommandError(format!(
-                    "position {number} is not in the backup's {} positions",
-                    before.len()
-                ))
-                .into());
-            }
-            if !removed.insert(number) {
-                return Err(
-                    CommandError(format!("position {number} is removed more than once")).into(),
-                );
-            }
-        }
         let mut after = before.clone();
-        // From the end, so that the numbers before it stay as they are.
-        for number in removed.into_iter().rev() {
-            let _entry = after.remove(number - 1)?;
-        }
-        if !self.add.is_empty() {
-            let symbol = match self.symbol.as_bytes() {
-                [table, code] => PositionSymbol::new(*table, *code)?,
-                _ => {
-                    return Err(CommandError(format!(
-                        "symbol {:?} is not a table byte then a code byte",
-                        self.symbol
-                    ))
-                    .into());
-                }
-            };
-            let time = now()?;
-            for [name, latitude, longitude] in self.add.as_chunks::<3>().0 {
-                let (south, latitude) = parse_degrees(latitude, CoordinateKind::Latitude)?;
-                let (west, longitude) = parse_degrees(longitude, CoordinateKind::Longitude)?;
-                after.push(StoredPosition::new(
-                    StoredText::new(name)?,
-                    time,
-                    Latitude::new(
-                        if south {
-                            LatitudeHemisphere::South
-                        } else {
-                            LatitudeHemisphere::North
-                        },
-                        latitude,
-                    )?,
-                    Longitude::new(
-                        if west {
-                            LongitudeHemisphere::West
-                        } else {
-                            LongitudeHemisphere::East
-                        },
-                        longitude,
-                    )?,
-                    self.altitude,
-                    symbol,
-                ))?;
+        for &number in &self.remove {
+            let number = PositionNumber::new(number)?;
+            if before.get(number).is_none() && unreadable(&before, number).is_none() {
+                return Err(CommandError(format!("the backup holds no position {number}")).into());
             }
+            let _position = after.remove(number);
+        }
+        self.add_positions(&mut after)?;
+        for [profile, number] in self.target.as_chunks().0 {
+            let number = match number.as_str() {
+                "none" => None,
+                number => Some(PositionNumber::new(number.parse().map_err(|_| {
+                    CommandError(format!(
+                        "{number:?} is neither the number of a position nor none"
+                    ))
+                })?)?),
+            };
+            after.set_target(profile.parse()?, number)?;
         }
         Ok(Prepared {
             replacements: snapshot.replacements(|memory| after.store(memory))?,
             before,
             after,
         })
+    }
+
+    fn add_positions(&self, memory: &mut PositionMemory) -> AppResult<()> {
+        let [table, code] = *self.symbol.as_bytes() else {
+            return Err(CommandError(format!(
+                "symbol {:?} is not a table byte then a code byte",
+                self.symbol
+            ))
+            .into());
+        };
+        let symbol = PositionSymbol::new(table, code)?;
+        for [name, latitude, longitude] in self.add.as_chunks().0 {
+            let place = Place::from_degrees(degrees(latitude)?, degrees(longitude)?)?;
+            let mut position = StoredPosition::new(StoredText::new(name)?, place);
+            position.set_time_utc(Some(now()?));
+            position.set_altitude_meters(self.altitude)?;
+            position.set_symbol(symbol);
+            let _number = memory.add(position)?;
+        }
+        Ok(())
     }
 }
 
@@ -335,7 +262,7 @@ async fn run_apply(
         )
         .into());
     }
-    print_entries("After", &prepared.after);
+    print_lines("After", &prepared.after);
     print_pages(&prepared);
     let plan = PagePlan::pages(
         PlanKind::PositionMemory,
@@ -354,13 +281,13 @@ async fn run_apply(
 }
 
 fn print_list(request: &ListRequest) -> AppResult<()> {
-    print_entries("Backup", &captured(&Snapshot::load(&request.backup)?)?);
+    print_lines("Backup", &captured(&Snapshot::load(&request.backup)?)?);
     Ok(())
 }
 
 fn preview(edit: &EditRequest) -> AppResult<()> {
     let prepared = edit.prepare(&Snapshot::load(&edit.backup)?)?;
-    print_entries("After", &prepared.after);
+    print_lines("After", &prepared.after);
     print_pages(&prepared);
     aprintln!(
         "Preview only; mcp position apply --apply writes {} pages.",
@@ -369,22 +296,48 @@ fn preview(edit: &EditRequest) -> AppResult<()> {
     Ok(())
 }
 
-fn print_entries(heading: &str, memory: &PositionMemory) {
+fn print_lines(heading: &str, memory: &PositionMemory) {
     aprintln!(
         "{heading}: {} of {POSITION_MEMORY_ENTRIES} positions.",
         memory.len()
     );
-    for (number, entry) in (1..).zip(memory.iter()) {
-        aprintln!(
-            "{number:>3}. {:?} {:.6} {:.6} altitude {} m symbol {} at {}.",
-            entry.name.to_string(),
-            entry.latitude.degrees(),
-            entry.longitude.degrees(),
-            entry.altitude,
-            entry.symbol,
-            entry.time
-        );
+    for line in lines(memory) {
+        aprintln!("{line}");
     }
+}
+
+/// The positions and the target points in words.
+fn lines(memory: &PositionMemory) -> Vec<String> {
+    let positions = PositionNumber::all().filter_map(|number| {
+        let words = match memory.get(number) {
+            Some(position) => words(position),
+            None => format!("cannot be read: {}", unreadable(memory, number)?),
+        };
+        Some(format!("{number:>3}. {words}."))
+    });
+    let targets = Profile::ALL.into_iter().filter_map(|profile| {
+        let number = memory.target(profile)?;
+        Some(format!("Target point of {profile}: {number}."))
+    });
+    positions.chain(targets).collect()
+}
+
+/// A position in words: its name, and what else it has.
+fn words(position: &StoredPosition) -> String {
+    let place = position.place().map(|place| {
+        let (latitude, longitude) = (place.latitude.degrees(), place.longitude.degrees());
+        format!("{latitude:.6} {longitude:.6}")
+    });
+    let altitude = position.altitude_meters();
+    let parts = [
+        Some(format!("{:?}", position.name().to_string())),
+        place,
+        altitude.map(|meters| format!("altitude {meters} m")),
+        position.symbol().map(|symbol| format!("symbol {symbol}")),
+        position.time_utc().map(|time| format!("{time} UTC")),
+    ];
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    parts.join(", ")
 }
 
 fn print_pages(prepared: &Prepared) {
@@ -396,29 +349,35 @@ fn print_pages(prepared: &Prepared) {
     }
 }
 
-/// The change in the journal: the positions before and after.
+/// The change in the journal: the positions and the target points before and after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
-    let entries = |memory: &PositionMemory| -> Value {
+    let positions = |memory: &PositionMemory| -> Value {
         memory
             .iter()
-            .map(|entry| {
+            .map(|(number, position)| {
+                let place = position.place();
                 json!({
-                    "name": entry.name.to_string(),
-                    "latitude": entry.latitude.degrees(),
-                    "longitude": entry.longitude.degrees(),
-                    "altitude": entry.altitude,
-                    "symbol": entry.symbol.to_string(),
-                    "time": entry.time.to_string(),
+                    "number": number.get(),
+                    "name": position.name().to_string(),
+                    "latitude": place.map(|place| place.latitude.degrees()),
+                    "longitude": place.map(|place| place.longitude.degrees()),
+                    "altitude": position.altitude_meters(),
+                    "symbol": position.symbol().map(|symbol| symbol.to_string()),
+                    "time": position.time_utc().map(|time| time.to_string()),
                 })
             })
             .collect()
     };
+    let targets =
+        |memory: &PositionMemory| Profile::ALL.map(|profile| memory.target(profile).map(u8::from));
     let mut description = Map::new();
     let _previous = description.insert(
         "position_memory".to_owned(),
         json!({
-            "before": entries(&prepared.before),
-            "after": entries(&prepared.after),
+            "before": positions(&prepared.before),
+            "after": positions(&prepared.after),
+            "targets_before": targets(&prepared.before),
+            "targets_after": targets(&prepared.after),
         }),
     );
     description

@@ -67,6 +67,8 @@ pub(super) enum PlanKind {
     ChannelGroups,
     /// `mcp channels apply`.
     MemoryChannels,
+    /// `mcp wifi apply`.
+    Wifi,
     /// `mcp position apply`.
     PositionMemory,
     /// `mcp restore apply`.
@@ -92,6 +94,7 @@ impl PlanKind {
             Self::GroupNames => "Group name update",
             Self::ChannelGroups => "Channel group update",
             Self::MemoryChannels => "Memory channel update",
+            Self::Wifi => "Wi-Fi update",
             Self::PositionMemory => "Position memory update",
             Self::Restore => "Configuration restore",
             Self::Settings => "Settings update",
@@ -113,6 +116,7 @@ impl PlanKind {
             Self::GroupNames => "group name update",
             Self::ChannelGroups => "channel group update",
             Self::MemoryChannels => "memory channel update",
+            Self::Wifi => "Wi-Fi update",
             Self::PositionMemory => "position memory update",
             Self::Restore => "configuration restore",
             Self::Settings => "settings update",
@@ -134,6 +138,7 @@ impl PlanKind {
             Self::GroupNames => "Group name report",
             Self::ChannelGroups => "Channel group report",
             Self::MemoryChannels => "Memory channel report",
+            Self::Wifi => "Wi-Fi report",
             Self::PositionMemory => "Position memory report",
             Self::Restore => "Configuration restore report",
             Self::Settings => "Settings report",
@@ -155,6 +160,7 @@ impl PlanKind {
             Self::GroupNames => "group name report",
             Self::ChannelGroups => "channel group report",
             Self::MemoryChannels => "memory channel report",
+            Self::Wifi => "Wi-Fi report",
             Self::PositionMemory => "position memory report",
             Self::Restore => "configuration restore report",
             Self::Settings => "settings report",
@@ -176,6 +182,7 @@ impl PlanKind {
             Self::GroupNames => "group name updates require current Gateway Off",
             Self::ChannelGroups => "channel group updates require current Gateway Off",
             Self::MemoryChannels => "memory channel updates require current Gateway Off",
+            Self::Wifi => "Wi-Fi updates require current Gateway Off",
             Self::PositionMemory => "position memory updates require current Gateway Off",
             Self::Restore => "configuration restores require current Gateway Off",
             Self::Settings => "settings updates require current Gateway Off",
@@ -197,6 +204,7 @@ impl PlanKind {
             Self::GroupNames => "group_names_update",
             Self::ChannelGroups => "channel_groups_update",
             Self::MemoryChannels => "memory_channels_update",
+            Self::Wifi => "wifi_update",
             Self::PositionMemory => "position_memory_update",
             Self::Restore => "configuration_restore",
             Self::Settings => "settings_update",
@@ -218,6 +226,7 @@ impl PlanKind {
             Self::GroupNames => "group-names-journal.jsonl",
             Self::ChannelGroups => "channel-groups-journal.jsonl",
             Self::MemoryChannels => "memory-channels-journal.jsonl",
+            Self::Wifi => "wifi-journal.jsonl",
             Self::PositionMemory => "position-memory-journal.jsonl",
             Self::Restore => "restore-journal.jsonl",
             Self::Settings => "settings-journal.jsonl",
@@ -228,7 +237,7 @@ impl PlanKind {
     /// The `format_version` of its report, over native Bluetooth or USB.
     const fn format_version(self, native: bool) -> u8 {
         match (self, native) {
-            (Self::Menu, true) => 2,
+            (Self::Menu, true) | (Self::MemoryChannels | Self::PositionMemory, _) => 2,
             (Self::Menu, false) => 3,
             (
                 Self::Repeater
@@ -240,8 +249,7 @@ impl PlanKind {
                 | Self::Dtmf
                 | Self::GroupNames
                 | Self::ChannelGroups
-                | Self::MemoryChannels
-                | Self::PositionMemory
+                | Self::Wifi
                 | Self::Restore
                 | Self::Settings
                 | Self::StartupPicture,
@@ -400,9 +408,20 @@ impl WorkflowResult {
     pub(super) fn closing(&self, kind: PlanKind, captures: &Path) -> String {
         let (noun, captures) = (kind.noun(), captures.display());
         if !self.possible_pages.is_empty() {
+            let pages = match self.possible_pages.as_slice() {
+                [one] => format!("Page {:#07X}", one.address),
+                many => format!("{} pages", many.len()),
+            };
+            let recovery = if matches!(
+                self.exit,
+                ExitDisposition::RecoveryRequired | ExitDisposition::NotAcknowledged
+            ) {
+                " The radio may still be in programming mode. Stop sending commands until normal operation is restored."
+            } else {
+                ""
+            };
             return format!(
-                "{noun} incomplete; {} pages possibly written. Do not retry or restore blindly. Inspect {captures}",
-                self.possible_pages.len()
+                "{noun} incomplete. {pages} possibly written.{recovery} Do not repeat the write. Inspect {captures}"
             );
         }
         match self.exit {
@@ -892,7 +911,7 @@ pub(super) async fn run_prepared(
         transcript,
     } = artifacts;
     aprintln!(
-        "{} capture: {}. The requested setting remains in place; no automatic rollback.",
+        "{} capture: {}. No pages written yet. Completed writes are not rolled back.",
         kind.label(),
         directory.display()
     );
@@ -932,16 +951,17 @@ pub(super) async fn run_prepared(
     };
     let report_path = directory.join("report.json");
     save_report(&report_path, &report).map_err(|error| CommandError(format!("{} could not be finalized: {error}; retain {}. Writes may have occurred; do not retry or restore blindly", kind.report_noun(), directory.display())))?;
+    aprintln!("{}: {}.", kind.report_label(), report_path.display());
+    if !report.workflow.compared_pages.is_empty() {
+        aprintln!("Pages compared: {}.", report.workflow.compared_pages.len());
+    }
     aprintln!(
-        "{}: {}. {} complete pages compared; {} written pages immediately verified.",
-        kind.report_label(),
-        report_path.display(),
-        report.workflow.compared_pages.len(),
+        "Pages verified by immediate readback: {}.",
         report.workflow.verified_pages.len()
     );
     if succeeded {
         aprintln!(
-            "Fresh CAT identity and Gateway Off verified. Refresh the backup before another edit."
+            "Fresh CAT identity and Gateway Off verified. Compare a new backup to check the stored values after restart."
         );
         Ok(())
     } else {

@@ -714,6 +714,7 @@ async fn a_backup_reads_and_reports_what_its_flags_ask_for() -> TestResult {
         let snapshot = snapshot::Snapshot::load(&path)?;
         for (extra, key) in [
             (positions, "/backup/position_memory"),
+            (BackupExtra::AccessPoints, "/backup/access_points"),
             (pictures, "/backup/startup_pictures"),
         ] {
             let asked_for = extras.contains(&extra);
@@ -728,11 +729,48 @@ async fn a_backup_reads_and_reports_what_its_flags_ask_for() -> TestResult {
 }
 
 #[tokio::test]
+async fn wifi_backup_uses_a_separate_report_with_all_four_pages() -> TestResult {
+    let script = backup_script_with(&[BackupExtra::AccessPoints]);
+    let mut harness = Harness::new(script, fresh_script(b"FV 1.02\r"))?;
+    let result = harness
+        .run_backup_on(&endpoint(), scope(&["--access-points"])?)
+        .await?;
+    assert!(result.succeeded(), "Wi-Fi backup complete");
+    let report = backup::ArtifactReport::new(
+        &endpoint(),
+        DEFAULT_BAUD,
+        "2026-12-22T00:00:00Z".to_owned(),
+        "2026-12-22T00:01:00Z".to_owned(),
+        result,
+        None,
+    );
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("report.json");
+    save_report(&path, &report)?;
+    assert!(
+        snapshot::Snapshot::load(&path).is_err(),
+        "no standard exports"
+    );
+    let snapshot = snapshot::Snapshot::load_wifi(&path)?;
+    assert!(
+        snapshot
+            .configuration()
+            .covers(kenwood_tmd750::protocol::mcp::regions::ACCESS_POINT_LIST),
+        "whole list"
+    );
+    assert!(
+        scope(&["--access-points", "--startup-pictures"]).is_err(),
+        "one private scope"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_backup_without_the_pages_its_flags_ask_for_has_not_succeeded() -> TestResult {
     let mut harness = Harness::new(backup_script(), fresh_script(b"FV 1.02\r"))?;
     let mut result = harness.run_backup().await?;
     assert!(result.succeeded(), "the standard configuration is complete");
-    for flag in ["--position-memory", "--startup-pictures"] {
+    for flag in ["--position-memory", "--startup-pictures", "--access-points"] {
         result.scope = scope(&[flag])?;
         assert!(!result.succeeded(), "{flag}");
     }

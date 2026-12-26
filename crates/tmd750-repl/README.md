@@ -134,14 +134,20 @@ the session, which are not saved. A command also runs once, without the prompt:
 
 | To | Commands, for example |
 |---|---|
-| Tune | `freq b 446.100`, `up`, `down`, `step 12.5`, `mode b dv` |
+| Tune | `tune 146.94 -0.6 tone 100.0`, `freq b 446.100`, `up 5`, `step 12.5`, `mode b dv` |
 | Adjust a band | `power low`, `squelch 5`, `volume b 20`, `att on` |
-| Use memory channels | `tuning memory`, `recall 021`, `memory 021`, `store 040`, `clear 040` |
+| Use memory channels | `recall 021`, `memory 021`, `store 040`, `clear 040` |
 | Set your callsigns | `callsign 1 N0CALL`, `slot 1`, `aprs-callsign N0CALL-9` |
 | Set GPS and APRS | `gps on off`, `position gps`, `tnc a aprs`, `beacon manual` |
+| Set the clock from the computer | `clock set -0400`, where local time is four hours behind UTC |
 
-- `freq` outside the ranges of the band tunes the radio to a frequency nearby.
-  The command then fails and names that frequency.
+- `tune` sets a band completely: the frequency, a mode, an offset and a tone.
+  Without a mode it takes FM, and an offset or tone that is left out is off.
+  `freq` changes the frequency alone.
+- When the step does not lead to the frequency of `freq`, or Menu 100 limits the
+  VFO, the radio tunes to one nearby. The command then fails and names it.
+- `up` and `down` move the control band, by one step or as many as they name. In
+  tuning mode `memory` they go to the next channels.
 - `volume` and `squelch` last until the `[VOL]` or `[SQL]` control is turned or
   the radio starts again, as it does after each `mcp` command that reads or
   writes the radio.
@@ -224,8 +230,8 @@ Menu 500 APRS My Callsign: "N0CALL".
   `--profile pm1`.
 - `apply` takes a value with which the radio may transmit without PTT or call
   for help only with `--allow-transmit`.
-- DV Gateway Mode (Menu 650) can be turned off but not on, and USB Function
-  (Menu 980) not set to Mass Storage. Do both at the radio.
+- `apply` works only while DV Gateway Mode (Menu 650) is Off. Turn it on and off
+  at the radio, and set USB Function (Menu 980) to Mass Storage there, too.
 - `mcp settings compare --before FILE --after FILE` prints what differs between
   two backups or `.d750` files.
 
@@ -268,6 +274,35 @@ tmd750-repl --port /dev/cu.usbmodem101 mcp restore apply \
 - The GPS position memory and the start-up pictures stay as they are, too.
 - `--from-file FILE.d750` takes a `.d750` file from the same type of radio.
 
+## Saved Wi-Fi networks
+
+Menu 711 has seven slots numbered 0 to 6. Use a separate USB backup for
+`mcp wifi`. Its report and transcripts include **plaintext passwords**.
+The write journal and transcripts also contain them. Keep these directories
+private. The standard backup, restore and export commands omit these networks.
+
+```sh
+tmd750-repl --port /dev/cu.usbmodem101 mcp backup --access-points --output private-wifi
+tmd750-repl mcp wifi list --backup private-wifi/report.json
+tmd750-repl mcp wifi preview --backup private-wifi/report.json \
+  --slot 2 --auto-reconnect off
+tmd750-repl --port /dev/cu.usbmodem101 mcp wifi apply \
+  --backup private-wifi/report.json --slot 2 --auto-reconnect off --apply
+```
+
+List and preview show the name, the security and Auto Reconnect of each network,
+and say which slot is empty or cannot be read. To add or rename a network, give
+`--ssid NAME` and `--security wpa2`, `mixed`, `wpa3` or `open`.
+For a secured network also give `--password-stdin` and redirect a private
+file or pipe into each invocation. Supply one line of 1 to 64 printable
+ASCII bytes. Leading and trailing spaces are part of the password.
+The command refuses password input from a terminal.
+
+Use `--password-stdin` alone with the slot to change just its password.
+Selecting `--security open` removes the password. Use `--clear` to remove
+the entire entry. Apply compares all four pages before writing the changed
+page. Make a fresh private backup before another edit.
+
 ## Before and after a write
 
 These rules hold for every `mcp` command with `apply` or `set`. It needs:
@@ -276,9 +311,16 @@ These rules hold for every `mcp` command with `apply` or `set`. It needs:
   change.
 - `--apply`, and `--port` with either USB port of the radio at 9600 baud. `mcp
   menu apply` and `mcp text set` also work with `--bluetooth`.
-- macOS or Linux, firmware 1.02, radio type `K,2,1`, and DV Gateway Mode Off.
+- macOS or Linux, radio type `K,2,1` and DV Gateway Mode Off. USB accepts
+  firmware 1.02 and 1.03. Native Bluetooth writes require 1.02.
 
 `preview` in place of `apply` or `set` shows the change without a radio.
+
+The first lines of `mcp settings apply` describe the plan from the backup.
+The program counts a page as verified only after the radio acknowledges
+the write and returns the expected bytes. After restart the program checks
+identity and Gateway mode. Compare a fresh backup to check which settings
+persisted.
 
 The radio stops receiving. The program compares every page that it will change
 with the backup and writes nothing when one differs. It writes each page and
@@ -290,8 +332,8 @@ When a run fails, its last line tells what to do:
 
 | Last line | What to do |
 |---|---|
-| `possibly written`, `PossiblyChanged` | Do not repeat. Make a new backup and compare it with the old one: `mcp settings compare` for the settings, `mcp terminal compare` for every byte |
-| `may still be in programming mode` | Turn the radio off and on when it does not come back by itself, then repeat |
+| `may still be in programming mode` | Stop sending commands. Restore normal operation before checking the radio. This takes precedence over every other message. |
+| `possibly written`, `PossiblyChanged` | Do not repeat the write. Once the radio is ready, compare a fresh backup with the old one. Use `mcp settings compare` for settings or `mcp terminal compare` for standard pages. For saved networks use `mcp wifi list` on each private backup. |
 | `no longer matches the backup` | Make a new backup and repeat |
 | `incomplete; nothing was written` | Remove the cause that the lines above name, and repeat |
 
@@ -310,7 +352,7 @@ page as it was.
 | `mcp vfo` | VFO frequencies and band limits, for each profile |
 | `mcp repeater` | D-STAR repeater and hotspot lists; voice codes of countries and groups |
 | `mcp callsign-list` | D-STAR callsign list |
-| `mcp position` | GPS position memory; needs a backup with `--position-memory` |
+| `mcp position` | Stored positions, and the target point of each profile; needs a backup with `--position-memory` |
 | `mcp dtmf` | DTMF and EchoLink memories |
 | `mcp mic-e` | Your own Mic-E type codes for radio models |
 
@@ -322,6 +364,14 @@ tmd750-repl mcp channels list --backup backup-01/report.json
 # Copy channel 040 to 041, and what band A is tuned to in PM Off to 042:
 tmd750-repl mcp channels preview \
   --backup backup-01/report.json --store 041 040 --store 042 a
+# Start with the PM Off VFO of band A and program a repeater in one change.
+tmd750-repl mcp channels preview --backup backup-01/report.json \
+  --store 041 a --frequency 146.940 --mode fm --offset=-0.600 \
+  --tone 88.5 --name "Club repeater" --group 12 --lockout off
+# Edit a stored channel in place, keeping its name, group and routing.
+tmd750-repl mcp channels preview --backup backup-01/report.json \
+  --edit 040 --mode dv --split 446.100 --urcall CQCQCQ \
+  --digital-squelch code --digital-code 7
 tmd750-repl mcp channel-names preview \
   --backup backup-01/report.json --set 001 "Club repeater" --clear 040
 tmd750-repl mcp channel-groups preview \
@@ -331,10 +381,20 @@ tmd750-repl mcp repeater preview \
 tmd750-repl mcp callsign-list preview --backup backup-01/report.json \
   --add "REF001 C" REF001CL "Link reflector 1 C"
 tmd750-repl mcp vfo preview --backup backup-01/report.json --tune b 223.040
+# Store a position under the lowest free number, and lead to position 1 in PM1:
+tmd750-repl mcp position preview --backup backup-02/report.json \
+  --add HOME 41.7147 -72.7272 --target pm1 1
 ```
 
-Store channels before you put them into groups: the prompt command `store`
-resets the group.
+Use fields with one `--edit` or one `--store`. Frequencies and signed offsets
+are in MHz. Use `--offset 0` for simplex, `--tone off` for no analog signaling,
+`--ctcss 100.0` for CTCSS, `--dcs 023` for DCS or `--cross 88.5/D023` to
+send a tone and require DCS. Run `mcp channels preview --help` for every field.
+
+To write the previewed change, use the same arguments with `mcp channels apply`,
+`--apply` and an explicit USB port. The radio must still match the backup on
+each destination page and each source channel or VFO page. Only changed pages
+are written. The prompt command `store` resets the group.
 
 ## Start-up picture
 
@@ -368,6 +428,8 @@ tmd750-repl mcp export repeater-list \
   --backup backup-01/report.json --out repeaters.tsv
 # The calls that the radio has received, from the file of Menu 800:
 tmd750-repl mcp dstar-history list --file from-the-card.d750
+# The received APRS stations, and the messages, from the same file:
+tmd750-repl mcp aprs-history list --file from-the-card.d750
 ```
 
 - `mcp export callsign-list` and `hotspot-list` write the other two lists as the
@@ -436,9 +498,10 @@ exist, or one below `captures` in the current directory.
 - The other files hold every byte that was sent and received and, for a change,
   each page before and after.
 
-They contain callsigns, messages, positions and settings: look through them
-before you share them. A backup has neither the passwords of Wi-Fi networks nor
-the paired Bluetooth devices; a `.d750` file that the radio wrote can have both.
+They contain callsigns, messages, positions and settings. Check them before
+sharing. Keep captures from `mcp backup --access-points` and `mcp wifi apply`
+private. A `.d750` file that the radio wrote can contain both Wi-Fi passwords
+and paired Bluetooth devices.
 The program sends the files nowhere and never deletes them. On macOS and Linux
 only you can read them.
 
@@ -447,7 +510,8 @@ describes their fields.
 
 ## Limits
 
-Commands that write memory work with firmware 1.02 and radio type `K,2,1` only.
+USB memory writes accept firmware 1.02 and 1.03 with radio type `K,2,1`.
+Native Bluetooth memory writes require 1.02 with the same radio type.
 Commands without a radio read backups and `.d750` files of any TM-D750.
 
 | System | What works |

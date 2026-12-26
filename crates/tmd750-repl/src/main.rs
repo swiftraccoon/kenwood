@@ -326,7 +326,7 @@ async fn run_native_mcp(cli: &Cli, command: &mcp::McpCommand) -> AppResult<()> {
         mcp::McpCommand::Backup(request) => {
             if request.scope() != mcp::backup::Scope::STANDARD {
                 return Err(Box::new(CommandError(
-                    "native Bluetooth backups read the standard configuration only; --position-memory and --startup-pictures require USB".to_owned(),
+                    "native Bluetooth backups read the standard configuration only. Use USB for --position-memory, --access-points or --startup-pictures".to_owned(),
                 )));
             }
             (Operation::ConfigurationBackup, request.output())
@@ -337,7 +337,7 @@ async fn run_native_mcp(cli: &Cli, command: &mcp::McpCommand) -> AppResult<()> {
             return mcp::run_native_write(&endpoint, write).await;
         }
         _ => return Err(Box::new(CommandError(
-            "native Bluetooth supports mcp probe, backup, text set and menu apply; the reentry probe, repeater set, channel-names apply, callsign-list apply, call-channel set, mic-e apply, vfo set, dtmf apply, group-names apply, channel-groups apply, channels apply, position apply, startup-picture apply, restore apply and settings apply require USB"
+            "native Bluetooth supports mcp probe, backup, text set and menu apply. The reentry probe, repeater set, channel-names apply, callsign-list apply, call-channel set, mic-e apply, vfo set, dtmf apply, group-names apply, channel-groups apply, channels apply, wifi apply, position apply, startup-picture apply, restore apply and settings apply require USB"
                 .to_owned(),
         ))),
     };
@@ -690,7 +690,7 @@ async fn execute_on<T: Transport>(
         }
         Command::Dv(band) => {
             policy.admit_mode_write(radio).await?;
-            radio.enter_dstar(band).await?;
+            radio.set_operating_mode(band, SelectableMode::Dv).await?;
             aprintln!(
                 "Band {band} D-STAR DV mode: active (write and readback verified). Terminal Mode was not changed."
             );
@@ -721,9 +721,6 @@ async fn execute_on<T: Transport>(
         Command::Action(action) => {
             policy.admit_mode_write(radio).await?;
             cat::execute_action(radio, action).await?;
-            if action == cat::Action::PowerOff {
-                return Ok(LoopAction::Quit);
-            }
         }
         Command::Quit => return Ok(LoopAction::Quit),
     }
@@ -896,18 +893,19 @@ mod tests {
     }
 
     /// Something else at the port gets only the question, and so does a radio that
-    /// answers.
+    /// answers. It gets the question again after a refusal.
     #[tokio::test(start_paused = true)]
     async fn only_a_silent_radio_gets_the_end_of_kiss_mode() {
-        for (answer, is_tmd750) in [("", false), ("?\r", true)] {
+        for (answers, is_tmd750) in [([""].as_slice(), false), (&["?\r", "?\r"], true)] {
             let mut mock = MockTransport::new();
             mock.pend_when_empty();
-            mock.expect(b"ID\r", answer.as_bytes());
+            for answer in answers {
+                mock.expect(b"ID\r", answer.as_bytes());
+            }
             let mut radio = Radio::new(mock);
             let identified = identify(&mut radio, || is_tmd750).await;
-            assert!(identified.is_err(), "{answer:?}: {identified:?}");
-            let writes = radio.into_transport().writes().len();
-            assert_eq!(writes, 1, "{answer:?}: the question");
+            assert!(identified.is_err(), "{answers:?}: {identified:?}");
+            radio.into_transport().assert_complete();
         }
     }
 
@@ -955,10 +953,10 @@ mod tests {
         });
         let (radio, result) = execute_command(
             radio,
-            Command::Write(cat::Write::StoreMemory(
+            Command::Write(cat::Write::Memory(cat::MemoryWrite::Store(
                 Band::B,
                 kenwood_tmd750::types::MemoryChannelAddress::regular(995)?,
-            )),
+            ))),
             CommandPolicy::GatewayOff(&cancelled),
         )
         .await;
@@ -1427,34 +1425,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn power_off_ends_the_session_once_acknowledged() -> TestResult {
-        let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TM-D750\r");
-        mock.expect(b"FV\r", b"FV 1.02\r");
-        mock.expect(b"TY\r", b"TY K,2,1\r");
-        mock.expect(b"PS 0\r", b"PS 0\r");
-        let radio = Radio::new(mock);
-
-        let (radio, action) = execute_command(
-            radio,
-            Command::Action(cat::Action::PowerOff),
-            CommandPolicy::Direct,
-        )
-        .await;
-
-        assert_eq!(action?, LoopAction::Quit);
-        radio.into_transport().assert_complete();
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn native_receive_skips_the_gateway_read_that_transmit_requires() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect(b"RX\r", b"RX\r");
         mock.expect(b"GW\r", b"GW 0\r");
+        mock.expect(b"BC\r", b"BC 1,1\r");
         mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"FV\r", b"FV 1.02\r");
         mock.expect(b"TY\r", b"TY K,2,1\r");
+        mock.expect(b"BC\r", b"BC 1,1\r");
+        mock.expect(b"DL\r", b"DL 0\r");
         mock.expect(b"TX\r", b"TX 1\r");
         mock.expect(b"RX\r", b"RX\r");
         let radio = Radio::new(mock);

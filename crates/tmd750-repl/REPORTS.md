@@ -50,7 +50,7 @@ Three commands write more transcripts:
 | A time | Text in UTC, such as `2026-12-01T18:30:00Z` |
 | Bytes | A list of numbers from 0 to 255 |
 | An error | `{"message", "causes"}`, where `causes` is a list of texts; `null` when nothing failed |
-| `identity` | `{"model", "firmware", "radio_type"}`: `TM-D750`, `1.02`, `K,2,1` |
+| `identity` | `{"model", "firmware", "radio_type"}`, for example `TM-D750`, `1.03`, `K,2,1` |
 | `endpoint` over USB | `{"path", "usb_vendor_id", "usb_product_id", "cat_baud"}`; the product ID is 36912 for the main unit and 36914 for the operation panel |
 | `endpoint` over Bluetooth | `{"address", "rfcomm_channel"}` |
 | A page | `{"address", "length"}`; with `data` in a backup, with `expected` and `replacement` in a journal |
@@ -105,10 +105,12 @@ can look the same. Transcripts have no spaces after colons and commas.
 | `operation` | Command | `format_version` | Journal |
 |---|---|---|---|
 | `configuration_backup` | `mcp backup` | 4 | |
+| `wifi_backup` | `mcp backup --access-points` | 1 | |
+| `wifi_update` | `mcp wifi apply` | 1 | `wifi-journal.jsonl` |
 | (no field) | `mcp probe` | 3 | |
 | `settings_update` | `mcp settings apply` | 1 | `settings-journal.jsonl` |
 | `configuration_restore` | `mcp restore apply` | 1 | `restore-journal.jsonl` |
-| `memory_channels_update` | `mcp channels apply` | 1 | `memory-channels-journal.jsonl` |
+| `memory_channels_update` | `mcp channels apply` | 2 | `memory-channels-journal.jsonl` |
 | `channel_names_update` | `mcp channel-names apply` | 1 | `channel-names-journal.jsonl` |
 | `channel_groups_update` | `mcp channel-groups apply` | 1 | `channel-groups-journal.jsonl` |
 | `group_names_update` | `mcp group-names apply` | 1 | `group-names-journal.jsonl` |
@@ -116,7 +118,7 @@ can look the same. Transcripts have no spaces after colons and commas.
 | `vfo_update` | `mcp vfo set` | 1 | `vfo-journal.jsonl` |
 | `repeater_update` | `mcp repeater set`, `mcp repeater voice set` | 1 | `repeater-journal.jsonl` |
 | `callsign_list_update` | `mcp callsign-list apply` | 1 | `callsign-list-journal.jsonl` |
-| `position_memory_update` | `mcp position apply` | 1 | `position-memory-journal.jsonl` |
+| `position_memory_update` | `mcp position apply` | 2 | `position-memory-journal.jsonl` |
 | `dtmf_memory_update` | `mcp dtmf apply` | 1 | `dtmf-journal.jsonl` |
 | `mic_e_update` | `mcp mic-e apply` | 1 | `mic-e-journal.jsonl` |
 | `startup_picture_update` | `mcp startup-picture apply` | 1 | `startup-picture-journal.jsonl` |
@@ -159,15 +161,22 @@ could not listen for Ctrl-C.
 | `identity` | The radio |
 | `segments` | The pages with their `data`, by address |
 | `position_memory` | The pages of `--position-memory`; there only with the option |
+| `access_points` | In `wifi_backup` only, the saved networks and plaintext passwords |
 | `startup_pictures` | The pages of `--startup-pictures`; there only with the option |
 | `complete_configuration` | `true` when every page was read |
 | `entry_reply`, `exit` | How programming mode began and ended |
 | `outcome` | `{"status": "awaiting_cat_verification"}` after a complete session, else `cancelled` or `failed` with `stage` and `error` |
 
-A command takes a report as `--backup` only when it is a regular file of at most
-32 MiB with `format_version` 4, all pages are there in order, the transcripts
-are complete, nothing failed, and the radio answered after the session. The
-report of `mcp probe` has the same fields in `probe`, but no command takes it.
+A command takes a report as `--backup` only when it is a regular file of at
+most 32 MiB, all pages are present in order, the transcripts are complete,
+nothing failed and the radio answered after the session.
+
+`mcp wifi` takes only a USB `wifi_backup` of version 1. Its scope is
+`standard_configuration_and_access_points`. The four extra pages cover
+`0x51480..0x51800` in lengths of 256, 256, 256 and 128 bytes. The other
+commands take `configuration_backup` version 4. Keep the Wi-Fi report,
+transcripts and write journal private. The journal records all four pages,
+including unchanged passwords, in `expected` and `replacement`.
 
 ### A change
 
@@ -209,18 +218,19 @@ The journal has four kinds of lines:
 | `mcp settings apply` | `settings` | A list of `{"setting", "slot", "before", "after"}` with the values as the radio shows them |
 | `mcp menu apply` | `assignments` | A list of `{"field", "slot", "value"}` with the stored value |
 | `mcp restore apply` | `restore` | `source` (`backup` or `d750`), `from` (the path), `pages`, `changed_bytes`, and `kept`: the `field` and `slot` of each setting that stays |
-| `mcp channels apply` | `memory_channels` | A list of `{"channel", "before", "after", "record"}`; `record` has the fields of the radio's `ME` command |
+| `mcp channels apply` | `memory_channels` | A list of `{"channel", "before", "after", "record"}`. In version 2 the two summaries include tuning, signaling, D-STAR fields, name, group and scan lockout, or `empty`. The `record` holds the new `ME` fields, or `null` for a clear. |
 | `mcp channel-names apply` | `channel_names` | A list of `{"channel", "name"}`, `null` for a cleared name |
 | `mcp channel-groups apply` | `channel_groups` | A list of `{"channel", "before", "after"}` |
+| `mcp wifi apply` | `network_slot` | The edited network slot from 0 to 6 |
 | `mcp group-names apply` | `group_names` | A list of `{"group", "before", "after"}` |
 | `mcp call-channel set` | `call_channel` | `channel`, `before_hz`, `after_hz` |
 | `mcp vfo set` | `vfo` | `slot`, and `change` with either `tune` (`band`, `vfo_band`, `before_hz`, `after_hz`) or `limits` (`vfo_band`, `before_mhz`, `after_mhz`) |
 | `mcp repeater set` | `repeater` | `list`, `slot` (here the number in the list), and the record in `before` and `after` |
 | `mcp repeater voice set` | `voice` | `table` (`country` or `group`), `index`, `name`, `before`, `after` |
 | `mcp callsign-list apply` | `callsign_list` | The whole list in `before` and `after` |
-| `mcp position apply` | `position_memory` | The whole list in `before` and `after` |
-| `mcp dtmf apply` | `dtmf` | `memory`, `channel`, `before`, `after` |
-| `mcp mic-e apply` | `mic_e` | `family`, `position`, `before`, `after` |
+| `mcp position apply` | `position_memory` | The whole list in `before` and `after`. In version 2 each position has its `number`, and `null` for what it does not have. `targets_before` and `targets_after` are the numbers of the target points of PM Off and PM1 to PM5, `null` for none |
+| `mcp dtmf apply` | `dtmf` | `memory`, `channel`, `before`, `after`; `null` for a channel that is empty or cannot be read |
+| `mcp mic-e apply` | `mic_e` | `family`, `position`, `before`, `after`; `null` for an entry that is empty or cannot be read |
 | `mcp startup-picture apply` | `startup_picture` | `slot`, `picture_pages`, `custom_startup_screen` with `before` and `after` |
 
 ### `mcp text set`
@@ -236,10 +246,11 @@ The journal has four kinds of lines:
 In `core`, `write` is `not_attempted`, `possibly_dispatched` or `acknowledged`,
 and `outcome` names the `stage` of a failure.
 
-The lines of `update-journal.jsonl` have an `event` with `format_version` (2),
+The lines of `update-journal.jsonl` have an `event` with `format_version` (3),
 `kind` and `evidence`. The kinds are `prepared`, `write_intent`,
 `session_evidence` and `finished`. `evidence.scope` of the first has the page in
-`original_page` and `desired_page`.
+`original_page` and `desired_page`. In version 3 the prepared event's
+`evidence.qualification` names the text and the radio identity from the backup.
 
 ### The check after programming mode
 

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
-use kenwood_schema::{CodecSpec, DecodedFieldValue, Endian, FieldCodec, StringEncoding};
+use kenwood_schema::{CodecSpec, DecodedFieldValue, Endian, FieldCodec};
 use kenwood_tmd750::memory::{
     MCP_D750_MENU_FIELDS, MenuField, MenuWritePolicy, PatchPlanner, menu_field,
 };
@@ -387,16 +387,8 @@ fn storage_description(codec: FieldCodec) -> String {
             min,
             max,
         } => format!("unsigned bits; mask 0x{mask:02X}, shift {shift}; stored range {min}..={max}"),
-        CodecSpec::FixedString {
-            len,
-            encoding,
-            padding,
-        } => {
-            let encoding = match encoding {
-                StringEncoding::Utf8 => "UTF-8",
-                StringEncoding::MemoryMap => "printable ASCII",
-            };
-            format!("exact {encoding} text; maximum {len} encoded bytes; padding 0x{padding:02X}")
+        CodecSpec::FixedString { len, .. } => {
+            format!("text; at most {len} bytes; a character after U+00FF takes two")
         }
         CodecSpec::Unsigned {
             width,

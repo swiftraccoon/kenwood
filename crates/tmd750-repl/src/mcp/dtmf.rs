@@ -7,7 +7,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use cli_console::aprintln;
 use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::dtmf::{
-    DtmfChannel, DtmfMemories, DtmfMemoryEntry, DtmfMemoryKind, EchoLinkMemoryEntry,
+    DtmfChannel, DtmfMemories, DtmfMemoryEntry, DtmfMemoryError, DtmfMemoryKind,
+    EchoLinkMemoryEntry,
 };
 use kenwood_tmd750::transport::SerialCandidate;
 use serde_json::{Map, Value, json};
@@ -58,8 +59,8 @@ struct EditRequest {
     /// The channel, 0 to 9.
     #[arg(long, value_name = "CHANNEL")]
     channel: u8,
-    /// The name: at most 16 ASCII characters, 8 with `--memory echolink`. Without
-    /// this option, the channel gets no name.
+    /// The name: at most 16 characters, 8 with `--memory echolink`. Without this
+    /// option, the channel gets no name.
     #[arg(long, conflicts_with = "clear", allow_hyphen_values = true)]
     name: Option<String>,
     /// The code: at most 16 of 0 to 9, A to D, *, # and space, which is a pause;
@@ -119,29 +120,48 @@ struct Stored {
     code: String,
 }
 
-/// A change, worked out from a backup.
+/// A change of one channel, worked out from a backup.
 struct Prepared {
     kind: DtmfMemoryKind,
     channel: DtmfChannel,
-    before: Option<Stored>,
-    after: Option<Stored>,
+    before: DtmfMemories,
+    after: DtmfMemories,
     replacements: Vec<PageReplacement>,
 }
 
-/// What the channel holds; `None` if it is empty.
+/// What the channel holds; `None` if it is empty or cannot be read.
 fn stored(memories: &DtmfMemories, kind: DtmfMemoryKind, channel: DtmfChannel) -> Option<Stored> {
-    let fields = |name: &str, code: &str| Stored {
-        name: name.to_owned(),
-        code: code.to_owned(),
+    let (name, code) = match kind {
+        DtmfMemoryKind::Dtmf => {
+            let entry = memories.dtmf(channel)?;
+            (entry.name().to_string(), entry.code())
+        }
+        DtmfMemoryKind::EchoLink => {
+            let entry = memories.echolink(channel)?;
+            (entry.name().to_string(), entry.code())
+        }
     };
-    match kind {
-        DtmfMemoryKind::Dtmf => memories
-            .dtmf(channel)
-            .map(|entry| fields(entry.name(), entry.code())),
-        DtmfMemoryKind::EchoLink => memories
-            .echolink(channel)
-            .map(|entry| fields(entry.name(), entry.code())),
+    let code = code.to_owned();
+    Some(Stored { name, code })
+}
+
+/// The channel in words.
+fn show(memories: &DtmfMemories, kind: DtmfMemoryKind, channel: DtmfChannel) -> String {
+    if let Some(stored) = stored(memories, kind, channel) {
+        return format!("code {:?}, name {:?}", stored.code, stored.name);
     }
+    let reason = memories.unreadable().find_map(|error| match error {
+        DtmfMemoryError::Entry {
+            kind: of,
+            channel: at,
+            source,
+        } if (of, at) == (kind, channel) => Some(source),
+        _ => None,
+    });
+    reason.map_or_else(
+        || "unused".to_owned(),
+        |reason| format!("cannot be read: {reason}"),
+    )
 }
 
 impl EditRequest {
@@ -161,23 +181,23 @@ impl EditRequest {
         };
         let channel = DtmfChannel::new(self.channel)?;
         let kind = self.memory.library();
-        let mut memories = DtmfMemories::read(snapshot.configuration())?;
-        let before = stored(&memories, kind, channel);
+        let before = DtmfMemories::read(snapshot.configuration())?;
+        let mut after = before.clone();
         match (kind, entry) {
             (DtmfMemoryKind::Dtmf, Some((name, code))) => {
-                memories.set_dtmf(channel, DtmfMemoryEntry::new(name, code)?);
+                after.set_dtmf(channel, DtmfMemoryEntry::new(name, code)?);
             }
             (DtmfMemoryKind::EchoLink, Some((name, code))) => {
-                memories.set_echolink(channel, EchoLinkMemoryEntry::new(name, code)?);
+                after.set_echolink(channel, EchoLinkMemoryEntry::new(name, code)?);
             }
-            (_, None) => memories.clear(kind, channel),
+            (_, None) => after.clear(kind, channel),
         }
         Ok(Prepared {
             kind,
             channel,
+            replacements: snapshot.replacements(|memory| after.store(memory))?,
             before,
-            after: stored(&memories, kind, channel),
-            replacements: snapshot.replacements(|memory| memories.store(memory))?,
+            after,
         })
     }
 }
@@ -251,10 +271,7 @@ fn print_list(request: &ListRequest) -> AppResult<()> {
     for kind in DtmfMemoryKind::ALL {
         aprintln!("{kind}:");
         for channel in DtmfChannel::ALL {
-            aprintln!(
-                "  {channel} {}",
-                show(stored(&memories, kind, channel).as_ref())
-            );
+            aprintln!("  {channel} {}", show(&memories, kind, channel));
         }
     }
     Ok(())
@@ -279,27 +296,17 @@ fn preview(edit: &EditRequest) -> AppResult<()> {
     Ok(())
 }
 
-/// The channel in words.
-fn show(stored: Option<&Stored>) -> String {
-    stored.map_or_else(
-        || "unused".to_owned(),
-        |stored| format!("code {:?}, name {:?}", stored.code, stored.name),
-    )
-}
-
 fn print_edit(prepared: &Prepared) {
     let (kind, channel) = (prepared.kind, prepared.channel);
-    aprintln!(
-        "{kind} {channel} before: {}",
-        show(prepared.before.as_ref())
-    );
-    aprintln!("{kind} {channel} after:  {}", show(prepared.after.as_ref()));
+    let show = |memories| show(memories, kind, channel);
+    aprintln!("{kind} {channel} before: {}", show(&prepared.before));
+    aprintln!("{kind} {channel} after:  {}", show(&prepared.after));
 }
 
 /// The change in the journal: the memory and the channel before and after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
-    let entry = |stored: Option<&Stored>| {
-        stored.map_or(
+    let entry = |memories| {
+        stored(memories, prepared.kind, prepared.channel).map_or(
             Value::Null,
             |stored| json!({"name": stored.name, "code": stored.code}),
         )
@@ -310,8 +317,8 @@ fn description(prepared: &Prepared) -> Map<String, Value> {
         json!({
             "memory": label(prepared.kind),
             "channel": prepared.channel.index(),
-            "before": entry(prepared.before.as_ref()),
-            "after": entry(prepared.after.as_ref()),
+            "before": entry(&prepared.before),
+            "after": entry(&prepared.after),
         }),
     );
     description

@@ -35,6 +35,10 @@ use crate::{AppResult, CommandError};
 /// A change of the report raises it, and [`super::snapshot`] reads no other.
 pub(crate) const REPORT_FORMAT: u8 = 4;
 
+/// The separate USB report that includes saved Wi-Fi passwords.
+pub(super) const WIFI_OPERATION: &str = "wifi_backup";
+pub(super) const WIFI_FORMAT: u8 = 1;
+
 /// Read the configuration of the radio into a report.
 ///
 /// Reads the settings of all six profiles, the memory channels and the lists:
@@ -53,6 +57,10 @@ pub(crate) struct BackupRequest {
     /// Also read the GPS position memory; USB only.
     #[arg(long)]
     position_memory: bool,
+    /// Include saved networks and plaintext passwords in a private USB
+    /// backup for `mcp wifi` only. Protect the report and transcripts.
+    #[arg(long, conflicts_with_all = ["position_memory", "startup_pictures"])]
+    access_points: bool,
     /// Also read the start-up pictures of all profiles, which takes about two
     /// minutes more; USB only.
     #[arg(long)]
@@ -69,6 +77,7 @@ impl BackupRequest {
     pub(crate) const fn scope(&self) -> Scope {
         Scope {
             position_memory: self.position_memory,
+            access_points: self.access_points,
             startup_pictures: self.startup_pictures,
         }
     }
@@ -78,6 +87,7 @@ impl BackupRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Scope {
     position_memory: bool,
+    access_points: bool,
     startup_pictures: bool,
 }
 
@@ -85,6 +95,7 @@ impl Scope {
     /// Nothing.
     pub(crate) const STANDARD: Self = Self {
         position_memory: false,
+        access_points: false,
         startup_pictures: false,
     };
 
@@ -95,12 +106,16 @@ impl Scope {
             .then_some(BackupExtra::StartupPictures);
         position_memory
             .into_iter()
+            .chain(self.access_points.then_some(BackupExtra::AccessPoints))
             .chain(startup_pictures)
             .collect()
     }
 
     /// The `scope` of the report.
     const fn label(self) -> &'static str {
+        if self.access_points {
+            return "standard_configuration_and_access_points";
+        }
         match (self.position_memory, self.startup_pictures) {
             (false, false) => {
                 "standard_configuration_without_startup_screen; unread gaps are absent, not zero-filled"
@@ -119,6 +134,9 @@ impl Scope {
 
     /// What is read, inside a sentence.
     const fn noun(self) -> &'static str {
+        if self.access_points {
+            return "the standard configuration and Wi-Fi networks including plaintext passwords";
+        }
         match (self.position_memory, self.startup_pictures) {
             (false, false) => "the standard configuration",
             (true, false) => "the standard configuration and the GPS position memory",
@@ -138,6 +156,8 @@ pub(crate) struct BackupEvidence {
     segments: Vec<SegmentEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     position_memory: Option<Vec<SegmentEvidence>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_points: Option<Vec<SegmentEvidence>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     startup_pictures: Option<Vec<SegmentEvidence>>,
     exit: super::ExitDisposition,
@@ -210,6 +230,7 @@ impl From<&McpBackupReport> for BackupEvidence {
             entry_reply: report.entry_reply.clone(),
             segments: report.segments.iter().map(SegmentEvidence::from).collect(),
             position_memory: extra(&report.position_memory),
+            access_points: extra(&report.access_points),
             startup_pictures: extra(&report.startup_pictures),
             exit: report.exit.into(),
             complete_configuration: report.has_complete_configuration(),
@@ -253,9 +274,14 @@ impl ArtifactReport {
         result: WorkflowResult,
         signal_error: Option<Failure>,
     ) -> Self {
+        let (operation, format_version) = if result.scope.access_points {
+            (WIFI_OPERATION, WIFI_FORMAT)
+        } else {
+            ("configuration_backup", REPORT_FORMAT)
+        };
         Self {
-            format_version: REPORT_FORMAT,
-            operation: "configuration_backup",
+            format_version,
+            operation,
             software_version: env!("CARGO_PKG_VERSION"),
             started_at_utc,
             finished_at_utc,
@@ -468,6 +494,7 @@ fn print_result(result: &WorkflowResult) {
         );
         for (name, segments) in [
             ("position memory", &backup.position_memory),
+            ("Wi-Fi", &backup.access_points),
             ("start-up picture", &backup.startup_pictures),
         ] {
             if !segments.is_empty() {

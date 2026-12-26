@@ -136,7 +136,7 @@ impl UpdateJournal {
                 backup,
                 operator_approved_apply: true,
                 automatic_restore: false,
-                qualification: update.kind().qualification(),
+                qualification: update.kind().qualification(update.identity()),
             },
         )?;
         self.bound = Some(BoundUpdate {
@@ -306,7 +306,7 @@ impl UpdateJournal {
     ) -> io::Result<()> {
         self.healthy()?;
         self.recorder.record(Record {
-            format_version: 2,
+            format_version: 3,
             kind,
             evidence,
         });
@@ -384,7 +384,7 @@ struct Prepared<'a> {
     backup: &'a Path,
     operator_approved_apply: bool,
     automatic_restore: bool,
-    qualification: &'static str,
+    qualification: String,
 }
 
 #[derive(Debug, Serialize)]

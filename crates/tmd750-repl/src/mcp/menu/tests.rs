@@ -38,12 +38,6 @@ fn fixture() -> Result<serde_json::Value, TestError> {
     *page_mut(&mut document, 8)?
         .get_mut(2)
         .ok_or("format missing")? = 0.into();
-    *page_mut(&mut document, 323_584)?
-        .get_mut(9)
-        .ok_or("PM selection missing")? = 0.into();
-    *page_mut(&mut document, 331_776)?
-        .first_mut()
-        .ok_or("Gateway missing")? = 0.into();
     Ok(document)
 }
 
@@ -267,8 +261,8 @@ fn preview_and_apply_share_exact_text_and_complete_page_preservation() -> TestRe
     let plan = apply.prepare()?;
     assert_eq!(
         plan.replacements().len(),
-        3,
-        "the format and active Gateway guard pages must accompany the changed control page"
+        2,
+        "the page with the format must accompany the changed control page"
     );
     let target = plan
         .replacements()
@@ -461,32 +455,31 @@ fn a_preview_changes_the_bits_of_the_profile_it_names() -> TestResult {
 }
 
 #[test]
-fn apply_rejects_invalid_format_gateway_and_identity_without_output_creation() -> TestResult {
-    for (address, offset, value) in [(8, 2, 1), (323_584, 9, 6), (331_776, 0, 2)] {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("backup.json");
-        let mut document = fixture()?;
-        *page_mut(&mut document, address)?
-            .get_mut(offset)
-            .ok_or("guard byte missing")? = value.into();
-        save(&path, &document)?;
-        let output = directory.path().join("never-created");
-        let request = ApplyRequest {
-            selection: selection(&path, "pm.PmName2", None),
-            apply: true,
-            value: "BASE".to_owned(),
-            and: Vec::new(),
-            output: Some(output.clone()),
-        };
-        assert!(
-            request.prepare().is_err(),
-            "invalid captured guard {address}:{offset} must fail locally"
-        );
-        assert!(
-            !output.exists(),
-            "planning must not reserve any live evidence directory"
-        );
-    }
+fn apply_rejects_another_memory_format_without_output_creation() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("backup.json");
+    let mut document = fixture()?;
+    *page_mut(&mut document, 8)?
+        .get_mut(2)
+        .ok_or("format missing")? = 1.into();
+    save(&path, &document)?;
+    let output = directory.path().join("never-created");
+    let request = ApplyRequest {
+        selection: selection(&path, "pm.PmName2", None),
+        apply: true,
+        value: "BASE".to_owned(),
+        and: Vec::new(),
+        output: Some(output.clone()),
+    };
+    let refused = request.prepare().map(|_| ());
+    assert_eq!(
+        refused.map_err(|error| error.to_string()),
+        Err("menu updates require memory-format byte zero, got 1".to_owned())
+    );
+    assert!(
+        !output.exists(),
+        "planning must not reserve any live evidence directory"
+    );
     Ok(())
 }
 

@@ -11,6 +11,10 @@ use crate::AppResult;
 #[cfg(test)]
 mod tests;
 
+/// The times for an ordinary reply, in milliseconds, with which backups have been
+/// made.
+const CAT_EXCHANGE_TIMEOUTS: [u64; 2] = [1_500, 5_000];
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum OperationKind {
@@ -248,7 +252,7 @@ impl Document {
             || self.open_retry_delay_milliseconds != 1_000
             || self.open_budget_milliseconds != 25_000
             || self.first_reply_timeout_milliseconds != 10_000
-            || self.cat_exchange_timeout_milliseconds != 1_500
+            || !CAT_EXCHANGE_TIMEOUTS.contains(&self.cat_exchange_timeout_milliseconds)
             || self.close_budget_milliseconds != 2_000
             || self.identity_assurance
                 != "exact_bluetooth_address_and_cat_tuple_not_physical_unit_continuity"

@@ -49,7 +49,8 @@ mod workflow;
 pub(super) const HELP: &str = "\
 Needs --port PATH in front of mcp, where PATH is either USB port of the radio, and macOS \
 or Linux. On macOS --bluetooth works, too, with a backup that was made over Bluetooth. \
-Firmware 1.02 only. The callsign, and every text over Bluetooth, needs DV Gateway Mode \
+USB accepts firmware 1.02 or 1.03, Bluetooth only 1.02. Both need type K,2,1. \
+The callsign, and every text over Bluetooth, needs DV Gateway Mode \
 Off (Menu 650).
 
 The radio stops receiving for each session and starts again after it. When the text in \

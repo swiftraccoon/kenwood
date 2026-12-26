@@ -19,7 +19,7 @@ use kenwood_tmd750::{
 use kenwood_transport::bluetooth::{BluetoothAddress, RfcommChannel};
 use serde::Deserialize;
 
-use super::backup::REPORT_FORMAT;
+use super::backup::{REPORT_FORMAT, WIFI_FORMAT, WIFI_OPERATION};
 use super::{IdentityEvidence, SegmentEvidence};
 use crate::{AppResult, CommandError};
 
@@ -326,6 +326,8 @@ struct Backup {
     #[serde(default)]
     position_memory: Option<Vec<SegmentEvidence>>,
     #[serde(default)]
+    access_points: Option<Vec<SegmentEvidence>>,
+    #[serde(default)]
     startup_pictures: Option<Vec<SegmentEvidence>>,
     exit: Exit,
     outcome: BackupOutcome,
@@ -341,6 +343,9 @@ impl Backup {
     }
 
     fn validate_pages(&self) -> AppResult<()> {
+        if self.access_points.is_some() {
+            return invalid("only mcp wifi reads access point pages");
+        }
         if !exact_pages(&regions::menu_regions(), &self.segments) {
             return invalid(
                 "configuration pages are missing, duplicated, reordered, or incorrectly sized",
@@ -523,12 +528,16 @@ fn validate_metadata(metadata: &Metadata) -> AppResult<()> {
 }
 
 fn read_document(reader: impl Read) -> AppResult<SourceDocument> {
+    SourceDocument::decode(&read_bytes(reader)?)
+}
+
+fn read_bytes(reader: impl Read) -> AppResult<Vec<u8>> {
     let mut bytes = Vec::new();
     let _read = reader.take(MAX_REPORT_BYTES + 1).read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len())? > MAX_REPORT_BYTES {
         return invalid("report exceeds 32 MiB");
     }
-    SourceDocument::decode(&bytes)
+    Ok(bytes)
 }
 
 /// The backup of a report.
@@ -574,6 +583,10 @@ impl Snapshot {
 
     /// Load the report in `path`, a file of at most 32 MiB.
     pub(crate) fn load(path: &Path) -> AppResult<Self> {
+        read_document(Self::open(path)?)?.into_snapshot()
+    }
+
+    fn open(path: &Path) -> AppResult<File> {
         let unreadable = |source: std::io::Error| LoadError::Read {
             path: path.to_owned(),
             source,
@@ -581,7 +594,34 @@ impl Snapshot {
         validate_metadata(&path.metadata().map_err(unreadable)?)?;
         let file = File::open(path).map_err(unreadable)?;
         validate_metadata(&file.metadata().map_err(unreadable)?)?;
-        read_document(file)?.into_snapshot()
+        Ok(file)
+    }
+
+    /// Load the USB report that carries plaintext passwords. Check the
+    /// four extra pages separately before validating the standard backup.
+    pub(super) fn load_wifi(path: &Path) -> AppResult<Self> {
+        let bytes = read_bytes(Self::open(path)?)?;
+        let invalid_report = |_| CommandError("invalid Wi-Fi backup report".to_owned());
+        let header: SourceHeader = serde_json::from_slice(&bytes).map_err(invalid_report)?;
+        if header.native
+            || header.format_version != WIFI_FORMAT
+            || !matches!(header.operation, Some(ReportedOperation::Usb(name)) if name == WIFI_OPERATION)
+        {
+            return invalid("mcp wifi requires a USB report from mcp backup --access-points");
+        }
+        let mut document: Document = serde_json::from_slice(&bytes).map_err(invalid_report)?;
+        let networks = document.backup.access_points.take().unwrap_or_default();
+        if !exact_pages(&[regions::ACCESS_POINT_LIST], &networks)
+            || document.backup.position_memory.is_some()
+            || document.backup.startup_pictures.is_some()
+        {
+            return invalid(
+                "Wi-Fi backup requires exactly the standard pages and all four access point pages in order",
+            );
+        }
+        document.validate()?;
+        document.backup.segments.extend(networks);
+        Self::from_backup(document.backup, Provenance::Usb)
     }
 
     /// Load the backup of a write over USB. Fails if it was made over native
@@ -780,7 +820,7 @@ pub(super) mod tests {
         Ok(path)
     }
 
-    fn replace(
+    pub(in crate::mcp) fn replace(
         document: &mut serde_json::Value,
         pointer: &str,
         value: serde_json::Value,

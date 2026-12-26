@@ -824,6 +824,48 @@ async fn current_gateway_and_identity_refuse_programming_entry() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_missing_first_ack_names_the_page_and_stops_the_connection() -> TestResult {
+    let mut harness = Harness::new(false)?;
+    let first = harness
+        .plan
+        .replacements()
+        .iter()
+        .find(|page| !page.is_noop())
+        .ok_or("first changed page missing")?;
+    let address = first.page().address().as_u32();
+    let trigger = frame(first.page(), first.replacement());
+    let mut script = compared_script(&harness.plan);
+    script.expect_reads(trigger.clone(), []);
+    script.pend_when_empty();
+    harness.connection(0)?.mock = script;
+    let result = harness.run().await?;
+    assert!(
+        matches!(result.exit, ExitDisposition::RecoveryRequired),
+        "missing ACK prevents exit"
+    );
+    assert_eq!(result.possible_pages.len(), 1, "one uncertain page");
+    assert!(result.verified_pages.is_empty(), "no readback");
+    assert_eq!(
+        result.closing(PlanKind::Menu, Path::new("run")),
+        format!(
+            "menu update incomplete. Page {address:#07X} possibly written. The radio may still be in \
+            programming mode. Stop sending commands until normal operation is restored. \
+            Do not repeat the write. Inspect run"
+        ),
+        "show both the address and the recovery instruction"
+    );
+    let events = harness.events()?;
+    assert_eq!(
+        writes(&events, 0).last().copied(),
+        Some(trigger.as_slice()),
+        "write was the last request"
+    );
+    assert_eq!(harness.backend.opens, 1, "no automatic reopen");
+    assert_released(&events, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn uncertain_write_retains_previous_verification_and_does_not_exit_or_retry() -> TestResult {
     let mut harness = Harness::new(false)?;
     let changed = harness
@@ -862,8 +904,9 @@ async fn uncertain_write_retains_previous_verification_and_does_not_exit_or_retr
     );
     assert_eq!(
         result.closing(PlanKind::Menu, Path::new("run")),
-        "menu update incomplete; 2 pages possibly written. Do not retry or restore blindly. \
-         Inspect run"
+        "menu update incomplete. 2 pages possibly written. The radio may still be in \
+         programming mode. Stop sending commands until normal operation is restored. \
+         Do not repeat the write. Inspect run"
     );
     assert_eq!(
         harness.backend.opens, 1,

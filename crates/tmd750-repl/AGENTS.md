@@ -100,12 +100,13 @@
   `is_unambiguous` and `deduplicate_aliases` of `transport::reenumeration`.
 - A new native connection gets its `Radio` from `Radio::new_bluetooth`, or in
   the shared fixed read the time `BLUETOOTH_FIRST_REPLY_TIMEOUT`: the first
-  reply may take ten seconds, every later one 1.5.
+  reply may take ten seconds, every later one five.
 - The first reply after programming mode gets
   `bluetooth_first_reply_timeout_after_exit`, counted from the moment the
   exiting read returned, never from the new open.
-- Never give USB the time for the first reply, and never raise the regular one:
-  the repeated `ID` of `radio::readiness` depends on 1.5 seconds.
+- Never give USB the time for the first reply over Bluetooth, and never set a
+  time for the connections of `radio::readiness`: its repeated `ID` depends on
+  the 1.5 seconds that it sets itself.
 
 ## D-STAR modem
 
