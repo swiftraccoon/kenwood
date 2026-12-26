@@ -26,10 +26,24 @@ const REGION: Region = Region::const_new(
 /// The six own callsigns for D-STAR (Menu 610) of a profile, each with a memo
 /// of four characters, and which of them the radio uses.
 ///
-/// The settings from [`Setting::DvMyCallsign`] on hold the same, and
-/// [`Radio::set_dstar_callsign`] and [`Radio::set_dstar_slot`] change them
-/// without programming mode. The callsigns of the DV Gateway (Menu 651) are
-/// another list.
+/// ```
+/// use kenwood_tmd750::memory::{Configuration, MyCallsignList, NotRead};
+/// use kenwood_tmd750::types::Profile;
+///
+/// /// Print the own callsigns of PM Off, with a star before the one in use.
+/// fn print(memory: &Configuration) -> Result<(), NotRead> {
+///     let list = MyCallsignList::read(memory, Profile::PmOff)?;
+///     for entry in list.iter() {
+///         let in_use = list.selected() == Some(entry.slot);
+///         println!("{} {entry}", if in_use { '*' } else { ' ' });
+///     }
+///     Ok(())
+/// }
+/// ```
+///
+/// To change them, store the settings from [`Setting::DvMyCallsign`] on, or use
+/// [`Radio::set_dstar_callsign`] and [`Radio::set_dstar_slot`], which need no
+/// programming mode. The callsigns of the DV Gateway (Menu 651) are another list.
 ///
 /// # Stored format
 ///
@@ -44,10 +58,11 @@ const REGION: Region = Region::const_new(
 /// [`Setting::DvMyCallsign`]: crate::settings::Setting::DvMyCallsign
 /// [`Radio::set_dstar_callsign`]: crate::Radio::set_dstar_callsign
 /// [`Radio::set_dstar_slot`]: crate::Radio::set_dstar_slot
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MyCallsignList {
-    entries: [DstarCallsignEntry; 6],
-    selected: DstarSlot,
+    entries: [Result<DstarCallsignEntry, ValidationError>; 6],
+    /// The selected entry, or the stored number if there is no such entry.
+    selected: Result<DstarSlot, u8>,
 }
 
 impl MyCallsignList {
@@ -57,78 +72,64 @@ impl MyCallsignList {
         vec![region(profile)]
     }
 
-    /// Read the list of `profile`.
+    /// Read the list of `profile`. [`Self::unreadable`] names an entry that is no
+    /// callsign with a memo.
     ///
     /// # Errors
     ///
-    /// Returns [`MyCallsignError::NotRead`] when the list was not read,
-    /// [`MyCallsignError::Entry`] for an entry that no command could have
-    /// stored, and [`MyCallsignError::Selection`] when none of the six is
-    /// selected.
-    pub fn read(memory: &Configuration, profile: Profile) -> Result<Self, MyCallsignError> {
-        let [stored, entries @ ..] = memory.bytes(region(profile))? else {
+    /// Returns [`NotRead`] when the list was not read from the radio.
+    pub fn read(memory: &Configuration, profile: Profile) -> Result<Self, NotRead> {
+        let [selected, entries @ ..] = memory.bytes(region(profile))? else {
             unreachable!("the region has bytes")
         };
-        let selected = DstarSlot::new(stored.saturating_add(DstarSlot::MIN))
-            .map_err(|_| MyCallsignError::Selection { stored: *stored })?;
         let mut list = Self {
-            entries: [1, 2, 3, 4, 5, 6].map(|slot| DstarCallsignEntry::empty(slot_of(slot))),
-            selected,
+            entries: [1, 2, 3, 4, 5, 6].map(|slot| Ok(DstarCallsignEntry::empty(slot_of(slot)))),
+            selected: DstarSlot::new(selected.saturating_add(DstarSlot::MIN))
+                .map_err(|_out_of_range| *selected),
         };
         let (stored, _none) = entries.as_chunks::<ENTRY_SIZE>();
-        for (entry, stored) in list.entries.iter_mut().zip(stored) {
-            let (callsign, memo) = stored.split_at(CALLSIGN_SIZE);
-            let slot = entry.slot;
-            *entry = padded_text(callsign)
-                .and_then(|callsign| {
-                    let memo = padded_text(memo)?;
-                    DstarCallsignEntry::new(
-                        slot,
-                        DstarCallsignText {
-                            callsign: callsign.into(),
-                            memo: memo.into(),
-                        },
-                    )
-                })
-                .map_err(|source| MyCallsignError::Entry { slot, source })?;
+        for ((slot, entry), stored) in (1..).zip(&mut list.entries).zip(stored) {
+            *entry = stored_entry(slot_of(slot), stored);
         }
         Ok(list)
     }
 
-    /// The six entries, slot 1 first.
-    #[must_use]
-    pub const fn entries(&self) -> &[DstarCallsignEntry; 6] {
-        &self.entries
+    /// The entries that can be read, slot 1 first. An entry without a callsign is
+    /// there too.
+    pub fn iter(&self) -> impl Iterator<Item = &DstarCallsignEntry> {
+        self.entries.iter().flatten()
     }
 
-    /// The entry of `slot`.
+    /// The entry of `slot`, or `None` if it cannot be read.
     #[must_use]
-    pub const fn entry(&self, slot: DstarSlot) -> &DstarCallsignEntry {
-        let [one, two, three, four, five, six] = &self.entries;
-        match slot.as_raw() {
-            1 => one,
-            2 => two,
-            3 => three,
-            4 => four,
-            5 => five,
-            _ => six,
-        }
+    pub fn entry(&self, slot: DstarSlot) -> Option<&DstarCallsignEntry> {
+        self.iter().find(|entry| entry.slot == slot)
     }
 
-    /// The slot whose callsign the radio uses.
+    /// The slot whose callsign the radio uses, or `None` if the memory names none
+    /// of the six.
     #[must_use]
-    pub const fn selected(&self) -> DstarSlot {
-        self.selected
+    pub fn selected(&self) -> Option<DstarSlot> {
+        self.selected.ok()
+    }
+
+    /// What cannot be read: the entries that are no callsign with a memo, and the
+    /// number of a selected entry that does not exist.
+    pub fn unreadable(&self) -> impl Iterator<Item = MyCallsignError> {
+        let entries = (1..).zip(&self.entries).filter_map(|(slot, entry)| {
+            let source = entry.as_ref().err()?.clone();
+            let slot = slot_of(slot);
+            Some(MyCallsignError::Entry { slot, source })
+        });
+        let selection = self.selected.err();
+        entries.chain(selection.map(|stored| MyCallsignError::Selection { stored }))
     }
 }
 
-/// Why the own callsigns cannot be read.
+/// A part of the [`MyCallsignList`] that cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MyCallsignError {
-    /// The list was not read from the radio.
-    #[error("the own callsigns were not read: {0}")]
-    NotRead(#[from] NotRead),
     /// An entry holds bytes that no command could have stored.
     #[error("{slot}: {source}")]
     Entry {
@@ -153,6 +154,18 @@ const fn region(profile: Profile) -> Region {
 
 fn slot_of(number: u8) -> DstarSlot {
     DstarSlot::new(number).unwrap_or_else(|_| unreachable!("the slots are 1 to 6"))
+}
+
+fn stored_entry(
+    slot: DstarSlot,
+    stored: &[u8; ENTRY_SIZE],
+) -> Result<DstarCallsignEntry, ValidationError> {
+    let (callsign, memo) = stored.split_at(CALLSIGN_SIZE);
+    let text = DstarCallsignText {
+        callsign: padded_text(callsign)?.into(),
+        memo: padded_text(memo)?.into(),
+    };
+    DstarCallsignEntry::new(slot, text)
 }
 
 /// The text of a field that is filled with NUL.

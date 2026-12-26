@@ -33,17 +33,20 @@ pub(in crate::memory) fn bytes(
         .map_err(|_raw: Vec<u8>| "a record is 80 bytes")?)
 }
 
-/// The bytes of the record that `hex` spells with other links; `None` stores
-/// `FFFF`.
+/// The stored form of two slots; `None` is `FFFF`.
+pub(super) fn slots(first: Option<u16>, second: Option<u16>) -> [u8; 4] {
+    let [a, b] = first.unwrap_or(u16::MAX).to_le_bytes();
+    let [c, d] = second.unwrap_or(u16::MAX).to_le_bytes();
+    [a, b, c, d]
+}
+
+/// The bytes of the record that `hex` spells, between these slots.
 pub(super) fn linked(
     hex: &str,
     previous: Option<u16>,
     next: Option<u16>,
 ) -> Result<[u8; REPEATER_RECORD_SIZE], Box<dyn std::error::Error>> {
     let mut raw = bytes(hex)?;
-    let links = [previous, next].map(|link| link.unwrap_or(u16::MAX).to_le_bytes());
-    raw.get_mut(76..80)
-        .ok_or("the link bytes")?
-        .copy_from_slice(&links.concat());
+    *raw.last_chunk_mut().ok_or("the slots beside it")? = slots(previous, next);
     Ok(raw)
 }

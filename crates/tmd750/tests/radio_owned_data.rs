@@ -1,5 +1,5 @@
-//! The lists that a standard backup leaves out, `.d750` files, what a restore
-//! writes, and `DV_HOST` host files.
+//! The lists that a standard backup leaves out, `.d750` files, and what a restore
+//! writes.
 
 use ax25_codec as _;
 use checked_newtype as _;
@@ -19,13 +19,7 @@ use tokio as _;
 use tokio_serial as _;
 use tracing as _;
 
-use std::net::IpAddr;
-
-use kenwood_tmd750::file::dv_host::HostAddress;
-use kenwood_tmd750::file::{
-    D750File, D750Header, D750Layout, DvHostEntry, DvHostError, ReflectorHostEntry,
-    RepeaterHostEntry, parse_dv_host, write_dv_host,
-};
+use kenwood_tmd750::file::{D750File, D750Header, D750Layout};
 use kenwood_tmd750::memory::restore::{OperatingModes, RestorePlan};
 use kenwood_tmd750::memory::{
     AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, Configuration, MemoryPart,
@@ -372,132 +366,6 @@ fn a_restore_writes_the_radios_lists_when_it_is_asked_to() -> TestResult {
         assert_eq!(pages(plan.replacements()), written, "{parts:?}");
     }
     Ok(())
-}
-
-#[test]
-fn dv_host_parses_tab_space_and_comma_separators_and_round_trips() -> TestResult {
-    let entries: Vec<ReflectorHostEntry> =
-        parse_dv_host(b"# comment\nREF001\t192.0.2.1\nREF002, 192.0.2.2\nREF003 192.0.2.3\r\n\n")?;
-    assert_eq!(entries.len(), 3);
-    assert_eq!(
-        entries.first().ok_or("missing entry 0")?.reflector(),
-        "REF001"
-    );
-    assert_eq!(
-        entries.first().ok_or("missing entry 0")?.address(),
-        &HostAddress::Ip("192.0.2.1".parse::<IpAddr>()?)
-    );
-    assert_eq!(
-        entries.get(1).ok_or("missing entry 1")?.reflector(),
-        "REF002"
-    );
-    assert_eq!(
-        entries.get(2).ok_or("missing entry 2")?.reflector(),
-        "REF003"
-    );
-    let written = write_dv_host(&entries)?;
-    assert_eq!(
-        written,
-        b"REF001\t192.0.2.1\nREF002\t192.0.2.2\nREF003\t192.0.2.3\n"
-    );
-    let reread: Vec<ReflectorHostEntry> = parse_dv_host(&written)?;
-    assert_eq!(reread, entries);
-    let mut utf16 = vec![0xFF, 0xFE];
-    for unit in "REF001 192.0.2.1\n".encode_utf16() {
-        utf16.extend_from_slice(&unit.to_le_bytes());
-    }
-    let from_utf16: Vec<ReflectorHostEntry> = parse_dv_host(&utf16)?;
-    assert_eq!(from_utf16.len(), 1);
-    assert_eq!(
-        from_utf16
-            .first()
-            .ok_or("missing UTF-16 entry")?
-            .reflector(),
-        "REF001"
-    );
-    let repeaters: Vec<RepeaterHostEntry> = parse_dv_host(b"JA1ABC\t2001:db8::1\n")?;
-    assert_eq!(repeaters.len(), 1);
-    assert_eq!(
-        repeaters.first().ok_or("missing repeater")?.callsign(),
-        "JA1ABC"
-    );
-    assert_eq!(
-        repeaters.first().ok_or("missing repeater")?.address(),
-        &HostAddress::Ip("2001:db8::1".parse::<IpAddr>()?)
-    );
-    let hostnames: Vec<ReflectorHostEntry> =
-        parse_dv_host(b"REF001\tref001.dstargateway.org\nCCS701 ccs701.xreflector.net\n")?;
-    assert_eq!(hostnames.len(), 2);
-    assert_eq!(
-        hostnames
-            .first()
-            .ok_or("missing hostname entry")?
-            .hostname(),
-        Some("ref001.dstargateway.org")
-    );
-    let written_hostnames = write_dv_host(&hostnames)?;
-    assert_eq!(
-        parse_dv_host::<ReflectorHostEntry>(&written_hostnames)?,
-        hostnames
-    );
-    let written = write_dv_host(&repeaters)?;
-    assert_eq!(written, b"JA1ABC\t2001:db8::1\n");
-    assert_eq!(parse_dv_host::<RepeaterHostEntry>(&written)?, repeaters);
-    assert!(matches!(
-        parse_dv_host::<ReflectorHostEntry>(b"REF001\n"),
-        Err(DvHostError::FieldCount { line: 1, fields: 1 })
-    ));
-    assert!(matches!(
-        parse_dv_host::<ReflectorHostEntry>(b"REF001 bad!host\n"),
-        Err(DvHostError::InvalidAddress { line: 1, .. })
-    ));
-    assert!(matches!(
-        parse_dv_host::<ReflectorHostEntry>(b"REF\x01 192.0.2.1\n"),
-        Err(DvHostError::InvalidKey { line: 1, .. })
-    ));
-    assert!(matches!(
-        parse_dv_host::<ReflectorHostEntry>(b"\xFF"),
-        Err(DvHostError::InvalidUtf8(_))
-    ));
-    assert!(matches!(
-        parse_dv_host::<ReflectorHostEntry>(b"\xFF\xFE\x01"),
-        Err(DvHostError::InvalidUtf16)
-    ));
-    assert!(matches!(
-        ReflectorHostEntry::new("REF,001", HostAddress::Ip("192.0.2.1".parse::<IpAddr>()?)),
-        Err(DvHostError::InvalidEntryKey { .. })
-    ));
-    let raw = RawEntry {
-        key: String::new(),
-        address: HostAddress::Ip("192.0.2.1".parse()?),
-    };
-    assert!(matches!(
-        write_dv_host(&[raw]),
-        Err(DvHostError::InvalidEntryKey { .. })
-    ));
-    Ok(())
-}
-
-struct RawEntry {
-    key: String,
-    address: HostAddress,
-}
-
-impl DvHostEntry for RawEntry {
-    fn key(&self) -> &str {
-        &self.key
-    }
-
-    fn address(&self) -> &HostAddress {
-        &self.address
-    }
-
-    fn from_parts(key: &str, address: HostAddress) -> Result<Self, DvHostError> {
-        Ok(Self {
-            key: key.to_owned(),
-            address,
-        })
-    }
 }
 
 #[test]

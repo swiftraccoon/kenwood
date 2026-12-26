@@ -31,11 +31,7 @@ fn a_part_has_a_place_of_its_own() {
         let pages = part.pages();
         assert_ne!(pages, [], "{part}");
         assert!(!pages.iter().copied().any(is_refused_page), "{part}");
-        assert_eq!(
-            part.is_restorable(),
-            pages.iter().copied().all(is_writable_page),
-            "{part}"
-        );
+        assert!(pages.iter().copied().all(is_writable_page), "{part}");
     }
 }
 

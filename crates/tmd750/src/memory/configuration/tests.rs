@@ -157,11 +157,12 @@ fn pages_are_taken_until_one_does_not_fit() -> TestResult {
 #[test]
 fn a_file_counts_as_read_where_it_must_hold_something() -> TestResult {
     let history = RxHistory::regions();
+    let other_histories = [TxHistory::regions(), LinkHistory::regions()].concat();
     let positions = Region::new(0x2_3400, 0x2_4D00)?;
     let lists = [PAIRED_DEVICE_LIST, ACCESS_POINT_LIST];
     let aprs = [APRS_STATIONS, APRS_MESSAGES].concat();
     let parts = POSITION_MEMORY.into_iter().chain(lists).chain(aprs);
-    let parts: Vec<Region> = parts.chain(history).collect();
+    let parts: Vec<Region> = parts.chain(history).chain(other_histories).collect();
     let pictures = Profile::ALL.map(startup_picture);
     for (layout, firmware) in [(D750Layout::Program, "1.00"), (D750Layout::Radio, "1.02")] {
         let header = D750Header::new(layout, &identity()?)?;
@@ -211,6 +212,45 @@ fn a_file_counts_as_read_where_it_must_hold_something() -> TestResult {
             "the bytes are those of the file"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn what_an_import_would_overwrite_is_named() -> TestResult {
+    let missing = |regions: &[Region]| -> Result<Vec<(u32, u32)>, Box<dyn std::error::Error>> {
+        let missing = filled(regions, 0)?.missing_for_import();
+        let spans = missing.iter().map(|region| (region.start(), region.end()));
+        Ok(spans.collect())
+    };
+    assert_eq!(missing(&card_import())?, [], "all that the radio takes");
+    assert_eq!(whole(0)?.missing_for_import(), []);
+    let nothing = card_import();
+    let nothing: Vec<_> = nothing
+        .iter()
+        .map(|part| (part.start(), part.end()))
+        .collect();
+    assert_eq!(missing(&[Region::new(0x1_FB00, 0x2_0000)?])?, nothing);
+
+    let standard = missing(&menu_regions())?;
+    assert_eq!(
+        standard.get(..6).ok_or("the parts before the profiles")?,
+        [
+            (6, 8),
+            (0x4_C000, 0x4_CD00),
+            (0x4_CF00, 0x4_D400),
+            (0x4_DD00, 0x4_E000),
+            (0x5_0000, 0x5_0001),
+            (0x5_1100, 0x5_1400),
+        ],
+        "a standard backup"
+    );
+    let with_lists = [menu_regions(), POSITION_MEMORY.to_vec()].concat();
+    let with_lists = missing(&with_lists)?;
+    assert_eq!(
+        with_lists.get(..3).ok_or("the parts after the channels")?,
+        [(6, 8), (0x4_D000, 0x4_D400), (0x4_DD00, 0x4_E000)],
+        "the position memory was read"
+    );
     Ok(())
 }
 
@@ -375,7 +415,7 @@ fn a_change_anywhere_in_a_page_is_found() -> TestResult {
 #[test]
 fn what_no_program_writes_is_not_written() -> TestResult {
     let before = whole(0)?;
-    for address in [0, 7, 48, 55, 0x2_0000, 546_816, 1_929_471] {
+    for address in [0, 7, 48, 55, 0x2_3300, 546_816, 1_929_471] {
         let mut after = before.clone();
         after.put(address, &[1])?;
         assert_eq!(

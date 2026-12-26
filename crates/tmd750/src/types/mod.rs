@@ -23,6 +23,7 @@ pub use channel::{CHANNEL_FIELD_COUNT, CatChannelRecord, CatMemoryChannelRecord}
 pub use coordinate::{
     Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere, Place,
 };
+pub use dstar_callsign::DstarCallsign;
 pub use frequency::{Frequency, OffsetFrequency, StepSize, TransmitSetting, WIRE_DIGITS};
 pub use identity::{FirmwareIdentity, Market, RadioModel, RadioType};
 pub use mode::{
@@ -55,6 +56,7 @@ pub use tuning::{
 pub mod address;
 pub mod channel;
 pub mod coordinate;
+mod dstar_callsign;
 pub mod frequency;
 pub mod identity;
 pub mod mode;

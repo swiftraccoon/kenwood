@@ -386,6 +386,9 @@ impl PagePatch {
 /// | [`APRS_MESSAGES`](regions::APRS_MESSAGES) | the APRS messages that it received and sent | never |
 /// | [`PAIRED_DEVICE_LIST`](regions::PAIRED_DEVICE_LIST) | the paired Bluetooth devices | never |
 /// | [`ACCESS_POINT_LIST`](regions::ACCESS_POINT_LIST) | the WLAN access points and passwords | on request |
+/// | [`RX_HISTORY`](regions::RX_HISTORY) | the D-STAR calls that the radio received | never |
+/// | [`TX_HISTORY`](regions::TX_HISTORY) | the D-STAR calls that it sent | never |
+/// | [`LINK_HISTORY`](regions::LINK_HISTORY) | the reflectors that it was linked to | never |
 ///
 /// Kenwood's program MCP-D750 transfers the first four, but not the others.
 /// This crate reads and writes them all.
@@ -469,6 +472,24 @@ pub mod regions {
         Region::const_new(315_136, 315_392),
     ];
 
+    /// The D-STAR calls that the radio received, `0x20000..0x23200`, and the
+    /// position that came with each, `0x23400..0x24d00`: a hundred records of 128
+    /// and of 64 bytes, which [`RxHistory`](crate::memory::rx_history::RxHistory)
+    /// reads.
+    pub const RX_HISTORY: [Region; 2] = [
+        Region::const_new(0x2_0000, 0x2_3200),
+        Region::const_new(0x2_3400, 0x2_4D00),
+    ];
+
+    /// The D-STAR calls that the radio sent, `0x1fb00..0x20000`: twenty records of
+    /// 64 bytes, which [`TxHistory`](crate::memory::tx_history::TxHistory) reads.
+    pub const TX_HISTORY: Region = Region::const_new(0x1_FB00, 0x2_0000);
+
+    /// The page that begins with the last five commands to link a reflector,
+    /// `0x23200..0x23300`, which
+    /// [`LinkHistory`](crate::memory::tx_history::LinkHistory) reads.
+    pub const LINK_HISTORY: Region = Region::const_new(0x2_3200, 0x2_3300);
+
     /// The settings of `profile`.
     #[must_use]
     pub fn profile_menu(profile: Profile) -> [Region; 4] {
@@ -498,8 +519,8 @@ pub mod regions {
     }
 
     /// Every region that this crate writes: the [`menu_regions`], the
-    /// [`POSITION_MEMORY`], the [`startup_picture`] of each profile, and
-    /// [`RADIO_OWNED`].
+    /// [`POSITION_MEMORY`], the [`startup_picture`] of each profile,
+    /// [`RADIO_OWNED`], and the histories of D-STAR.
     ///
     /// The [`APRS_STATIONS`] and the [`APRS_MESSAGES`] are among them.
     #[must_use]
@@ -510,7 +531,32 @@ pub mod regions {
         regions.extend(APRS_MESSAGES);
         regions.extend(Profile::ALL.map(startup_picture));
         regions.extend(RADIO_OWNED);
+        regions.extend(RX_HISTORY);
+        regions.extend([TX_HISTORY, LINK_HISTORY]);
         regions
+    }
+
+    /// What the radio takes from a `.d750` file when somebody imports it from the
+    /// memory card (Menu 810).
+    ///
+    /// The radio puts the bytes of the file in place of all of this, whether the
+    /// file has them from a radio or not.
+    /// [`Configuration::missing_for_import`](crate::memory::Configuration::missing_for_import)
+    /// says which of it was not read. The histories and the start-up pictures are
+    /// not taken. The page of the voice messages, `0x4ce00..0x4cf00`, is taken only
+    /// together with their sound (Menu 811), and is not in this list.
+    #[must_use]
+    pub fn card_import() -> Vec<Region> {
+        vec![
+            Region::const_new(6, 48),
+            Region::const_new(56, 416),
+            Region::const_new(512, 86_016),
+            Region::const_new(0x2_4D00, 0x4_CE00),
+            Region::const_new(0x4_CF00, 0x4_D400),
+            Region::const_new(0x4_DD00, 0x4_E000),
+            Region::const_new(0x4_E400, 0x4_FF00),
+            Region::const_new(0x5_0000, 0x5_C000),
+        ]
     }
 
     /// Whether `page` touches one of the ranges that the radio refuses to read.
@@ -749,6 +795,58 @@ mod tests {
     }
 
     #[test]
+    fn the_histories_of_dstar_are_written_in_whole_pages() -> TestResult {
+        let [calls, positions] = regions::RX_HISTORY;
+        for region in [calls, positions, regions::TX_HISTORY, regions::LINK_HISTORY] {
+            for address in [region.start(), region.end() - 1] {
+                let page = writable_page_for(Address::new(address)?).ok_or("a history page")?;
+                assert_eq!(page.address().as_u32(), address / 256 * 256);
+                assert_eq!(page.len(), 256, "{address:#x}");
+            }
+        }
+        for address in [0x1_FAFF, 0x2_3300, 0x2_33FF] {
+            assert_eq!(
+                writable_page_for(Address::new(address)?),
+                None,
+                "{address:#x} is in none of the histories"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_card_import_takes_more_than_a_standard_backup_has() {
+        let import = regions::card_import();
+        let pairs = import.iter().zip(import.iter().skip(1));
+        for (region, next) in pairs {
+            assert!(region.end() < next.start(), "{region:?} and {next:?}");
+        }
+        // 480..512 and the page of the voice messages are all that the radio
+        // leaves out of a standard backup.
+        for region in menu_regions() {
+            let whole = import.iter().any(|part| part.contains_region(region));
+            let expected = !matches!(region.start(), 480 | 314_624);
+            assert_eq!(whole, expected, "{region:?}");
+        }
+        let [records, order] = regions::POSITION_MEMORY;
+        let [paired, networks] = regions::RADIO_OWNED;
+        for region in [records, order, paired, networks] {
+            assert!(
+                import.iter().any(|part| part.contains_region(region)),
+                "the radio takes {region:?}"
+            );
+        }
+        let [calls, positions] = regions::RX_HISTORY;
+        let histories = [calls, positions, regions::TX_HISTORY, regions::LINK_HISTORY];
+        for kept in histories.into_iter().chain(regions::REFUSED) {
+            assert!(
+                !import.iter().any(|part| part.overlaps(kept)),
+                "the radio keeps {kept:?}"
+            );
+        }
+    }
+
+    #[test]
     fn regions_are_read_in_whole_pages_and_each_page_once() -> TestResult {
         let spans = |regions: &[Region]| -> Vec<(u32, u32)> {
             regions::pages_holding(regions)
@@ -778,13 +876,13 @@ mod tests {
         );
         assert_eq!(
             spans(&[
-                Region::new(0x2_0000, 0x2_0180)?,
-                Region::new(0x2_0080, 0x2_0200)?
+                Region::new(0x5_D000, 0x5_D180)?,
+                Region::new(0x5_D080, 0x5_D200)?
             ]),
             [
-                (0x2_0000, 0x2_0100),
-                (0x2_0100, 0x2_0180),
-                (0x2_0180, 0x2_0200)
+                (0x5_D000, 0x5_D100),
+                (0x5_D100, 0x5_D180),
+                (0x5_D180, 0x5_D200)
             ],
             "regions that overlap where nothing can be written"
         );

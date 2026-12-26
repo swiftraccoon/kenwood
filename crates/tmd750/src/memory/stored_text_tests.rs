@@ -102,6 +102,43 @@ fn a_text_is_encoded_without_padding() {
 }
 
 #[test]
+fn the_start_of_damaged_bytes_is_a_text() -> TestResult {
+    for (raw, text) in [
+        (&b"Akihabara"[..], "Akihabara"),
+        (b"abc\x01", "abc"),
+        (b"abcdefghijklmno\x01", "abcdefghijklmno"),
+        (b"ab\0\0cd", "ab"),
+        (b"ab\x01\0cd", "ab"),
+        (b"tab\x09here", "tab"),
+        (b"\x07", ""),
+        (b"\xFF\xFE", "\u{ff}\u{fe}"),
+    ] {
+        let start = StoredText::<16>::start_of(padded(raw)?);
+        assert_eq!(start, StoredText::new(text)?, "{raw:02X?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_long_text_is_cut_after_a_whole_character() -> TestResult {
+    for (text, cut) in [
+        ("Newington", "Newington"),
+        ("Seventeen letters", "Seventeen letter"),
+        ("Fifteen letters\u{119}", "Fifteen letters"),
+        ("Fourteen lette\u{119}s", "Fourteen lette\u{119}"),
+        ("Seventeen letter\u{6771}", "Seventeen letter"),
+        ("M\u{101}\0", "M\u{101}"),
+        ("ab\0\u{6771}", "ab"),
+    ] {
+        assert_eq!(StoredText::<16>::cut(text), Some(cut.parse()?), "{text}");
+    }
+    for text in ["\u{6771}", "Fifteen letters\u{100}", "tab\there"] {
+        assert_eq!(StoredText::<16>::cut(text), None, "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_stored_text_is_refused() -> TestResult {
     let mut after_padding = padded::<16>(b"ab")?;
     *after_padding.get_mut(5).ok_or("byte 5")? = b'c';

@@ -4,22 +4,32 @@
 //! ```
 //! use kenwood_tmd750::memory::callsign_list::{CallsignEntry, CallsignList};
 //! use kenwood_tmd750::memory::{Configuration, StoredText};
-//! use kenwood_tmd750::types::StoredCallsign;
+//! use kenwood_tmd750::types::DstarCallsign;
 //!
 //! fn add_headquarters(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut list = CallsignList::read(memory)?;
-//!     list.push(CallsignEntry::new(
+//!     let _slot = list.upsert(CallsignEntry::new(
 //!         StoredText::new("Headquarters")?,
-//!         StoredCallsign::new("W1AW")?,
+//!         DstarCallsign::new("W1AW")?,
 //!         StoredText::new("Newington")?,
-//!     )?)?;
+//!     ))?;
 //!     list.store(memory)?;
 //!     Ok(())
 //! }
 //! ```
 //!
-//! [`card`](super::card) turns the list into a file for the microSD card, and
-//! back.
+//! [`card`](super::card) reads a list file of the microSD card into the memory, and
+//! writes one.
+//!
+//! # Damaged lists
+//!
+//! Reading the list never fails because of an entry. [`CallsignList::read`] returns the
+//! entries that it can read, and [`CallsignList::unreadable`] names the others and says
+//! what is wrong with the order. Entries that the order misses come last.
+//!
+//! The radio erases the whole list when the order leads to a slot that the list does not
+//! have, or goes round in a circle. [`CallsignList::mend_order`] gives the list a whole
+//! order again.
 //!
 //! # Stored format
 //!
@@ -36,23 +46,22 @@
 //! | 0 | 16 | name, a [`StoredText`] |
 //! | 16 | 8 | callsign, filled with NUL |
 //! | 24 | 32 | memo, a [`StoredText`] |
-//! | 56 | 3 | unknown, kept |
-//! | 59 | 1 | 0 for an entry, `0xFF` for an empty slot |
+//! | 56 | 3 | unknown, kept; `0xFF` in a new entry |
+//! | 59 | 1 | 0 for an entry; any other value, usually `0xFF`, for an empty slot |
 //! | 60 | 2 | the slot of the entry before it |
 //! | 62 | 2 | the slot of the entry after it |
 //!
-//! The numbers of slots are little-endian, and `0xFFFF` stands for none. An
-//! empty slot has NUL in its first 56 bytes and `0xFF` in the others.
-//!
-//! How the radio shows an entry that a program stored is unverified.
+//! The numbers of slots are little-endian, and `0xFFFF` stands for none. The radio
+//! follows the slots after each entry from the stored first one on, and passes over
+//! empty ones.
 
 use std::fmt;
 
 use checked_newtype::checked_integer_traits;
 
-use super::chain::{self, ChainFault, Linked};
-use super::{Configuration, NotRead, StoredText, StoredTextError};
-use crate::types::{Region, StoredCallsign};
+use super::chain::{Chain, Entries, Linked, NO_LINKS, OrderFault};
+use super::{Configuration, NotRead, StoredText};
+use crate::types::{DstarCallsign, Region, StoredCallsign};
 
 #[cfg(test)]
 #[path = "callsign_list_tests.rs"]
@@ -74,7 +83,9 @@ const NAME: usize = 0;
 const CALLSIGN: usize = 16;
 const MEMO: usize = 24;
 const STATE: usize = 59;
-const LINKS: usize = 60;
+
+/// The state of a slot with an entry.
+const IN_USE: u8 = 0;
 
 /// What an empty slot holds.
 const EMPTY_SLOT: [u8; CALLSIGN_ENTRY_SIZE] = [
@@ -121,71 +132,70 @@ impl fmt::Display for CallsignSlot {
 /// A callsign to call, with its name and memo.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CallsignEntry {
+    /// What the slot holds, with [`NO_LINKS`] at the end. The callsign is in order.
     bytes: [u8; CALLSIGN_ENTRY_SIZE],
 }
 
 impl CallsignEntry {
     /// An entry with this name, callsign and memo.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallsignListError::MalformedCallsign`] for a callsign that is
-    /// not graphic ASCII and spaces, filled with NUL.
+    #[must_use]
     pub fn new(
         name: StoredText<CALLSIGN_NAME_SIZE>,
-        callsign: StoredCallsign,
+        callsign: DstarCallsign,
         memo: StoredText<CALLSIGN_MEMO_SIZE>,
-    ) -> Result<Self, CallsignListError> {
+    ) -> Self {
         let mut entry = Self { bytes: EMPTY_SLOT };
-        entry.put(STATE, &[0]);
+        entry.put(STATE, &[IN_USE]);
         entry.set_name(name);
-        entry.set_callsign(callsign)?;
+        entry.set_callsign(callsign);
         entry.set_memo(memo);
-        Ok(entry)
+        entry
     }
 
-    /// The entry that a slot stores, or `None` for an empty slot.
+    /// The entry that a slot holds, or `None` for an empty slot.
+    ///
+    /// The last four bytes, the slots before and after it, belong to the list. They
+    /// are no part of the entry.
     ///
     /// # Errors
     ///
-    /// Returns [`CallsignListError::Text`] for a name or memo that is no
-    /// [`StoredText`], and [`CallsignListError::MalformedCallsign`] as
-    /// [`Self::new`] does.
+    /// Returns [`CallsignListError::MalformedCallsign`] for a callsign that is no
+    /// [`DstarCallsign`].
     pub fn from_bytes(bytes: [u8; CALLSIGN_ENTRY_SIZE]) -> Result<Option<Self>, CallsignListError> {
-        let entry = Self { bytes };
-        if entry.bytes.get(STATE).is_none_or(|&state| state != 0) {
-            return Ok(None);
+        if Self::is_empty_slot(&bytes) {
+            Ok(None)
+        } else {
+            Self::from_slot(bytes).map(Some)
         }
-        let _name = StoredText::<CALLSIGN_NAME_SIZE>::from_bytes(entry.field(NAME))?;
-        let _memo = StoredText::<CALLSIGN_MEMO_SIZE>::from_bytes(entry.field(MEMO))?;
-        check_callsign(entry.field(CALLSIGN))?;
-        Ok(Some(entry))
     }
 
-    /// The bytes that its slot stores, the unknown ones too. In an entry of a
-    /// [`CallsignList`] the slots before and after it are `0xFFFF`, because the
-    /// list knows the order.
+    /// What the slot of the entry holds, with `0xFFFF` for the slots before and
+    /// after it.
     #[must_use]
     pub const fn to_bytes(&self) -> [u8; CALLSIGN_ENTRY_SIZE] {
         self.bytes
     }
 
     /// The name.
+    ///
+    /// A list file for the card can leave half a character at the end of a name or
+    /// memo. That is left out here, and stored until the text is changed.
     #[must_use]
     pub fn name(&self) -> StoredText<CALLSIGN_NAME_SIZE> {
-        StoredText::validated(self.field(NAME))
+        StoredText::start_of(self.field(NAME))
     }
 
     /// The callsign.
     #[must_use]
-    pub fn callsign(&self) -> StoredCallsign {
-        StoredCallsign::from_bytes(self.field(CALLSIGN))
+    pub fn callsign(&self) -> DstarCallsign {
+        self.read_callsign()
+            .unwrap_or_else(|_| unreachable!("an entry holds no callsign that was not checked"))
     }
 
     /// The memo.
     #[must_use]
     pub fn memo(&self) -> StoredText<CALLSIGN_MEMO_SIZE> {
-        StoredText::validated(self.field(MEMO))
+        StoredText::start_of(self.field(MEMO))
     }
 
     /// Change the name.
@@ -194,15 +204,8 @@ impl CallsignEntry {
     }
 
     /// Change the callsign.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallsignListError::MalformedCallsign`] as [`Self::new`] does,
-    /// and leaves the entry as it was.
-    pub fn set_callsign(&mut self, callsign: StoredCallsign) -> Result<(), CallsignListError> {
-        check_callsign(*callsign.as_bytes())?;
-        self.put(CALLSIGN, callsign.as_bytes());
-        Ok(())
+    pub fn set_callsign(&mut self, callsign: DstarCallsign) {
+        self.put(CALLSIGN, &callsign.to_bytes());
     }
 
     /// Change the memo.
@@ -210,35 +213,62 @@ impl CallsignEntry {
         self.put(MEMO, memo.as_bytes());
     }
 
+    /// The callsign as it is stored, for a list file.
+    pub(in crate::memory) fn stored_callsign(&self) -> StoredCallsign {
+        StoredCallsign::from_bytes(self.field(CALLSIGN))
+    }
+
+    fn read_callsign(&self) -> Result<DstarCallsign, CallsignListError> {
+        let bytes = self.field(CALLSIGN);
+        DstarCallsign::try_from(StoredCallsign::from_bytes(bytes))
+            .map_err(|_refused| CallsignListError::MalformedCallsign { bytes })
+    }
+
     fn field<const N: usize>(&self, offset: usize) -> [u8; N] {
-        let mut field = [0; N];
-        for (destination, source) in field.iter_mut().zip(self.bytes.iter().skip(offset)) {
-            *destination = *source;
-        }
-        field
+        let field = self.bytes.get(offset..).and_then(<[u8]>::first_chunk);
+        field.copied().unwrap_or([0; N])
     }
 
     fn put(&mut self, offset: usize, value: &[u8]) {
-        for (destination, source) in self.bytes.iter_mut().skip(offset).zip(value) {
-            *destination = *source;
+        for (stored, new) in self.bytes.iter_mut().skip(offset).zip(value) {
+            *stored = *new;
         }
     }
 }
 
-impl Linked for CallsignEntry {
-    fn links(&self) -> [Option<u16>; 2] {
-        chain::pair_from(self.field(LINKS))
+impl Linked<CALLSIGN_ENTRY_SIZE> for CallsignEntry {
+    type Error = CallsignListError;
+
+    const EMPTY_SLOT: [u8; CALLSIGN_ENTRY_SIZE] = EMPTY_SLOT;
+
+    fn is_empty_slot(stored: &[u8; CALLSIGN_ENTRY_SIZE]) -> bool {
+        stored.get(STATE).is_none_or(|&state| state != IN_USE)
     }
 
-    fn set_links(&mut self, links: [Option<u16>; 2]) {
-        self.put(LINKS, &chain::pair_bytes(links));
+    fn from_slot(mut stored: [u8; CALLSIGN_ENTRY_SIZE]) -> Result<Self, Self::Error> {
+        if let Some(links) = stored.last_chunk_mut() {
+            *links = NO_LINKS;
+        }
+        let entry = Self { bytes: stored };
+        let _callsign = entry.read_callsign()?;
+        Ok(entry)
+    }
+
+    fn to_slot(&self) -> [u8; CALLSIGN_ENTRY_SIZE] {
+        self.bytes
     }
 }
 
 /// The callsigns to call, in the order in which the radio shows them.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// A callsign is in the list once, as in the editor of the radio. A list that was read
+/// can have one twice, because the radio takes that from a list file.
+///
+/// Two lists are equal when they have the same entries in the same slots and in the same
+/// order, and the same [is wrong](Self::unreadable) with both.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallsignList {
-    entries: Vec<(CallsignSlot, CallsignEntry)>,
+    entries: Chain<CallsignEntry, CALLSIGN_ENTRY_SIZE>,
 }
 
 impl CallsignList {
@@ -252,69 +282,56 @@ impl CallsignList {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: Chain::new(),
         }
     }
 
     /// Read the list.
     ///
+    /// [`Self::unreadable`] tells what could not be read.
+    ///
     /// # Errors
     ///
-    /// Returns [`CallsignListError::NotRead`] when the list was not read,
-    /// [`CallsignListError::Entry`] for an entry that
-    /// [`CallsignEntry::from_bytes`] refuses, and
-    /// [`CallsignListError::ChainBroken`], [`CallsignListError::EndsMismatch`]
-    /// or [`CallsignListError::UnchainedEntry`] when the stored order does not
-    /// lead through every entry.
-    pub fn read(memory: &Configuration) -> Result<Self, CallsignListError> {
-        let (stored, _none) = memory.bytes(SLOTS)?.as_chunks();
-        let ends = chain::pair_from(memory.array(ENDS)?);
-        let mut slots = Vec::with_capacity(stored.len());
-        for (index, bytes) in (0..CALLSIGN_LIST_CAPACITY).zip(stored) {
-            let entry =
-                CallsignEntry::from_bytes(*bytes).map_err(|source| CallsignListError::Entry {
-                    slot: CallsignSlot(index),
-                    source: Box::new(source),
-                })?;
-            slots.push(entry);
-        }
-        let entries = chain::follow(slots, ends).map_err(|fault| match fault {
-            ChainFault::Broken { index } => CallsignListError::ChainBroken { index },
-            ChainFault::EndsMismatch { chain, stored } => {
-                CallsignListError::EndsMismatch { chain, stored }
-            }
-            ChainFault::Unchained { index } => CallsignListError::UnchainedEntry { index },
-        })?;
+    /// Returns [`NotRead`] when the list was not read from the radio.
+    pub fn read(memory: &Configuration) -> Result<Self, NotRead> {
+        let (slots, _none) = memory.bytes(SLOTS)?.as_chunks();
         Ok(Self {
-            entries: entries
-                .into_iter()
-                .map(|(index, entry)| (CallsignSlot(index), entry))
-                .collect(),
+            entries: Chain::read(slots, memory.array(ENDS)?),
         })
     }
 
-    /// A list of these entries in this order.
+    /// A list of these entries in this order, in the slots from 0 on.
     ///
     /// # Errors
     ///
-    /// Returns [`CallsignListError::TooManyEntries`] for more than
-    /// [`CALLSIGN_LIST_CAPACITY`].
+    /// Returns [`CallsignListError::Full`] for more than [`CALLSIGN_LIST_CAPACITY`],
+    /// and [`CallsignListError::DuplicateCallsign`] for two entries with one callsign.
     pub fn from_entries(entries: Vec<CallsignEntry>) -> Result<Self, CallsignListError> {
         let mut list = Self::new();
-        list.arrange(entries)?;
+        for entry in entries {
+            let _slot = list.push(entry)?;
+        }
         Ok(list)
     }
 
-    /// How many entries there are.
+    /// The list of a file, which has room for as many entries as this one and can have a
+    /// callsign twice.
+    pub(super) fn from_rows(entries: Vec<CallsignEntry>) -> Self {
+        Self {
+            entries: Chain::from_entries(entries),
+        }
+    }
+
+    /// How many entries there are, without those that could not be read.
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.entries.len()
+    pub fn len(&self) -> usize {
+        self.entries.iter().count()
     }
 
     /// Whether there are none.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().next().is_none()
     }
 
     /// The entries in the order of the list, each with its slot.
@@ -323,116 +340,209 @@ impl CallsignList {
         CallsignListIter(self.entries.iter())
     }
 
+    /// What is wrong with the list that was read: [`CallsignListError::Entry`] for an
+    /// entry that cannot be read, [`CallsignListError::NotInOrder`] for one that the
+    /// order misses, and [`CallsignListError::BrokenOrder`].
+    pub fn unreadable(&self) -> impl Iterator<Item = CallsignListError> {
+        let entries = self.entries.unreadable();
+        let entries = entries.map(|(index, source)| CallsignListError::Entry {
+            slot: CallsignSlot(index),
+            source: Box::new(source),
+        });
+        let order = self.entries.faults().iter();
+        entries.chain(order.map(|fault| match *fault {
+            OrderFault::Broken { slot } => CallsignListError::BrokenOrder { index: slot },
+            OrderFault::Missed { slot } => CallsignListError::NotInOrder {
+                slot: CallsignSlot(slot),
+            },
+        }))
+    }
+
     /// The entry in `slot`, or `None` for an empty slot.
+    ///
+    /// To change it, change a copy and [`replace`](Self::replace) the entry with it.
     #[must_use]
     pub fn get(&self, slot: CallsignSlot) -> Option<&CallsignEntry> {
-        let entry = self.entries.iter().find(|(stored, _)| *stored == slot);
-        entry.map(|(_, entry)| entry)
+        let found = self.iter().find(|(stored, _)| *stored == slot);
+        found.map(|(_, entry)| entry)
     }
 
-    /// The entry in `slot`, to change it.
-    pub fn get_mut(&mut self, slot: CallsignSlot) -> Option<&mut CallsignEntry> {
-        let entry = self.entries.iter_mut().find(|(stored, _)| *stored == slot);
-        entry.map(|(_, entry)| entry)
+    /// The slot of the first entry with this callsign.
+    #[must_use]
+    pub fn find(&self, callsign: DstarCallsign) -> Option<CallsignSlot> {
+        let found = self.iter().find(|(_, entry)| entry.callsign() == callsign);
+        found.map(|(slot, _)| slot)
     }
 
-    /// Add an entry at the end of the list.
+    /// Put an entry in the place of the one with the same callsign, or at the end of
+    /// the list when there is none. Returns its slot.
     ///
     /// # Errors
     ///
-    /// Returns [`CallsignListError::TooManyEntries`] for a full list, which
-    /// stays as it was.
-    pub fn push(&mut self, entry: CallsignEntry) -> Result<(), CallsignListError> {
-        self.insert(self.len(), entry)
+    /// Returns [`CallsignListError::Full`] for a list without a free slot.
+    pub fn upsert(&mut self, entry: CallsignEntry) -> Result<CallsignSlot, CallsignListError> {
+        match self.find(entry.callsign()) {
+            Some(slot) => {
+                self.put(slot, entry);
+                Ok(slot)
+            }
+            None => self.insert(entry, None),
+        }
     }
 
-    /// Add an entry in front of the one at `position`, counted from 0.
+    /// Add an entry at the end of the list, and return its slot.
     ///
     /// # Errors
     ///
-    /// Returns [`CallsignListError::TooManyEntries`] for a full list and
-    /// [`CallsignListError::NoSuchPosition`] for a position past the end. The
-    /// list then stays as it was.
-    pub fn insert(
+    /// Returns [`CallsignListError::DuplicateCallsign`] for a callsign that the list
+    /// has, and [`CallsignListError::Full`] for a list without a free slot.
+    pub fn push(&mut self, entry: CallsignEntry) -> Result<CallsignSlot, CallsignListError> {
+        self.check_new(entry.callsign())?;
+        self.insert(entry, None)
+    }
+
+    /// Add an entry in front of the one in the slot `next`, and return its slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallsignListError::NoEntry`] when there is none in `next`, and the
+    /// errors of [`Self::push`].
+    pub fn insert_before(
         &mut self,
-        position: usize,
+        next: CallsignSlot,
+        entry: CallsignEntry,
+    ) -> Result<CallsignSlot, CallsignListError> {
+        self.require(next)?;
+        self.check_new(entry.callsign())?;
+        self.insert(entry, Some(next.0))
+    }
+
+    /// Put an entry, which can have another callsign, in the place of the one in
+    /// `slot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallsignListError::NoEntry`] when there is none, and
+    /// [`CallsignListError::DuplicateCallsign`] for the callsign of another entry.
+    pub fn replace(
+        &mut self,
+        slot: CallsignSlot,
         entry: CallsignEntry,
     ) -> Result<(), CallsignListError> {
-        self.check_position(position, self.len() + 1)?;
-        let mut entries = self.to_entries();
-        entries.insert(position, entry);
-        self.arrange(entries)
+        let replaced = self.get(slot).ok_or(CallsignListError::NoEntry { slot })?;
+        if replaced.callsign() != entry.callsign() {
+            self.check_new(entry.callsign())?;
+        }
+        self.put(slot, entry);
+        Ok(())
     }
 
-    /// Take out the entry at `position`, counted from 0.
+    /// Take the entry out of `slot` and return it.
+    ///
+    /// An entry that could not be read is gone too, but `None` is returned, as for an
+    /// empty slot.
+    pub fn remove(&mut self, slot: CallsignSlot) -> Option<CallsignEntry> {
+        self.entries.remove(slot.0)
+    }
+
+    /// Move the entry in `slot` in front of the one in the slot `next`. Both keep
+    /// their slots.
     ///
     /// # Errors
     ///
-    /// Returns [`CallsignListError::NoSuchPosition`] when the list is shorter.
-    pub fn remove(&mut self, position: usize) -> Result<CallsignEntry, CallsignListError> {
-        self.check_position(position, self.len())?;
-        let mut entries = self.to_entries();
-        let entry = entries.remove(position);
-        self.arrange(entries)?;
-        Ok(entry)
+    /// Returns [`CallsignListError::NoEntry`] when there is none in one of them.
+    pub fn move_before(
+        &mut self,
+        slot: CallsignSlot,
+        next: CallsignSlot,
+    ) -> Result<(), CallsignListError> {
+        self.require(slot)?;
+        self.require(next)?;
+        self.entries.relocate(slot.0, Some(next.0));
+        Ok(())
+    }
+
+    /// Move the entry in `slot` to the end of the list. It keeps its slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallsignListError::NoEntry`] when there is none.
+    pub fn move_to_end(&mut self, slot: CallsignSlot) -> Result<(), CallsignListError> {
+        self.require(slot)?;
+        self.entries.relocate(slot.0, None);
+        Ok(())
+    }
+
+    /// Take the present order for the one to store.
+    ///
+    /// This mends the order of a list with [`CallsignListError::BrokenOrder`] or
+    /// [`CallsignListError::NotInOrder`], so that the radio shows every entry again.
+    /// Whatever adds, removes or moves an entry does the same.
+    pub fn mend_order(&mut self) {
+        self.entries.mend_order();
+    }
+
+    /// Take out every entry, those that could not be read too.
+    pub fn clear(&mut self) {
+        self.entries = Chain::new();
     }
 
     /// Store the list in place of the one that `memory` holds.
     ///
+    /// An unchanged list alters no byte. A changed one alters the changed entries, the
+    /// slot numbers beside an entry that came, went or was moved, and slot numbers that
+    /// were wrong.
+    ///
     /// # Errors
     ///
-    /// Returns [`CallsignListError::NotRead`] when `memory` does not hold the
-    /// list; it then stays as it was.
-    pub fn store(&self, memory: &mut Configuration) -> Result<(), CallsignListError> {
-        memory.require(&Self::regions())?;
-        let order: Vec<u16> = self.entries.iter().map(|(slot, _)| slot.0).collect();
-        let (slots, _none) = memory.bytes_mut(SLOTS)?.as_chunks_mut();
-        slots.fill(EMPTY_SLOT);
-        for ((slot, entry), links) in self.entries.iter().zip(chain::links(&order)) {
-            let mut entry = entry.clone();
-            entry.set_links(links);
-            if let Some(stored) = slots.get_mut(usize::from(slot.0)) {
-                *stored = entry.bytes;
-            }
+    /// Returns [`NotRead`] when `memory` does not hold the list; it then stays as it
+    /// was.
+    pub fn store(&self, memory: &mut Configuration) -> Result<(), NotRead> {
+        if Self::read(memory)? == *self {
+            return Ok(());
         }
-        memory
-            .bytes_mut(ENDS)?
-            .copy_from_slice(&chain::pair_bytes(chain::ends(&order)));
+        let (slots, _none) = memory.bytes_mut(SLOTS)?.as_chunks_mut();
+        let ends = self.entries.write(slots);
+        memory.bytes_mut(ENDS)?.copy_from_slice(&ends);
         Ok(())
     }
 
-    const fn check_position(&self, position: usize, end: usize) -> Result<(), CallsignListError> {
-        if position < end {
+    fn check_new(&self, callsign: DstarCallsign) -> Result<(), CallsignListError> {
+        self.find(callsign).map_or(Ok(()), |slot| {
+            Err(CallsignListError::DuplicateCallsign { callsign, slot })
+        })
+    }
+
+    fn require(&self, slot: CallsignSlot) -> Result<(), CallsignListError> {
+        if self.entries.uses(slot.0) {
             Ok(())
         } else {
-            Err(CallsignListError::NoSuchPosition {
-                position,
-                count: self.len(),
-            })
+            Err(CallsignListError::NoEntry { slot })
         }
     }
 
-    fn to_entries(&self) -> Vec<CallsignEntry> {
-        self.entries
-            .iter()
-            .map(|(_, entry)| entry.clone())
-            .collect()
+    fn insert(
+        &mut self,
+        entry: CallsignEntry,
+        next: Option<u16>,
+    ) -> Result<CallsignSlot, CallsignListError> {
+        let free = self.entries.first_free(CALLSIGN_LIST_CAPACITY);
+        let index = free.ok_or(CallsignListError::Full)?;
+        self.entries.insert(index, entry, next);
+        Ok(CallsignSlot(index))
     }
 
-    /// Take these entries in this order, in the slots from 0 on.
-    fn arrange(&mut self, entries: Vec<CallsignEntry>) -> Result<(), CallsignListError> {
-        let count = entries.len();
-        if count > usize::from(CALLSIGN_LIST_CAPACITY) {
-            return Err(CallsignListError::TooManyEntries { count });
+    fn put(&mut self, slot: CallsignSlot, entry: CallsignEntry) {
+        let found = self.entries.iter_mut().find(|(index, _)| *index == slot.0);
+        if let Some((_, replaced)) = found {
+            *replaced = entry;
         }
-        self.entries = (0..CALLSIGN_LIST_CAPACITY)
-            .zip(entries)
-            .map(|(index, mut entry)| {
-                entry.set_links([None, None]);
-                (CallsignSlot(index), entry)
-            })
-            .collect();
-        Ok(())
+    }
+}
+
+impl Default for CallsignList {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -447,7 +557,9 @@ impl IntoIterator for CallsignList {
     type Item = (CallsignSlot, CallsignEntry);
     type IntoIter = std::vec::IntoIter<Self::Item>;
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
+        let entries = self.entries.into_entries();
+        let entries = entries.map(|(index, entry)| (CallsignSlot(index), entry));
+        entries.collect::<Vec<_>>().into_iter()
     }
 }
 
@@ -461,12 +573,14 @@ impl<'a> IntoIterator for &'a CallsignList {
 
 /// The entries of a [`CallsignList`] in its order, each with its slot.
 #[derive(Debug, Clone)]
-pub struct CallsignListIter<'a>(std::slice::Iter<'a, (CallsignSlot, CallsignEntry)>);
+pub struct CallsignListIter<'a>(Entries<'a, CallsignEntry, CALLSIGN_ENTRY_SIZE>);
 
 impl<'a> Iterator for CallsignListIter<'a> {
     type Item = (CallsignSlot, &'a CallsignEntry);
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|(slot, entry)| (*slot, entry))
+        self.0
+            .next()
+            .map(|(slot, entry)| (CallsignSlot(slot), entry))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.0.size_hint()
@@ -475,41 +589,42 @@ impl<'a> Iterator for CallsignListIter<'a> {
 
 impl DoubleEndedIterator for CallsignListIter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.0.next_back().map(|(slot, entry)| (*slot, entry))
+        let entry = self.0.next_back();
+        entry.map(|(slot, entry)| (CallsignSlot(slot), entry))
     }
 }
 
-impl ExactSizeIterator for CallsignListIter<'_> {}
 impl std::iter::FusedIterator for CallsignListIter<'_> {}
 
-/// Why the callsign list cannot be read or changed.
+/// Why the callsign list or one of its entries is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CallsignListError {
-    /// The list was not read from the radio.
-    #[error("the callsign list was not read: {0}")]
-    NotRead(#[from] NotRead),
     /// The list has [`CALLSIGN_LIST_CAPACITY`] slots.
     #[error("callsign list slot {index} is outside the list's 300 slots")]
     SlotOutOfRange {
         /// The slot that was asked for.
         index: u16,
     },
-    /// The list has no entry at this position.
-    #[error(
-        "the callsign list has {count} entries, so none at position {position}, counted from 0"
-    )]
-    NoSuchPosition {
-        /// The position that was asked for.
-        position: usize,
-        /// How many entries the list has.
-        count: usize,
+    /// The list has no entry in a slot.
+    #[error("there is no entry in {slot}")]
+    NoEntry {
+        /// The slot.
+        slot: CallsignSlot,
     },
-    /// A name or a memo has no stored form, or its bytes are none.
-    #[error(transparent)]
-    Text(#[from] StoredTextError),
-    /// A callsign is not graphic ASCII and spaces, filled with NUL.
-    #[error("callsign field {bytes:02X?} is not graphic ASCII or space followed by NUL padding")]
+    /// The list has room for [`CALLSIGN_LIST_CAPACITY`] entries.
+    #[error("the callsign list has room for 300 entries")]
+    Full,
+    /// The list has the callsign already.
+    #[error("{callsign} is in {slot} already")]
+    DuplicateCallsign {
+        /// The callsign.
+        callsign: DstarCallsign,
+        /// The slot of the entry that has it.
+        slot: CallsignSlot,
+    },
+    /// A stored callsign is no [`DstarCallsign`].
+    #[error("the callsign {bytes:02X?} is not one to eight of A to Z, 0 to 9, / and space")]
     MalformedCallsign {
         /// Its bytes.
         bytes: [u8; 8],
@@ -522,40 +637,17 @@ pub enum CallsignListError {
         /// What is wrong with it.
         source: Box<Self>,
     },
-    /// The order leads to an empty slot, to no slot, to an entry a second time,
-    /// or to one that names another entry before it.
-    #[error("the callsign list chain is broken at slot {index}")]
-    ChainBroken {
-        /// The slot that the order leads to.
-        index: u16,
-    },
-    /// The order ends at another entry than the stored last one.
-    #[error("the callsign list chain ends at {chain:?}, not the stored last slot {stored:?}")]
-    EndsMismatch {
-        /// The slot where the order ends.
-        chain: Option<u16>,
-        /// The stored slot of the last entry.
-        stored: Option<u16>,
-    },
-    /// The order misses an entry.
-    #[error("callsign list slot {index} holds an entry outside the list chain")]
-    UnchainedEntry {
+    /// The stored order does not lead to an entry, so the radio does not show it.
+    #[error("the order of the list does not lead to {slot}")]
+    NotInOrder {
         /// The slot of the entry.
+        slot: CallsignSlot,
+    },
+    /// The stored order leads to a slot that the list does not have, or to one for a
+    /// second time. The radio erases such a list.
+    #[error("the order of the callsign list breaks off at slot {index}")]
+    BrokenOrder {
+        /// The number of that slot.
         index: u16,
     },
-    /// The list has room for [`CALLSIGN_LIST_CAPACITY`] entries.
-    #[error("{count} entries exceed the callsign list's 300 slots")]
-    TooManyEntries {
-        /// How many there would be.
-        count: usize,
-    },
-}
-
-/// Refuse what is not graphic ASCII and spaces, filled with NUL.
-fn check_callsign(field: [u8; 8]) -> Result<(), CallsignListError> {
-    if StoredCallsign::from_bytes(field).is_padded_text() {
-        Ok(())
-    } else {
-        Err(CallsignListError::MalformedCallsign { bytes: field })
-    }
 }

@@ -14,7 +14,8 @@
 //! | read and change the channels, or one of the lists | [`memory`], which has a type for each |
 //! | work with a `.d750` file | [`Settings::from_d750`], [`file::D750File`], [`memory::Configuration`] |
 //! | see what differs between two radios or files | [`Settings::differences`], [`memory::Configuration::diff`] |
-//! | read and write lists on the memory card | [`memory::card`], [`file::parse_dv_host`], [`file::write_dv_host`] |
+//! | read and write lists on the memory card | [`memory::card`] |
+//! | read and write the addresses of reflectors and repeaters on the memory card | [`ReflectorHosts`], [`RepeaterHosts`] |
 //! | make a start-up picture from a BMP file | [`StartupPicture::from_bmp`] |
 //! | put only some of the memory back | [`memory::restore::RestorePlan`] |
 //! | reset the radio over a connection of your own | [`Radio::reset`] |
@@ -32,10 +33,9 @@ pub use error::{
     AckStage, CommandName, Error, FileError, McpError, McpWriteOperation, ProtocolError,
     ReplyField, ReplyFieldError, SchemaError, SettingName, TimeoutOperation, ValidationError,
 };
-pub use file::dv_host::HostAddress;
 pub use file::{
-    D750File, D750Layout, DvHostEntry, DvHostError, ReflectorHostEntry, RepeaterHostEntry,
-    UnreadFill, parse_dv_host, write_dv_host,
+    D750File, D750Layout, HostAddress, HostFileError, ReflectorHosts, ReflectorName, RepeaterHosts,
+    UnreadFill,
 };
 pub use memory::{
     AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, Channels, ChannelsError,

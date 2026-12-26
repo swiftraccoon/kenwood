@@ -12,9 +12,10 @@ use super::aprs_stations::AprsStations;
 use super::part::MemoryPart;
 use super::rx_history::RxHistory;
 use super::schema::FieldDescriptor;
+use super::tx_history::{LinkHistory, TxHistory};
 use crate::error::{SchemaError, ValidationError};
 use crate::file::D750File;
-use crate::protocol::mcp::regions::{menu_regions, pages_holding, writable_page_for};
+use crate::protocol::mcp::regions::{card_import, menu_regions, pages_holding, writable_page_for};
 use crate::radio::Identity;
 use crate::radio::backup::McpBackupReport;
 use crate::radio::programming::PageReplacement;
@@ -144,8 +145,8 @@ impl Configuration {
     /// counts as read if the file reaches that far and holds more than one value
     /// there: whoever writes a file fills what was not read with a single value.
     /// A list without a paired device or an empty list of access points can look
-    /// like that, too. Of [`MemoryPart::ReceivedLists`] each list counts by itself
-    /// then.
+    /// like that, too. Of [`MemoryPart::ReceivedLists`], the APRS stations, the
+    /// APRS messages and the D-STAR histories count separately then.
     ///
     /// # Errors
     ///
@@ -163,10 +164,16 @@ impl Configuration {
         let is_named = named.is_some();
         let parts: Vec<Vec<Region>> = named.map_or_else(
             || {
+                // A radio puts all histories into a file, or none.
+                let histories = [
+                    RxHistory::regions(),
+                    TxHistory::regions(),
+                    LinkHistory::regions(),
+                ];
                 let received = [
                     AprsStations::regions(),
                     AprsMessages::regions(),
-                    RxHistory::regions(),
+                    histories.concat(),
                 ];
                 let others = MemoryPart::ALL
                     .into_iter()
@@ -250,6 +257,32 @@ impl Configuration {
         parts
             .filter(|part| self.require(&part.regions()).is_ok())
             .collect()
+    }
+
+    /// What was not read of all that the radio takes when somebody imports a
+    /// `.d750` file from the memory card (Menu 810), in address order.
+    ///
+    /// The import of a file with these bytes ([`D750File::from_configuration`])
+    /// would put the fill of the file in place of what the radio holds there. Let
+    /// nobody import one unless this is empty. A standard backup lacks the position
+    /// memory, the paired devices, the access points and more. To have it all, read
+    /// [`card_import`] too.
+    #[must_use]
+    pub fn missing_for_import(&self) -> Vec<Region> {
+        let mut missing = Vec::new();
+        for region in card_import() {
+            let mut next = region.start();
+            for part in self.regions().filter(|part| part.overlaps(region)) {
+                if next < part.start() {
+                    missing.push(Region::const_new(next, part.start()));
+                }
+                next = part.end();
+            }
+            if next < region.end() {
+                missing.push(Region::const_new(next, region.end()));
+            }
+        }
+        missing
     }
 
     /// The bytes of `region`.

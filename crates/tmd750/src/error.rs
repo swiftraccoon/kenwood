@@ -566,6 +566,9 @@ pub enum ValidationError {
         /// The text.
         text: String,
     },
+    /// A callsign has no character, or spaces alone.
+    #[error("the callsign is empty")]
+    EmptyCallsign,
     /// A part of the serial number has the wrong length, a space, or a character
     /// that is not printable ASCII.
     #[error("serial information field {text:?} has the wrong length or a non-graphic byte")]

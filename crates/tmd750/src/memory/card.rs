@@ -1,81 +1,254 @@
-//! The lists of the memory as files of the microSD card, and back.
+//! The list files of the microSD card: the repeaters, the hotspots and the callsigns.
 //!
-//! The radio exports the lists to files and imports them. The crate
-//! `kenwood-card` reads and writes these files, and here its rows meet what the
-//! radio stores:
+//! ```no_run
+//! use kenwood_card::repeater_list::RepeaterList;
+//! use kenwood_tmd750::memory::Configuration;
 //!
-//! | List | Export, import | To the card | From the card |
+//! /// Put the repeaters of a file into the memory, in the place of the present ones.
+//! fn import(memory: &mut Configuration, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+//!     let file = RepeaterList::parse(&std::fs::read(path)?)?;
+//!     let import = memory.import_repeaters(&file)?;
+//!     println!("{} repeaters", import.stored);
+//!     for row in &import.skipped {
+//!         println!("not stored: {row}");
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! The crate `kenwood-card` reads and writes the files. The radio exports and imports
+//! them in the menu:
+//!
+//! | List | Export, import | Into a file | Into the memory |
 //! |---|---|---|---|
-//! | Repeaters | Menus 802, 812 | [`to_repeater_list`], [`to_repeater_row`] | [`apply_repeater_row`] |
-//! | Callsigns | Menus 803, 813 | [`CallsignList::to_card`] | [`CallsignList::from_card`] |
-//! | Hotspots | Menus 804, 814 | [`to_hotspot_list`], [`to_hotspot_row`] | [`apply_hotspot_row`] |
+//! | Repeaters | Menus 802, 812 | [`RepeaterList::to_repeater_list`] | [`Configuration::import_repeaters`] |
+//! | Callsigns | Menus 803, 813 | [`CallsignList::to_card`] | [`Configuration::import_callsigns`] |
+//! | Hotspots | Menus 804, 814 | [`RepeaterList::to_hotspot_list`] | [`Configuration::import_hotspots`] |
 //!
-//! A row of the hotspot or repeater list says nothing about some bytes of a
-//! record, so it goes into a record that is there already.
-//! [`RepeaterList::from_records`] makes a list of the changed records.
+//! # From the memory into a file
 //!
-//! On firmware 1.02, type `K,2,1`, the file made from the 1,455 records of a
-//! stored repeater list was the one that the radio exported, byte for byte. All
-//! of its rows had `Lockout` and both tones `Off`, `Mode` `Digital` and an
-//! empty `Aux 3`, and all of the records held the same values in the bytes
-//! without a column. What the radio writes for a record with other values there
-//! is unknown, so such a record has no row. The radio has exported no hotspot
-//! list with records in it, so the form of a hotspot row is unverified.
+//! A file has the bytes that the radio writes for the same list. On firmware 1.02, type
+//! `K,2,1`, this was so for a list of 1,455 repeaters. Every other kind of row was
+//! compared with those of firmware 1.02 and 1.03 running in an emulator. One differs: the
+//! radio can write a NUL behind a text that ends with `ā`, and the functions here do not.
 //!
-//! How the radio writes a double quote is unverified as well. A text that has
-//! one is refused in both directions.
+//! The radio writes the minutes of a position in hundredths, so a file lacks the last two
+//! digits that the memory has.
 //!
-//! [`to_hotspot_list`]: RepeaterList::to_hotspot_list
-//! [`to_hotspot_row`]: RepeaterRecord::to_hotspot_row
-//! [`to_repeater_list`]: RepeaterList::to_repeater_list
-//! [`to_repeater_row`]: RepeaterRecord::to_repeater_row
-//! [`apply_hotspot_row`]: RepeaterRecord::apply_hotspot_row
-//! [`apply_repeater_row`]: RepeaterRecord::apply_repeater_row
+//! # From a file into the memory
+//!
+//! An import takes the whole list out and puts the rows of the file in, from the first
+//! slot on. It stores a row as the radio does:
+//!
+//! - A name that is too long is cut.
+//! - A frequency or offset is rounded to the nearest step of 5 or 6.25 kHz.
+//! - Minutes are cut to hundredths, and a time zone to quarters of an hour.
+//! - Both tones and `Aux 3` are left out, and so are all `Aux` cells of a hotspot.
+//! - A row with another wrong cell is skipped.
+//!
+//! The radio does more than the functions here:
+//!
+//! - It empties the histories of [received](super::rx_history) and
+//!   [sent](super::tx_history) calls with every import.
+//! - For a character that it does not have, such as a Japanese one, it stores wrong ones.
+//!   The functions skip the row.
+//! - It takes any text for a voice code (`Aux 1` and `Aux 2`), a callsign that is too long
+//!   or only spaces, degrees that are no number, and a time zone beyond 14 hours. The
+//!   functions skip a row with one of these.
+//! - It keeps the spaces at the end of a callsign, and can leave half a character at the
+//!   end of a cut name.
+
+use std::collections::HashSet;
 
 use kenwood_card::callsign_list::{self as card_callsigns, CallsignRow, ListText};
-use kenwood_card::repeater_list as card;
+use kenwood_card::repeater_list::{self as card, Market};
 use kenwood_card::{CardText, Field, FieldValue, Unrecognized, ValueError};
 
-use crate::memory::StoredText;
-use crate::memory::callsign_list::{CallsignEntry, CallsignList};
-use crate::memory::repeater_list::{
-    PositionAccuracy, RepeaterFrequency, RepeaterList, RepeaterListKind, RepeaterModels,
-    RepeaterNames, RepeaterPosition, RepeaterRecord, RepeaterShift, RepeaterSlot, UtcOffset,
+use super::callsign_list::{
+    CALLSIGN_MEMO_SIZE, CALLSIGN_NAME_SIZE, CallsignEntry, CallsignList, CallsignListError,
 };
+use super::repeater_list::fields::nearest_step;
+use super::repeater_list::{
+    CountryIndex, GroupIndex, PositionAccuracy, REPEATER_TEXT_SIZE, RegionIndex, RepeaterFrequency,
+    RepeaterList, RepeaterListError, RepeaterListKind, RepeaterMode, RepeaterModels, RepeaterNames,
+    RepeaterOffset, RepeaterPlace, RepeaterPosition, RepeaterRecord, RepeaterShift, UtcOffset,
+    VoiceCode,
+};
+use super::{Configuration, NotRead, StoredText};
 use crate::types::{
-    Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere, StoredCallsign,
+    self, Coordinate, DstarCallsign, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere,
+    RadioType,
 };
 
 #[cfg(test)]
 #[path = "card_tests.rs"]
 mod tests;
 
-/// The bytes of a record without a column, as offset, mask and value: under the
-/// mask, every record that the radio has exported held this value. The other
-/// bits of byte 64 are the sides of the earth, those of byte 75 the models and
-/// the mark of an empty slot.
-const WITHOUT_COLUMN: [(usize, u8, u8); 5] = [
-    (64, 0xF3, 0xF3),
-    (68, 0xFF, 0xFF),
-    (69, 0xFF, 0xFF),
-    (74, 0xFF, 0x00),
-    (75, 0xE1, 0xE0),
-];
-/// The place of the position's accuracy in a record.
-const ACCURACY: usize = 65;
-/// The place of the shift in a record.
-const SHIFT: usize = 67;
+/// The ten-thousandths in a hundredth of a minute, the last digit that the radio has in
+/// a file.
+const HUNDREDTH: u32 = 100;
 
-/// The only known text of `Lockout` and of both tones.
-const OFF: &str = card::Switch::Off.as_str();
+/// What the import of a list file has done.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[must_use = "a skipped row is not in the memory"]
+#[non_exhaustive]
+pub struct ListImport {
+    /// How many rows are in the memory now.
+    pub stored: usize,
+    /// How many rows are for the radios of another part of the world. The radio leaves
+    /// them out too. Only a list of repeaters has some.
+    pub for_other_radios: usize,
+    /// The rows that the radio cannot store, each with the first cell that is wrong.
+    pub skipped: Vec<Unrecognized>,
+}
 
-const WITHOUT_QUOTES: &str = "text without double quotes";
-const IN_16_BYTES: &str = "text that the radio can store in 16 bytes";
-const IN_32_BYTES: &str = "text that the radio can store in 32 bytes";
+impl Configuration {
+    /// Put the repeaters of a list file in the place of the repeater list, as the radio
+    /// does with Menu 812.
+    ///
+    /// The names and voice codes of the world regions, countries and groups are those of
+    /// the file then: the first stored row with the number of a place gives them. Rows for
+    /// other radios than those of the [part of the world](Market) for which this radio was
+    /// made are left out. That is the Americas for a [`RadioType`] that begins with `K`,
+    /// Europe for `E`, and the rest for every other one.
+    ///
+    /// ```no_run
+    /// use kenwood_card::repeater_list::RepeaterList;
+    /// use kenwood_tmd750::memory::Configuration;
+    ///
+    /// fn import(memory: &mut Configuration, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let import = memory.import_repeaters(&RepeaterList::parse(&std::fs::read(path)?)?)?;
+    ///     println!("{} repeaters stored, {} skipped", import.stored, import.skipped.len());
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Leaves the memory as it was. Returns [`RepeaterImportError::NotRead`] when the
+    /// [repeater list](RepeaterList::regions) or the
+    /// [names](RepeaterNames::regions) were not read from the radio, and
+    /// [`RepeaterImportError::TooManyRows`] for more repeaters than the list has room
+    /// for. [`select`](kenwood_card::Table::select) picks some of the rows of a file.
+    pub fn import_repeaters(
+        &mut self,
+        file: &card::RepeaterList,
+    ) -> Result<ListImport, RepeaterImportError> {
+        self.require(&RepeaterNames::regions())?;
+        let market = list_market(&self.identity().radio_type);
+        let mut import = ListImport::default();
+        let mut places = ListedPlaces::default();
+        let mut records = Vec::new();
+        for (line, row) in (2..).zip(file.rows()) {
+            if !row.models.include(market) {
+                import.for_other_radios += 1;
+                continue;
+            }
+            match listed_repeater(row) {
+                Ok((record, place)) => {
+                    places.add(place);
+                    records.push(record);
+                }
+                Err(refused) => import.skipped.push(refused.in_line(line)),
+            }
+        }
+        import.stored = records.len();
+        let list =
+            RepeaterList::from_records(RepeaterListKind::Repeater, records).map_err(|_full| {
+                RepeaterImportError::TooManyRows {
+                    rows: import.stored,
+                }
+            })?;
+        list.store(self)?;
+        places.names.store(self)?;
+        Ok(import)
+    }
+
+    /// Put the hotspots of a list file in the place of the hotspot list, as the radio
+    /// does with Menu 814.
+    ///
+    /// ```no_run
+    /// use kenwood_card::repeater_list::HotspotList;
+    /// use kenwood_tmd750::memory::Configuration;
+    ///
+    /// fn import(memory: &mut Configuration, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let import = memory.import_hotspots(&HotspotList::parse(&std::fs::read(path)?)?)?;
+    ///     println!("{} hotspots stored, {} skipped", import.stored, import.skipped.len());
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRead`] when the [hotspot list](RepeaterList::regions) was not read
+    /// from the radio, and leaves the memory as it was.
+    pub fn import_hotspots(&mut self, file: &card::HotspotList) -> Result<ListImport, NotRead> {
+        let (records, import) = import_rows(file.rows(), RepeaterRecord::from_hotspot_row);
+        RepeaterList::from_records(RepeaterListKind::Hotspot, records)
+            .unwrap_or_else(|_| unreachable!("a file has no more rows than the list has slots"))
+            .store(self)?;
+        Ok(import)
+    }
+
+    /// Put the callsigns of a list file in the place of the callsign list, as the radio
+    /// does with Menu 813.
+    ///
+    /// A callsign that has two rows is in the list twice then.
+    ///
+    /// ```no_run
+    /// use kenwood_card::callsign_list::CallsignList;
+    /// use kenwood_tmd750::memory::Configuration;
+    ///
+    /// fn import(memory: &mut Configuration, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let import = memory.import_callsigns(&CallsignList::parse(&std::fs::read(path)?)?)?;
+    ///     println!("{} callsigns stored, {} skipped", import.stored, import.skipped.len());
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRead`] when the [callsign list](CallsignList::regions) was not read
+    /// from the radio, and leaves the memory as it was.
+    pub fn import_callsigns(
+        &mut self,
+        file: &card_callsigns::CallsignList,
+    ) -> Result<ListImport, NotRead> {
+        let (entries, import) = import_rows(file.rows(), CallsignEntry::from_card_row);
+        CallsignList::from_rows(entries).store(self)?;
+        Ok(import)
+    }
+}
+
+/// The records of the rows that the radio can store.
+fn import_rows<R, T>(
+    rows: &[R],
+    record: impl Fn(&R) -> Result<T, CellError>,
+) -> (Vec<T>, ListImport) {
+    let mut import = ListImport::default();
+    let mut records = Vec::with_capacity(rows.len());
+    for (line, row) in (2..).zip(rows) {
+        match record(row) {
+            Ok(record) => records.push(record),
+            Err(refused) => import.skipped.push(refused.in_line(line)),
+        }
+    }
+    import.stored = records.len();
+    (records, import)
+}
+
+/// The part of the world whose rows of a list of repeaters a radio of this type takes.
+fn list_market(radio_type: &RadioType) -> Market {
+    match radio_type.market() {
+        Some(types::Market::K) => Market::Americas,
+        Some(types::Market::E) => Market::Europe,
+        Some(types::Market::J) | None => Market::Other,
+    }
+}
 
 impl CallsignList {
-    /// The list as a file for the microSD card, which the radio imports with Menu
-    /// 813. It has the form of the file that the radio exports with Menu 803.
+    /// The list as a file for the microSD card, which the radio imports with Menu 813.
+    /// It is the file that the radio exports with Menu 803.
     ///
     /// ```
     /// use kenwood_tmd750::memory::Configuration;
@@ -88,119 +261,81 @@ impl CallsignList {
     ///
     /// # Errors
     ///
-    /// Returns [`kenwood_card::Error::Unrecognized`] for the first text with a
-    /// double quote, with the line that its entry would have.
-    pub fn to_card(&self) -> Result<card_callsigns::CallsignList, kenwood_card::Error> {
-        let rows = (2..).zip(self).map(|(line, (_slot, entry))| {
-            let row = callsign_row(entry);
-            row.map_err(|refused| refused.in_line(line))
-        });
-        card_callsigns::CallsignList::new(rows.collect::<Result<_, _>>()?)
+    /// Returns [`CallsignListError::Entry`] for the first entry that cannot be read. To
+    /// write the others, [remove](Self::remove) it.
+    pub fn to_card(&self) -> Result<card_callsigns::CallsignList, CallsignListError> {
+        let mut unreadable = self.unreadable();
+        let entry = unreadable.find(|error| matches!(error, CallsignListError::Entry { .. }));
+        if let Some(error) = entry {
+            return Err(error);
+        }
+        let rows = self.iter().map(|(_slot, entry)| entry.to_card_row());
+        Ok(card_callsigns::CallsignList::new(rows.collect())
+            .unwrap_or_else(|_| unreachable!("a file has as many rows as the list has slots")))
+    }
+}
+
+impl CallsignEntry {
+    /// The row of this entry in a list file.
+    #[must_use]
+    pub fn to_card_row(&self) -> CallsignRow {
+        // The radio writes a double quote as any other character.
+        let text = |text: String| {
+            ListText::from_cell(text).unwrap_or_else(|_| unreachable!("a stored text has no tab"))
+        };
+        CallsignRow {
+            name: text(self.name().to_string()),
+            callsign: Field::new(cell_text(&self.stored_callsign().text())),
+            memo: text(self.memo().to_string()),
+        }
     }
 
-    /// The list that a file of the microSD card holds, with its rows in the slots
-    /// from 0 on.
+    /// The entry of a row of a list file. A name or memo that is too long is cut.
     ///
     /// # Errors
     ///
-    /// Returns [`kenwood_card::Error::Unrecognized`] for the first cell that the
-    /// radio cannot store: a name or memo that is no [`StoredText`] of 16 or 32
-    /// bytes, a callsign of more than eight characters or with a character that is
-    /// not in ASCII, or a cell with a double quote.
-    pub fn from_card(list: &card_callsigns::CallsignList) -> Result<Self, kenwood_card::Error> {
-        let entries = (2..).zip(list.rows()).map(|(line, row)| {
-            let entry = callsign_entry(row);
-            entry.map_err(|refused| refused.in_line(line))
-        });
-        let entries = entries.collect::<Result<_, _>>()?;
-        Ok(Self::from_entries(entries)
-            .unwrap_or_else(|_| unreachable!("a file has no more rows than the list has slots")))
+    /// Returns [`CellError`] for a text with a character that the radio does not have,
+    /// and for a callsign that is no [`DstarCallsign`].
+    pub fn from_card_row(row: &CallsignRow) -> Result<Self, CellError> {
+        Ok(Self::new(
+            stored_text::<CALLSIGN_NAME_SIZE>("Name", &row.name.cell())?,
+            stored_callsign("Callsign", row.callsign.text())?,
+            stored_text::<CALLSIGN_MEMO_SIZE>("Memo", &row.memo.cell())?,
+        ))
     }
-}
-
-impl TryFrom<&CallsignList> for card_callsigns::CallsignList {
-    type Error = kenwood_card::Error;
-
-    fn try_from(list: &CallsignList) -> Result<Self, Self::Error> {
-        list.to_card()
-    }
-}
-
-impl TryFrom<&card_callsigns::CallsignList> for CallsignList {
-    type Error = kenwood_card::Error;
-
-    fn try_from(list: &card_callsigns::CallsignList) -> Result<Self, Self::Error> {
-        Self::from_card(list)
-    }
-}
-
-fn callsign_row(entry: &CallsignEntry) -> Result<CallsignRow, Refused> {
-    Ok(CallsignRow {
-        name: cell_text("Name", &entry.name().to_string())?,
-        callsign: Field::new(cell_text("Callsign", &entry.callsign().text())?),
-        memo: cell_text("Memo", &entry.memo().to_string())?,
-    })
-}
-
-fn callsign_entry(row: &CallsignRow) -> Result<CallsignEntry, Refused> {
-    let entry = CallsignEntry::new(
-        stored_text("Name", unquoted("Name", &row.name)?, IN_16_BYTES)?,
-        stored_callsign("Callsign", row.callsign.text())?,
-        stored_text("Memo", unquoted("Memo", &row.memo)?, IN_32_BYTES)?,
-    );
-    Ok(entry.unwrap_or_else(|_| unreachable!("a new callsign has the form of a stored one")))
-}
-
-/// A text that stands in the file without double quotes around it.
-fn unquoted<'a>(column: &'static str, text: &'a ListText) -> Result<&'a str, Refused> {
-    if text.is_quoted() {
-        return Err(Refused::new(column, text.as_str(), WITHOUT_QUOTES));
-    }
-    Ok(text.as_str())
 }
 
 impl RepeaterList {
-    /// The hotspot list as a file for the microSD card, which the radio imports
-    /// with Menu 814.
-    ///
-    /// The rows are in the order of the list. `names` has the voice codes of their
-    /// countries and groups. No such file has been compared with one of the radio:
-    /// see the [module](crate::memory::card).
+    /// The hotspot list as a file for the microSD card, which the radio imports with
+    /// Menu 814. It is the file that the radio exports with Menu 804.
     ///
     /// ```
     /// use kenwood_tmd750::memory::Configuration;
-    /// use kenwood_tmd750::memory::repeater_list::{
-    ///     RepeaterList, RepeaterListKind, RepeaterNames,
-    /// };
+    /// use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
     ///
     /// fn hotspot_file(memory: &Configuration) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     ///     let hotspots = RepeaterList::read(memory, RepeaterListKind::Hotspot)?;
-    ///     let names = RepeaterNames::read(memory)?;
-    ///     Ok(hotspots.to_hotspot_list(&names)?.to_bytes()?)
+    ///     Ok(hotspots.to_hotspot_list()?.to_bytes()?)
     /// }
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`CardRowError::OtherList`] for the repeater list, and
-    /// [`CardRowError::Record`] for the first record without a
-    /// [row](RepeaterRecord::to_hotspot_row).
-    pub fn to_hotspot_list(
-        &self,
-        names: &RepeaterNames,
-    ) -> Result<card::HotspotList, CardRowError> {
+    /// Returns [`RepeaterListError::OtherList`] for the repeater list, and
+    /// [`RepeaterListError::Record`] for the first hotspot that cannot be read. To write
+    /// the others, [remove](Self::remove) it.
+    pub fn to_hotspot_list(&self) -> Result<card::HotspotList, RepeaterListError> {
         let rows = self.rows(RepeaterListKind::Hotspot, |record| {
-            record.to_hotspot_row(names)
+            Ok(record.to_hotspot_row())
         })?;
         Ok(card::HotspotList::new(rows)
             .unwrap_or_else(|_| unreachable!("a file has as many rows as the list has slots")))
     }
 
-    /// The repeater list as a file for the microSD card, which the radio imports
-    /// with Menu 812.
+    /// The repeater list as a file for the microSD card, which the radio imports with
+    /// Menu 812. It is the file that the radio exports with Menu 802.
     ///
-    /// It is the file that the radio exports with Menu 802, with the rows in the
-    /// order of the list. `names` has the names and voice codes of their places.
+    /// `names` has the names and voice codes of the places of the repeaters.
     ///
     /// ```
     /// use kenwood_tmd750::memory::Configuration;
@@ -217,13 +352,13 @@ impl RepeaterList {
     ///
     /// # Errors
     ///
-    /// Returns [`CardRowError::OtherList`] for the hotspot list, and
-    /// [`CardRowError::Record`] for the first record without a
-    /// [row](RepeaterRecord::to_repeater_row).
+    /// Returns [`RepeaterListError::OtherList`] for the hotspot list, and
+    /// [`RepeaterListError::Record`] for the first repeater that cannot be read or has
+    /// no [place](RepeaterRecord::place). The radio itself writes no file then.
     pub fn to_repeater_list(
         &self,
         names: &RepeaterNames,
-    ) -> Result<card::RepeaterList, CardRowError> {
+    ) -> Result<card::RepeaterList, RepeaterListError> {
         let rows = self.rows(RepeaterListKind::Repeater, |record| {
             record.to_repeater_row(names)
         })?;
@@ -234,13 +369,18 @@ impl RepeaterList {
     fn rows<R>(
         &self,
         kind: RepeaterListKind,
-        row: impl Fn(&RepeaterRecord) -> Result<R, CardRowError>,
-    ) -> Result<Vec<R>, CardRowError> {
+        row: impl Fn(&RepeaterRecord) -> Result<R, RepeaterListError>,
+    ) -> Result<Vec<R>, RepeaterListError> {
         if self.kind() != kind {
-            return Err(CardRowError::OtherList { kind: self.kind() });
+            return Err(RepeaterListError::OtherList { kind: self.kind() });
+        }
+        let mut unreadable = self.unreadable();
+        let record = unreadable.find(|error| matches!(error, RepeaterListError::Record { .. }));
+        if let Some(error) = record {
+            return Err(error);
         }
         let rows = self.iter().map(|(slot, record)| {
-            row(record).map_err(|source| CardRowError::Record {
+            row(record).map_err(|source| RepeaterListError::Record {
                 slot,
                 source: Box::new(source),
             })
@@ -250,420 +390,258 @@ impl RepeaterList {
 }
 
 impl RepeaterRecord {
-    /// The row of this record in the hotspot list of a card.
-    ///
-    /// `Aux 1` and `Aux 2` are the voice codes that `names` has for the country and
-    /// the group of the record.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CardRowError::UnobservedByte`] for a record unlike those that the
-    /// radio has exported: with other values in the bytes without a column, or with
-    /// an unnamed shift or accuracy of the position. Returns
-    /// [`CardRowError::NoPlace`] for a record without a country or group, and
-    /// [`CardRowError::Cell`] for a text with a double quote.
-    pub fn to_hotspot_row(&self, names: &RepeaterNames) -> Result<card::HotspotRow, CardRowError> {
-        self.check_without_column()?;
-        let [country, group] = self.voice_codes(names)?;
-        Ok(card::HotspotRow {
-            repeater: self.to_card_repeater()?,
-            aux_1: cell_text("Aux 1", &country)?,
-            aux_2: cell_text("Aux 2", &group)?,
+    /// The row of this record in a hotspot list.
+    #[must_use]
+    pub fn to_hotspot_row(&self) -> card::HotspotRow {
+        card::HotspotRow {
+            repeater: self.to_card_repeater(),
+            aux_1: CardText::default(),
+            aux_2: CardText::default(),
             aux_3: CardText::default(),
-        })
+        }
     }
 
-    /// The row of this record in the repeater list of a card.
+    /// The row of this record in a repeater list.
     ///
-    /// The world region, country and group have the names that `names` has for
-    /// them. Their numbers `Wn`, `Cn` and `Gn` are their places in the radio's
-    /// tables, counted from 1: one more than [`Self::region`], [`Self::country`]
-    /// and [`Self::group`].
+    /// `names` has the names of its world region, country and group, and the voice codes
+    /// for `Aux 1` and `Aux 2`. The numbers `Wn`, `Cn` and `Gn` are one more than those of
+    /// [`Self::place`].
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::to_hotspot_row`], and
-    /// [`CardRowError::NoPlace`] for a record without a world region.
+    /// Returns [`RepeaterListError::NoPlace`] for a record without a place.
     pub fn to_repeater_row(
         &self,
         names: &RepeaterNames,
-    ) -> Result<card::RepeaterRow, CardRowError> {
-        let card::HotspotRow {
-            repeater,
-            aux_1,
-            aux_2,
-            aux_3,
-        } = self.to_hotspot_row(names)?;
-        let [world_region, country, group] = self.places(names)?;
-        let place = |column, (number, name): (u16, String)| -> Result<card::Place, Refused> {
-            Ok(card::Place {
-                number: known(card::PlaceNumber::new(number)),
-                name: cell_text(column, &name)?,
-            })
-        };
-        let switch = |on| {
-            Field::from(if on {
-                card::Switch::On
-            } else {
-                card::Switch::Off
-            })
+    ) -> Result<card::RepeaterRow, RepeaterListError> {
+        let place = self.place().ok_or(RepeaterListError::NoPlace)?;
+        let RepeaterPlace {
+            region,
+            country,
+            group,
+        } = place;
+        let cells = |index: u16, name: StoredText<REPEATER_TEXT_SIZE>| card::Place {
+            number: known(card::PlaceNumber::new(index + 1)),
+            name: cell_text(&name.to_string()),
         };
         let models = self.models();
         Ok(card::RepeaterRow {
-            world_region: place("World Region", world_region)?,
-            country: place("Country", country)?,
-            group: place("Group", group)?,
-            repeater,
+            world_region: cells(region.get().into(), names.region(region)),
+            country: cells(country.get().into(), names.country(country)),
+            group: cells(group.get(), names.group(group)),
+            repeater: self.to_card_repeater(),
             models: card::Models {
                 th_d74a: switch(models.th_d74a),
                 th_d74e: switch(models.th_d74e),
                 th_d74: switch(models.th_d74),
             },
-            aux_1,
-            aux_2,
-            aux_3,
+            aux_1: cell_text(names.country_voice(country).as_str()),
+            aux_2: cell_text(names.group_voice(group).as_str()),
+            aux_3: CardText::default(),
         })
     }
 
-    /// Store a row of the hotspot list of a card in this record.
+    /// The hotspot of a row of a hotspot list.
     ///
-    /// All bytes without a column stay as they are, the links to the records before
-    /// and after it included. The row has to be for the country and group of the
-    /// record: `Aux 1` and `Aux 2` are the voice codes that `names` has for them.
+    /// Names, frequency, offset, position and time zone are cut and rounded as the
+    /// [module](crate::memory::card) says.
     ///
     /// # Errors
     ///
-    /// Leaves the record as it was and returns [`CardRowError::OtherPlace`] for
-    /// another voice code, [`CardRowError::Cell`] for the first cell that the
-    /// record cannot hold, such as a `Lockout` that is not `Off`, and
-    /// [`CardRowError::UnobservedByte`] or [`CardRowError::NoPlace`] for a record
-    /// that has no [row](Self::to_hotspot_row) for its bytes without a column or
-    /// its place.
-    pub fn apply_hotspot_row(
-        &mut self,
-        row: &card::HotspotRow,
-        names: &RepeaterNames,
-    ) -> Result<(), CardRowError> {
-        let aux = [&row.aux_1, &row.aux_2, &row.aux_3];
-        *self = self.with_row(&row.repeater, aux, names)?;
-        Ok(())
+    /// Returns [`CellError`] for the first cell that the radio cannot store.
+    pub fn from_hotspot_row(row: &card::HotspotRow) -> Result<Self, CellError> {
+        Self::from_card_repeater(&row.repeater)
     }
 
-    /// Store a row of the repeater list of a card in this record.
+    /// The repeater of a row of a repeater list.
     ///
-    /// This is [`Self::apply_hotspot_row`] with the columns that the hotspot list
-    /// lacks. The row has to be for the world region, country and group of the
-    /// record, by their numbers and by their names and voice codes in `names`.
-    /// [`Self::set_region`], [`Self::set_country`] and [`Self::set_group`] move a
-    /// record to another place.
+    /// Names, frequency, offset, position and time zone are cut and rounded as the
+    /// [module](crate::memory::card) says. The place has the numbers of the row, and the
+    /// [`RepeaterNames`] of a radio say what it calls that place.
     ///
     /// # Errors
     ///
-    /// Leaves the record as it was and returns the errors of
-    /// [`Self::apply_hotspot_row`], [`CardRowError::OtherPlace`] for another number
-    /// or name, and [`CardRowError::NoPlace`] for a record without a world region.
-    pub fn apply_repeater_row(
-        &mut self,
-        row: &card::RepeaterRow,
-        names: &RepeaterNames,
-    ) -> Result<(), CardRowError> {
-        let aux = [&row.aux_1, &row.aux_2, &row.aux_3];
-        let mut changed = self.with_row(&row.repeater, aux, names)?;
-        let [world_region, country, group] = self.places(names)?;
-        for ([number_column, name_column], cells, (number, name)) in [
-            (["Wn", "World Region"], &row.world_region, world_region),
-            (["Cn", "Country"], &row.country, country),
-            (["Gn", "Group"], &row.group, group),
-        ] {
-            let found = value(number_column, &cells.number)?;
-            same_place(number_column, &found.to_string(), &number.to_string())?;
-            same_place(name_column, cells.name.as_str(), &name)?;
-        }
-        let on = |column, cell| Ok::<_, Refused>(value(column, cell)? == card::Switch::On);
-        changed.set_models(RepeaterModels {
-            th_d74a: on("TH-D74A", &row.models.th_d74a)?,
-            th_d74e: on("TH-D74E", &row.models.th_d74e)?,
-            th_d74: on("TH-D74", &row.models.th_d74)?,
+    /// Returns [`CellError`] for the first cell that the radio cannot store.
+    pub fn from_repeater_row(row: &card::RepeaterRow) -> Result<Self, CellError> {
+        let (regions, countries, groups) = (
+            "a number from 1 to 6",
+            "a number from 1 to 150",
+            "a number from 1 to 300",
+        );
+        let place = RepeaterPlace {
+            region: place_number("Wn", &row.world_region, regions, RegionIndex::new)?,
+            country: place_number("Cn", &row.country, countries, CountryIndex::new)?,
+            group: place_number("Gn", &row.group, groups, GroupIndex::new)?,
+        };
+        let mut record = Self::from_card_repeater(&row.repeater)?;
+        record.set_place(Some(place));
+        record.set_models(RepeaterModels {
+            th_d74a: is_on("TH-D74A", &row.models.th_d74a)?,
+            th_d74e: is_on("TH-D74E", &row.models.th_d74e)?,
+            th_d74: is_on("TH-D74", &row.models.th_d74)?,
         });
-        *self = changed;
-        Ok(())
-    }
-
-    /// Refuse a record that holds something else in its bytes without a column
-    /// than those that the radio has exported.
-    fn check_without_column(&self) -> Result<(), CardRowError> {
-        let stored = self.to_bytes();
-        for (offset, mask, expected) in WITHOUT_COLUMN {
-            let value = stored.get(offset).copied().unwrap_or_default();
-            if value & mask != expected {
-                return Err(CardRowError::UnobservedByte { offset, value });
-            }
-        }
-        Ok(())
-    }
-
-    /// The voice codes of the country and group.
-    fn voice_codes(&self, names: &RepeaterNames) -> Result<[String; 2], CardRowError> {
-        let country = present(self.country(), "country")?;
-        let group = present(self.group(), "group")?;
-        Ok([names.country_voice(country), names.group_voice(group)].map(ToString::to_string))
-    }
-
-    /// The numbers and names of the world region, country and group in a file.
-    fn places(&self, names: &RepeaterNames) -> Result<[(u16, String); 3], CardRowError> {
-        let region = present(self.region(), "world region")?;
-        let country = present(self.country(), "country")?;
-        let group = present(self.group(), "group")?;
-        let places = [
-            (u16::from(region.get()), names.region(region)),
-            (u16::from(country.get()), names.country(country)),
-            (group.get(), names.group(group)),
-        ];
-        Ok(places.map(|(index, name)| (index + 1, name.to_string())))
-    }
-
-    /// The columns that both lists have, without the voice codes.
-    fn to_card_repeater(&self) -> Result<card::Repeater, CardRowError> {
-        let unnamed = |offset, value| Err(CardRowError::UnobservedByte { offset, value });
-        let shift = match self.shift() {
-            RepeaterShift::Minus => card::Shift::Minus,
-            RepeaterShift::Plus => card::Shift::Plus,
-            RepeaterShift::Unnamed(value) => return unnamed(SHIFT, value.get()),
-        };
-        let position = self.position();
-        let accuracy = match position.accuracy {
-            PositionAccuracy::Approximate => card::PositionAccuracy::Approximate,
-            PositionAccuracy::Exact => card::PositionAccuracy::Exact,
-            PositionAccuracy::Unnamed(value) => return unnamed(ACCURACY, value.get()),
-        };
-        let north_south = match position.latitude.hemisphere() {
-            LatitudeHemisphere::North => card::NorthSouth::North,
-            LatitudeHemisphere::South => card::NorthSouth::South,
-        };
-        let east_west = match position.longitude.hemisphere() {
-            LongitudeHemisphere::East => card::EastWest::East,
-            LongitudeHemisphere::West => card::EastWest::West,
-        };
-        // Both columns are in megahertz. A record can have a frequency of 0, which
-        // is no `Frequency`.
-        let megahertz = |stored: RepeaterFrequency| card::Offset::from_hertz(stored.hertz());
-        let frequency = megahertz(self.frequency()).to_string();
-        Ok(card::Repeater {
-            callsign: Field::new(cell_text("Callsign", &self.callsign().text())?),
-            gateway: Field::new(cell_text("Gateway", &self.gateway().text())?),
-            lockout: card::Switch::Off.into(),
-            name: cell_text("Name", &self.name().to_string())?,
-            sub_name: cell_text("Sub Name", &self.sub_name().to_string())?,
-            frequency: Field::new(cell_text("Frequency", &frequency)?),
-            shift: shift.into(),
-            offset: megahertz(self.offset()).into(),
-            mode: card::RepeaterMode::Digital.into(),
-            uplink_tone: cell_text("Uplink Tone", OFF)?,
-            downlink_tone: cell_text("Downlink Tone", OFF)?,
-            position: accuracy.into(),
-            latitude: angle(position.latitude.coordinate(), north_south),
-            longitude: angle(position.longitude.coordinate(), east_west),
-            time_zone: known(card::UtcOffset::from_minutes(self.utc_offset().minutes())),
-        })
-    }
-
-    /// This record with the cells of a row in the place of its own.
-    fn with_row(
-        &self,
-        row: &card::Repeater,
-        aux: [&CardText; 3],
-        names: &RepeaterNames,
-    ) -> Result<Self, CardRowError> {
-        self.check_without_column()?;
-        let [country, group] = self.voice_codes(names)?;
-        let [aux_1, aux_2, aux_3] = aux;
-        same_place("Aux 1", aux_1.as_str(), &country)?;
-        same_place("Aux 2", aux_2.as_str(), &group)?;
-        for (column, text, only, expected) in [
-            ("Lockout", row.lockout.text(), OFF, "`Off`"),
-            ("Uplink Tone", row.uplink_tone.as_str(), OFF, "`Off`"),
-            ("Downlink Tone", row.downlink_tone.as_str(), OFF, "`Off`"),
-            ("Aux 3", aux_3.as_str(), "", "nothing"),
-        ] {
-            if text != only {
-                return Err(Refused::new(column, text, expected).into());
-            }
-        }
-        let card::RepeaterMode::Digital = value("Mode", &row.mode)?;
-        let shift = match row.shift.value() {
-            Some(card::Shift::Minus) => RepeaterShift::Minus,
-            Some(card::Shift::Plus) => RepeaterShift::Plus,
-            Some(card::Shift::Off) | None => {
-                return Err(Refused::new("Shift", row.shift.text(), "`+` or `-`").into());
-            }
-        };
-        let zone = row.time_zone.value().map(card::UtcOffset::minutes);
-        let zone = zone.and_then(|minutes| UtcOffset::from_minutes(minutes).ok());
-        let zone = zone.ok_or_else(|| {
-            let quarters = "an offset from UTC in quarters of an hour, such as `+09:00`";
-            Refused::new("Time Zone", row.time_zone.text(), quarters)
-        })?;
-        let stored_form = |_| unreachable!("a new callsign has the form of a stored one");
-        let mut record = self.clone();
-        record.set_name(stored_text("Name", row.name.as_str(), IN_16_BYTES)?);
-        record.set_sub_name(stored_text("Sub Name", row.sub_name.as_str(), IN_16_BYTES)?);
-        record
-            .set_callsign(stored_callsign("Callsign", row.callsign.text())?)
-            .unwrap_or_else(stored_form);
-        record
-            .set_gateway(stored_callsign("Gateway", row.gateway.text())?)
-            .unwrap_or_else(stored_form);
-        record.set_frequency(stored_megahertz("Frequency", row.frequency.text())?);
-        record.set_offset(stored_megahertz("Offset", row.offset.text())?);
-        record.set_shift(shift);
-        record.set_position(stored_position(row)?);
-        record.set_utc_offset(zone);
         Ok(record)
     }
-}
 
-/// Refuse a record without this place.
-fn present<T>(index: Option<T>, place: &'static str) -> Result<T, CardRowError> {
-    index.ok_or(CardRowError::NoPlace { place })
-}
-
-/// Refuse a row for another place than that of the record.
-fn same_place(column: &'static str, row: &str, record: &str) -> Result<(), CardRowError> {
-    if row == record {
-        return Ok(());
+    /// The record of the columns that both lists have, without a place.
+    fn from_card_repeater(row: &card::Repeater) -> Result<Self, CellError> {
+        let frequency = frequency(&row.frequency)?;
+        let mut record =
+            Self::hotspot(stored_callsign("Callsign", row.callsign.text())?, frequency);
+        record.set_gateway(stored_gateway(row.gateway.text())?);
+        record.set_locked_out(is_on("Lockout", &row.lockout)?);
+        record.set_name(stored_text("Name", row.name.as_str())?);
+        record.set_sub_name(stored_text("Sub Name", row.sub_name.as_str())?);
+        record.set_shift(match value("Shift", &row.shift)? {
+            card::Shift::Off => RepeaterShift::Off,
+            card::Shift::Minus => RepeaterShift::Minus,
+            card::Shift::Plus => RepeaterShift::Plus,
+        });
+        record
+            .set_offset(offset(&row.offset, frequency)?)
+            .unwrap_or_else(|_| unreachable!("the offset was checked"));
+        record.set_mode(match value("Mode", &row.mode)? {
+            card::RepeaterMode::Digital => RepeaterMode::Digital,
+            card::RepeaterMode::Fm => RepeaterMode::Fm,
+            card::RepeaterMode::FmNarrow => RepeaterMode::FmNarrow,
+        });
+        record.set_position(stored_position(&row.position)?);
+        record.set_utc_offset(time_zone(&row.time_zone)?);
+        Ok(record)
     }
-    Err(CardRowError::OtherPlace {
-        column,
-        row: row.to_owned(),
-        record: record.to_owned(),
-    })
-}
 
-fn angle<H: card::Hemisphere>(stored: Coordinate, hemisphere: H) -> card::Angle<H> {
-    let minutes = u32::from(stored.minutes()) * 10_000 + u32::from(stored.ten_thousandths());
-    card::Angle {
-        degrees: known(card::Degrees::new(stored.degrees())),
-        minutes: known(card::Minutes::from_ten_thousandths(minutes)),
-        hemisphere: hemisphere.into(),
-    }
-}
-
-fn stored_position(row: &card::Repeater) -> Result<RepeaterPosition, Refused> {
-    let accuracy = match row.position.value() {
-        Some(card::PositionAccuracy::Approximate) => PositionAccuracy::Approximate,
-        Some(card::PositionAccuracy::Exact) => PositionAccuracy::Exact,
-        Some(card::PositionAccuracy::Invalid) | None => {
-            let known = "`Approx.` or `Exact`";
-            return Err(Refused::new("Position", row.position.text(), known));
+    /// The columns that both lists have.
+    fn to_card_repeater(&self) -> card::Repeater {
+        let [callsign, gateway] = self.stored_callsigns();
+        let shift = match self.shift() {
+            RepeaterShift::Off => card::Shift::Off,
+            RepeaterShift::Minus => card::Shift::Minus,
+            RepeaterShift::Plus => card::Shift::Plus,
+        };
+        let mode = match self.mode() {
+            RepeaterMode::Digital => card::RepeaterMode::Digital,
+            RepeaterMode::Fm => card::RepeaterMode::Fm,
+            RepeaterMode::FmNarrow => card::RepeaterMode::FmNarrow,
+        };
+        // The radio has no tones for a repeater.
+        let no_tone = cell_text(card::Switch::Off.as_str());
+        card::Repeater {
+            callsign: Field::new(cell_text(&callsign.text())),
+            gateway: Field::new(cell_text(&gateway.text())),
+            lockout: switch(self.is_locked_out()),
+            name: cell_text(&self.name().to_string()),
+            sub_name: cell_text(&self.sub_name().to_string()),
+            frequency: known(card::Frequency::from_hertz(self.frequency().as_hz())),
+            shift: shift.into(),
+            offset: card::Offset::from_hertz(self.offset().as_hz()).into(),
+            mode: mode.into(),
+            uplink_tone: no_tone.clone(),
+            downlink_tone: no_tone,
+            position: self
+                .position()
+                .map_or_else(card::Position::none, card_position),
+            time_zone: known(card::UtcOffset::from_minutes(self.utc_offset().minutes())),
         }
-    };
-    let north_south = match value("N/S", &row.latitude.hemisphere)? {
-        card::NorthSouth::North => LatitudeHemisphere::North,
-        card::NorthSouth::South => LatitudeHemisphere::South,
-    };
-    let east_west = match value("E/W", &row.longitude.hemisphere)? {
-        card::EastWest::East => LongitudeHemisphere::East,
-        card::EastWest::West => LongitudeHemisphere::West,
-    };
-    let latitude = coordinate(["Lat DD", "Lat MM.mm"], &row.latitude)?;
-    let longitude = coordinate(["Lon DDD", "Lon MM.mm"], &row.longitude)?;
-    Ok(RepeaterPosition {
-        accuracy,
-        latitude: Latitude::new(north_south, latitude).map_err(|_angle| {
-            let most = "at most 90 degrees, with the minutes";
-            Refused::new("Lat DD", row.latitude.degrees.text(), most)
-        })?,
-        longitude: Longitude::new(east_west, longitude).map_err(|_angle| {
-            let most = "at most 180 degrees, with the minutes";
-            Refused::new("Lon DDD", row.longitude.degrees.text(), most)
-        })?,
-    })
+    }
 }
 
-/// The degrees and minutes in the cells with these two columns.
-fn coordinate<H>(
-    [degrees, minutes]: [&'static str; 2],
-    angle: &card::Angle<H>,
-) -> Result<Coordinate, Refused> {
-    let whole = value(degrees, &angle.degrees)?.get();
-    let parts = value(minutes, &angle.minutes)?.ten_thousandths();
-    let place = u8::try_from(parts / 10_000)
-        .ok()
-        .zip(u16::try_from(parts % 10_000).ok());
-    let coordinate = place.and_then(|(minutes, parts)| Coordinate::new(whole, minutes, parts).ok());
-    Ok(coordinate.unwrap_or_else(|| unreachable!("the minutes of a cell are below 60")))
+/// What a row of the repeater list says of its place.
+#[derive(Clone, Copy)]
+struct ListedPlace {
+    place: RepeaterPlace,
+    names: [StoredText<REPEATER_TEXT_SIZE>; 3],
+    voices: [VoiceCode; 2],
 }
 
-/// Why a stored record has no row in a file of the card, or does not take one.
+/// The names and voice codes that a list gives to its places.
+#[derive(Default)]
+struct ListedPlaces {
+    names: RepeaterNames,
+    regions: HashSet<RegionIndex>,
+    countries: HashSet<CountryIndex>,
+    groups: HashSet<GroupIndex>,
+}
+
+impl ListedPlaces {
+    /// Take the names and codes of a row for the places that no row had before.
+    fn add(&mut self, listed: ListedPlace) {
+        let RepeaterPlace {
+            region,
+            country,
+            group,
+        } = listed.place;
+        let [region_name, country_name, group_name] = listed.names;
+        let [country_voice, group_voice] = listed.voices;
+        if self.regions.insert(region) {
+            self.names.set_region(region, region_name);
+        }
+        if self.countries.insert(country) {
+            self.names.set_country(country, country_name);
+            self.names.set_country_voice(country, country_voice);
+        }
+        if self.groups.insert(group) {
+            self.names.set_group(group, group_name);
+            self.names.set_group_voice(group, group_voice);
+        }
+    }
+}
+
+/// The repeater of a row, and what the row says of its place.
+fn listed_repeater(row: &card::RepeaterRow) -> Result<(RepeaterRecord, ListedPlace), CellError> {
+    let record = RepeaterRecord::from_repeater_row(row)?;
+    let voice = |column, text: &CardText| {
+        VoiceCode::new(text.as_str()).map_err(|_code| {
+            CellError::new(
+                column,
+                text.as_str(),
+                "at most 4 of `A` to `Z` and `0` to `9`",
+            )
+        })
+    };
+    let place = record.place();
+    let listed = ListedPlace {
+        place: place.unwrap_or_else(|| unreachable!("a repeater of a row has a place")),
+        names: [
+            stored_text("World Region", row.world_region.name.as_str())?,
+            stored_text("Country", row.country.name.as_str())?,
+            stored_text("Group", row.group.name.as_str())?,
+        ],
+        voices: [voice("Aux 1", &row.aux_1)?, voice("Aux 2", &row.aux_2)?],
+    };
+    Ok((record, listed))
+}
+
+/// Why a list of repeaters was not imported.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum CardRowError {
-    /// The repeater list was to be written as a hotspot list, or the hotspot list
-    /// as a repeater list.
-    #[error("the {kind} list belongs into another file")]
-    OtherList {
-        /// The list.
-        kind: RepeaterListKind,
-    },
-    /// A byte of the record holds a value that no record exported by the radio had,
-    /// so its row is unknown.
+pub enum RepeaterImportError {
+    /// The repeater list or the names of the places were not read from the radio.
+    #[error(transparent)]
+    NotRead(#[from] NotRead),
+    /// The file has more repeaters for this radio than the list has room for.
     #[error(
-        "record byte {offset} holds {value:#04X}, unlike every record that the radio has exported"
+        "the file has {rows} repeaters for this radio, and the list has room for {capacity}",
+        capacity = RepeaterListKind::Repeater.capacity()
     )]
-    UnobservedByte {
-        /// The place of the byte in the record.
-        offset: usize,
-        /// The byte.
-        value: u8,
-    },
-    /// The record has no world region, country or group. How the radio writes that
-    /// is unverified.
-    #[error("the record has no {place}")]
-    NoPlace {
-        /// Which of the three it lacks.
-        place: &'static str,
-    },
-    /// The row is for another world region, country or group than the record.
-    #[error("column {column}: the row has {row:?}, but the record {record:?}")]
-    OtherPlace {
-        /// The column.
-        column: &'static str,
-        /// The text of the row.
-        row: String,
-        /// The text for the place of the record.
-        record: String,
-    },
-    /// A cell holds what the record cannot, or the record a text that has no known
-    /// form in a file.
-    #[error("column {column}: expected {expected}, got {text:?}")]
-    Cell {
-        /// The column.
-        column: &'static str,
-        /// The text.
-        text: String,
-        /// What it has to be.
-        expected: &'static str,
-    },
-    /// A record of the list has no row.
-    #[error("{slot}: {source}")]
-    Record {
-        /// The slot of the record.
-        slot: RepeaterSlot,
-        /// Why.
-        source: Box<Self>,
+    TooManyRows {
+        /// How many it has.
+        rows: usize,
     },
 }
 
-/// A cell that the memory cannot hold, or a text of the memory that has no
-/// known form in a file.
-#[derive(Debug)]
-struct Refused {
-    column: &'static str,
-    text: String,
-    expected: &'static str,
+/// A cell of a list file that the radio cannot store.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("column {column}: expected {expected}, got {text:?}")]
+pub struct CellError {
+    /// The column of the cell, as the first line of the file names it.
+    pub column: &'static str,
+    /// The text of the cell.
+    pub text: String,
+    /// What the radio can store there.
+    pub expected: &'static str,
 }
 
-impl Refused {
+impl CellError {
     fn new(column: &'static str, text: &str, expected: &'static str) -> Self {
         Self {
             column,
@@ -673,70 +651,190 @@ impl Refused {
     }
 
     /// The error for a cell in this line of a file.
-    fn in_line(self, line: usize) -> kenwood_card::Error {
+    fn in_line(self, line: usize) -> Unrecognized {
         Unrecognized {
             line,
             column: self.column,
             text: self.text,
             expected: self.expected,
         }
-        .into()
     }
 }
 
-impl From<Refused> for CardRowError {
-    fn from(refused: Refused) -> Self {
-        Self::Cell {
-            column: refused.column,
-            text: refused.text,
-            expected: refused.expected,
-        }
-    }
+/// A text of the memory in a cell.
+fn cell_text(text: &str) -> CardText {
+    CardText::new(text).unwrap_or_else(|_| unreachable!("the memory holds no text with a tab"))
 }
 
-fn without_quotes<'a>(column: &'static str, text: &'a str) -> Result<&'a str, Refused> {
-    if text.contains('"') {
-        return Err(Refused::new(column, text, WITHOUT_QUOTES));
-    }
-    Ok(text)
-}
-
-/// The text of a cell.
-fn cell_text<'a, T: TryFrom<&'a str>>(column: &'static str, text: &'a str) -> Result<T, Refused> {
-    T::try_from(without_quotes(column, text)?)
-        .map_err(|_character| Refused::new(column, text, "text without control characters"))
-}
-
-fn stored_text<const N: usize>(
-    column: &'static str,
-    text: &str,
-    expected: &'static str,
-) -> Result<StoredText<N>, Refused> {
-    StoredText::new(without_quotes(column, text)?)
-        .map_err(|_text| Refused::new(column, text, expected))
-}
-
-fn stored_callsign(column: &'static str, text: &str) -> Result<StoredCallsign, Refused> {
-    StoredCallsign::new(without_quotes(column, text)?)
-        .map_err(|_text| Refused::new(column, text, "a callsign of at most 8 characters"))
-}
-
-fn stored_megahertz(column: &'static str, text: &str) -> Result<RepeaterFrequency, Refused> {
-    RepeaterFrequency::from_mhz_str(text)
-        .map_err(|_text| Refused::new(column, text, "megahertz, such as `434.32`"))
-}
-
-/// The value of a cell.
-fn value<T: FieldValue>(column: &'static str, cell: &Field<T>) -> Result<T, Refused> {
-    let value = cell.text().parse();
-    value.map_err(|error: ValueError| Refused::new(column, cell.text(), error.expected))
-}
-
-/// The cell for a value of a record, which holds no other values than the
-/// column.
+/// The cell for a value of a record, which holds no other values than the column.
 fn known<T: FieldValue>(value: Result<T, ValueError>) -> Field<T> {
     value.map_or_else(
         |error| unreachable!("a record holds {}", error.expected),
         Field::from,
     )
+}
+
+fn switch(on: bool) -> Field<card::Switch> {
+    Field::from(if on {
+        card::Switch::On
+    } else {
+        card::Switch::Off
+    })
+}
+
+fn card_position(position: RepeaterPosition) -> card::Position {
+    let accuracy = match position.accuracy {
+        PositionAccuracy::Approximate => card::PositionAccuracy::Approximate,
+        PositionAccuracy::Exact => card::PositionAccuracy::Exact,
+    };
+    let north_south = match position.latitude.hemisphere() {
+        LatitudeHemisphere::North => card::NorthSouth::North,
+        LatitudeHemisphere::South => card::NorthSouth::South,
+    };
+    let east_west = match position.longitude.hemisphere() {
+        LongitudeHemisphere::East => card::EastWest::East,
+        LongitudeHemisphere::West => card::EastWest::West,
+    };
+    card::Position {
+        accuracy: accuracy.into(),
+        latitude: angle(position.latitude.coordinate(), north_south),
+        longitude: angle(position.longitude.coordinate(), east_west),
+    }
+}
+
+fn angle<H: card::Hemisphere>(stored: Coordinate, hemisphere: H) -> card::Angle<H> {
+    let minutes = u32::from(stored.minutes()) * 10_000 + u32::from(stored.ten_thousandths());
+    card::Angle {
+        degrees: known(card::Degrees::new(stored.degrees())),
+        minutes: known(card::Minutes::from_ten_thousandths(
+            minutes - minutes % HUNDREDTH,
+        )),
+        hemisphere: hemisphere.into(),
+    }
+}
+
+/// The value of a cell.
+fn value<T: FieldValue>(column: &'static str, cell: &Field<T>) -> Result<T, CellError> {
+    let value = cell.text().parse();
+    value.map_err(|error: ValueError| CellError::new(column, cell.text(), error.expected))
+}
+
+fn is_on(column: &'static str, cell: &Field<card::Switch>) -> Result<bool, CellError> {
+    Ok(value(column, cell)? == card::Switch::On)
+}
+
+/// As much of a text as the radio has room for.
+fn stored_text<const N: usize>(
+    column: &'static str,
+    text: &str,
+) -> Result<StoredText<N>, CellError> {
+    let latin = "characters up to U+01FF, without U+0100 and control characters";
+    StoredText::cut(text).ok_or_else(|| CellError::new(column, text, latin))
+}
+
+fn stored_callsign(column: &'static str, text: &str) -> Result<DstarCallsign, CellError> {
+    let callsign = "1 to 8 of `A` to `Z`, `0` to `9`, `/` and space";
+    DstarCallsign::new(text).map_err(|_text| CellError::new(column, text, callsign))
+}
+
+fn stored_gateway(text: &str) -> Result<Option<DstarCallsign>, CellError> {
+    if text.trim_end_matches(' ').is_empty() {
+        return Ok(None);
+    }
+    stored_callsign("Gateway", text).map(Some)
+}
+
+/// The frequency of a cell, on the nearest step.
+fn frequency(cell: &Field<card::Frequency>) -> Result<RepeaterFrequency, CellError> {
+    let hertz = value("Frequency", cell)?.hertz();
+    let range = RepeaterFrequency::MIN_HZ..=RepeaterFrequency::MAX_HZ;
+    let frequency = range.contains(&hertz).then(|| nearest_step(hertz));
+    frequency
+        .and_then(|hertz| RepeaterFrequency::new(hertz).ok())
+        .ok_or_else(|| {
+            let expected = "a frequency from 0.03 to 1399.995 MHz";
+            CellError::new("Frequency", cell.text(), expected)
+        })
+}
+
+/// The offset of a cell, on the nearest step.
+fn offset(
+    cell: &Field<card::Offset>,
+    frequency: RepeaterFrequency,
+) -> Result<RepeaterOffset, CellError> {
+    let hertz = value("Offset", cell)?.hertz();
+    let is_possible = hertz <= frequency.max_offset().as_hz();
+    let offset = is_possible.then(|| nearest_step(hertz));
+    offset
+        .and_then(|hertz| RepeaterOffset::new(hertz).ok())
+        .ok_or_else(|| {
+            let expected = "an offset up to 59.995 MHz, or 99.995 MHz from 500 MHz on";
+            CellError::new("Offset", cell.text(), expected)
+        })
+}
+
+/// The position of a row, which has none if its accuracy is `Invalid`.
+fn stored_position(cells: &card::Position) -> Result<Option<RepeaterPosition>, CellError> {
+    let accuracy = match value("Position", &cells.accuracy)? {
+        card::PositionAccuracy::Invalid => return Ok(None),
+        card::PositionAccuracy::Approximate => PositionAccuracy::Approximate,
+        card::PositionAccuracy::Exact => PositionAccuracy::Exact,
+    };
+    let latitude = coordinate(["Lat DD", "Lat MM.mm"], &cells.latitude)?;
+    let north_south = match value("N/S", &cells.latitude.hemisphere)? {
+        card::NorthSouth::North => LatitudeHemisphere::North,
+        card::NorthSouth::South => LatitudeHemisphere::South,
+    };
+    let longitude = coordinate(["Lon DDD", "Lon MM.mm"], &cells.longitude)?;
+    let east_west = match value("E/W", &cells.longitude.hemisphere)? {
+        card::EastWest::East => LongitudeHemisphere::East,
+        card::EastWest::West => LongitudeHemisphere::West,
+    };
+    Ok(Some(RepeaterPosition {
+        accuracy,
+        latitude: Latitude::new(north_south, latitude).map_err(|_angle| {
+            let most = "at most 90 degrees, with the minutes";
+            CellError::new("Lat DD", cells.latitude.degrees.text(), most)
+        })?,
+        longitude: Longitude::new(east_west, longitude).map_err(|_angle| {
+            let most = "at most 180 degrees, with the minutes";
+            CellError::new("Lon DDD", cells.longitude.degrees.text(), most)
+        })?,
+    }))
+}
+
+/// The degrees and minutes in the cells with these two columns.
+fn coordinate<H>(
+    [degrees, minutes]: [&'static str; 2],
+    angle: &card::Angle<H>,
+) -> Result<Coordinate, CellError> {
+    let whole = value(degrees, &angle.degrees)?.get();
+    let parts = value(minutes, &angle.minutes)?.ten_thousandths();
+    let parts = parts - parts % HUNDREDTH;
+    let place = u8::try_from(parts / 10_000)
+        .ok()
+        .zip(u16::try_from(parts % 10_000).ok());
+    let coordinate = place.and_then(|(minutes, parts)| Coordinate::new(whole, minutes, parts).ok());
+    Ok(coordinate.unwrap_or_else(|| unreachable!("the minutes of a cell are below 60")))
+}
+
+/// The time zone of a cell, cut to quarters of an hour.
+fn time_zone(cell: &Field<card::UtcOffset>) -> Result<UtcOffset, CellError> {
+    let minutes = value("Time Zone", cell)?.minutes();
+    Ok(UtcOffset::from_minutes(minutes / 15 * 15)
+        .unwrap_or_else(|_| unreachable!("the time zone of a cell is at most 14 hours")))
+}
+
+/// The number of a place, which a file counts from 1 and the memory from 0.
+fn place_number<N: TryFrom<u16>, T>(
+    column: &'static str,
+    cells: &card::Place,
+    expected: &'static str,
+    index: impl Fn(N) -> Result<T, RepeaterListError>,
+) -> Result<T, CellError> {
+    let number = cells.number.value().map(|number| number.get() - 1);
+    let number = number.and_then(|number| N::try_from(number).ok());
+    number
+        .and_then(|number| index(number).ok())
+        .ok_or_else(|| CellError::new(column, cells.number.text(), expected))
 }

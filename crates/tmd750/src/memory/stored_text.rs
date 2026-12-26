@@ -74,9 +74,37 @@ impl<const N: usize> StoredText<N> {
         }
     }
 
-    /// The text in bytes that [`Self::from_bytes`] has accepted before.
-    pub(crate) const fn validated(bytes: [u8; N]) -> Self {
+    /// The text at the start of `bytes`, up to the first NUL or the first byte that
+    /// is no character.
+    pub(crate) fn start_of(mut bytes: [u8; N]) -> Self {
+        for length in (0..N).rev() {
+            if decode(&bytes).is_some() {
+                break;
+            }
+            if let Some(last) = bytes.get_mut(length) {
+                *last = 0;
+            }
+        }
         Self(bytes)
+    }
+
+    /// As much of `text` as fits, in whole characters. A NUL ends it. `None` when it has a
+    /// character before its end that cannot be stored.
+    pub(crate) fn cut(text: &str) -> Option<Self> {
+        let mut stored = [0; N];
+        let mut length = 0;
+        for character in text.chars() {
+            if length == N || character == '\0' {
+                break;
+            }
+            let (encoded, width) = encode(character)?;
+            let Some(place) = stored.get_mut(length..length + width) else {
+                break;
+            };
+            place.copy_from_slice(encoded.get(..width)?);
+            length += width;
+        }
+        Some(Self(stored))
     }
 
     /// The stored bytes.

@@ -420,11 +420,9 @@ menus! {
     SdCard "Import" {
         "810" "Config Data" => "memory::restore::RestorePlan";
         "811" "Config Data + V.Msg" => radio;
-        "812" "Repeater List Only"
-            => "memory::repeater_list::RepeaterRecord::apply_repeater_row";
-        "813" "Callsign List Only" => "memory::callsign_list::CallsignList::from_card";
-        "814" "Hotspot List Only"
-            => "memory::repeater_list::RepeaterRecord::apply_hotspot_row";
+        "812" "Repeater List Only" => "memory::Configuration::import_repeaters";
+        "813" "Callsign List Only" => "memory::Configuration::import_callsigns";
+        "814" "Hotspot List Only" => "memory::Configuration::import_hotspots";
     }
     SdCard "Unmount" {
         "820" "Main Unit" => radio;

@@ -345,8 +345,8 @@ fn a_new_file_has_what_was_read_and_the_fill() -> TestResult {
             ),
             (
                 D750Layout::Radio,
-                [0xFF; 6].as_slice(),
-                [6, 7, 48, 416, 86_016, 0x2_0000, 393_215].as_slice(),
+                [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFF].as_slice(),
+                [48, 416, 86_016, 0x2_0000, 393_215].as_slice(),
             ),
         ] {
             let file = D750File::from_configuration(&memory, layout, fill)?;
@@ -366,6 +366,35 @@ fn a_new_file_has_what_was_read_and_the_fill() -> TestResult {
                     "{layout:?}: byte {address} was not read"
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_file_resets_no_profile() -> TestResult {
+    let profiles = [0x5_0000, 0x5_2000, 0x5_4000, 0x5_6000, 0x5_8000, 0x5_A000];
+    let before = |memory: &Configuration, layout, fill| -> Result<Vec<u8>, FileError> {
+        let file = D750File::from_configuration(memory, layout, fill)?;
+        let bytes = profiles
+            .iter()
+            .filter_map(|start| file.image_bytes().get(*start));
+        Ok(bytes.copied().collect())
+    };
+    let backup = memory(&[])?;
+    let read = memory(&[(0x5_0000, vec![1]), (0x5_4000, vec![0xFF])])?;
+    for layout in LAYOUTS {
+        for fill in [UnreadFill::Erased, UnreadFill::Zero] {
+            assert_eq!(
+                before(&backup, layout, fill)?,
+                [0; 6],
+                "{layout:?} {fill:?}: the byte before the settings of each"
+            );
+            assert_eq!(
+                before(&read, layout, fill)?,
+                [1, 0, 0xFF, 0, 0, 0],
+                "{layout:?} {fill:?}: a byte that was read stays"
+            );
         }
     }
     Ok(())

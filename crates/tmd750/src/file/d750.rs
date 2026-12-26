@@ -23,6 +23,23 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! # What an import at the radio does
+//!
+//! With Menu 810 the radio puts the bytes of a file in place of its settings, its
+//! channels and its lists. It takes all of them, those too that nobody read from a
+//! radio. After the import of a file that [`D750File::from_configuration`] made
+//! from a standard backup, the settings and channels of the backup are in the
+//! radio, but the position memory, the paired Bluetooth devices and the Wi-Fi
+//! networks are lost.
+//!
+//! [`Configuration::missing_for_import`] lists what a file would lack. A file is
+//! safe to import when that is empty, which takes what [`card_import`] lists. The
+//! radio keeps its histories and its start-up pictures, whatever the file holds.
+//!
+//! No file that was made here has been imported with Menu 810. The firmware was
+//! tried in an emulator: programming mode put the bytes of such files into its
+//! memory, and it started again.
+//!
 //! # Format
 //!
 //! A header of 256 bytes comes first, then the memory from its address 0 on:
@@ -55,16 +72,18 @@
 //!
 //! A radio of the type `K,2,1` with firmware 1.02 wrote its file as described
 //! here.
+//!
+//! [`card_import`]: crate::protocol::mcp::regions::card_import
 
 use std::fmt;
-use std::iter::repeat;
+use std::iter::{once, repeat};
 
 use crate::error::{FileError, ValidationError};
 use crate::memory::part::{note_of, parts_in};
 use crate::memory::{Configuration, MemoryPart};
 use crate::protocol::mcp::regions::{STARTUP_BITMAP, menu_regions};
 use crate::radio::Identity;
-use crate::types::{FirmwareIdentity, IMAGE_LENGTH, RadioModel, RadioType, Region};
+use crate::types::{FirmwareIdentity, IMAGE_LENGTH, Profile, RadioModel, RadioType, Region};
 
 #[cfg(test)]
 mod tests;
@@ -331,6 +350,13 @@ fn type_code(radio_type: &RadioType) -> Result<u8, FileError> {
     }
 }
 
+/// The bytes that tell a radio how to start, each with its address and its value
+/// in a radio that starts as usual. No standard backup reads them.
+fn start_bytes() -> impl Iterator<Item = (usize, u8)> {
+    let profiles = Profile::ALL.map(|profile| (0x5_0000 + profile.offset() as usize, 0));
+    [(6, 0), (7, 0xFF)].into_iter().chain(profiles)
+}
+
 /// The value that a new file has where the memory was not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnreadFill {
@@ -389,8 +415,12 @@ impl D750File {
     /// that is open in it. To change a file that is there already, use
     /// [`Configuration::store`], which leaves these bytes alone.
     ///
-    /// No file that was made here has been opened with the official program or
-    /// taken by a radio.
+    /// An [import at the radio](self#what-an-import-at-the-radio-does) takes many
+    /// of the filled bytes too. The bytes that tell the radio how to start do not
+    /// get the fill, but their usual values, because a radio that finds `0xFF`
+    /// before the settings of PM Off resets all profiles.
+    ///
+    /// No file that was made here has been opened with the official program.
     ///
     /// # Errors
     ///
@@ -410,9 +440,16 @@ impl D750File {
             D750Layout::Program => type_code(&identity.radio_type)?,
             D750Layout::Radio => 0xFF,
         };
-        let mut image = vec![first];
-        image.resize(layout.own_bytes(), 0xFF);
-        image.resize(layout.image_size(), fill.byte());
+        let mut image = vec![fill.byte(); layout.image_size()];
+        for (address, byte) in start_bytes() {
+            if let Some(place) = image.get_mut(address) {
+                *place = byte;
+            }
+        }
+        let own_bytes = once(first).chain(repeat(0xFF)).take(layout.own_bytes());
+        for (place, byte) in image.iter_mut().zip(own_bytes) {
+            *place = byte;
+        }
         let mut new = Self { header, image };
         new.put(memory);
         let mut parts = memory.parts();

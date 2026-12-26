@@ -109,15 +109,15 @@ test = false
 [[bin]]
 bench = false
 doc = false
-name = "repeater_record_from_bytes"
-path = "fuzz_targets/repeater_record_from_bytes.rs"
+name = "dstar_lists"
+path = "fuzz_targets/dstar_lists.rs"
 test = false
 
 [[bin]]
 bench = false
 doc = false
-name = "callsign_entry_from_bytes"
-path = "fuzz_targets/callsign_entry_from_bytes.rs"
+name = "host_files"
+path = "fuzz_targets/host_files.rs"
 test = false
 
 [[bin]]
@@ -132,13 +132,6 @@ bench = false
 doc = false
 name = "mic_e_entry_from_bytes"
 path = "fuzz_targets/mic_e_entry_from_bytes.rs"
-test = false
-
-[[bin]]
-bench = false
-doc = false
-name = "voice_code_from_bytes"
-path = "fuzz_targets/voice_code_from_bytes.rs"
 test = false
 
 [[bin]]

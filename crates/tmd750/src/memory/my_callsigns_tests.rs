@@ -25,37 +25,32 @@ fn holding(
     Ok(memory)
 }
 
+fn entry(slot: u8, callsign: &str, memo: &str) -> Result<DstarCallsignEntry, ValidationError> {
+    let text = DstarCallsignText {
+        callsign: callsign.into(),
+        memo: memo.into(),
+    };
+    DstarCallsignEntry::new(DstarSlot::new(slot)?, text)
+}
+
 #[test]
 fn decodes_each_entry_and_the_zero_based_selection() -> TestResult {
-    let entries = list_bytes(b"KQ4NIT\0\0HOME", b"N0CALL\0\0\0\0\0\0");
+    let entries = list_bytes(b"N0CALL\0\0HOME", b"W1AW\0\0\0\0\0\0\0\0");
     let list = MyCallsignList::read(&holding(Profile::PmOff, 1, &entries)?, Profile::PmOff)?;
-    assert_eq!(
-        list.entry(DstarSlot::new(1)?),
-        &DstarCallsignEntry::new(
-            DstarSlot::new(1)?,
-            DstarCallsignText {
-                callsign: "KQ4NIT".into(),
-                memo: "HOME".into()
-            }
-        )?
-    );
-    assert_eq!(
-        list.entry(DstarSlot::new(2)?),
-        &DstarCallsignEntry::new(
-            DstarSlot::new(2)?,
-            DstarCallsignText {
-                callsign: "N0CALL".into(),
-                memo: "".into()
-            }
-        )?
-    );
-    for slot in 3..=6 {
-        let slot = DstarSlot::new(slot)?;
-        assert_eq!(list.entry(slot), &DstarCallsignEntry::empty(slot));
+    let expected = [
+        entry(1, "N0CALL", "HOME")?,
+        entry(2, "W1AW", "")?,
+        entry(3, "", "")?,
+        entry(4, "", "")?,
+        entry(5, "", "")?,
+        entry(6, "", "")?,
+    ];
+    assert!(list.iter().eq(&expected), "{list:?}");
+    for expected in &expected {
+        assert_eq!(list.entry(expected.slot), Some(expected));
     }
-    assert_eq!(list.selected(), DstarSlot::new(2)?);
-    let slots = list.entries().each_ref().map(|entry| entry.slot.as_raw());
-    assert_eq!(slots, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(list.selected(), Some(DstarSlot::new(2)?));
+    assert_eq!(list.unreadable().next(), None);
     Ok(())
 }
 
@@ -64,39 +59,48 @@ fn each_profile_has_its_own_list() -> TestResult {
     let entries = list_bytes(b"W1AW\0\0\0\0\0\0\0\0", &[0; 12]);
     let memory = holding(Profile::Pm3, 0, &entries)?;
     let list = MyCallsignList::read(&memory, Profile::Pm3)?;
-    assert_eq!(list.entry(DstarSlot::new(1)?).callsign(), "W1AW");
-    assert!(
-        MyCallsignList::read(&memory, Profile::PmOff).is_err(),
-        "PM Off's erased list is not decoded from PM3's bytes"
+    assert_eq!(
+        list.entry(DstarSlot::new(1)?),
+        Some(&entry(1, "W1AW", "")?),
+        "that of PM3"
     );
+    let erased = MyCallsignList::read(&memory, Profile::PmOff)?;
+    assert_eq!(erased.iter().next(), None, "PM Off has none of PM3");
+    assert_eq!(erased.unreadable().count(), 7);
     Ok(())
 }
 
 #[test]
-fn erased_padded_or_unsendable_text_and_an_out_of_range_selection_are_refused() -> TestResult {
+fn what_cannot_be_read_is_named_and_costs_nothing_else() -> TestResult {
     for second in [
         *b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
         *b"AB\0C\0\0\0\0\0\0\0\0",
-        *b"KQ4,NIT\0\0\0\0\0",
-        *b"KQ4NIT\0\0H\0M\0",
+        *b"N0,CALL\0\0\0\0\0",
+        *b"N0CALL\0\0H\0M\0",
     ] {
-        let memory = holding(Profile::PmOff, 0, &list_bytes(&[0; 12], &second))?;
-        let result = MyCallsignList::read(&memory, Profile::PmOff);
+        let entries = list_bytes(b"W1AW\0\0\0\0HOME", &second);
+        let memory = holding(Profile::PmOff, 0, &entries)?;
+        let list = MyCallsignList::read(&memory, Profile::PmOff)?;
+        let slots: Vec<_> = list.iter().map(|entry| entry.slot.as_raw()).collect();
+        assert_eq!(slots, [1, 3, 4, 5, 6], "{second:?}");
+        assert_eq!(list.entry(DstarSlot::new(2)?), None);
+        assert_eq!(list.selected(), Some(DstarSlot::new(1)?));
+        let unreadable: Vec<_> = list.unreadable().collect();
         assert!(
             matches!(
-                &result,
-                Err(MyCallsignError::Entry { slot, source: ValidationError::InvalidCallsignText { .. } })
+                unreadable.as_slice(),
+                [MyCallsignError::Entry { slot, source: ValidationError::InvalidCallsignText { .. } }]
                     if slot.as_raw() == 2
             ),
-            "{second:?}: {result:?}"
+            "{second:?}: {unreadable:?}"
         );
     }
     for selected in [6, 0xFF] {
         let memory = holding(Profile::PmOff, selected, &[0; 72])?;
-        assert_eq!(
-            MyCallsignList::read(&memory, Profile::PmOff),
-            Err(MyCallsignError::Selection { stored: selected })
-        );
+        let list = MyCallsignList::read(&memory, Profile::PmOff)?;
+        assert_eq!((list.selected(), list.iter().count()), (None, 6));
+        let named = MyCallsignError::Selection { stored: selected };
+        assert!(list.unreadable().eq([named]), "{list:?}");
     }
     Ok(())
 }
@@ -112,12 +116,12 @@ fn the_region_spans_the_selection_and_six_entries() -> TestResult {
     let memory = filled(&MyCallsignList::regions(Profile::Pm5), 0)?;
     assert_eq!(
         MyCallsignList::read(&memory, Profile::Pm5)?.selected(),
-        DstarSlot::new(1)?,
+        Some(DstarSlot::new(1)?),
         "nothing else has to be read"
     );
     assert_eq!(
         MyCallsignList::read(&memory, Profile::PmOff),
-        Err(MyCallsignError::NotRead(NotRead { region: pm_off }))
+        Err(NotRead { region: pm_off })
     );
     Ok(())
 }

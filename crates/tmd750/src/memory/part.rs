@@ -22,6 +22,10 @@
 
 use std::fmt;
 
+use super::aprs_messages::AprsMessages;
+use super::aprs_stations::AprsStations;
+use super::rx_history::RxHistory;
+use super::tx_history::{LinkHistory, TxHistory};
 use super::{AccessPointList, PairedDeviceList, StartupPicture};
 use crate::protocol::mcp::regions::{POSITION_MEMORY, pages_holding};
 use crate::types::{Page, Profile, Region};
@@ -29,15 +33,6 @@ use crate::types::{Page, Profile, Region};
 #[cfg(test)]
 #[path = "part_tests.rs"]
 mod tests;
-
-/// The regions of [`MemoryPart::ReceivedLists`].
-const RECEIVED_LISTS: [Region; 5] = [
-    Region::const_new(0x1_5000, 0x1_BF00),
-    Region::const_new(0x1_C000, 0x1_F200),
-    Region::const_new(0x1_FB00, 0x2_0000),
-    Region::const_new(0x2_0000, 0x2_3200),
-    Region::const_new(0x2_3400, 0x2_4D00),
-];
 
 /// A part of the memory that a backup has only on request.
 ///
@@ -55,9 +50,10 @@ pub enum MemoryPart {
     /// file of the official program has room for it
     /// ([`D750Layout::Program`](crate::file::D750Layout::Program)).
     StartupPicture(Profile),
-    /// The lists that the radio fills by itself: the APRS stations and messages
-    /// that it received, and the D-STAR calls that it received and sent
-    /// ([`RxHistory`](super::rx_history::RxHistory)).
+    /// The lists that the radio fills by itself: the APRS stations
+    /// ([`AprsStations`]) and messages ([`AprsMessages`]), the received
+    /// ([`RxHistory`]) and sent ([`TxHistory`]) D-STAR calls, and the reflectors
+    /// that it was linked to ([`LinkHistory`]).
     ///
     /// They can be read and saved. No restore puts them back.
     ReceivedLists,
@@ -86,7 +82,14 @@ impl MemoryPart {
             Self::PairedDevices => PairedDeviceList::regions(),
             Self::PositionMemory => POSITION_MEMORY.to_vec(),
             Self::StartupPicture(profile) => StartupPicture::regions(profile),
-            Self::ReceivedLists => RECEIVED_LISTS.to_vec(),
+            Self::ReceivedLists => [
+                AprsStations::regions(),
+                AprsMessages::regions(),
+                RxHistory::regions(),
+                TxHistory::regions(),
+                LinkHistory::regions(),
+            ]
+            .concat(),
         }
     }
 

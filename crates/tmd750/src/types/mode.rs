@@ -318,7 +318,6 @@ mod tests {
 
     #[test]
     fn named_bytes_cannot_be_constructed_as_unnamed() -> TestResult {
-        use crate::memory::repeater_list::{UnnamedPositionAccuracy, UnnamedRepeaterShift};
         use crate::types::{UnnamedTncMode, UnnamedVoxMode};
 
         for raw in 0..=u8::MAX {
@@ -326,11 +325,6 @@ mod tests {
             assert_eq!(UnnamedDvGatewayMode::new(raw).is_ok(), raw > 2);
             assert_eq!(UnnamedVoxMode::new(raw).is_ok(), raw > 2);
             assert_eq!(UnnamedTncMode::new(raw).is_ok(), raw > 2);
-            assert_eq!(UnnamedRepeaterShift::new(raw).is_ok(), raw != 1 && raw != 2);
-            assert_eq!(
-                UnnamedPositionAccuracy::new(raw).is_ok(),
-                raw != 1 && raw != 2
-            );
             assert_eq!(u8::from(OperatingMode::from(raw)), raw);
             assert_eq!(u8::from(DvGatewayMode::from(raw)), raw);
         }

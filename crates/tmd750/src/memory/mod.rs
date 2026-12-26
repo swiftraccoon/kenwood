@@ -19,7 +19,9 @@
 //! | the names of the regions, countries and groups of repeaters | [`repeater_list::RepeaterNames`] |
 //! | the D-STAR callsigns to call | [`callsign_list::CallsignList`] |
 //! | the own callsigns for D-STAR, read only | [`MyCallsignList`] |
-//! | the received D-STAR calls, read only | [`rx_history::RxHistory`] |
+//! | the received D-STAR calls | [`rx_history::RxHistory`] |
+//! | the sent D-STAR calls | [`tx_history::TxHistory`] |
+//! | the reflectors that the radio was linked to | [`tx_history::LinkHistory`] |
 //! | the Mic-E codes of radio models | [`mic_e::MicETypeCodeTables`] |
 //! | the stored GPS positions and the target point | [`position::PositionMemory`] |
 //! | the received APRS stations | [`aprs_stations::AprsStations`] |
@@ -95,6 +97,7 @@ pub mod channels;
 pub(crate) mod configuration;
 pub mod dtmf;
 pub mod gateway_destination;
+mod history;
 pub mod menu_fields;
 mod menu_patch;
 mod menu_policy;
@@ -112,6 +115,7 @@ mod stored_text;
 mod terminal;
 mod text;
 mod text_field_update;
+pub mod tx_history;
 pub mod vfo;
 pub mod voice_message;
 

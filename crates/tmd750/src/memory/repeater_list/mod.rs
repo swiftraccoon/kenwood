@@ -1,27 +1,43 @@
-//! The D-STAR repeater list (Menu 210) and the hotspot list (Menu 230), and the
-//! names and voice codes of their regions, countries and groups.
+//! The D-STAR repeater list (Menu 210), the hotspot list (Menu 230), and the names of
+//! the world regions, countries and groups of the repeaters.
 //!
 //! ```
-//! use kenwood_tmd750::memory::Configuration;
 //! use kenwood_tmd750::memory::repeater_list::{
-//!     RepeaterFrequency, RepeaterList, RepeaterListKind,
+//!     RepeaterFrequency, RepeaterList, RepeaterListKind, RepeaterRecord,
 //! };
+//! use kenwood_tmd750::memory::{Configuration, StoredText};
+//! use kenwood_tmd750::types::DstarCallsign;
 //!
-//! fn move_the_first(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut list = RepeaterList::read(memory, RepeaterListKind::Repeater)?;
-//!     if let Some((_slot, record)) = list.iter_mut().next() {
-//!         record.set_frequency(RepeaterFrequency::from_mhz_str("145.67")?);
-//!     }
+//! fn add_hotspot(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
+//!     let mut hotspot = RepeaterRecord::hotspot(
+//!         DstarCallsign::with_module("W1AW", 'B')?,
+//!         RepeaterFrequency::from_mhz_str("433.6125")?,
+//!     );
+//!     hotspot.set_gateway(Some(DstarCallsign::with_module("W1AW", 'G')?));
+//!     hotspot.set_name(StoredText::new("At home")?);
+//!
+//!     let mut list = RepeaterList::read(memory, RepeaterListKind::Hotspot)?;
+//!     let _slot = list.push(hotspot)?;
 //!     list.store(memory)?;
 //!     Ok(())
 //! }
 //! ```
 //!
-//! [`card`](super::card) turns the records into the rows of a file for the
-//! microSD card, and stores such rows in records.
+//! [`card`](super::card) reads a list file of the microSD card into the memory, and
+//! writes one.
 //!
-//! No list with hotspots in it has been seen, so it is unverified that the
-//! radio stores them in the form of the repeaters.
+//! A record keeps its slot when others come, go or are moved. The radio remembers the
+//! repeater that it uses in DR mode by its slot.
+//!
+//! # Damaged lists
+//!
+//! Reading a list never fails because of a record. [`RepeaterList::read`] returns the
+//! records that it can read, and [`RepeaterList::unreadable`] names the others and says
+//! what is wrong with the order. Records that the order misses come last.
+//!
+//! The radio takes the list for empty when the order leads to a slot that the list does
+//! not have, or to one for a second time. A step up or down in DR mode then stays on the
+//! same repeater. [`RepeaterList::mend_order`] gives the list a whole order again.
 //!
 //! # Stored format of the lists
 //!
@@ -36,8 +52,8 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 16 | name, a [`StoredText`] |
-//! | 16 | 16 | sub name, a [`StoredText`] |
+//! | 0 | 16 | name, a [`StoredText`](super::StoredText) |
+//! | 16 | 16 | sub name, a [`StoredText`](super::StoredText) |
 //! | 32 | 8 | callsign with the module, filled with NUL |
 //! | 40 | 8 | callsign of the gateway, filled with NUL |
 //! | 48 | 4 | frequency in hertz |
@@ -45,47 +61,52 @@
 //! | 56 | 4 | latitude: degrees, minutes, ten-thousandths of a minute (two bytes) |
 //! | 60 | 4 | longitude in the same form |
 //! | 64 | 1 | bit 2 for south, bit 3 for west; the others are unknown and kept |
-//! | 65 | 1 | how good the position is: 1 approximate, 2 exact |
+//! | 65 | 1 | position: 0 none, 1 approximate, 2 exact |
 //! | 66 | 1 | time zone in quarters of an hour from UTC-14:00 on |
-//! | 67 | 1 | shift: 1 minus, 2 plus |
+//! | 67 | 1 | shift: 0 off, 1 minus, 2 plus |
 //! | 68 | 2 | unknown, kept |
 //! | 70 | 1 | world region, `0xFF` for none |
 //! | 71 | 1 | country, `0xFF` for none |
 //! | 72 | 2 | group, `0xFFFF` for none |
-//! | 74 | 1 | unknown, kept |
-//! | 75 | 1 | bit 4 for an empty slot, bits 3 to 1 for the models TH-D74A, TH-D74E and TH-D74; the others are unknown and kept |
+//! | 74 | 1 | mode: 0 digital, 1 FM, 2 narrow FM |
+//! | 75 | 1 | bit 0 for lockout, bits 1 to 3 for the models TH-D74, TH-D74E and TH-D74A, bit 4 for an empty slot; the others are unknown and kept |
 //! | 76 | 2 | the slot of the record before it |
 //! | 78 | 2 | the slot of the record after it |
 //!
-//! Numbers are little-endian, and `0xFFFF` stands for no slot.
+//! Numbers are little-endian, and `0xFFFF` stands for no slot. The radio follows the
+//! slots after each record from the stored first one on, and passes over empty ones.
 //!
 //! # Stored format of the names and voice codes
 //!
 //! | Address | Bytes | Field |
 //! |---|---|---|
-//! | `0x3600` | 150 × 4 | the voice code of each country |
-//! | `0x3A00` | 300 × 4 | the voice code of each group |
-//! | `0x4A000` | 6 × 16 | the name of each world region, a [`StoredText`] |
-//! | `0x4A100` | 150 × 16 | the name of each country, a [`StoredText`] |
-//! | `0x4AB00` | 300 × 16 | the name of each group, a [`StoredText`] |
+//! | `0x3600` | 150 × 4 | the voice code of each country, filled with NUL |
+//! | `0x3A00` | 300 × 4 | the voice code of each group, filled with NUL |
+//! | `0x4A000` | 6 × 16 | the name of each world region, a [`StoredText`](super::StoredText) |
+//! | `0x4A100` | 150 × 16 | the name of each country, a [`StoredText`](super::StoredText) |
+//! | `0x4AB00` | 300 × 16 | the name of each group, a [`StoredText`](super::StoredText) |
 
 use std::fmt;
 
 use checked_newtype::forward_formats;
 
-pub use record::{
-    CountryIndex, GroupIndex, PositionAccuracy, RegionIndex, RepeaterFrequency, RepeaterModels,
-    RepeaterPosition, RepeaterRecord, RepeaterShift, UnnamedPositionAccuracy, UnnamedRepeaterShift,
+pub use fields::{
+    CountryIndex, GroupIndex, PositionAccuracy, RegionIndex, RepeaterArea, RepeaterFrequency,
+    RepeaterMode, RepeaterModels, RepeaterOffset, RepeaterPlace, RepeaterPosition, RepeaterShift,
     UtcOffset,
 };
+pub use names::{RepeaterNames, VoiceCode};
+pub use record::RepeaterRecord;
 
-use super::chain::{self, ChainFault, Linked};
-use super::{Configuration, NotRead, StoredText, StoredTextError};
+use super::chain::{Chain, Entries, OrderFault};
+use super::{Configuration, NotRead};
 use crate::error::ValidationError;
 use crate::types::{PAGE_SIZE, Region};
 
+pub(super) mod fields;
 #[cfg(test)]
-pub(in crate::memory) mod fixtures;
+pub(super) mod fixtures;
+mod names;
 mod record;
 #[cfg(test)]
 #[path = "list_tests.rs"]
@@ -95,113 +116,6 @@ mod tests;
 pub const REPEATER_RECORD_SIZE: usize = 80;
 /// The bytes of a stored name.
 pub const REPEATER_TEXT_SIZE: usize = 16;
-/// The bytes of a stored voice code.
-pub const VOICE_CODE_SIZE: usize = 4;
-
-const REGION_NAMES: Region = Region::const_new(0x4_A000, 0x4_A060);
-const COUNTRY_NAMES: Region = Region::const_new(0x4_A100, 0x4_AA60);
-const GROUP_NAMES: Region = Region::const_new(0x4_AB00, 0x4_BDC0);
-const COUNTRY_VOICES: Region = Region::const_new(0x3600, 0x3858);
-const GROUP_VOICES: Region = Region::const_new(0x3A00, 0x3EB0);
-
-/// The short code of a country or group, such as `JPN` or `JA1`: up to four
-/// capital letters and digits.
-///
-/// It is filled with NUL; `0xFF` is read as filling too. What the radio does
-/// with a code is unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VoiceCode([u8; VOICE_CODE_SIZE]);
-
-impl VoiceCode {
-    /// No code.
-    pub const EMPTY: Self = Self([0; VOICE_CODE_SIZE]);
-
-    /// The code with these letters and digits; an empty text is
-    /// [`Self::EMPTY`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RepeaterListError::InvalidVoiceCode`] for more than four
-    /// characters or another one than `A` to `Z` and `0` to `9`.
-    pub fn new(code: &str) -> Result<Self, RepeaterListError> {
-        if code.len() > VOICE_CODE_SIZE || !code.bytes().all(is_voice_byte) {
-            return Err(RepeaterListError::InvalidVoiceCode {
-                code: code.to_owned(),
-            });
-        }
-        let mut bytes = [0; VOICE_CODE_SIZE];
-        for (destination, source) in bytes.iter_mut().zip(code.bytes()) {
-            *destination = source;
-        }
-        Ok(Self(bytes))
-    }
-
-    /// The code that these bytes store.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RepeaterListError::MalformedVoiceCode`] unless they are
-    /// capital letters and digits, filled with NUL or `0xFF`.
-    pub fn from_bytes(bytes: [u8; VOICE_CODE_SIZE]) -> Result<Self, RepeaterListError> {
-        let length = code_length(&bytes);
-        let padded = bytes
-            .get(length..)
-            .is_some_and(|padding| padding.iter().all(|&byte| byte == 0 || byte == 0xFF));
-        if padded {
-            Ok(Self(bytes))
-        } else {
-            Err(RepeaterListError::MalformedVoiceCode { bytes })
-        }
-    }
-
-    /// The code, or an empty text.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.0
-            .get(..code_length(&self.0))
-            .and_then(|code| std::str::from_utf8(code).ok())
-            .unwrap_or_default()
-    }
-
-    /// The bytes that store it.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; VOICE_CODE_SIZE] {
-        &self.0
-    }
-
-    /// Whether there is no code.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        code_length(&self.0) == 0
-    }
-}
-
-impl fmt::Display for VoiceCode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-const fn is_voice_byte(byte: u8) -> bool {
-    byte.is_ascii_uppercase() || byte.is_ascii_digit()
-}
-
-/// How many letters and digits come first.
-fn code_length(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .position(|&byte| !is_voice_byte(byte))
-        .unwrap_or(bytes.len())
-}
-
-/// What an empty slot holds.
-const EMPTY_SLOT: [u8; REPEATER_RECORD_SIZE] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, //
-    0xFB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF,
-];
 
 /// Which of the two lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -298,10 +212,13 @@ impl fmt::Display for RepeaterSlot {
 }
 
 /// The repeaters or the hotspots, in the order in which the radio shows them.
+///
+/// Two lists are equal when they have the same records in the same slots and in the
+/// same order, and the same [is wrong](Self::unreadable) with both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeaterList {
     kind: RepeaterListKind,
-    entries: Vec<(RepeaterSlot, RepeaterRecord)>,
+    records: Chain<RepeaterRecord, REPEATER_RECORD_SIZE>,
 }
 
 impl RepeaterList {
@@ -316,64 +233,44 @@ impl RepeaterList {
     pub const fn new(kind: RepeaterListKind) -> Self {
         Self {
             kind,
-            entries: Vec::new(),
+            records: Chain::new(),
         }
     }
 
     /// Read one of the lists.
     ///
+    /// [`Self::unreadable`] tells what could not be read.
+    ///
     /// # Errors
     ///
-    /// Returns [`RepeaterListError::NotRead`] when the list was not read,
-    /// [`RepeaterListError::Record`] for a record that
-    /// [`RepeaterRecord::from_bytes`] refuses, and
-    /// [`RepeaterListError::ChainBroken`], [`RepeaterListError::EndsMismatch`]
-    /// or [`RepeaterListError::UnchainedRecord`] when the stored order does not
-    /// lead through every record.
-    pub fn read(memory: &Configuration, kind: RepeaterListKind) -> Result<Self, RepeaterListError> {
-        let table = memory.bytes(kind.table())?;
-        let ends = chain::pair_from(memory.array(kind.ends())?);
-        let stored = table.chunks(PAGE_SIZE).flat_map(|page| page.as_chunks().0);
-        let mut slots = Vec::with_capacity(usize::from(kind.capacity()));
-        for (index, bytes) in (0..kind.capacity()).zip(stored) {
-            let record =
-                RepeaterRecord::from_bytes(*bytes).map_err(|source| RepeaterListError::Record {
-                    slot: RepeaterSlot { kind, index },
-                    source: Box::new(source),
-                })?;
-            slots.push(record);
-        }
-        let entries = chain::follow(slots, ends).map_err(|fault| match fault {
-            ChainFault::Broken { index } => RepeaterListError::ChainBroken { kind, index },
-            ChainFault::EndsMismatch { chain, stored } => RepeaterListError::EndsMismatch {
-                kind,
-                chain,
-                stored,
-            },
-            ChainFault::Unchained { index } => RepeaterListError::UnchainedRecord { kind, index },
-        })?;
+    /// Returns [`NotRead`] when the list was not read from the radio.
+    pub fn read(memory: &Configuration, kind: RepeaterListKind) -> Result<Self, NotRead> {
+        let pages = memory.bytes(kind.table())?.chunks(PAGE_SIZE);
+        let slots = pages.flat_map(|page| page.as_chunks().0);
+        let ends = memory.array(kind.ends())?;
         Ok(Self {
             kind,
-            entries: entries
-                .into_iter()
-                .map(|(index, record)| (RepeaterSlot { kind, index }, record))
-                .collect(),
+            records: Chain::read(slots, ends),
         })
     }
 
-    /// A list of these records in this order.
+    /// A list of these records in this order, in the slots from 0 on.
     ///
     /// # Errors
     ///
-    /// Returns [`RepeaterListError::TooManyRecords`] for more than
+    /// Returns [`RepeaterListError::Full`] for more than
     /// [`RepeaterListKind::capacity`].
     pub fn from_records(
         kind: RepeaterListKind,
         records: Vec<RepeaterRecord>,
     ) -> Result<Self, RepeaterListError> {
-        let mut list = Self::new(kind);
-        list.arrange(records)?;
-        Ok(list)
+        if records.len() > usize::from(kind.capacity()) {
+            return Err(RepeaterListError::Full { kind });
+        }
+        Ok(Self {
+            kind,
+            records: Chain::from_entries(records),
+        })
     }
 
     /// Which of the two lists it is.
@@ -382,164 +279,202 @@ impl RepeaterList {
         self.kind
     }
 
-    /// How many records there are.
+    /// How many records there are, without those that could not be read.
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.entries.len()
+    pub fn len(&self) -> usize {
+        self.records.iter().count()
     }
 
     /// Whether there are none.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.records.iter().next().is_none()
     }
 
     /// The records in the order of the list, each with its slot.
     #[must_use]
     pub fn iter(&self) -> RepeaterListIter<'_> {
-        RepeaterListIter(self.entries.iter())
+        RepeaterListIter {
+            kind: self.kind,
+            records: self.records.iter(),
+        }
     }
 
     /// The records in the order of the list, to change them.
     pub fn iter_mut(
         &mut self,
-    ) -> impl DoubleEndedIterator<Item = (RepeaterSlot, &mut RepeaterRecord)> + ExactSizeIterator
-    {
-        self.entries
-            .iter_mut()
-            .map(|(slot, record)| (*slot, record))
+    ) -> impl DoubleEndedIterator<Item = (RepeaterSlot, &mut RepeaterRecord)> {
+        let kind = self.kind;
+        let records = self.records.iter_mut();
+        records.map(move |(index, record)| (RepeaterSlot { kind, index }, record))
+    }
+
+    /// What is wrong with the list that was read: [`RepeaterListError::Record`] for a
+    /// record that cannot be read, [`RepeaterListError::NotInOrder`] for one that the
+    /// order misses, and [`RepeaterListError::BrokenOrder`].
+    pub fn unreadable(&self) -> impl Iterator<Item = RepeaterListError> {
+        let kind = self.kind;
+        let records = self.records.unreadable();
+        let records = records.map(move |(index, source)| RepeaterListError::Record {
+            slot: RepeaterSlot { kind, index },
+            source: Box::new(source),
+        });
+        let order = self.records.faults().iter();
+        records.chain(order.map(move |fault| match *fault {
+            OrderFault::Broken { slot: index } => RepeaterListError::BrokenOrder { kind, index },
+            OrderFault::Missed { slot: index } => RepeaterListError::NotInOrder {
+                slot: RepeaterSlot { kind, index },
+            },
+        }))
     }
 
     /// The record in `slot`, or `None` for an empty slot.
     #[must_use]
     pub fn get(&self, slot: RepeaterSlot) -> Option<&RepeaterRecord> {
-        let entry = self.entries.iter().find(|(stored, _)| *stored == slot);
-        entry.map(|(_, record)| record)
+        let found = self.iter().find(|(stored, _)| *stored == slot);
+        found.map(|(_, record)| record)
     }
 
     /// The record in `slot`, to change it.
     pub fn get_mut(&mut self, slot: RepeaterSlot) -> Option<&mut RepeaterRecord> {
-        let entry = self.entries.iter_mut().find(|(stored, _)| *stored == slot);
-        entry.map(|(_, record)| record)
+        let found = self.iter_mut().find(|(stored, _)| *stored == slot);
+        found.map(|(_, record)| record)
     }
 
-    /// Add a record at the end of the list.
+    /// Add a record at the end of the list, and return its slot.
     ///
     /// # Errors
     ///
-    /// Returns [`RepeaterListError::TooManyRecords`] for a full list, which
-    /// stays as it was.
-    pub fn push(&mut self, record: RepeaterRecord) -> Result<(), RepeaterListError> {
-        self.insert(self.len(), record)
+    /// Returns [`RepeaterListError::Full`] for a list without a free slot.
+    pub fn push(&mut self, record: RepeaterRecord) -> Result<RepeaterSlot, RepeaterListError> {
+        self.insert(record, None)
     }
 
-    /// Add a record in front of the one at `position`, counted from 0. The
-    /// records then lie in the slots from 0 on, in the order of the list.
+    /// Add a record in front of the one in the slot `next`, and return its slot.
     ///
     /// # Errors
     ///
-    /// Returns [`RepeaterListError::TooManyRecords`] for a full list and
-    /// [`RepeaterListError::NoSuchPosition`] for a position past the end. The
-    /// list then stays as it was.
-    pub fn insert(
+    /// Returns [`RepeaterListError::NoRecord`] when there is none in `next`, and
+    /// [`RepeaterListError::Full`] for a list without a free slot.
+    pub fn insert_before(
         &mut self,
-        position: usize,
+        next: RepeaterSlot,
         record: RepeaterRecord,
+    ) -> Result<RepeaterSlot, RepeaterListError> {
+        self.require(next)?;
+        self.insert(record, Some(next.index))
+    }
+
+    /// Take the record out of `slot` and return it.
+    ///
+    /// A record that could not be read is gone too, but `None` is returned, as for
+    /// an empty slot.
+    pub fn remove(&mut self, slot: RepeaterSlot) -> Option<RepeaterRecord> {
+        if slot.kind == self.kind {
+            self.records.remove(slot.index)
+        } else {
+            None
+        }
+    }
+
+    /// Move the record in `slot` in front of the one in the slot `next`. Both keep
+    /// their slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepeaterListError::NoRecord`] when there is none in one of them.
+    pub fn move_before(
+        &mut self,
+        slot: RepeaterSlot,
+        next: RepeaterSlot,
     ) -> Result<(), RepeaterListError> {
-        self.check_position(position, self.len() + 1)?;
-        let mut records = self.to_records();
-        records.insert(position, record);
-        self.arrange(records)
-    }
-
-    /// Take out the record at `position`, counted from 0. The others then lie
-    /// in the slots from 0 on, in the order of the list.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RepeaterListError::NoSuchPosition`] when the list is shorter.
-    pub fn remove(&mut self, position: usize) -> Result<RepeaterRecord, RepeaterListError> {
-        self.check_position(position, self.len())?;
-        let mut records = self.to_records();
-        let record = records.remove(position);
-        self.arrange(records)?;
-        Ok(record)
-    }
-
-    /// Store the list in place of the one that `memory` holds. A slot that is
-    /// empty before and after stays as it is.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RepeaterListError::NotRead`] when `memory` does not hold the
-    /// list; it then stays as it was.
-    pub fn store(&self, memory: &mut Configuration) -> Result<(), RepeaterListError> {
-        let order: Vec<u16> = self.entries.iter().map(|(slot, _)| slot.index).collect();
-        let mut records = vec![None; usize::from(self.kind.capacity())];
-        for ((slot, record), links) in self.entries.iter().zip(chain::links(&order)) {
-            let mut record = record.clone();
-            record.set_links(links);
-            if let Some(place) = records.get_mut(usize::from(slot.index)) {
-                *place = Some(record.to_bytes());
-            }
-        }
-        let slots = memory
-            .bytes_mut(self.kind.table())?
-            .chunks_mut(PAGE_SIZE)
-            .flat_map(|page| page.as_chunks_mut().0);
-        for (slot, record) in slots.zip(records) {
-            if let Some(record) = record {
-                *slot = record;
-            } else if !record::is_empty_slot(slot) {
-                *slot = EMPTY_SLOT;
-            }
-        }
-        memory
-            .bytes_mut(self.kind.ends())?
-            .copy_from_slice(&chain::pair_bytes(chain::ends(&order)));
+        self.require(slot)?;
+        self.require(next)?;
+        self.records.relocate(slot.index, Some(next.index));
         Ok(())
     }
 
-    const fn check_position(&self, position: usize, end: usize) -> Result<(), RepeaterListError> {
-        if position < end {
+    /// Move the record in `slot` to the end of the list. It keeps its slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepeaterListError::NoRecord`] when there is none.
+    pub fn move_to_end(&mut self, slot: RepeaterSlot) -> Result<(), RepeaterListError> {
+        self.require(slot)?;
+        self.records.relocate(slot.index, None);
+        Ok(())
+    }
+
+    /// Take the present order for the one to store.
+    ///
+    /// This mends the order of a list with [`RepeaterListError::BrokenOrder`] or
+    /// [`RepeaterListError::NotInOrder`], so that the radio shows every record again.
+    /// Whatever adds, removes or moves a record does the same.
+    pub fn mend_order(&mut self) {
+        self.records.mend_order();
+    }
+
+    /// Take out every record, those that could not be read too.
+    pub fn clear(&mut self) {
+        self.records = Chain::new();
+    }
+
+    /// Lock out every repeater of `area`, or let the DR scan stop at them again.
+    /// Returns how many repeaters there are.
+    ///
+    /// The radio stores no lockout for a group. It sets that of each repeater in it,
+    /// as this function does.
+    pub fn set_locked_out(&mut self, area: RepeaterArea, locked_out: bool) -> usize {
+        let records = self.records.iter_mut().map(|(_, record)| record);
+        let inside = records.filter(|record| record.place().is_some_and(|it| area.contains(it)));
+        inside
+            .map(|record| record.set_locked_out(locked_out))
+            .count()
+    }
+
+    /// Store the list in place of the one that `memory` holds.
+    ///
+    /// An unchanged list alters no byte. A changed one alters the changed records, the
+    /// slot numbers beside a record that came, went or was moved, and slot numbers that
+    /// were wrong.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRead`] when `memory` does not hold the list; it then stays as it
+    /// was.
+    pub fn store(&self, memory: &mut Configuration) -> Result<(), NotRead> {
+        if Self::read(memory, self.kind)? == *self {
+            return Ok(());
+        }
+        let pages = memory.bytes_mut(self.kind.table())?.chunks_mut(PAGE_SIZE);
+        let ends = self
+            .records
+            .write(pages.flat_map(|page| page.as_chunks_mut().0));
+        memory.bytes_mut(self.kind.ends())?.copy_from_slice(&ends);
+        Ok(())
+    }
+
+    fn insert(
+        &mut self,
+        record: RepeaterRecord,
+        next: Option<u16>,
+    ) -> Result<RepeaterSlot, RepeaterListError> {
+        let kind = self.kind;
+        let free = self.records.first_free(kind.capacity());
+        let index = free.ok_or(RepeaterListError::Full { kind })?;
+        self.records.insert(index, record, next);
+        Ok(RepeaterSlot { kind, index })
+    }
+
+    fn require(&self, slot: RepeaterSlot) -> Result<(), RepeaterListError> {
+        if slot.kind == self.kind && self.records.uses(slot.index) {
             Ok(())
         } else {
-            Err(RepeaterListError::NoSuchPosition {
+            Err(RepeaterListError::NoRecord {
                 kind: self.kind,
-                position,
-                count: self.len(),
+                slot,
             })
         }
-    }
-
-    fn to_records(&self) -> Vec<RepeaterRecord> {
-        self.iter().map(|(_, record)| record.clone()).collect()
-    }
-
-    /// Take these records in this order, in the slots from 0 on.
-    fn arrange(&mut self, records: Vec<RepeaterRecord>) -> Result<(), RepeaterListError> {
-        let kind = self.kind;
-        let count = records.len();
-        if count > usize::from(kind.capacity()) {
-            return Err(RepeaterListError::TooManyRecords { kind, count });
-        }
-        self.entries = (0..kind.capacity())
-            .zip(records)
-            .map(|(index, mut record)| {
-                record.set_links([None, None]);
-                (RepeaterSlot { kind, index }, record)
-            })
-            .collect();
-        Ok(())
-    }
-}
-
-impl TryFrom<(RepeaterListKind, Vec<RepeaterRecord>)> for RepeaterList {
-    type Error = RepeaterListError;
-    fn try_from(
-        (kind, records): (RepeaterListKind, Vec<RepeaterRecord>),
-    ) -> Result<Self, Self::Error> {
-        Self::from_records(kind, records)
     }
 }
 
@@ -547,7 +482,10 @@ impl IntoIterator for RepeaterList {
     type Item = (RepeaterSlot, RepeaterRecord);
     type IntoIter = std::vec::IntoIter<Self::Item>;
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
+        let kind = self.kind;
+        let records = self.records.into_entries();
+        let records = records.map(|(index, record)| (RepeaterSlot { kind, index }, record));
+        records.collect::<Vec<_>>().into_iter()
     }
 }
 
@@ -561,171 +499,37 @@ impl<'a> IntoIterator for &'a RepeaterList {
 
 /// The records of a [`RepeaterList`] in its order, each with its slot.
 #[derive(Debug, Clone)]
-pub struct RepeaterListIter<'a>(std::slice::Iter<'a, (RepeaterSlot, RepeaterRecord)>);
+pub struct RepeaterListIter<'a> {
+    kind: RepeaterListKind,
+    records: Entries<'a, RepeaterRecord, REPEATER_RECORD_SIZE>,
+}
 
 impl<'a> Iterator for RepeaterListIter<'a> {
     type Item = (RepeaterSlot, &'a RepeaterRecord);
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|(slot, record)| (*slot, record))
+        let kind = self.kind;
+        let (index, record) = self.records.next()?;
+        Some((RepeaterSlot { kind, index }, record))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
+        self.records.size_hint()
     }
 }
 
 impl DoubleEndedIterator for RepeaterListIter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.0.next_back().map(|(slot, record)| (*slot, record))
+        let kind = self.kind;
+        let (index, record) = self.records.next_back()?;
+        Some((RepeaterSlot { kind, index }, record))
     }
 }
 
-impl ExactSizeIterator for RepeaterListIter<'_> {}
 impl std::iter::FusedIterator for RepeaterListIter<'_> {}
 
-/// The names of the world regions, countries and groups that a
-/// [`RepeaterRecord`] refers to, and the voice codes of the countries and
-/// groups.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepeaterNames {
-    regions: Vec<StoredText<REPEATER_TEXT_SIZE>>,
-    countries: Vec<StoredText<REPEATER_TEXT_SIZE>>,
-    groups: Vec<StoredText<REPEATER_TEXT_SIZE>>,
-    country_voices: Vec<VoiceCode>,
-    group_voices: Vec<VoiceCode>,
-}
-
-impl RepeaterNames {
-    /// Where the names and codes are in the memory.
-    #[must_use]
-    pub fn regions() -> Vec<Region> {
-        vec![
-            COUNTRY_VOICES,
-            GROUP_VOICES,
-            REGION_NAMES,
-            COUNTRY_NAMES,
-            GROUP_NAMES,
-        ]
-    }
-
-    /// Read the names and codes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RepeaterListError::NotRead`] when they were not read,
-    /// [`RepeaterListError::MalformedName`] for a name that is no
-    /// [`StoredText`], and [`RepeaterListError::MalformedVoiceCode`] for a code
-    /// that [`VoiceCode::from_bytes`] refuses.
-    pub fn read(memory: &Configuration) -> Result<Self, RepeaterListError> {
-        Ok(Self {
-            regions: read_names(memory, REGION_NAMES)?,
-            countries: read_names(memory, COUNTRY_NAMES)?,
-            groups: read_names(memory, GROUP_NAMES)?,
-            country_voices: read_voices(memory, COUNTRY_VOICES)?,
-            group_voices: read_voices(memory, GROUP_VOICES)?,
-        })
-    }
-
-    /// The name of a world region.
-    #[must_use]
-    pub fn region(&self, index: RegionIndex) -> &StoredText<REPEATER_TEXT_SIZE> {
-        named(&self.regions, usize::from(index.get()))
-    }
-
-    /// The name of a country.
-    #[must_use]
-    pub fn country(&self, index: CountryIndex) -> &StoredText<REPEATER_TEXT_SIZE> {
-        named(&self.countries, usize::from(index.get()))
-    }
-
-    /// The name of a group.
-    #[must_use]
-    pub fn group(&self, index: GroupIndex) -> &StoredText<REPEATER_TEXT_SIZE> {
-        named(&self.groups, usize::from(index.get()))
-    }
-
-    /// Change the name of a world region.
-    pub fn set_region(&mut self, index: RegionIndex, name: StoredText<REPEATER_TEXT_SIZE>) {
-        rename(&mut self.regions, usize::from(index.get()), name);
-    }
-
-    /// Change the name of a country.
-    pub fn set_country(&mut self, index: CountryIndex, name: StoredText<REPEATER_TEXT_SIZE>) {
-        rename(&mut self.countries, usize::from(index.get()), name);
-    }
-
-    /// Change the name of a group.
-    pub fn set_group(&mut self, index: GroupIndex, name: StoredText<REPEATER_TEXT_SIZE>) {
-        rename(&mut self.groups, usize::from(index.get()), name);
-    }
-
-    /// The voice code of a country.
-    #[must_use]
-    pub fn country_voice(&self, index: CountryIndex) -> &VoiceCode {
-        self.country_voices
-            .get(usize::from(index.get()))
-            .unwrap_or(&VoiceCode::EMPTY)
-    }
-
-    /// The voice code of a group.
-    #[must_use]
-    pub fn group_voice(&self, index: GroupIndex) -> &VoiceCode {
-        self.group_voices
-            .get(usize::from(index.get()))
-            .unwrap_or(&VoiceCode::EMPTY)
-    }
-
-    /// Change the voice code of a country.
-    pub fn set_country_voice(&mut self, index: CountryIndex, code: VoiceCode) {
-        if let Some(entry) = self.country_voices.get_mut(usize::from(index.get())) {
-            *entry = code;
-        }
-    }
-
-    /// Change the voice code of a group.
-    pub fn set_group_voice(&mut self, index: GroupIndex, code: VoiceCode) {
-        if let Some(entry) = self.group_voices.get_mut(usize::from(index.get())) {
-            *entry = code;
-        }
-    }
-
-    /// Store the names and codes in place of those that `memory` holds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RepeaterListError::NotRead`] when `memory` does not hold them;
-    /// it then stays as it was.
-    pub fn store(&self, memory: &mut Configuration) -> Result<(), RepeaterListError> {
-        memory.require(&Self::regions())?;
-        for (region, names) in [
-            (REGION_NAMES, &self.regions),
-            (COUNTRY_NAMES, &self.countries),
-            (GROUP_NAMES, &self.groups),
-        ] {
-            let (stored, _none) = memory.bytes_mut(region)?.as_chunks_mut();
-            for (stored, name) in stored.iter_mut().zip(names) {
-                *stored = *name.as_bytes();
-            }
-        }
-        for (region, codes) in [
-            (COUNTRY_VOICES, &self.country_voices),
-            (GROUP_VOICES, &self.group_voices),
-        ] {
-            let (stored, _none) = memory.bytes_mut(region)?.as_chunks_mut();
-            for (stored, code) in stored.iter_mut().zip(codes) {
-                *stored = *code.as_bytes();
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Why a list, a record, a name or a voice code cannot be read or changed.
+/// Why a repeater or a hotspot, one of its fields or its list is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RepeaterListError {
-    /// The list or the names were not read from the radio.
-    #[error("the repeaters, the hotspots or their names were not read: {0}")]
-    NotRead(#[from] NotRead),
     /// The list has [`RepeaterListKind::capacity`] slots.
     #[error("{kind} slot {index} is outside the list's {capacity} slots", capacity = kind.capacity())]
     SlotOutOfRange {
@@ -734,58 +538,40 @@ pub enum RepeaterListError {
         /// The slot that was asked for.
         index: u16,
     },
-    /// The list has no record at this position.
-    #[error("the {kind} list has {count} records, so none at position {position}, counted from 0")]
-    NoSuchPosition {
+    /// The list has no record in a slot.
+    #[error("the {kind} list has no record in {slot}")]
+    NoRecord {
         /// The list.
         kind: RepeaterListKind,
-        /// The position that was asked for.
-        position: usize,
-        /// How many records the list has.
-        count: usize,
+        /// The slot.
+        slot: RepeaterSlot,
     },
-    /// A name has no stored form, or its bytes are none.
-    #[error(transparent)]
-    Text(#[from] StoredTextError),
-    /// The stored name of a region, country or group is no [`StoredText`].
-    #[error("the name at {address:#07X} is not text followed by NUL padding")]
-    MalformedName {
-        /// Where the name is stored.
-        address: u32,
+    /// The list has room for [`RepeaterListKind::capacity`] records.
+    #[error("the {kind} list has room for {capacity} records", capacity = kind.capacity())]
+    Full {
+        /// The list.
+        kind: RepeaterListKind,
     },
-    /// A voice code has more than four characters, or another one than `A` to
-    /// `Z` and `0` to `9`.
-    #[error("voice code {code:?} is not up to four uppercase letters and digits")]
-    InvalidVoiceCode {
-        /// The code.
-        code: String,
+    /// A frequency is no multiple of 5 or 6.25 kHz from 30 kHz to 1399.995 MHz.
+    #[error("{hertz} Hz is no multiple of 5 or 6.25 kHz from 30 kHz to 1399.995 MHz")]
+    Frequency {
+        /// The frequency.
+        hertz: u32,
     },
-    /// A stored voice code is not capital letters and digits, filled with NUL
-    /// or `0xFF`.
-    #[error("voice code {bytes:02X?} is not uppercase letters and digits followed by padding")]
-    MalformedVoiceCode {
-        /// Its bytes.
-        bytes: [u8; VOICE_CODE_SIZE],
+    /// An offset is no multiple of 5 or 6.25 kHz up to 99.995 MHz.
+    #[error("the offset {hertz} Hz is no multiple of 5 or 6.25 kHz up to 99.995 MHz")]
+    Offset {
+        /// The offset.
+        hertz: u32,
     },
-    /// A callsign is not graphic ASCII and spaces, filled with NUL.
-    #[error("callsign field {bytes:02X?} is not graphic ASCII or space followed by NUL padding")]
-    MalformedCallsign {
-        /// Its bytes.
-        bytes: [u8; 8],
+    /// An offset is above [`RepeaterFrequency::max_offset`].
+    #[error("the offset {offset} is above {max}, the highest one on {frequency}", max = frequency.max_offset())]
+    OffsetTooLarge {
+        /// The offset.
+        offset: RepeaterOffset,
+        /// The frequency of the repeater.
+        frequency: RepeaterFrequency,
     },
-    /// A number is higher than the radio can store.
-    #[error("{field} {value} is outside its domain (maximum {max})")]
-    FieldOutOfRange {
-        /// What the number stands for.
-        field: &'static str,
-        /// The number.
-        value: u32,
-        /// The highest number.
-        max: u32,
-    },
-    /// A stored position is no place on the earth.
-    #[error(transparent)]
-    Position(#[from] ValidationError),
     /// A text is no frequency in megahertz with at most six decimals.
     #[error("{text:?} is not a decimal megahertz value with at most six fractional digits")]
     InvalidMegahertzText {
@@ -798,6 +584,43 @@ pub enum RepeaterListError {
         /// The minutes east of UTC.
         minutes: i16,
     },
+    /// There is no world region, country or group with this number.
+    #[error("there is no {table} {index}: there are {count}, counted from 0")]
+    IndexOutOfRange {
+        /// `world region`, `country` or `group`.
+        table: &'static str,
+        /// The number.
+        index: u32,
+        /// How many there are.
+        count: u32,
+    },
+    /// A voice code has more than four characters, or another one than `A` to
+    /// `Z` and `0` to `9`.
+    #[error("voice code {code:?} is not up to four uppercase letters and digits")]
+    InvalidVoiceCode {
+        /// The code.
+        code: String,
+    },
+    /// The stored callsign of a repeater or gateway is no
+    /// [`DstarCallsign`](crate::types::DstarCallsign).
+    #[error("the {field} {bytes:02X?} is not one to eight of A to Z, 0 to 9, / and space")]
+    MalformedCallsign {
+        /// `callsign` or `gateway`.
+        field: &'static str,
+        /// Its bytes.
+        bytes: [u8; 8],
+    },
+    /// A stored field has a value without a known meaning.
+    #[error("the {field} has the unknown value {value}")]
+    UnknownValue {
+        /// The field.
+        field: &'static str,
+        /// The value.
+        value: u8,
+    },
+    /// A stored position is no place on the earth.
+    #[error(transparent)]
+    Position(#[from] ValidationError),
     /// A stored record cannot be read.
     #[error("{slot}: {source}")]
     Record {
@@ -806,81 +629,30 @@ pub enum RepeaterListError {
         /// What is wrong with it.
         source: Box<Self>,
     },
-    /// The order leads to an empty slot, to no slot, to a record a second time,
-    /// or to one that names another record before it.
-    #[error("the {kind} list chain is broken at slot {index}")]
-    ChainBroken {
-        /// The list.
-        kind: RepeaterListKind,
-        /// The slot that the order leads to.
-        index: u16,
-    },
-    /// The order ends at another record than the stored last one.
-    #[error("the {kind} list chain ends at {chain:?}, not the stored last slot {stored:?}")]
-    EndsMismatch {
-        /// The list.
-        kind: RepeaterListKind,
-        /// The slot where the order ends.
-        chain: Option<u16>,
-        /// The stored slot of the last record.
-        stored: Option<u16>,
-    },
-    /// The order misses a record.
-    #[error("{kind} slot {index} holds a record outside the list chain")]
-    UnchainedRecord {
-        /// The list.
-        kind: RepeaterListKind,
+    /// The stored order does not lead to a record, so the radio does not show it.
+    #[error("the order of the list does not lead to {slot}")]
+    NotInOrder {
         /// The slot of the record.
-        index: u16,
+        slot: RepeaterSlot,
     },
-    /// The list has room for [`RepeaterListKind::capacity`] records.
-    #[error("{count} records exceed the {kind} list's {capacity} slots", capacity = kind.capacity())]
-    TooManyRecords {
+    /// The stored order leads to a slot that the list does not have, or to one for a
+    /// second time. The radio then takes the list for empty.
+    #[error("the order of the {kind} list breaks off at slot {index}")]
+    BrokenOrder {
         /// The list.
         kind: RepeaterListKind,
-        /// How many there would be.
-        count: usize,
+        /// The number of that slot.
+        index: u16,
     },
-}
-
-/// The names of a table.
-fn read_names(
-    memory: &Configuration,
-    table: Region,
-) -> Result<Vec<StoredText<REPEATER_TEXT_SIZE>>, RepeaterListError> {
-    let (stored, _none) = memory.bytes(table)?.as_chunks();
-    let addresses = (table.start()..).step_by(REPEATER_TEXT_SIZE);
-    addresses
-        .zip(stored)
-        .map(|(address, bytes)| {
-            StoredText::from_bytes(*bytes)
-                .map_err(|_malformed| RepeaterListError::MalformedName { address })
-        })
-        .collect()
-}
-
-/// The voice codes of a table.
-fn read_voices(memory: &Configuration, table: Region) -> Result<Vec<VoiceCode>, RepeaterListError> {
-    let (stored, _none) = memory.bytes(table)?.as_chunks();
-    stored
-        .iter()
-        .map(|bytes| VoiceCode::from_bytes(*bytes))
-        .collect()
-}
-
-fn named(
-    names: &[StoredText<REPEATER_TEXT_SIZE>],
-    index: usize,
-) -> &StoredText<REPEATER_TEXT_SIZE> {
-    names.get(index).unwrap_or(&StoredText::EMPTY)
-}
-
-fn rename(
-    names: &mut [StoredText<REPEATER_TEXT_SIZE>],
-    index: usize,
-    name: StoredText<REPEATER_TEXT_SIZE>,
-) {
-    if let Some(entry) = names.get_mut(index) {
-        *entry = name;
-    }
+    /// The repeater list was to be a file of hotspots, or the hotspot list one of
+    /// repeaters.
+    #[error("the {kind} list belongs into another file")]
+    OtherList {
+        /// The list.
+        kind: RepeaterListKind,
+    },
+    /// A record without a [place](RepeaterRecord::place) was to be in a file of
+    /// repeaters.
+    #[error("the record has no world region, country and group")]
+    NoPlace,
 }
