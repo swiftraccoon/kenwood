@@ -21,9 +21,12 @@
 //! | the own callsigns for D-STAR, read only | [`MyCallsignList`] |
 //! | the received D-STAR calls, read only | [`rx_history::RxHistory`] |
 //! | the Mic-E codes of radio models | [`mic_e::MicETypeCodeTables`] |
-//! | the stored GPS positions | [`position::PositionMemory`] |
+//! | the stored GPS positions and the target point | [`position::PositionMemory`] |
+//! | the received APRS stations | [`aprs_stations::AprsStations`] |
+//! | the received and sent APRS messages | [`aprs_messages::AprsMessages`] |
+//! | the names of the voice messages, and how they are repeated | [`voice_message::VoiceMessages`] |
+//! | where the DV Gateway sends a call to | [`gateway_destination::GatewayDestinations`] |
 //! | the Wi-Fi networks | [`AccessPointList`] |
-//! | the address of the reflector list | [`ReflectorHostsUrlCopies`] |
 //! | the paired Bluetooth devices | [`PairedDeviceList`] |
 //! | the start-up picture | [`StartupPicture`] |
 //! | reading any part of a radio's memory | [`UsbRadio::read_memory`] |
@@ -41,10 +44,7 @@
 //! [`UsbRadio::read_memory`]: crate::UsbRadio::read_memory
 //! [`UsbRadio::restore`]: crate::UsbRadio::restore
 
-pub use access_point::{
-    AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, ReflectorHostsUrlCopies,
-    ReflectorHostsUrlError,
-};
+pub use access_point::{AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity};
 pub use bluetooth::{PairedDevice, PairedDeviceError, PairedDeviceList};
 pub use channels::{
     CallBand, CallChannel, CallChannelEntry, CallMode, ChannelEdit, ChannelNameEdit, Channels,
@@ -82,6 +82,9 @@ pub use text_field_update::{
 };
 
 pub mod access_point;
+mod aprs_list;
+pub mod aprs_messages;
+pub mod aprs_stations;
 pub mod bluetooth;
 pub mod callsign_list;
 pub mod card;
@@ -89,12 +92,14 @@ mod chain;
 pub mod channels;
 pub(crate) mod configuration;
 pub mod dtmf;
+pub mod gateway_destination;
 pub mod menu_fields;
 mod menu_patch;
 mod menu_policy;
 pub mod mic_e;
 mod my_callsigns;
 pub mod position;
+mod record;
 pub mod repeater_list;
 pub mod restore;
 pub mod rx_history;
@@ -105,6 +110,7 @@ mod terminal;
 mod text;
 mod text_field_update;
 pub mod vfo;
+pub mod voice_message;
 
 /// The version of the program MCP-D750 from which the registry of menu fields
 /// was made.

@@ -431,6 +431,17 @@ pub enum ValidationError {
         /// The highest number.
         max: u64,
     },
+    /// A latitude or a longitude in decimal degrees is beyond its limit, or is no
+    /// number.
+    #[error("{angle} {degrees} is not from -{max} to {max}")]
+    DegreesOutOfRange {
+        /// [`SettingName::LatitudeDegrees`] or [`SettingName::LongitudeDegrees`].
+        angle: SettingName,
+        /// The degrees.
+        degrees: String,
+        /// The most degrees.
+        max: u8,
+    },
     /// A text does not name a channel of the type. Memory channels are `000` to
     /// `999`, `L00` to `L49`, `U00` to `U49` and `Pri`; weather channels are `A01`
     /// to `A10`.

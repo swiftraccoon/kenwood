@@ -1,22 +1,30 @@
 //! The codes by which the station list names the radio of an APRS station.
 //!
-//! A station that sends its position in the Mic-E format also sends a code for
-//! its model, and the station list shows the name that belongs to the code.
-//! These tables add up to five codes each to the ones that the firmware knows
-//! of Kenwood's handheld radios, Kenwood's mobile radios and Yaesu's radios.
-//! How the radio compares a received code with them is unknown.
-//!
 //! ```
 //! use kenwood_tmd750::memory::Configuration;
 //! use kenwood_tmd750::memory::mic_e::{MicEFamily, MicETypeCode, MicETypeCodeTables};
 //!
 //! fn name_a_model(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut tables = MicETypeCodeTables::read(memory)?;
-//!     tables.set(MicEFamily::Yaesu, 0, MicETypeCode::new('_', "FT-99")?)?;
+//!     tables.set(MicEFamily::Yaesu, 0, MicETypeCode::new('z', "FT-99")?)?;
 //!     tables.store(memory)?;
 //!     Ok(())
 //! }
 //! ```
+//!
+//! The text of a position in the Mic-E format can have a code for the model of the
+//! radio around it. The station list shows the name that belongs to the code, and
+//! the text without the code. These tables add up to five codes for each of three
+//! families of radios. An entry applies to a text of this form:
+//!
+//! | Family | First character | At the end |
+//! |---|---|---|
+//! | Kenwood's handheld radios | `>` | the code |
+//! | Kenwood's mobile radios | `]` | the code |
+//! | Yaesu's radios | a grave accent | `_` and the code |
+//!
+//! The codes that the firmware knows itself come first: an entry with the code `^`
+//! of the TH-D74 among the handheld radios has no effect.
 //!
 //! # Stored format
 //!
@@ -54,6 +62,9 @@ pub const MIC_E_MODEL_SIZE: usize = 15;
 
 /// The three tables, one after the other.
 const TABLES: Region = Region::const_new(0x800, 0x8F0);
+
+/// An entry as the memory has it.
+type StoredEntry = [u8; MIC_E_ENTRY_SIZE];
 
 /// The radios that a table is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -185,16 +196,16 @@ const fn is_model_byte(byte: u8) -> bool {
 }
 
 /// Whether a stored entry is unused.
-fn is_unused(entry: &[u8; MIC_E_ENTRY_SIZE]) -> bool {
+fn is_unused(entry: &StoredEntry) -> bool {
     [[0; MIC_E_ENTRY_SIZE], [0xFF; MIC_E_ENTRY_SIZE]].contains(entry)
 }
 
 /// The tables of the three families. The default has no entry in any of them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct MicETypeCodeTables {
-    kenwood_handheld: [Option<MicETypeCode>; MIC_E_TABLE_ENTRIES],
-    kenwood_mobile: [Option<MicETypeCode>; MIC_E_TABLE_ENTRIES],
-    yaesu: [Option<MicETypeCode>; MIC_E_TABLE_ENTRIES],
+    kenwood_handheld: [StoredEntry; MIC_E_TABLE_ENTRIES],
+    kenwood_mobile: [StoredEntry; MIC_E_TABLE_ENTRIES],
+    yaesu: [StoredEntry; MIC_E_TABLE_ENTRIES],
 }
 
 impl MicETypeCodeTables {
@@ -204,49 +215,50 @@ impl MicETypeCodeTables {
         vec![TABLES]
     }
 
-    /// Read the tables.
+    /// Read the tables. An entry that cannot be read is in [`Self::unreadable`].
     ///
     /// # Errors
     ///
-    /// Returns [`MicETypeCodeError::NotRead`] when they were not read, and
-    /// [`MicETypeCodeError::Entry`] for an entry that
-    /// [`MicETypeCode::from_bytes`] refuses.
+    /// Returns [`MicETypeCodeError::NotRead`] when `memory` does not hold them.
     pub fn read(memory: &Configuration) -> Result<Self, MicETypeCodeError> {
-        let (stored, _none) = memory.bytes(TABLES)?.as_chunks();
+        let (entries, _none) = memory.bytes(TABLES)?.as_chunks();
+        let (stored, _none) = entries.as_chunks();
         let mut tables = Self::default();
-        for (family, stored) in MicEFamily::ALL
-            .into_iter()
-            .zip(stored.chunks(MIC_E_TABLE_ENTRIES))
-        {
-            let entries = tables.table_mut(family).iter_mut().zip(stored);
-            for (position, (entry, bytes)) in entries.enumerate() {
-                *entry = MicETypeCode::from_bytes(*bytes).map_err(|source| {
-                    MicETypeCodeError::Entry {
-                        family,
-                        position,
-                        source: Box::new(source),
-                    }
-                })?;
-            }
+        for (family, stored) in MicEFamily::ALL.into_iter().zip(stored) {
+            *tables.stored_mut(family) = *stored;
         }
         Ok(tables)
     }
 
-    /// The table of `family`, with `None` for an unused entry.
+    /// The table of `family`, with `None` for an entry that is unused or cannot be
+    /// read.
     #[must_use]
-    pub const fn table(&self, family: MicEFamily) -> &[Option<MicETypeCode>; MIC_E_TABLE_ENTRIES] {
-        match family {
-            MicEFamily::KenwoodHandheld => &self.kenwood_handheld,
-            MicEFamily::KenwoodMobile => &self.kenwood_mobile,
-            MicEFamily::Yaesu => &self.yaesu,
-        }
+    pub fn table(&self, family: MicEFamily) -> [Option<MicETypeCode>; MIC_E_TABLE_ENTRIES] {
+        self.stored(family)
+            .map(|entry| MicETypeCode::from_bytes(entry).ok().flatten())
     }
 
     /// The entry at `position` in the table of `family`, counted from 0, or
-    /// `None` for an unused one.
+    /// `None` for one that is unused or cannot be read.
     #[must_use]
-    pub fn get(&self, family: MicEFamily, position: usize) -> Option<&MicETypeCode> {
-        self.table(family).get(position)?.as_ref()
+    pub fn get(&self, family: MicEFamily, position: usize) -> Option<MicETypeCode> {
+        self.table(family).get(position).copied().flatten()
+    }
+
+    /// The entries that cannot be read, each as a [`MicETypeCodeError::Entry`].
+    /// [`Self::store`] keeps their bytes.
+    pub fn unreadable(&self) -> impl Iterator<Item = MicETypeCodeError> {
+        MicEFamily::ALL.into_iter().flat_map(|family| {
+            let entries = self.stored(family).iter().enumerate();
+            entries.filter_map(move |(position, &entry)| {
+                let source = Box::new(MicETypeCode::from_bytes(entry).err()?);
+                Some(MicETypeCodeError::Entry {
+                    family,
+                    position,
+                    source,
+                })
+            })
+        })
     }
 
     /// Put `code` at `position` in the table of `family`, in place of the entry
@@ -261,7 +273,7 @@ impl MicETypeCodeTables {
         position: usize,
         code: MicETypeCode,
     ) -> Result<(), MicETypeCodeError> {
-        *self.entry(family, position)? = Some(code);
+        *self.entry(family, position)? = code.to_bytes();
         Ok(())
     }
 
@@ -271,12 +283,14 @@ impl MicETypeCodeTables {
     ///
     /// Returns [`MicETypeCodeError::PositionOutOfRange`] past the fifth entry.
     pub fn clear(&mut self, family: MicEFamily, position: usize) -> Result<(), MicETypeCodeError> {
-        *self.entry(family, position)? = None;
+        let entry = self.entry(family, position)?;
+        if !is_unused(entry) {
+            *entry = [0; MIC_E_ENTRY_SIZE];
+        }
         Ok(())
     }
 
-    /// Store the tables in place of those that `memory` holds. An entry that is
-    /// unused before and after stays as it is.
+    /// Store the tables. An entry that was not changed keeps its bytes.
     ///
     /// # Errors
     ///
@@ -284,21 +298,22 @@ impl MicETypeCodeTables {
     /// it then stays as it was.
     pub fn store(&self, memory: &mut Configuration) -> Result<(), MicETypeCodeError> {
         let (stored, _none) = memory.bytes_mut(TABLES)?.as_chunks_mut();
-        let entries = MicEFamily::ALL.map(|family| self.table(family));
+        let entries = MicEFamily::ALL.map(|family| self.stored(family));
         for (stored, entry) in stored.iter_mut().zip(entries.into_iter().flatten()) {
-            if let Some(entry) = entry {
-                *stored = entry.to_bytes();
-            } else if !is_unused(stored) {
-                *stored = [0; MIC_E_ENTRY_SIZE];
-            }
+            *stored = *entry;
         }
         Ok(())
     }
 
-    const fn table_mut(
-        &mut self,
-        family: MicEFamily,
-    ) -> &mut [Option<MicETypeCode>; MIC_E_TABLE_ENTRIES] {
+    const fn stored(&self, family: MicEFamily) -> &[StoredEntry; MIC_E_TABLE_ENTRIES] {
+        match family {
+            MicEFamily::KenwoodHandheld => &self.kenwood_handheld,
+            MicEFamily::KenwoodMobile => &self.kenwood_mobile,
+            MicEFamily::Yaesu => &self.yaesu,
+        }
+    }
+
+    const fn stored_mut(&mut self, family: MicEFamily) -> &mut [StoredEntry; MIC_E_TABLE_ENTRIES] {
         match family {
             MicEFamily::KenwoodHandheld => &mut self.kenwood_handheld,
             MicEFamily::KenwoodMobile => &mut self.kenwood_mobile,
@@ -310,10 +325,17 @@ impl MicETypeCodeTables {
         &mut self,
         family: MicEFamily,
         position: usize,
-    ) -> Result<&mut Option<MicETypeCode>, MicETypeCodeError> {
-        self.table_mut(family)
+    ) -> Result<&mut StoredEntry, MicETypeCodeError> {
+        self.stored_mut(family)
             .get_mut(position)
             .ok_or(MicETypeCodeError::PositionOutOfRange { position })
+    }
+}
+
+impl fmt::Debug for MicETypeCodeTables {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tables = MicEFamily::ALL.map(|family| (family, self.table(family)));
+        formatter.debug_map().entries(tables).finish()
     }
 }
 

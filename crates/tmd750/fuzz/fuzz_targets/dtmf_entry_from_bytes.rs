@@ -15,7 +15,7 @@ fuzz_target!(|data: &[u8]| {
             "a decoded entry keeps every byte"
         );
         assert_eq!(
-            DtmfMemoryEntry::new(entry.name(), entry.code()),
+            DtmfMemoryEntry::new(&entry.name().to_string(), entry.code()),
             Ok(entry),
             "a decoded entry is accepted back unchanged"
         );

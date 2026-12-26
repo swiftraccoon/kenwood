@@ -834,7 +834,10 @@ fn open_d750(file: &Path, require_access_points: bool) -> Result<Settings, Failu
     let configuration = Configuration::read_d750(&saved, require_access_points)
         .map_err(|source| contents_error(source.into()))?;
     if require_access_points || configuration.covers(ACCESS_POINT_LIST) {
-        let _networks = crate::memory::AccessPointList::read(&configuration)?;
+        let networks = crate::memory::AccessPointList::read(&configuration)?;
+        if let Some(error) = networks.unreadable().next() {
+            return Err(error.into());
+        }
     }
     Settings::new(configuration).map_err(contents_error)
 }

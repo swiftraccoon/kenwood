@@ -39,8 +39,7 @@ pub use file::{
 pub use memory::{
     AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, Channels, ChannelsError,
     Configuration, PairedDevice, PairedDeviceError, PairedDeviceList, PatchPlanner, PatchSet,
-    ReflectorHostsUrlCopies, ReflectorHostsUrlError, StartupPicture, StartupPictureError,
-    TerminalGatewayRoute,
+    StartupPicture, StartupPictureError, TerminalGatewayRoute,
 };
 pub use pc_output::PcOutput;
 pub use protocol::cat::{Command, Response};

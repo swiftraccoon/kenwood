@@ -107,10 +107,13 @@ fn new_takes_printable_ascii_only() {
 fn an_edit_of_tables_that_were_never_written_leaves_the_other_entries_alone() -> TestResult {
     let before = tables_of(0xFF)?;
     let mut tables = MicETypeCodeTables::read(&before)?;
-    assert_eq!(tables, MicETypeCodeTables::default());
+    for family in MicEFamily::ALL {
+        assert_eq!(tables.table(family), [None; 5], "{family}");
+    }
+    tables.clear(MicEFamily::Yaesu, 0)?;
     let mut after = before.clone();
     tables.store(&mut after)?;
-    assert_eq!(after, before);
+    assert_eq!(after, before, "it was unused before");
     let added = MicETypeCode::new('*', "TM-D750")?;
     tables.set(MicEFamily::KenwoodMobile, 0, added)?;
     tables.store(&mut after)?;
@@ -140,7 +143,7 @@ fn an_edit_rewrites_only_its_entry_in_the_page() -> TestResult {
     let stored = MicETypeCode::new('_', "FT-99")?;
     before.put(0x8C0, &stored.to_bytes())?;
     let mut tables = MicETypeCodeTables::read(&before)?;
-    assert_eq!(tables.get(MicEFamily::Yaesu, 2), Some(&stored));
+    assert_eq!(tables.get(MicEFamily::Yaesu, 2), Some(stored));
     assert_eq!(tables.get(MicEFamily::Yaesu, 1), None);
     let mut after = before.clone();
     tables.store(&mut after)?;
@@ -167,20 +170,33 @@ fn an_edit_rewrites_only_its_entry_in_the_page() -> TestResult {
 }
 
 #[test]
-fn a_malformed_stored_entry_names_its_table_and_position() -> TestResult {
-    let mut memory = tables_of(0)?;
-    memory.put(0x860, &[0x07; MIC_E_ENTRY_SIZE])?;
-    let read = MicETypeCodeTables::read(&memory);
-    assert!(
-        matches!(
-            read,
-            Err(MicETypeCodeError::Entry {
-                family: MicEFamily::KenwoodMobile,
-                position: 1,
-                ..
-            })
-        ),
-        "{read:?}"
-    );
+fn an_entry_that_cannot_be_read_does_not_hide_the_others() -> TestResult {
+    let mut before = tables_of(0)?;
+    let good = MicETypeCode::new('_', "FT-99")?;
+    before.put(0x860, &[0x07; MIC_E_ENTRY_SIZE])?;
+    before.put(0x870, &good.to_bytes())?;
+    let mut tables = MicETypeCodeTables::read(&before)?;
+    let mobile = MicEFamily::KenwoodMobile;
+    assert_eq!(tables.table(mobile), [None, None, Some(good), None, None]);
+    let unreadable: Vec<MicETypeCodeError> = tables.unreadable().collect();
+    let malformed = MicETypeCodeError::Entry {
+        family: mobile,
+        position: 1,
+        source: Box::new(MicETypeCodeError::Malformed {
+            bytes: [0x07; MIC_E_ENTRY_SIZE],
+        }),
+    };
+    assert_eq!(unreadable, [malformed]);
+
+    let mut after = before.clone();
+    tables.set(mobile, 4, good)?;
+    tables.store(&mut after)?;
+    let mut expected = before.clone();
+    expected.put(0x890, &good.to_bytes())?;
+    assert_eq!(after, expected, "the bad entry keeps its bytes");
+    tables.clear(mobile, 1)?;
+    assert_eq!(tables.unreadable().next(), None);
+    tables.store(&mut after)?;
+    assert_eq!(after.stored(0x860, 16)?, [0; 16]);
     Ok(())
 }

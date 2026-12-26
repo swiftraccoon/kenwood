@@ -1,19 +1,23 @@
-//! The devices that are paired with the radio over Bluetooth.
-//!
-//! The radio keeps ten of them; Menus 931 to 934 pair and connect them. A
-//! standard backup does not hold the list. The file that the radio saves with
-//! Menu 800 does.
+//! The devices that are paired with the radio over Bluetooth, up to ten.
 //!
 //! ```
 //! use kenwood_tmd750::memory::{Configuration, PairedDeviceList};
 //!
-//! fn forget_the_first(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
+//! fn forget_the_last(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut devices = PairedDeviceList::read(memory)?;
-//!     devices.clear(0)?;
+//!     if let Some(last) = devices.len().checked_sub(1) {
+//!         let _device = devices.remove(last);
+//!     }
 //!     devices.store(memory)?;
 //!     Ok(())
 //! }
 //! ```
+//!
+//! Menus 931 to 934 pair and connect the devices. A standard backup does not hold
+//! the list. The file that the radio saves with Menu 800 does.
+//!
+//! The newest device is the first. What the radio needs to connect to a device
+//! again is in another place, which this list does not change.
 //!
 //! # Stored format
 //!
@@ -21,19 +25,20 @@
 //!
 //! | Offset | Bytes | Field |
 //! |---|---|---|
-//! | 0 | 20 | name in UTF-8, filled with NUL |
+//! | 0 | 20 | name in UTF-8, cut after 19 bytes; a shorter one ends with a line feed |
 //! | 20 | 6 | address, last byte first |
 //! | 26 | 2 | unknown |
 //! | 28 | 4 | class of the device, little-endian |
 //! | 32 | 4 | unknown |
 //!
-//! A slot is empty when the six bytes of its address are `0xFF`; the radio
-//! fills all of it with `0xFF`. The bytes `0x51368..0x51400` after the slots
-//! have no known meaning and are kept.
+//! A slot is empty when the six bytes of its address are `0xFF`; the radio fills
+//! all of it with `0xFF`. The radio reads the slots up to the first empty one. The
+//! bytes `0x51368..0x51400` after the slots have no known meaning and are kept.
 //!
-//! With firmware 1.02, the ten bytes after the address of a paired computer
-//! were `00 00 30 01 0e 00 00 00 00 00`.
+//! With firmware 1.02, the ten bytes after the address of a paired computer were
+//! `00 00 30 01 0e 00 00 00 00 00`.
 
+use std::fmt;
 use std::ops::Range;
 
 use super::{Configuration, NotRead};
@@ -45,12 +50,14 @@ pub const PAIRED_DEVICE_SLOTS: usize = 10;
 
 const SLOT_SIZE: usize = 36;
 const NAME: Range<usize> = 0..20;
+/// The bytes of a name that the radio keeps.
+const NAME_LENGTH: usize = 19;
 const ADDRESS: Range<usize> = 20..26;
 const FLAGS: Range<usize> = 26..36;
 const EMPTY_SLOT: [u8; SLOT_SIZE] = [0xFF; SLOT_SIZE];
 
 /// A device that is paired with the radio.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PairedDevice {
     bytes: [u8; SLOT_SIZE],
 }
@@ -61,9 +68,9 @@ impl PairedDevice {
     ///
     /// # Errors
     ///
-    /// Returns [`PairedDeviceError::InvalidName`] for a name of more than 20
-    /// bytes or with a NUL in it, and [`PairedDeviceError::InvalidAddress`]
-    /// for the address `FF:FF:FF:FF:FF:FF`, which stands for an empty slot.
+    /// Returns [`PairedDeviceError::InvalidName`] as [`Self::set_name`] does, and
+    /// [`PairedDeviceError::InvalidAddress`] for the address
+    /// `FF:FF:FF:FF:FF:FF`, which stands for an empty slot.
     pub fn new(name: &str, address: [u8; 6], flags: [u8; 10]) -> Result<Self, PairedDeviceError> {
         if address == [0xFF; 6] {
             return Err(PairedDeviceError::InvalidAddress);
@@ -80,42 +87,42 @@ impl PairedDevice {
     }
 
     /// The device in a stored slot, or `None` for an empty one.
-    fn from_slot(bytes: [u8; SLOT_SIZE]) -> Result<Option<Self>, PairedDeviceError> {
+    fn from_slot(bytes: [u8; SLOT_SIZE]) -> Option<Self> {
         let device = Self { bytes };
-        if device.field(ADDRESS) == [0xFF; 6] {
-            return Ok(None);
-        }
-        let name = device.field(NAME);
-        if padded_utf8(name).is_none() {
-            return Err(PairedDeviceError::InvalidName {
-                bytes: name.to_vec(),
-            });
-        }
-        Ok(Some(device))
+        (device.field(ADDRESS) != [0xFF; 6]).then_some(device)
     }
 
-    /// The name that the device gave when it was paired.
+    /// The name that the device gave when it was paired. The radio keeps its first
+    /// 19 bytes; a character that was cut is left out.
     #[must_use]
-    pub fn name(&self) -> &str {
-        padded_utf8(self.field(NAME)).unwrap_or_default()
+    pub fn name(&self) -> String {
+        let stored = self.field(NAME);
+        let end = stored.iter().position(|byte| matches!(byte, 0 | b'\n'));
+        let mut name = end.and_then(|end| stored.get(..end)).unwrap_or(stored);
+        if let Err(error) = std::str::from_utf8(name)
+            && error.error_len().is_none()
+        {
+            name = name.get(..error.valid_up_to()).unwrap_or(name);
+        }
+        String::from_utf8_lossy(name).into_owned()
     }
 
     /// Give the device another name in the radio's list.
     ///
     /// # Errors
     ///
-    /// Returns [`PairedDeviceError::InvalidName`] for a name of more than 20
-    /// bytes or with a NUL in it.
+    /// Returns [`PairedDeviceError::InvalidName`] for a name of more than 19 bytes
+    /// and for one with a NUL or a line feed in it.
     pub fn set_name(&mut self, name: &str) -> Result<(), PairedDeviceError> {
-        let bytes = name.as_bytes();
-        if bytes.len() > NAME.len() || bytes.contains(&0) {
+        if name.len() > NAME_LENGTH || name.contains(['\0', '\n']) {
             return Err(PairedDeviceError::InvalidName {
-                bytes: bytes.to_vec(),
+                name: name.to_owned(),
             });
         }
+        let line = name.bytes().chain(*b"\n").take(NAME_LENGTH);
         let mut stored = [0; 20];
-        for (stored, byte) in stored.iter_mut().zip(bytes) {
-            *stored = *byte;
+        for (stored, byte) in stored.iter_mut().zip(line) {
+            *stored = byte;
         }
         self.put(NAME, &stored);
         Ok(())
@@ -159,10 +166,22 @@ impl PairedDevice {
     }
 }
 
-/// The devices that are paired with the radio. The default is an empty list.
+impl fmt::Debug for PairedDevice {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let class = self.class();
+        formatter
+            .debug_struct("PairedDevice")
+            .field("name", &self.name())
+            .field("class", &format_args!("{class:#08x}"))
+            .finish_non_exhaustive()
+    }
+}
+
+/// The devices that are paired with the radio, the newest first. The default is
+/// an empty list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct PairedDeviceList {
-    slots: [Option<PairedDevice>; PAIRED_DEVICE_SLOTS],
+    devices: Vec<PairedDevice>,
 }
 
 impl PairedDeviceList {
@@ -176,71 +195,85 @@ impl PairedDeviceList {
     ///
     /// # Errors
     ///
-    /// Returns [`PairedDeviceError::NotRead`] when the list was not read, and
-    /// [`PairedDeviceError::Entry`] for a device with a name that is no text.
+    /// Returns [`PairedDeviceError::NotRead`] when `memory` does not hold it.
     pub fn read(memory: &Configuration) -> Result<Self, PairedDeviceError> {
         let (stored, _rest) = memory.bytes(PAIRED_DEVICE_LIST)?.as_chunks();
-        let mut list = Self::default();
-        for (slot, (device, bytes)) in list.slots.iter_mut().zip(stored).enumerate() {
-            *device =
-                PairedDevice::from_slot(*bytes).map_err(|source| PairedDeviceError::Entry {
-                    slot,
-                    source: Box::new(source),
-                })?;
-        }
-        Ok(list)
+        let slots = stored.iter().take(PAIRED_DEVICE_SLOTS).copied();
+        Ok(Self {
+            devices: slots.filter_map(PairedDevice::from_slot).collect(),
+        })
     }
 
-    /// The device in `slot`, counted from 0, or `None` for an empty slot.
+    /// How many devices there are.
     #[must_use]
-    pub fn get(&self, slot: usize) -> Option<&PairedDevice> {
-        self.slots.get(slot)?.as_ref()
+    pub const fn len(&self) -> usize {
+        self.devices.len()
     }
 
-    /// The devices, each with its slot.
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (usize, &PairedDevice)> {
-        let slots = self.slots.iter().enumerate();
-        slots.filter_map(|(slot, device)| Some((slot, device.as_ref()?)))
+    /// Whether there are none.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.devices.is_empty()
     }
 
-    /// Put `device` into `slot`, in place of the one that is there.
+    /// The devices, the newest first.
+    pub fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &PairedDevice> + ExactSizeIterator + Clone {
+        self.devices.iter()
+    }
+
+    /// The device with this number, counted from 0 for the newest.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&PairedDevice> {
+        self.devices.get(index)
+    }
+
+    /// Take out the device with this number, counted from 0 for the newest.
+    /// Returns `None` past the last device.
+    pub fn remove(&mut self, index: usize) -> Option<PairedDevice> {
+        (index < self.len()).then(|| self.devices.remove(index))
+    }
+
+    /// Put `device` before the one with the number `index`, or after the last one
+    /// if `index` is [`Self::len`]. The radio puts a new device at 0.
     ///
     /// # Errors
     ///
-    /// Returns [`PairedDeviceError::SlotOutOfRange`] past the tenth slot.
-    pub fn set(&mut self, slot: usize, device: PairedDevice) -> Result<(), PairedDeviceError> {
-        *self.slot(slot)? = Some(device);
-        Ok(())
-    }
-
-    /// Empty `slot`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PairedDeviceError::SlotOutOfRange`] past the tenth slot.
-    pub fn clear(&mut self, slot: usize) -> Result<(), PairedDeviceError> {
-        *self.slot(slot)? = None;
+    /// Returns [`PairedDeviceError::Full`] when there are ten devices, and
+    /// [`PairedDeviceError::IndexOutOfRange`] beyond the end of the list.
+    pub fn insert(&mut self, index: usize, device: PairedDevice) -> Result<(), PairedDeviceError> {
+        let len = self.len();
+        if len >= PAIRED_DEVICE_SLOTS {
+            return Err(PairedDeviceError::Full);
+        }
+        if index > len {
+            return Err(PairedDeviceError::IndexOutOfRange { index, len });
+        }
+        self.devices.insert(index, device);
         Ok(())
     }
 
     /// Store the list.
     ///
+    /// The devices go into the first slots. The radio does not see a device after
+    /// an empty slot, so no gap is left. A list that was not changed alters no
+    /// byte.
+    ///
     /// # Errors
     ///
-    /// Returns [`PairedDeviceError::NotRead`] when the list was not read;
-    /// `memory` then stays as it was.
+    /// Returns [`PairedDeviceError::NotRead`] when `memory` does not hold the list;
+    /// it then stays as it was.
     pub fn store(&self, memory: &mut Configuration) -> Result<(), PairedDeviceError> {
+        if Self::read(memory)? == *self {
+            return Ok(());
+        }
         let (stored, _rest) = memory.bytes_mut(PAIRED_DEVICE_LIST)?.as_chunks_mut();
-        for (stored, device) in stored.iter_mut().zip(&self.slots) {
-            *stored = device.as_ref().map_or(EMPTY_SLOT, |device| device.bytes);
+        let mut devices = self.devices.iter();
+        for stored in stored.iter_mut().take(PAIRED_DEVICE_SLOTS) {
+            *stored = devices.next().map_or(EMPTY_SLOT, |device| device.bytes);
         }
         Ok(())
-    }
-
-    fn slot(&mut self, slot: usize) -> Result<&mut Option<PairedDevice>, PairedDeviceError> {
-        self.slots
-            .get_mut(slot)
-            .ok_or(PairedDeviceError::SlotOutOfRange { slot })
     }
 }
 
@@ -251,42 +284,153 @@ pub enum PairedDeviceError {
     /// The list was not read from the radio.
     #[error("the paired devices were not read: {0}")]
     NotRead(#[from] NotRead),
-    /// A name has more than 20 bytes, a NUL in it, or is not UTF-8.
-    #[error("the name of a paired device is not up to 20 bytes of UTF-8: {bytes:02X?}")]
+    /// A name has more than 19 bytes, or a NUL or a line feed in it.
+    #[error("the name of a paired device is not up to 19 bytes without a line feed: {name:?}")]
     InvalidName {
-        /// The bytes of the name.
-        bytes: Vec<u8>,
+        /// The name.
+        name: String,
     },
     /// The address `FF:FF:FF:FF:FF:FF` stands for an empty slot.
     #[error("no device has the address FF:FF:FF:FF:FF:FF")]
     InvalidAddress,
-    /// A stored device cannot be read.
-    #[error("paired device slot {slot}: {source}")]
-    Entry {
-        /// The slot, counted from 0.
-        slot: usize,
-        /// What is wrong with it.
-        #[source]
-        source: Box<Self>,
-    },
     /// The list has only [`PAIRED_DEVICE_SLOTS`] slots.
-    #[error("there is no paired device slot {slot}; the last one is 9")]
-    SlotOutOfRange {
-        /// The slot that was asked for.
-        slot: usize,
+    #[error("the radio keeps ten paired devices; remove one first")]
+    Full,
+    /// The list ends before that number.
+    #[error("the list has {len} paired devices, so none can go in at {index}")]
+    IndexOutOfRange {
+        /// The number that was asked for.
+        index: usize,
+        /// The number of devices.
+        len: usize,
     },
 }
 
-/// The text before the first NUL, unless something else follows it or it is
-/// not UTF-8.
-fn padded_utf8(bytes: &[u8]) -> Option<&str> {
-    let length = bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len());
-    let (text, padding) = bytes.split_at(length);
-    if padding.iter().any(|&byte| byte != 0) {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::super::configuration::fixture;
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const FLAGS: [u8; 10] = [0, 0, 0x30, 0x01, 0x0E, 0, 0, 0, 0, 0];
+
+    fn device(number: u8) -> Result<PairedDevice, PairedDeviceError> {
+        PairedDevice::new(&format!("Device {number}"), [0, 0, 0, 0, 0, number], FLAGS)
     }
-    std::str::from_utf8(text).ok()
+
+    /// A memory with these slots; `None` is an empty one.
+    fn memory(slots: &[Option<u8>]) -> Result<Configuration, Box<dyn std::error::Error>> {
+        let mut memory = fixture::whole(0x5A)?;
+        let stored = memory.bytes_mut(PAIRED_DEVICE_LIST)?.as_chunks_mut().0;
+        let slots = slots.iter().copied().chain(std::iter::repeat(None));
+        for (stored, slot) in stored.iter_mut().take(PAIRED_DEVICE_SLOTS).zip(slots) {
+            *stored = EMPTY_SLOT;
+            if let Some(number) = slot {
+                *stored = device(number)?.bytes;
+            }
+        }
+        Ok(memory)
+    }
+
+    fn names(list: &PairedDeviceList) -> Vec<String> {
+        list.iter().map(PairedDevice::name).collect()
+    }
+
+    #[test]
+    fn a_change_leaves_no_gap_between_the_devices() -> TestResult {
+        let mut three = memory(&[Some(1), Some(2), Some(3)])?;
+        let mut list = PairedDeviceList::read(&three)?;
+        assert_eq!(names(&list), ["Device 1", "Device 2", "Device 3"]);
+        assert_eq!(list.remove(0), Some(device(1)?), "the newest one");
+        assert_eq!(list.remove(2), None, "two are left");
+        list.store(&mut three)?;
+        assert!(three == memory(&[Some(2), Some(3)])?, "they moved up");
+
+        list.insert(0, device(4)?)?;
+        list.insert(3, device(5)?)?;
+        list.store(&mut three)?;
+        let four = memory(&[Some(4), Some(2), Some(3), Some(5)])?;
+        assert!(three == four, "one at each end");
+        Ok(())
+    }
+
+    #[test]
+    fn devices_after_a_gap_are_read_and_an_unchanged_list_alters_nothing() -> TestResult {
+        let mut memory_with_gap = memory(&[None, Some(1), None, Some(2)])?;
+        let before = memory_with_gap.clone();
+        let mut list = PairedDeviceList::read(&memory_with_gap)?;
+        assert_eq!(names(&list), ["Device 1", "Device 2"]);
+        list.store(&mut memory_with_gap)?;
+        assert!(memory_with_gap == before, "the gaps stay in an old list");
+        list.insert(2, device(3)?)?;
+        list.store(&mut memory_with_gap)?;
+        let closed = memory(&[Some(1), Some(2), Some(3)])?;
+        assert!(memory_with_gap == closed, "a changed list has none");
+        Ok(())
+    }
+
+    #[test]
+    fn the_list_takes_ten_devices() -> TestResult {
+        let mut list = PairedDeviceList::default();
+        let beyond = list.insert(1, device(0)?);
+        assert!(
+            matches!(
+                beyond,
+                Err(PairedDeviceError::IndexOutOfRange { index: 1, len: 0 })
+            ),
+            "{beyond:?}"
+        );
+        for number in 0..10 {
+            list.insert(0, device(number)?)?;
+        }
+        let eleventh = list.insert(0, device(10)?);
+        assert!(
+            matches!(eleventh, Err(PairedDeviceError::Full)),
+            "{eleventh:?}"
+        );
+        assert_eq!(list.len(), 10, "the others stay");
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_is_what_the_radio_keeps_of_a_line() -> TestResult {
+        let mut one = device(1)?;
+        for (stored, name) in [
+            (b"Phone\n\0\0\0\0\0\0\0\0\0\0\0\0\0\0", "Phone"),
+            (b"Phone\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", "Phone"),
+            (b"A name of 18 bytes\n\0", "A name of 18 bytes"),
+            (b"A name of 19 bytes.\0", "A name of 19 bytes."),
+            (b"\xFFPhone\0\0\0\0\0\0\0\0\0\0\0\0\0\0", "\u{FFFD}Phone"),
+        ] {
+            one.put(NAME, stored);
+            assert_eq!(one.name(), name, "{stored:02X?}");
+        }
+        // The radio cuts the seventh character of this one after its first byte.
+        let mut cut = [0; 20];
+        for (cut, byte) in cut.iter_mut().zip("\u{30B0}".repeat(7).bytes().take(19)) {
+            *cut = byte;
+        }
+        one.put(NAME, &cut);
+        assert_eq!(one.name(), "\u{30B0}".repeat(6), "without the cut one");
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_is_stored_as_the_radio_does() -> TestResult {
+        let mut one = device(1)?;
+        one.set_name("Car")?;
+        assert_eq!(one.field(NAME), b"Car\n\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        one.set_name("A name of 19 bytes.")?;
+        assert_eq!(one.field(NAME), b"A name of 19 bytes.\0", "no line feed");
+        for name in ["A name of 20 bytes..", "two\nlines", "a\0"] {
+            let result = one.set_name(name);
+            assert!(
+                matches!(&result, Err(PairedDeviceError::InvalidName { .. })),
+                "{name:?}: {result:?}"
+            );
+        }
+        assert_eq!(one.name(), "A name of 19 bytes.", "it keeps its name");
+        Ok(())
+    }
 }

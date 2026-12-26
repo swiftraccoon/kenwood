@@ -69,27 +69,17 @@ async fn settings_and_access_points_are_read_together() -> TestResult {
         "the settings and the four pages of the access point list"
     );
     assert_eq!(settings.differences(&factory()?), [], "the settings");
-    assert!(
-        networks.iter().all(|(_, network)| network.is_empty()),
-        "no network is stored"
-    );
+    assert!(networks.is_empty(), "no network is stored");
     assert_eq!(radio.host().machine().writes(), 0, "nothing was written");
     Ok(())
 }
 
 #[tokio::test]
-async fn an_access_point_read_error_is_reported_as_such() -> TestResult {
+async fn access_points_that_cannot_be_read_do_not_hide_the_settings() -> TestResult {
     let mut radio = fresh()?;
-    let error = failed(radio.read_settings_and_access_points().await)?;
-    assert!(
-        matches!(
-            error.failure(),
-            Failure::AccessPoints(AccessPointError::Entry { slot: 0, .. })
-        ),
-        "the access point list failed: {error}"
-    );
-    assert_eq!(error.written(), Written::Nothing, "{error}");
-    assert!(!error.needs_power_cycle(), "the session ended: {error}");
+    let (settings, networks) = radio.read_settings_and_access_points().await?;
+    assert_eq!(settings.differences(&factory()?), [], "the settings");
+    assert_eq!(networks.unreadable().count(), 7, "each slot is named");
     assert_eq!(radio.host().machine().writes(), 0, "nothing was written");
     Ok(())
 }
@@ -104,7 +94,7 @@ async fn a_setting_and_an_access_point_change_together_and_the_backup_takes_them
     let original = memory(&radio);
     let steps_seen = watch(&mut radio);
     let louder = Setting::BeepVolume.to("Level 7")?;
-    let network = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "secret", true)?;
+    let network = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "secret")?;
     let stored_network = network.clone();
     let report = radio
         .change_memory_with_access_points(&backup, move |memory| {
@@ -176,7 +166,7 @@ async fn a_backup_with_access_points_takes_them_back() -> TestResult {
     let backup = folder.file("before.d750");
     let mut radio = fresh()?;
     empty_access_points(&radio);
-    let old = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "secret", true)?;
+    let old = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "secret")?;
     let old_stored = old.clone();
     let _report = radio
         .change_memory_with_access_points(folder.file("old.d750"), move |memory| {
@@ -188,7 +178,7 @@ async fn a_backup_with_access_points_takes_them_back() -> TestResult {
         .await?;
     let original = memory(&radio);
 
-    let new = AccessPoint::new("Cafe", AccessPointSecurity::Open, "", false)?;
+    let new = AccessPoint::new("Cafe", AccessPointSecurity::Open, "")?;
     let new_stored = new.clone();
     let _report = radio
         .change_memory_with_access_points(&backup, move |memory| {
@@ -223,7 +213,7 @@ async fn standard_exports_leave_stored_networks_alone() -> TestResult {
     let folder = Folder::new()?;
     let mut radio = fresh()?;
     empty_access_points(&radio);
-    let network = AccessPoint::new("Cafe", AccessPointSecurity::Open, "", false)?;
+    let network = AccessPoint::new("Cafe", AccessPointSecurity::Open, "")?;
     let _report = radio
         .change_memory_with_access_points(folder.file("original.d750"), move |memory| {
             let mut networks = AccessPointList::read(memory)?;
@@ -307,7 +297,7 @@ async fn a_backup_with_an_empty_access_point_list_clears_the_networks() -> TestR
         })
         .await?;
 
-    let new = AccessPoint::new("Cafe", AccessPointSecurity::Open, "", false)?;
+    let new = AccessPoint::new("Cafe", AccessPointSecurity::Open, "")?;
     let new_stored = new.clone();
     let _report = radio
         .change_memory_with_access_points(folder.file("added.d750"), move |memory| {
@@ -334,10 +324,7 @@ async fn a_backup_with_an_empty_access_point_list_clears_the_networks() -> TestR
         "the setting and the access point page were written"
     );
     let (_, networks) = radio.read_settings_and_access_points().await?;
-    assert!(
-        networks.iter().all(|(_, network)| network.is_empty()),
-        "the list is empty"
-    );
+    assert!(networks.is_empty(), "the list is empty");
     assert!(memory(&radio) == original, "every byte is back");
     Ok(())
 }

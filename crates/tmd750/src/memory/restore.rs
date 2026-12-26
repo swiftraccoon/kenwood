@@ -34,12 +34,11 @@
 
 use std::fmt;
 
-use super::position::PositionMemory;
 use super::{
     AccessPointList, Configuration, ConfigurationError, MenuFieldId, MenuWritePolicy, NotRead,
     PairedDeviceList, StartupPicture,
 };
-use crate::protocol::mcp::regions::menu_regions;
+use crate::protocol::mcp::regions::{POSITION_MEMORY, menu_regions};
 use crate::radio::programming::PageReplacement;
 use crate::types::{Profile, Region};
 
@@ -55,7 +54,7 @@ pub enum RestoreExtra {
     AccessPoints,
     /// The devices that are paired over Bluetooth ([`PairedDeviceList`]).
     PairedDevices,
-    /// The stored positions ([`PositionMemory`]).
+    /// The stored positions ([`PositionMemory`](super::position::PositionMemory)).
     PositionMemory,
     /// The start-up picture of a profile ([`StartupPicture`]).
     StartupPicture(Profile),
@@ -72,7 +71,7 @@ impl RestoreExtra {
         match self {
             Self::AccessPoints => AccessPointList::regions(),
             Self::PairedDevices => PairedDeviceList::regions(),
-            Self::PositionMemory => PositionMemory::regions(),
+            Self::PositionMemory => POSITION_MEMORY.to_vec(),
             Self::StartupPicture(profile) => StartupPicture::regions(profile),
             Self::OperatingModes => Vec::new(),
         }

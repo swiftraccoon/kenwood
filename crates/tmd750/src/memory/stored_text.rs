@@ -9,8 +9,8 @@ mod tests;
 /// The byte that introduces a character from U+0101 to U+01FF.
 const LEAD_BYTE: u8 = 0x01;
 
-/// A name or memo in the form in which the lists of repeaters, hotspots,
-/// callsigns and positions store it: up to `N` bytes, filled with NUL.
+/// A name or memo in the form in which the lists of the radio store it: up to `N`
+/// bytes, filled with NUL.
 ///
 /// ```
 /// use kenwood_tmd750::memory::StoredText;

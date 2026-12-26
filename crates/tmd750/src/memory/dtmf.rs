@@ -1,21 +1,26 @@
 //! The channels of the automatic dialer: the DTMF memory (Menu 163) and the
 //! `EchoLink` memory (Menu 164).
 //!
-//! Each has ten channels with a name and a code, which the radio sends as DTMF
-//! tones. What it does with a channel that has a name and no code is unknown.
-//!
 //! ```
 //! use kenwood_tmd750::memory::Configuration;
 //! use kenwood_tmd750::memory::dtmf::{DtmfChannel, DtmfMemories, EchoLinkMemoryEntry};
 //!
-//! fn store_a_node(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
+//! fn store_two_nodes(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut memories = DtmfMemories::read(memory)?;
-//!     let node = EchoLinkMemoryEntry::new("W1AW-L", "123456")?;
-//!     memories.set_echolink(DtmfChannel::new(1)?, node);
+//!     let by_number = EchoLinkMemoryEntry::new("W1AW-L", "123456")?;
+//!     let by_callsign = EchoLinkMemoryEntry::new("W1AW", "")?;
+//!     memories.set_echolink(DtmfChannel::new(1)?, by_number);
+//!     memories.set_echolink(DtmfChannel::new(2)?, by_callsign);
 //!     memories.store(memory)?;
 //!     Ok(())
 //! }
 //! ```
+//!
+//! Each memory has ten channels with a name and a code, which the radio sends as
+//! DTMF tones. An `EchoLink` channel can have a name alone: the radio then sends
+//! the callsign in it as the command Connect by Call, `C`, two digits for each
+//! character and `#`. It stops at a character that is no letter or digit. What it
+//! does with a DTMF channel that has a name alone is unknown.
 //!
 //! # Stored format
 //!
@@ -26,15 +31,15 @@
 //! | `0x200` | 10 × 8 | codes of the `EchoLink` memory |
 //! | `0x250` | 10 × 8 | names of the `EchoLink` memory |
 //!
-//! Names and codes are ASCII, filled with NUL. A code has the characters `0` to
-//! `9`, `A` to `D`, `*` and `#`, and a space for a pause. A channel without a
-//! name and a code is unused.
+//! A name is a [`StoredText`]. A code has the characters `0` to `9`, `A` to `D`,
+//! `*` and `#`, and a space for a pause, and is filled with NUL. A channel without
+//! a name and a code is unused.
 
 use std::fmt;
 
 use checked_newtype::checked_integer_traits;
 
-use super::{Configuration, NotRead};
+use super::{Configuration, NotRead, StoredText, StoredTextError};
 use crate::types::Region;
 
 #[cfg(test)]
@@ -43,9 +48,9 @@ mod tests;
 
 /// The channels of each memory.
 pub const DTMF_MEMORY_CHANNELS: usize = 10;
-/// The characters that a name or a code of the DTMF memory can have.
+/// The bytes of a name and of a code of the DTMF memory.
 pub const DTMF_FIELD_SIZE: usize = 16;
-/// The characters that a name or a code of the `EchoLink` memory can have.
+/// The bytes of a name and of a code of the `EchoLink` memory.
 pub const ECHOLINK_FIELD_SIZE: usize = 8;
 
 /// A channel of the DTMF memory: a name and a code of up to 16 characters.
@@ -142,70 +147,68 @@ impl fmt::Display for DtmfChannel {
 
 /// What a channel holds: a name and a code of up to `N` characters. One of the
 /// two can be empty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DtmfEntry<const N: usize> {
     name: [u8; N],
     code: [u8; N],
 }
 
 impl<const N: usize> DtmfEntry<N> {
+    /// What an unused channel has.
+    const UNUSED: Self = Self {
+        name: [0; N],
+        code: [0; N],
+    };
+
     /// A channel with this name and code.
     ///
     /// # Errors
     ///
-    /// Returns [`DtmfMemoryError::InvalidName`] for a name of more than `N`
-    /// characters or with one that is not printable ASCII,
-    /// [`DtmfMemoryError::InvalidCode`] for a code of more than `N` characters
-    /// or with another one than `0` to `9`, `A` to `D`, `*`, `#` and the space,
-    /// and [`DtmfMemoryError::Empty`] when both are empty.
+    /// Returns [`DtmfMemoryError::Name`] for a name that is no [`StoredText`] of
+    /// `N` bytes, [`DtmfMemoryError::InvalidCode`] for a code of more than `N`
+    /// characters or with another one than `0` to `9`, `A` to `D`, `*`, `#` and the
+    /// space, and [`DtmfMemoryError::Empty`] when both are empty.
     pub fn new(name: &str, code: &str) -> Result<Self, DtmfMemoryError> {
-        let name_field = field(name, is_name_byte).ok_or_else(|| DtmfMemoryError::InvalidName {
-            name: name.to_owned(),
-            capacity: N,
-        })?;
-        let code_field = field(code, is_code_byte).ok_or_else(|| DtmfMemoryError::InvalidCode {
-            code: code.to_owned(),
-            capacity: N,
-        })?;
-        if name.is_empty() && code.is_empty() {
+        let name = *StoredText::<N>::new(name)?.as_bytes();
+        let mut stored = [0; N];
+        match stored.get_mut(..code.len()) {
+            Some(field) if code.bytes().all(is_code_byte) => field.copy_from_slice(code.as_bytes()),
+            _ => {
+                return Err(DtmfMemoryError::InvalidCode {
+                    code: code.to_owned(),
+                    capacity: N,
+                });
+            }
+        }
+        let entry = Self { name, code: stored };
+        if entry.is_unused() {
             return Err(DtmfMemoryError::Empty);
         }
-        Ok(Self {
-            name: name_field,
-            code: code_field,
-        })
+        Ok(entry)
     }
 
     /// The channel with this stored name and code, or `None` for an unused one.
     ///
     /// # Errors
     ///
-    /// Returns [`DtmfMemoryError::Malformed`] for a name or code that
-    /// [`Self::new`] refuses, or with something after its first NUL.
+    /// Returns [`DtmfMemoryError::Name`] or [`DtmfMemoryError::MalformedCode`] for a
+    /// name or a code that [`Self::new`] refuses, or that has something after its
+    /// first NUL.
     pub fn from_bytes(name: [u8; N], code: [u8; N]) -> Result<Option<Self>, DtmfMemoryError> {
-        let malformed = |bytes: &[u8; N]| DtmfMemoryError::Malformed {
-            bytes: bytes.to_vec(),
-        };
-        if text(&name, is_name_byte).is_none() {
-            return Err(malformed(&name));
-        }
-        if text(&code, is_code_byte).is_none() {
-            return Err(malformed(&code));
-        }
-        let unused = name.iter().chain(&code).all(|&byte| byte == 0);
-        Ok((!unused).then_some(Self { name, code }))
+        let entry = Self { name, code };
+        Ok(entry.checked()?.copied())
     }
 
     /// The name, which can be empty.
     #[must_use]
-    pub fn name(&self) -> &str {
-        text(&self.name, is_name_byte).unwrap_or_default()
+    pub fn name(&self) -> StoredText<N> {
+        StoredText::from_bytes(self.name).unwrap_or_default()
     }
 
     /// The code, which can be empty.
     #[must_use]
     pub fn code(&self) -> &str {
-        text(&self.code, is_code_byte).unwrap_or_default()
+        stored_code(&self.code).unwrap_or_default()
     }
 
     /// The bytes that store the name.
@@ -219,55 +222,68 @@ impl<const N: usize> DtmfEntry<N> {
     pub const fn code_bytes(&self) -> &[u8; N] {
         &self.code
     }
-}
 
-impl<const N: usize> fmt::Display for DtmfEntry<N> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:?} {:?}", self.code(), self.name())
+    fn is_unused(&self) -> bool {
+        *self == Self::UNUSED
+    }
+
+    /// This channel, or `None` for an unused one, after a check of its bytes.
+    fn checked(&self) -> Result<Option<&Self>, DtmfMemoryError> {
+        let _name = StoredText::from_bytes(self.name)?;
+        if stored_code(&self.code).is_none() {
+            let bytes = self.code.to_vec();
+            return Err(DtmfMemoryError::MalformedCode { bytes });
+        }
+        Ok((!self.is_unused()).then_some(self))
     }
 }
 
-const fn is_name_byte(byte: u8) -> bool {
-    matches!(byte, b' '..=b'~')
+/// The code before the name, both in quotes: `"123456" "W1AW-L"`.
+impl<const N: usize> fmt::Display for DtmfEntry<N> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:?} {:?}", self.code(), self.name().to_string())
+    }
+}
+
+impl<const N: usize> fmt::Debug for DtmfEntry<N> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DtmfEntry")
+            .field("name", &self.name().to_string())
+            .field("code", &self.code())
+            .finish()
+    }
 }
 
 const fn is_code_byte(byte: u8) -> bool {
     matches!(byte, b'0'..=b'9' | b'A'..=b'D' | b'*' | b'#' | b' ')
 }
 
-/// The bytes that store `value`, unless it is longer than `N` bytes or has a
-/// byte that is not allowed.
-fn field<const N: usize>(value: &str, is_allowed: fn(u8) -> bool) -> Option<[u8; N]> {
-    if value.len() > N || !value.bytes().all(is_allowed) {
-        return None;
-    }
-    let mut stored = [0; N];
-    for (destination, source) in stored.iter_mut().zip(value.bytes()) {
-        *destination = source;
-    }
-    Some(stored)
-}
-
-/// The stored text, unless it has a byte that is not allowed, or something
+/// The code in `bytes`, unless it has a character that no code has, or something
 /// after its first NUL.
-fn text(bytes: &[u8], is_allowed: fn(u8) -> bool) -> Option<&str> {
-    let length = bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len());
-    let (value, padding) = bytes.split_at(length);
-    if value.iter().copied().all(is_allowed) && padding.iter().all(|&byte| byte == 0) {
-        std::str::from_utf8(value).ok()
-    } else {
-        None
-    }
+fn stored_code(bytes: &[u8]) -> Option<&str> {
+    let end = bytes.iter().position(|&byte| byte == 0);
+    let (code, filling) = bytes.split_at(end.unwrap_or(bytes.len()));
+    let is_code = code.iter().copied().all(is_code_byte);
+    (is_code && filling.iter().all(|&byte| byte == 0))
+        .then(|| std::str::from_utf8(code).ok())
+        .flatten()
 }
 
 /// The channels of both memories. The default has no used channel.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct DtmfMemories {
-    dtmf: [Option<DtmfMemoryEntry>; DTMF_MEMORY_CHANNELS],
-    echolink: [Option<EchoLinkMemoryEntry>; DTMF_MEMORY_CHANNELS],
+    dtmf: [DtmfMemoryEntry; DTMF_MEMORY_CHANNELS],
+    echolink: [EchoLinkMemoryEntry; DTMF_MEMORY_CHANNELS],
+}
+
+impl Default for DtmfMemories {
+    fn default() -> Self {
+        Self {
+            dtmf: [DtmfEntry::UNUSED; DTMF_MEMORY_CHANNELS],
+            echolink: [DtmfEntry::UNUSED; DTMF_MEMORY_CHANNELS],
+        }
+    }
 }
 
 impl DtmfMemories {
@@ -280,13 +296,12 @@ impl DtmfMemories {
             .collect()
     }
 
-    /// Read both memories.
+    /// Read both memories. A channel that cannot be read is in
+    /// [`Self::unreadable`].
     ///
     /// # Errors
     ///
-    /// Returns [`DtmfMemoryError::NotRead`] when they were not read, and
-    /// [`DtmfMemoryError::Entry`] for a channel that [`DtmfEntry::from_bytes`]
-    /// refuses.
+    /// Returns [`DtmfMemoryError::NotRead`] when `memory` does not hold them.
     pub fn read(memory: &Configuration) -> Result<Self, DtmfMemoryError> {
         Ok(Self {
             dtmf: read_channels(memory, DtmfMemoryKind::Dtmf)?,
@@ -294,37 +309,48 @@ impl DtmfMemories {
         })
     }
 
-    /// A channel of the DTMF memory, or `None` for an unused one.
+    /// A channel of the DTMF memory, or `None` for one that is unused or cannot be
+    /// read.
     #[must_use]
     pub fn dtmf(&self, channel: DtmfChannel) -> Option<&DtmfMemoryEntry> {
-        self.dtmf.get(usize::from(channel.0))?.as_ref()
+        let entry = self.dtmf.get(usize::from(channel.0))?;
+        entry.checked().ok().flatten()
     }
 
-    /// A channel of the `EchoLink` memory, or `None` for an unused one.
+    /// A channel of the `EchoLink` memory, or `None` for one that is unused or
+    /// cannot be read.
     #[must_use]
     pub fn echolink(&self, channel: DtmfChannel) -> Option<&EchoLinkMemoryEntry> {
-        self.echolink.get(usize::from(channel.0))?.as_ref()
+        let entry = self.echolink.get(usize::from(channel.0))?;
+        entry.checked().ok().flatten()
+    }
+
+    /// The channels that cannot be read, each as a [`DtmfMemoryError::Entry`].
+    /// [`Self::store`] keeps their bytes.
+    pub fn unreadable(&self) -> impl Iterator<Item = DtmfMemoryError> {
+        let dtmf = faults(DtmfMemoryKind::Dtmf, &self.dtmf);
+        dtmf.chain(faults(DtmfMemoryKind::EchoLink, &self.echolink))
     }
 
     /// Put `entry` into a channel of the DTMF memory.
     pub fn set_dtmf(&mut self, channel: DtmfChannel, entry: DtmfMemoryEntry) {
-        put(&mut self.dtmf, channel, Some(entry));
+        put(&mut self.dtmf, channel, entry);
     }
 
     /// Put `entry` into a channel of the `EchoLink` memory.
     pub fn set_echolink(&mut self, channel: DtmfChannel, entry: EchoLinkMemoryEntry) {
-        put(&mut self.echolink, channel, Some(entry));
+        put(&mut self.echolink, channel, entry);
     }
 
     /// Clear a channel of one of the memories.
     pub fn clear(&mut self, kind: DtmfMemoryKind, channel: DtmfChannel) {
         match kind {
-            DtmfMemoryKind::Dtmf => put(&mut self.dtmf, channel, None),
-            DtmfMemoryKind::EchoLink => put(&mut self.echolink, channel, None),
+            DtmfMemoryKind::Dtmf => put(&mut self.dtmf, channel, DtmfEntry::UNUSED),
+            DtmfMemoryKind::EchoLink => put(&mut self.echolink, channel, DtmfEntry::UNUSED),
         }
     }
 
-    /// Store both memories in place of those that `memory` holds.
+    /// Store both memories. A channel that was not changed keeps its bytes.
     ///
     /// # Errors
     ///
@@ -338,45 +364,68 @@ impl DtmfMemories {
     }
 }
 
+impl fmt::Debug for DtmfMemories {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dtmf = DtmfChannel::ALL.map(|channel| self.dtmf(channel));
+        let echolink = DtmfChannel::ALL.map(|channel| self.echolink(channel));
+        formatter
+            .debug_struct("DtmfMemories")
+            .field("dtmf", &dtmf)
+            .field("echolink", &echolink)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Change what `channel` holds.
-fn put<E>(channels: &mut [Option<E>], channel: DtmfChannel, entry: Option<E>) {
+fn put<E>(channels: &mut [E], channel: DtmfChannel, entry: E) {
     if let Some(place) = channels.get_mut(usize::from(channel.0)) {
         *place = entry;
     }
 }
 
-/// The channels of one memory.
+/// The channels of one memory that cannot be read.
+fn faults<const N: usize>(
+    kind: DtmfMemoryKind,
+    channels: &[DtmfEntry<N>; DTMF_MEMORY_CHANNELS],
+) -> impl Iterator<Item = DtmfMemoryError> {
+    let channels = channels.iter().zip(DtmfChannel::ALL);
+    channels.filter_map(move |(entry, channel)| {
+        let source = Box::new(entry.checked().err()?);
+        Some(DtmfMemoryError::Entry {
+            kind,
+            channel,
+            source,
+        })
+    })
+}
+
+/// The channels of one memory, unchecked.
 fn read_channels<const N: usize>(
     memory: &Configuration,
     kind: DtmfMemoryKind,
-) -> Result<[Option<DtmfEntry<N>>; DTMF_MEMORY_CHANNELS], DtmfMemoryError> {
+) -> Result<[DtmfEntry<N>; DTMF_MEMORY_CHANNELS], NotRead> {
     let (names, _none) = memory.bytes(kind.names())?.as_chunks();
     let (codes, _none) = memory.bytes(kind.codes())?.as_chunks();
-    let mut channels = [None; DTMF_MEMORY_CHANNELS];
-    let stored = names.iter().zip(codes).zip(DtmfChannel::ALL);
-    for (entry, ((name, code), channel)) in channels.iter_mut().zip(stored) {
-        *entry = DtmfEntry::from_bytes(*name, *code).map_err(|source| DtmfMemoryError::Entry {
-            kind,
-            channel,
-            source: Box::new(source),
-        })?;
+    let mut channels = [DtmfEntry::UNUSED; DTMF_MEMORY_CHANNELS];
+    for (entry, (&name, &code)) in channels.iter_mut().zip(names.iter().zip(codes)) {
+        *entry = DtmfEntry { name, code };
     }
     Ok(channels)
 }
 
 /// Store the channels of one memory.
 fn store_channels<const N: usize>(
-    channels: &[Option<DtmfEntry<N>>; DTMF_MEMORY_CHANNELS],
+    channels: &[DtmfEntry<N>; DTMF_MEMORY_CHANNELS],
     memory: &mut Configuration,
     kind: DtmfMemoryKind,
 ) -> Result<(), NotRead> {
     let (names, _none) = memory.bytes_mut(kind.names())?.as_chunks_mut();
     for (stored, entry) in names.iter_mut().zip(channels) {
-        *stored = entry.map_or([0; N], |entry| entry.name);
+        *stored = entry.name;
     }
     let (codes, _none) = memory.bytes_mut(kind.codes())?.as_chunks_mut();
     for (stored, entry) in codes.iter_mut().zip(channels) {
-        *stored = entry.map_or([0; N], |entry| entry.code);
+        *stored = entry.code;
     }
     Ok(())
 }
@@ -388,16 +437,9 @@ pub enum DtmfMemoryError {
     /// The memories were not read from the radio.
     #[error("the DTMF and EchoLink memories were not read: {0}")]
     NotRead(#[from] NotRead),
-    /// A name is too long, or has a character that is not printable ASCII.
-    #[error(
-        "name {name:?} is longer than {capacity} bytes or holds a character outside printable ASCII"
-    )]
-    InvalidName {
-        /// The name.
-        name: String,
-        /// How many characters it can have.
-        capacity: usize,
-    },
+    /// A name cannot be stored, or a stored name is no text.
+    #[error(transparent)]
+    Name(#[from] StoredTextError),
     /// A code is too long, or has another character than `0` to `9`, `A` to
     /// `D`, `*`, `#` and the space.
     #[error(
@@ -413,10 +455,10 @@ pub enum DtmfMemoryError {
     /// a channel.
     #[error("a DTMF or EchoLink memory channel needs a name or a code")]
     Empty,
-    /// A stored name or code has a character that is not allowed, or something
-    /// after its first NUL.
-    #[error("stored field {bytes:02X?} is not zero-filled text of its character set")]
-    Malformed {
+    /// A stored code has a character that no code has, or something after its first
+    /// NUL.
+    #[error("the bytes {bytes:02X?} are no code")]
+    MalformedCode {
         /// Its bytes.
         bytes: Vec<u8>,
     },

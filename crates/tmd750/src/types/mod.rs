@@ -20,7 +20,9 @@ pub use address::{
     Address, IMAGE_LENGTH, IMAGE_LENGTH_U32, PAGE_SIZE, PAGE_SIZE_U32, Page, Region,
 };
 pub use channel::{CHANNEL_FIELD_COUNT, CatChannelRecord, CatMemoryChannelRecord};
-pub use coordinate::{Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere};
+pub use coordinate::{
+    Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere, Place,
+};
 pub use frequency::{Frequency, OffsetFrequency, StepSize, TransmitSetting, WIRE_DIGITS};
 pub use identity::{FirmwareIdentity, Market, RadioModel, RadioType};
 pub use mode::{

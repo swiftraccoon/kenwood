@@ -110,8 +110,14 @@ fn an_entry_round_trips_through_its_stored_form() -> TestResult {
         DtmfMemoryEntry::from_bytes(*entry.name_bytes(), *entry.code_bytes())?,
         Some(entry)
     );
-    assert_eq!([entry.name(), entry.code()], ["Home", "*12 3#"]);
+    assert_eq!(entry.name().to_string(), "Home");
+    assert_eq!(entry.code(), "*12 3#");
     assert_eq!(entry.to_string(), "\"*12 3#\" \"Home\"");
+    let umlaut = EchoLinkMemoryEntry::new("Zürich ę", "1");
+    assert!(umlaut.is_err(), "nine bytes: {umlaut:?}");
+    let umlaut = EchoLinkMemoryEntry::new("Züriç ę", "1")?;
+    assert_eq!(umlaut.name_bytes(), b"Z\xFCri\xE7 \x01\x19");
+    assert_eq!(umlaut.name().to_string(), "Züriç ę");
     let full = DtmfMemoryEntry::new("Sixteen bytes!!!", "0123456789ABCD*#")?;
     assert_eq!(
         DtmfMemoryEntry::from_bytes(*full.name_bytes(), *full.code_bytes())?,
@@ -126,7 +132,8 @@ fn an_entry_round_trips_through_its_stored_form() -> TestResult {
 fn a_channel_needs_a_name_or_a_code() -> TestResult {
     assert_eq!(DtmfMemoryEntry::new("", ""), Err(DtmfMemoryError::Empty));
     let unnamed = DtmfMemoryEntry::new("", "911")?;
-    assert_eq!([unnamed.name(), unnamed.code()], ["", "911"]);
+    assert!(unnamed.name().is_empty(), "{unnamed:?}");
+    assert_eq!(unnamed.code(), "911");
     assert_eq!(
         DtmfMemoryEntry::from_bytes([0; 16], *unnamed.code_bytes())?,
         Some(unnamed)
@@ -141,7 +148,7 @@ fn a_channel_needs_a_name_or_a_code() -> TestResult {
 }
 
 #[test]
-fn new_takes_dtmf_digits_and_printable_names_that_fit() {
+fn new_takes_dtmf_digits_and_names_that_fit() {
     for code in ["12a", "E", "1-2", "123456789", "\u{7F}"] {
         assert_eq!(
             EchoLinkMemoryEntry::new("X", code),
@@ -151,13 +158,12 @@ fn new_takes_dtmf_digits_and_printable_names_that_fit() {
             })
         );
     }
-    for name in ["Nine byte", "Ünï", "tab\there"] {
+    for name in ["Nine byte", "tab\there", "東京"] {
+        let text = name.to_owned();
+        let refused = StoredTextError::NotStorable { text, capacity: 8 };
         assert_eq!(
             EchoLinkMemoryEntry::new(name, "1"),
-            Err(DtmfMemoryError::InvalidName {
-                name: name.to_owned(),
-                capacity: 8
-            })
+            Err(DtmfMemoryError::Name(refused))
         );
     }
     assert!(DtmfMemoryEntry::new("Nine byte", "123456789").is_ok());
@@ -167,26 +173,28 @@ fn new_takes_dtmf_digits_and_printable_names_that_fit() {
 #[test]
 fn stored_fields_must_be_zero_filled_text_of_their_character_set() -> TestResult {
     let named = DtmfMemoryEntry::new("AB", "12")?;
-    let mut gap = *named.name_bytes();
+    let (good_name, good_code) = (*named.name_bytes(), *named.code_bytes());
+    let mut gap = good_name;
     gap[3] = b'C';
-    let mut lowercase = *named.code_bytes();
-    lowercase[0] = b'a';
-    let mut control = *named.name_bytes();
+    let mut control = good_name;
     control[1] = 0x07;
-    for (name, code) in [
-        (gap, *named.code_bytes()),
-        (*named.name_bytes(), lowercase),
-        (control, *named.code_bytes()),
-        ([0xFF; 16], [0; 16]),
-        ([0; 16], [0xFF; 16]),
-    ] {
-        assert!(
-            matches!(
-                DtmfMemoryEntry::from_bytes(name, code),
-                Err(DtmfMemoryError::Malformed { .. })
-            ),
-            "{name:02X?} {code:02X?}"
+    for name in [gap, control] {
+        let read = DtmfMemoryEntry::from_bytes(name, good_code);
+        assert!(matches!(read, Err(DtmfMemoryError::Name(_))), "{read:?}");
+    }
+    let mut lowercase = good_code;
+    lowercase[0] = b'a';
+    let mut gap = good_code;
+    gap[3] = b'1';
+    for code in [lowercase, gap, [0xFF; 16]] {
+        let bytes = code.to_vec();
+        let malformed = DtmfMemoryError::MalformedCode { bytes };
+        assert_eq!(
+            DtmfMemoryEntry::from_bytes(good_name, code),
+            Err(malformed.clone())
         );
+        let unnamed = DtmfMemoryEntry::from_bytes([0; 16], code);
+        assert_eq!(unnamed, Err(malformed), "without a name");
     }
     Ok(())
 }
@@ -242,20 +250,38 @@ fn read_places_each_stored_channel_and_an_edit_rewrites_only_its_fields() -> Tes
 }
 
 #[test]
-fn a_malformed_stored_channel_names_its_memory_and_channel() -> TestResult {
-    let mut memory = empty_memories()?;
-    memory.put(0x220, b"12x")?;
-    let read = DtmfMemories::read(&memory);
-    assert!(
-        matches!(
-            read,
-            Err(DtmfMemoryError::Entry {
-                kind: DtmfMemoryKind::EchoLink,
-                channel: DtmfChannel(4),
-                ..
-            })
-        ),
-        "{read:?}"
-    );
+fn a_channel_that_cannot_be_read_does_not_hide_the_others() -> TestResult {
+    let mut before = empty_memories()?;
+    before.put(0x70, b"5551212")?;
+    before.put(0x140, b"\x07")?;
+    before.put(0x220, b"12x")?;
+    before.put(0x248, b"9999")?;
+    let memories = DtmfMemories::read(&before)?;
+    let unreadable: Vec<String> = memories
+        .unreadable()
+        .map(|fault| fault.to_string())
+        .collect();
+    assert_eq!(unreadable.len(), 2, "{unreadable:?}");
+    let expected = ["DTMF memory CH4: ", "EchoLink memory CH4: "];
+    for (fault, place) in unreadable.iter().zip(expected) {
+        assert!(fault.starts_with(place), "{fault}");
+    }
+    let (third, fourth, last) = (channel(3)?, channel(4)?, channel(9)?);
+    let office = memories.dtmf(third).ok_or("CH3")?;
+    assert_eq!(office.code(), "5551212");
+    assert_eq!(memories.dtmf(fourth), None);
+    assert_eq!(memories.echolink(fourth), None);
+    assert!(memories.echolink(last).is_some(), "{memories:?}");
+
+    let after = changed(&before, |memories| {
+        memories.clear(DtmfMemoryKind::Dtmf, third);
+    })?;
+    let mut expected = before.clone();
+    expected.put(0x70, &[0; 16])?;
+    assert_eq!(after, expected, "the others keep their bytes");
+    let node = EchoLinkMemoryEntry::new("W1AW", "")?;
+    let after = changed(&before, |memories| memories.set_echolink(fourth, node))?;
+    assert_eq!(after.stored(0x220, 8)?, [0; 8], "replaced");
+    assert_eq!(after.stored(0x270, 8)?, b"W1AW\0\0\0\0");
     Ok(())
 }

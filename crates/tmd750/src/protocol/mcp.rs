@@ -375,10 +375,12 @@ impl PagePatch {
 /// | [`profile_menu`](regions::profile_menu) | the settings of one profile | always |
 /// | [`POSITION_MEMORY`](regions::POSITION_MEMORY) | the stored positions | on request |
 /// | [`startup_picture`](regions::startup_picture) | the start-up picture of one profile | on request |
+/// | [`APRS_STATIONS`](regions::APRS_STATIONS) | the APRS stations that the radio received | never |
+/// | [`APRS_MESSAGES`](regions::APRS_MESSAGES) | the APRS messages that it received and sent | never |
 /// | [`PAIRED_DEVICE_LIST`](regions::PAIRED_DEVICE_LIST) | the paired Bluetooth devices | never |
 /// | [`ACCESS_POINT_LIST`](regions::ACCESS_POINT_LIST) | the WLAN access points and passwords | on request |
 ///
-/// Kenwood's program MCP-D750 transfers the first four, but not the last two.
+/// Kenwood's program MCP-D750 transfers the first four, but not the others.
 /// This crate reads and writes them all.
 pub mod regions {
     use crate::types::{Address, PAGE_SIZE_U32, Page, Profile, Region};
@@ -415,19 +417,23 @@ pub mod regions {
     /// The WLAN access points, `0x51480..0x51800`: seven records of 128 bytes.
     pub const ACCESS_POINT_LIST: Region = Region::const_new(0x5_1480, 0x5_1800);
 
-    /// Three copies of the address from which the radio loads its list of
-    /// reflectors, `0x51a00..0x51d00`.
-    ///
-    /// Each has 96 bytes, from `0x51a01`, `0x51b01` and `0x51c01` on. The region
-    /// lies within the [`profile_menu`] of PM Off, so a backup has it.
-    pub const REFLECTOR_HOSTS_URL_COPIES: Region = Region::const_new(0x5_1a00, 0x5_1d00);
+    /// What the radio keeps by itself: the paired devices and the access points.
+    pub const RADIO_OWNED: [Region; 2] = [PAIRED_DEVICE_LIST, ACCESS_POINT_LIST];
 
-    /// What the radio keeps by itself: the paired devices, the access points, and
-    /// the addresses of the list of reflectors.
-    pub const RADIO_OWNED: [Region; 3] = [
-        PAIRED_DEVICE_LIST,
-        ACCESS_POINT_LIST,
-        REFLECTOR_HOSTS_URL_COPIES,
+    /// The APRS stations that the radio received: the order of the list,
+    /// `0x15000..0x15080`, and a hundred records of 256 bytes, which
+    /// [`AprsStations`](crate::memory::aprs_stations::AprsStations) reads.
+    pub const APRS_STATIONS: [Region; 2] = [
+        Region::const_new(0x1_5000, 0x1_5080),
+        Region::const_new(0x1_5100, 0x1_B500),
+    ];
+
+    /// The APRS messages that the radio received and sent: the order of the list,
+    /// `0x15080..0x15100`, and a hundred records of 128 bytes, which
+    /// [`AprsMessages`](crate::memory::aprs_messages::AprsMessages) reads.
+    pub const APRS_MESSAGES: [Region; 2] = [
+        Region::const_new(0x1_5080, 0x1_5100),
+        Region::const_new(0x1_C000, 0x1_F200),
     ];
 
     /// The two ranges that the radio refuses to read.
@@ -490,12 +496,13 @@ pub mod regions {
     /// [`POSITION_MEMORY`], the [`startup_picture`] of each profile, and
     /// [`RADIO_OWNED`].
     ///
-    /// [`REFLECTOR_HOSTS_URL_COPIES`] is a region of its own here, and also a part
-    /// of the [`profile_menu`] of PM Off.
+    /// The [`APRS_STATIONS`] and the [`APRS_MESSAGES`] are among them.
     #[must_use]
     pub fn writable_regions() -> Vec<Region> {
         let mut regions = menu_regions();
         regions.extend(POSITION_MEMORY);
+        regions.extend(APRS_STATIONS);
+        regions.extend(APRS_MESSAGES);
         regions.extend(Profile::ALL.map(startup_picture));
         regions.extend(RADIO_OWNED);
         regions
@@ -708,17 +715,27 @@ mod tests {
             (0x5_1580, 0x5_1580, 256),
             (0x5_1680, 0x5_1680, 256),
             (0x5_1780, 0x5_1780, 128),
-            (0x5_1a00, 0x5_1a00, 256),
-            (0x5_1b00, 0x5_1b00, 256),
-            (0x5_1c00, 0x5_1c00, 256),
+            (0x1_5000, 0x1_5000, 128),
+            (0x1_5080, 0x1_5080, 128),
+            (0x1_5101, 0x1_5100, 256),
+            (0x1_B4FF, 0x1_B400, 256),
+            (0x1_C000, 0x1_C000, 256),
+            (0x1_F1FF, 0x1_F100, 256),
         ] {
-            let page = writable_page_for(Address::new(address)?).ok_or("radio-owned page")?;
+            let page = writable_page_for(Address::new(address)?).ok_or("a page of a list")?;
             assert_eq!(
                 (page.address().as_u32(), page.len()),
                 (start, len),
-                "radio-owned page at {address:#x}"
+                "the page at {address:#x}"
             );
             assert!(is_writable_page(page));
+        }
+        for address in [0x1_4FFF_u32, 0x1_B500, 0x1_BFFF, 0x1_F200] {
+            let page = writable_page_for(Address::new(address)?);
+            assert!(
+                page.is_none_or(|page| page.end() <= 0x1_5000),
+                "{address:#x} is beside the APRS lists: {page:?}"
+            );
         }
         for region in regions::RADIO_OWNED {
             assert!(regions::writable_regions().contains(&region), "{region:?}");

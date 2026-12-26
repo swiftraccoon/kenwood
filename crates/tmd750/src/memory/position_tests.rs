@@ -3,25 +3,30 @@ use crate::memory::configuration::fixture::filled;
 use crate::types::Address;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+type Record = [u8; POSITION_RECORD_SIZE];
 
-/// Slot 0 of a stored position: `HOME`, 2026-10-19 12:34:56 UTC, byte 15
-/// with the program's upper nibble and fix field 1, 35°41.9700' N,
-/// 139°46.2400' E, altitude 40, symbol `/-`, bytes 30 and 31 `FF`.
-const HOME: [u8; POSITION_RECORD_SIZE] = [
+/// `HOME`, 2026-10-19 12:34:56 UTC, stored with a GPS position, 35°41.9700' N,
+/// 139°46.2400' E, altitude 40, symbol `/-`.
+const HOME: Record = [
     b'H', b'O', b'M', b'E', 0, 0, 0, 0, 0, 26, 10, 19, 12, 34, 56, 0xF1, 35, 41, 0xE4, 0x25, 139,
     46, 0x60, 0x09, 40, 0, 0, 0, b'/', b'-', 0xFF, 0xFF,
 ];
+/// `HOME` with another name.
+const WORK: Record = {
+    let mut record = HOME;
+    [record[0], record[1], record[2], record[3]] = *b"WORK";
+    record
+};
 
-/// A position memory without positions, as firmware 1.02 stores it, with
-/// `records` in their slots and `order` where the order begins. `0xFF` in
-/// `order` is a place without a position.
+/// A position memory without positions, as the radio stores it, with `records` in
+/// their slots and `order` where the slot numbers begin.
 fn memory(
-    records: &[(u32, [u8; POSITION_RECORD_SIZE])],
+    records: &[(u32, Record)],
     order: &[u8],
 ) -> Result<Configuration, Box<dyn std::error::Error>> {
     let mut memory = filled(&PositionMemory::regions(), 0xFF)?;
     for slot in 0..100 {
-        memory.put(0x4_C000 + 32 * slot, &EMPTY_SLOT)?;
+        memory.put(0x4_C000 + 32 * slot, &StoredPosition::UNUSED.bytes)?;
     }
     for (slot, record) in records {
         memory.put(0x4_C000 + 32 * slot, record)?;
@@ -30,182 +35,320 @@ fn memory(
     Ok(memory)
 }
 
-fn home() -> Result<StoredPosition, Box<dyn std::error::Error>> {
-    Ok(StoredPosition::new(
-        StoredText::new("HOME")?,
-        PositionTime::new(2026, 10, 19, 12, 34, 56)?,
-        Latitude::new(LatitudeHemisphere::North, Coordinate::new(35, 41, 9700)?)?,
-        Longitude::new(LongitudeHemisphere::East, Coordinate::new(139, 46, 2400)?)?,
-        40,
-        PositionSymbol::new(b'/', b'-')?,
-    ))
+/// The number and the name of each position.
+fn names(positions: &PositionMemory) -> Vec<(u8, String)> {
+    let entries = positions.iter();
+    entries
+        .map(|(number, position)| (number.get(), position.name().to_string()))
+        .collect()
+}
+
+fn named(expected: &[(u8, &str)]) -> Vec<(u8, String)> {
+    let names = expected.iter();
+    names.map(|&(number, name)| (number, name.into())).collect()
 }
 
 #[test]
-fn an_empty_memory_lists_no_positions() -> TestResult {
-    let empty = memory(&[], &[0xFF])?;
-    let positions = PositionMemory::read(&empty)?;
-    assert!(positions.is_empty(), "{positions:?}");
-    let mut stored = empty.clone();
-    positions.store(&mut stored)?;
-    assert_eq!(stored, empty);
+fn a_stored_position_is_read_field_by_field() -> TestResult {
+    let mut home = StoredPosition::from_bytes(HOME)?;
+    let place = home.place().ok_or("a place")?;
+    assert_eq!(home.name().to_string(), "HOME");
+    assert_eq!(place.to_string(), "N 35°41.9700' E 139°46.2400'");
+    assert_eq!(home.altitude_meters(), Some(40));
+    let time = home.time_utc().ok_or("a time")?;
+    assert_eq!(time.to_string(), "2026-10-19 12:34:56");
+    assert_eq!(home.symbol().ok_or("a symbol")?.to_string(), "/-");
+
+    home.set_name("WORK".parse()?);
+    home.set_place(Place::from_degrees(-35.5, -139.75)?);
+    home.set_altitude_meters(Some(-2))?;
+    home.set_time_utc(None);
+    home.set_symbol(PositionSymbol::PROGRAM_DEFAULT);
+    let expected: Record = [
+        b'W', b'O', b'R', b'K', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFD, 35, 30, 0, 0, 139, 45, 0, 0,
+        0xFE, 0xFF, 0xFF, 0xFF, b'\\', b'K', 0xFF, 0xFF,
+    ];
+    assert_eq!(home.to_bytes(), expected);
+    home.set_place(place);
+    home.set_time_utc(Some(time));
+    assert_eq!(home.to_bytes()[9..24], HOME[9..24], "north and east again");
+    Ok(())
+}
+
+#[test]
+fn a_new_position_has_what_the_official_program_stores() -> TestResult {
+    let place = Place::from_degrees(-35.6995, 139.770_667)?;
+    let position = StoredPosition::new("ÜBER".parse()?, place);
+    let expected: Record = [
+        0xDC, b'B', b'E', b'R', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xF4, 35, 41, 0xE4, 0x25, 139, 46,
+        0x60, 0x09, 0x41, 0x42, 0x0F, 0, b'\\', b'K', 0xFF, 0xFF,
+    ];
+    assert_eq!(position.to_bytes(), expected);
+    assert_eq!(position.time_utc(), None);
+    assert_eq!(position.altitude_meters(), None);
+    Ok(())
+}
+
+/// Records that the firmware made: a position without a GPS fix while the clock
+/// was not set, and one of a station that had sent neither a position nor a symbol.
+#[test]
+fn a_position_can_lack_everything_but_its_slot() -> TestResult {
+    let mut without_time = [0; POSITION_RECORD_SIZE];
+    without_time[15] = 0xF1;
+    [without_time[28], without_time[29]] = *b"\\K";
+    let position = StoredPosition::from_bytes(without_time)?;
+    assert!(position.name().is_empty());
+    assert_eq!(position.time_utc(), None);
+    let place = position.place().ok_or("a place")?;
+    assert_eq!(place.to_string(), "N 0°00.0000' E 0°00.0000'");
+    assert_eq!(position.altitude_meters(), Some(0));
+
+    let from_a_station: Record = [
+        b'S', b'T', b'A', b'T', b'I', b'O', b'N', 0, 0, 26, 1, 1, 0, 1, 4, 0x1D, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x41, 0x42, 0x0F, 0, 0xFF, 0xFF, 0, 0,
+    ];
+    let mut position = StoredPosition::from_bytes(from_a_station)?;
+    assert_eq!(position.place(), None);
+    assert_eq!(position.altitude_meters(), None);
+    assert_eq!(position.symbol(), None);
+    assert!(position.time_utc().is_some());
+    assert_eq!(position.to_bytes(), from_a_station);
+    let mut without_symbol = from_a_station;
+    [without_symbol[28], without_symbol[29]] = *b"  ";
+    let nmea = StoredPosition::from_bytes(without_symbol)?;
+    assert_eq!(nmea.symbol(), None, "a station that sends NMEA sentences");
+
+    position.set_place(Place::from_degrees(1.0, 1.0)?);
+    assert_eq!(position.to_bytes()[15..24], [0x11, 1, 0, 0, 0, 1, 0, 0, 0]);
+    Ok(())
+}
+
+#[test]
+fn the_positions_keep_their_numbers_and_their_bytes() -> TestResult {
+    let mut memory = memory(&[(3, HOME), (7, WORK)], &[7, 0xFF, 3])?;
+    memory.put(0x4_CC80, b"no known meaning")?;
+    memory.put(0x4_CF64, b"no known meaning")?;
+    memory.put(0x5_0001, &[3])?;
+    let before = memory.clone();
+    let mut positions = PositionMemory::read(&memory)?;
+    assert_eq!(names(&positions), named(&[(1, "WORK"), (3, "HOME")]));
+    assert_eq!((positions.len(), positions.is_empty()), (2, false));
+    positions.store(&mut memory)?;
+    assert_eq!(memory, before, "nothing was changed");
+
+    let third = PositionNumber::new(3)?;
+    let home = positions.get_mut(third).ok_or("position 3")?;
+    home.set_name("AT HOME".parse()?);
+    positions.store(&mut memory)?;
+    let changes = before.replacements(&memory)?;
+    let pages: Vec<Address> = changes
+        .iter()
+        .map(|change| change.page().address())
+        .collect();
+    assert_eq!(pages, [Address::new(0x4_C000)?], "one position, one page");
+    assert_eq!(memory.stored(0x4_C000 + 3 * 32, 9)?, b"AT HOME\0\0");
+    Ok(())
+}
+
+#[test]
+fn a_removed_position_is_no_target_and_leaves_the_others_alone() -> TestResult {
+    let mut memory = memory(&[(3, HOME), (7, WORK)], &[7, 0xFF, 3])?;
+    memory.put(0x5_0001, &[3])?;
+    memory.put(0x5_2001, &[7])?;
+    memory.put(0x5_A001, &[3])?;
+    let mut positions = PositionMemory::read(&memory)?;
+    let (first, third) = (PositionNumber::new(1)?, PositionNumber::new(3)?);
+    let targets =
+        |positions: &PositionMemory| Profile::ALL.map(|profile| positions.target(profile));
+    let (one, three) = (Some(first), Some(third));
+    assert_eq!(
+        targets(&positions),
+        [three, one, None, None, None, three],
+        "one target point for each profile"
+    );
+
+    let home = StoredPosition::from_bytes(HOME)?;
+    assert_eq!(positions.remove(third), Some(home));
+    assert_eq!(positions.remove(third), None, "it is gone");
+    assert_eq!(targets(&positions), [None, one, None, None, None, None]);
+    positions.store(&mut memory)?;
+    assert_eq!(memory.stored(0x4_CF00, 4)?, [7, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(memory.stored(0x4_C000 + 3 * 32, 32)?, HOME, "as the radio");
+    assert_eq!(memory.stored(0x5_0001, 1)?, [0xFF]);
+    assert_eq!(memory.stored(0x5_2001, 1)?, [7]);
+    assert_eq!(memory.stored(0x5_A001, 1)?, [0xFF]);
+    Ok(())
+}
+
+#[test]
+fn a_position_takes_the_first_free_number_and_a_free_slot() -> TestResult {
+    let mut memory = memory(&[(0, HOME), (1, WORK)], &[1, 0xFF, 0])?;
+    let mut positions = PositionMemory::read(&memory)?;
+    let new = StoredPosition::new("NEW".parse()?, Place::from_degrees(1.0, 2.0)?);
+    let number = positions.add(new.clone())?;
+    assert_eq!(number.get(), 2);
+    positions.set_target(Profile::Pm1, Some(number))?;
+    let replaced = PositionNumber::new(1)?;
+    positions.set_target(Profile::Pm2, Some(replaced))?;
+    positions.set(replaced, new.clone());
+    positions.set(PositionNumber::new(100)?, new);
+    assert_eq!(
+        names(&positions),
+        named(&[(1, "NEW"), (2, "NEW"), (3, "HOME"), (100, "NEW")])
+    );
+    assert_eq!(positions.target(Profile::Pm2), Some(replaced));
+    positions.store(&mut memory)?;
+    assert_eq!(memory.stored(0x4_CF00, 4)?, [1, 2, 0, 0xFF]);
+    assert_eq!(memory.stored(0x4_CF63, 1)?, [3]);
+    assert_eq!(memory.stored(0x5_2001, 1)?, [2]);
+    assert_eq!(memory.stored(0x5_4001, 1)?, [1], "the slot stays");
+    assert_eq!(PositionMemory::read(&memory)?, positions);
+
+    // A target point that was left from a position that is gone.
+    memory.put(0x5_8001, &[4])?;
+    let mut positions = PositionMemory::read(&memory)?;
+    assert_eq!(positions.target(Profile::Pm4), None);
+    let fourth = positions.add(StoredPosition::from_bytes(HOME)?)?;
+    positions.store(&mut memory)?;
+    assert_eq!(memory.stored(0x4_CF03, 1)?, [4]);
+    assert_eq!(memory.stored(0x5_8001, 1)?, [0xFF], "not the new one");
+
+    let _home = positions.remove(fourth).ok_or("position 4")?;
+    let refused = positions.set_target(Profile::Pm1, Some(fourth));
+    let empty = PositionMemoryError::Empty { number: fourth };
+    assert_eq!(refused, Err(empty), "there is no such position");
+    positions.set_target(Profile::Pm1, None)?;
+    assert_eq!(positions.target(Profile::Pm1), None);
+    Ok(())
+}
+
+#[test]
+fn what_cannot_be_read_is_named_kept_and_replaceable() -> TestResult {
+    let with = |index: usize, value: u8| {
+        let mut record = HOME;
+        if let Some(byte) = record.get_mut(index) {
+            *byte = value;
+        }
+        record
+    };
+    let records = [
+        (0, HOME),
+        (1, with(4, 1)),
+        (2, with(10, 13)),
+        (3, with(17, 60)),
+        (4, with(29, 0x7F)),
+    ];
+    let mut memory = memory(&records, &[0, 1, 2, 3, 4, 5, 100, 0])?;
+    let before = memory.clone();
+    let mut positions = PositionMemory::read(&memory)?;
+    assert_eq!(names(&positions), named(&[(1, "HOME")]));
+    let reasons: Vec<String> = positions
+        .unreadable()
+        .map(|reason| reason.to_string())
+        .collect();
+    let expected = [
+        "stored position 2: ",
+        "stored position 3: ",
+        "stored position 4: ",
+        "stored position 5: a symbol has two characters from ! to ~, not the bytes 0x2F 0x7F",
+        "stored position 6: its slot is empty",
+        "stored position 7: the memory names slot 100, and there are only 100",
+        "stored position 8: the memory names slot 0, which a lower number has",
+    ];
+    assert_eq!(reasons.len(), expected.len(), "{reasons:?}");
+    for (reason, expected) in reasons.iter().zip(expected) {
+        assert!(reason.starts_with(expected), "{reason}");
+    }
+    let second = PositionNumber::new(2)?;
+    assert_eq!(positions.get(second), None);
+    assert_eq!(positions.get_mut(second), None);
+    let refused = positions.set_target(Profile::PmOff, Some(second));
+    assert!(
+        matches!(refused, Err(PositionMemoryError::Entry { number, .. }) if number == second),
+        "{refused:?}"
+    );
+    positions.store(&mut memory)?;
+    assert_eq!(memory, before);
+
+    let mut fewer = positions.clone();
+    for number in 2..=8 {
+        assert_eq!(fewer.remove(PositionNumber::new(number)?), None);
+    }
+    assert_eq!(fewer.unreadable().next(), None);
+    fewer.store(&mut memory)?;
+    let mut order = [0xFF; 8];
+    order[0] = 0;
+    assert_eq!(memory.stored(0x4_CF00, 8)?, order, "they are taken out");
+
+    let work = StoredPosition::from_bytes(WORK)?;
+    for number in 2..=8 {
+        positions.set(PositionNumber::new(number)?, work.clone());
+    }
+    assert_eq!(positions.unreadable().next(), None);
+    assert_eq!(positions.len(), 8);
+    positions.store(&mut memory)?;
+    assert_eq!(memory.stored(0x4_CF00, 8)?, [0, 1, 2, 3, 4, 5, 6, 7]);
+    Ok(())
+}
+
+#[test]
+fn there_are_one_hundred_numbers() -> TestResult {
+    let mut positions = PositionMemory::default();
+    let home = StoredPosition::from_bytes(HOME)?;
+    for expected in 1..=100 {
+        assert_eq!(positions.add(home.clone())?.get(), expected);
+    }
+    assert_eq!(positions.add(home), Err(PositionMemoryError::Full));
+    let mut full = memory(&[], &[0xFF])?;
+    positions.store(&mut full)?;
+    assert_eq!(PositionMemory::read(&full)?, positions);
+    assert_eq!(full.stored(0x4_CC60, 32)?, HOME, "the last slot");
+    assert_eq!(full.stored(0x4_CF63, 2)?, [99, 0xFF]);
+    for number in [0, 101] {
+        let refused = PositionNumber::new(number);
+        let out_of_range = PositionMemoryError::NumberOutOfRange { number };
+        assert_eq!(refused, Err(out_of_range));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_altitude_is_from_500_meters_below_the_sea_to_15000_above() -> TestResult {
+    let mut position = StoredPosition::from_bytes(HOME)?;
+    for meters in [-500, 15_000] {
+        position.set_altitude_meters(Some(meters))?;
+        assert_eq!(position.altitude_meters(), Some(meters));
+    }
+    for meters in [-501, 15_001, 1_000_001] {
+        let refused = position.set_altitude_meters(Some(meters));
+        let out_of_range = PositionMemoryError::AltitudeOutOfRange { meters };
+        assert_eq!(refused, Err(out_of_range));
+    }
+    assert_eq!(position.altitude_meters(), Some(15_000), "nothing changed");
+    position.set_altitude_meters(None)?;
+    assert_eq!(position.altitude_meters(), None);
     Ok(())
 }
 
 #[test]
 fn positions_that_were_not_read_are_neither_read_nor_stored() -> TestResult {
-    let mut slots = filled(&[POSITION_MEMORY[0]], 0xFF)?;
-    let before = slots.clone();
-    let refused = Err(PositionMemoryError::NotRead(NotRead { region: ORDER }));
-    assert_eq!(PositionMemory::read(&slots).map(drop), refused);
-    let positions = PositionMemory::from_entries(vec![home()?])?;
-    assert_eq!(positions.store(&mut slots), refused);
-    assert_eq!(slots, before, "nothing is stored by halves");
-    Ok(())
-}
-
-#[test]
-fn a_stored_position_decodes_and_reencodes_its_bytes() -> TestResult {
-    let positions = PositionMemory::read(&memory(&[(0, HOME)], &[0])?)?;
-    assert_eq!(positions.len(), 1);
-    let entry = positions.get(0).ok_or("one entry")?;
-    assert_eq!(entry.name.to_string(), "HOME");
-    assert_eq!(entry.time.to_string(), "2026-10-19 12:34:56 UTC");
-    assert_eq!(entry.gps_fix.get(), 1);
-    assert!((entry.latitude.degrees() - 35.6995).abs() < 1e-9);
-    assert!((entry.longitude.degrees() - 139.770_666_666_666_7).abs() < 1e-9);
-    assert_eq!(entry.altitude, 40);
-    assert_eq!(entry.symbol.to_string(), "/-");
-    assert_eq!(entry.to_bytes(), HOME);
-    let mut fix_zero = HOME;
-    fix_zero[15] = 0xF0;
-    assert_eq!(home()?.to_bytes(), fix_zero);
-
-    let mut south_west = HOME;
-    south_west[15] = 0xFC;
-    let decoded = StoredPosition::from_bytes(south_west)?;
-    assert_eq!(decoded.latitude.hemisphere(), LatitudeHemisphere::South);
-    assert_eq!(decoded.longitude.hemisphere(), LongitudeHemisphere::West);
-    assert_eq!((decoded.gps_fix.get(), decoded.flag_bits.get()), (0, 0xF));
-    assert_eq!(decoded.to_bytes(), south_west);
-    Ok(())
-}
-
-#[test]
-fn packed_position_fields_reject_truncation_and_preserve_full_stored_altitudes() -> TestResult {
-    for raw in 0..=u8::MAX {
-        assert_eq!(GpsFixBits::new(raw).is_ok(), raw <= 3, "GPS bits {raw}");
-        assert_eq!(
-            PositionFlagBits::new(raw).is_ok(),
-            raw <= 15,
-            "flag bits {raw}"
-        );
-    }
-    for altitude in [i32::MIN, i32::MAX] {
-        let mut position = home()?;
-        position.gps_fix = GpsFixBits::new(3)?;
-        position.flag_bits = PositionFlagBits::new(15)?;
-        position.altitude = altitude;
-        assert_eq!(StoredPosition::from_bytes(position.to_bytes())?, position);
-    }
-    Ok(())
-}
-
-#[test]
-fn the_index_page_orders_the_positions() -> TestResult {
-    let mut second = HOME;
-    second[0] = b'W';
-    let stored = memory(&[(3, HOME), (7, second)], &[7, 0xFF, 3])?;
-    let names: Vec<String> = PositionMemory::read(&stored)?
-        .iter()
-        .map(|entry| entry.name.to_string())
-        .collect();
-    assert_eq!(names, ["WOME", "HOME"]);
-    Ok(())
-}
-
-#[test]
-fn a_write_stores_the_positions_compactly_in_order() -> TestResult {
-    let mut second = HOME;
-    second[0] = b'W';
-    let mut before = memory(&[(3, HOME), (7, second)], &[7, 3])?;
-    let kept = b"no known meaning";
-    before.put(0x4_CC80, kept)?;
-    before.put(0x4_CF64, kept)?;
-    let mut positions = PositionMemory::read(&before)?;
-    positions.push(home()?)?;
-    let mut after = before.clone();
-    positions.store(&mut after)?;
-    let mut fresh_home = HOME;
-    fresh_home[15] = 0xF0;
-    let mut expected = memory(&[(0, second), (1, HOME), (2, fresh_home)], &[0, 1, 2])?;
-    expected.put(0x4_CC80, kept)?;
-    expected.put(0x4_CF64, kept)?;
-    assert_eq!(after, expected);
-    assert_eq!(PositionMemory::read(&after)?, positions);
-    let pages: Vec<Address> = before
-        .replacements(&after)?
-        .iter()
-        .map(|replacement| replacement.page().address())
-        .collect();
-    assert_eq!(pages, [Address::new(0x4_C000)?, Address::new(0x4_CF00)?]);
-    Ok(())
-}
-
-#[test]
-fn the_memory_holds_one_hundred_positions() -> TestResult {
-    let mut other = home()?;
-    other.name = StoredText::new("LAST")?;
-    let mut entries = vec![home()?; POSITION_MEMORY_ENTRIES - 1];
-    entries.push(other.clone());
-    let mut positions = PositionMemory::from_entries(entries)?;
-    let mut full = memory(&[], &[0xFF])?;
-    positions.store(&mut full)?;
-    assert_eq!(PositionMemory::read(&full)?, positions);
-    assert_eq!(full.stored(0x4_CC60, 4)?, b"LAST");
-    assert_eq!(full.stored(0x4_CF63, 2)?, [99, 0xFF]);
-
-    assert_eq!(positions.push(home()?), Err(PositionMemoryError::Full));
-    let too_many = PositionMemory::from_entries(vec![home()?; POSITION_MEMORY_ENTRIES + 1]);
-    assert_eq!(too_many, Err(PositionMemoryError::Full));
-    assert_eq!(positions.remove(99)?, other);
-    assert_eq!(positions.get_mut(99), None);
-    let no_entry = |index| PositionMemoryError::NoEntry { index };
-    assert_eq!(positions.remove(99), Err(no_entry(99)));
-    assert_eq!(positions.remove(0)?, home()?);
-    assert_eq!(positions.insert(99, home()?), Err(no_entry(99)));
-    positions.insert(0, other.clone())?;
-    assert_eq!(positions.iter().position(|entry| *entry == other), Some(0));
-    Ok(())
-}
-
-#[test]
-fn malformed_indexes_and_records_are_refused() -> TestResult {
-    let read = |records: &[(u32, [u8; POSITION_RECORD_SIZE])], order: &[u8]| {
-        PositionMemory::read(&memory(records, order)?)
-            .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
-    };
-    let refused = |result: Result<PositionMemory, Box<dyn std::error::Error>>, expected: &str| {
+    let regions = PositionMemory::regions();
+    for (missing, region) in regions.iter().enumerate() {
+        let mut others = regions.clone();
+        let _missing = others.remove(missing);
+        let mut memory = filled(&others, 0xFF)?;
+        let before = memory.clone();
+        let read = PositionMemory::read(&memory);
         assert!(
-            matches!(&result, Err(error) if error.to_string().contains(expected)),
-            "{expected}: {result:?}"
+            matches!(read, Err(PositionMemoryError::NotRead(_))),
+            "{region:?}: {read:?}"
         );
-    };
-    refused(read(&[], &[100]), "slot 100");
-    refused(read(&[(0, HOME)], &[0, 0]), "listed twice");
-    refused(read(&[], &[5]), "slot 5 is empty");
-    let mut month = HOME;
-    month[10] = 13;
-    refused(read(&[(0, month)], &[0]), "time");
-    let mut minutes = HOME;
-    minutes[17] = 60;
-    refused(read(&[(0, minutes)], &[0]), "position minutes");
-    let mut symbol = HOME;
-    symbol[29] = 0x7F;
-    refused(read(&[(0, symbol)], &[0]), "symbol");
-    assert!(PositionTime::new(2026, 2, 29, 0, 0, 0).is_err());
-    let leap_day = PositionTime::new(2028, 2, 29, 0, 0, 0)?;
-    assert_eq!(leap_day.to_string(), "2028-02-29 00:00:00 UTC");
-    assert!(PositionTime::new(2100, 1, 1, 0, 0, 0).is_err());
+        let stored = PositionMemory::default().store(&mut memory);
+        assert!(
+            matches!(stored, Err(PositionMemoryError::NotRead(_))),
+            "{region:?}: {stored:?}"
+        );
+        assert_eq!(memory, before, "nothing is stored by halves");
+    }
     Ok(())
 }

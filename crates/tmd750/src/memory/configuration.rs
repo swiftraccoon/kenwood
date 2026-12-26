@@ -8,15 +8,16 @@ use std::ops::Range;
 use kenwood_schema::{DecodedFieldValue, FieldValue};
 
 use super::access_point::AccessPointList;
+use super::aprs_messages::AprsMessages;
+use super::aprs_stations::AprsStations;
 use super::bluetooth::PairedDeviceList;
-use super::position::PositionMemory;
 use super::rx_history::RxHistory;
 use super::schema::FieldDescriptor;
 use super::startup_picture::StartupPicture;
 use crate::error::{SchemaError, ValidationError};
 use crate::file::D750File;
 use crate::protocol::mcp::regions::{
-    ACCESS_POINT_LIST, menu_regions, pages_holding, writable_page_for,
+    ACCESS_POINT_LIST, POSITION_MEMORY, menu_regions, pages_holding, writable_page_for,
 };
 use crate::radio::Identity;
 use crate::radio::backup::McpBackupReport;
@@ -145,11 +146,12 @@ impl Configuration {
     ///
     /// A file does not say which of its bytes were read from a radio. What a
     /// standard backup reads counts as read. The paired Bluetooth devices, the
-    /// access points, the position memory, the history of received D-STAR calls
-    /// and the start-up picture of a profile count as read if the file reaches
-    /// that far and holds more than one value there, because whoever writes a
-    /// file fills what was not read with a single value. A list without a paired
-    /// device or an empty list of access points can look like that, too.
+    /// access points, the position memory, the APRS stations, the APRS messages,
+    /// the history of received D-STAR calls and the start-up picture of a profile
+    /// count as read if the file reaches that far and holds more than one value
+    /// there, because whoever writes a file fills what was not read with a single
+    /// value. A list without a paired device or an empty list of access points can
+    /// look like that, too.
     ///
     /// # Errors
     ///
@@ -180,7 +182,9 @@ impl Configuration {
         let others = [
             PairedDeviceList::regions(),
             AccessPointList::regions(),
-            PositionMemory::regions(),
+            POSITION_MEMORY.to_vec(),
+            AprsStations::regions(),
+            AprsMessages::regions(),
             RxHistory::regions(),
         ];
         for others in others.into_iter().chain(pictures) {

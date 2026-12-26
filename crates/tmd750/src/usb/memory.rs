@@ -253,7 +253,6 @@ impl<H: ControlHost> UsbRadio<H> {
     ///             "Home",
     ///             AccessPointSecurity::Wpa2Psk,
     ///             "a password",
-    ///             true,
     ///         )?;
     ///         let _slot = networks.upsert(network)?;
     ///         networks.store(memory)?;

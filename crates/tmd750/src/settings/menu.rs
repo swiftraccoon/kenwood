@@ -236,7 +236,7 @@ menus! {
         "303" "Recording File Storage";
     }
     AudioFile "Voice Message" {
-        "310" "View List" => radio;
+        "310" "View List" => "memory::voice_message::VoiceMessages";
         "311" "TX Monitor";
         "312" "Digital Auto Reply";
         "313" "Repeater ID Voice";

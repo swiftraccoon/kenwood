@@ -29,12 +29,9 @@ use kenwood_tmd750::file::{
 use kenwood_tmd750::memory::restore::{RestoreExtra, RestorePlan};
 use kenwood_tmd750::memory::{
     AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, Configuration,
-    PairedDevice, PairedDeviceError, PairedDeviceList, ReflectorHostsUrlCopies,
-    ReflectorHostsUrlError,
+    PairedDevice, PairedDeviceError, PairedDeviceList,
 };
-use kenwood_tmd750::protocol::mcp::regions::{
-    ACCESS_POINT_LIST, PAIRED_DEVICE_LIST, REFLECTOR_HOSTS_URL_COPIES, menu_regions,
-};
+use kenwood_tmd750::protocol::mcp::regions::{ACCESS_POINT_LIST, PAIRED_DEVICE_LIST, menu_regions};
 use kenwood_tmd750::types::{FirmwareIdentity, RadioModel, RadioType, Region};
 use kenwood_tmd750::{Identity, PageReplacement};
 
@@ -46,8 +43,6 @@ const DEVICE: &str = "54657374e2809973204c6170746f700000000000554433221100000030
 const NETWORK: &str = "53534944000000000000000000000000000000000000000000000000000000000270617373776f7264000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 /// An access point that was never entered.
 const NO_NETWORK: &str = "0000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000";
-const REFLECTORS: &str =
-    "https://www.kenwood.com/jp/products/amateur/mobile/image/xlx_hostfile.txt";
 
 fn hex(text: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     (0..text.len())
@@ -128,36 +123,21 @@ fn access_points_are_read_as_the_radio_stores_them() -> TestResult {
         &[(0x5_1480, &hex(NETWORK)?), (0x5_1500, &hex(NO_NETWORK)?)],
     )?)?;
     let list = AccessPointList::read(&memory)?;
-    assert_eq!(list.iter().len(), 7);
     let first = list.get(0).ok_or("slot 0")?;
     assert_eq!(first.ssid(), "SSID");
     assert_eq!(first.security(), AccessPointSecurity::Sae);
     assert_eq!(first.password(), "password");
-    assert!(first.is_enabled(), "the network is enabled");
-    assert!(!first.is_empty(), "the slot has a network");
-    let second = list.get(1).ok_or("slot 1")?;
-    assert_eq!(second, &AccessPoint::default());
-    assert_eq!(second.ssid(), "");
-    assert_eq!(second.security(), AccessPointSecurity::WpaPskSae);
-    assert_eq!(second.password(), "");
-    assert!(
-        second.is_enabled(),
-        "the radio leaves an empty slot enabled"
-    );
-    assert!(second.is_empty(), "the slot has no network");
-    assert_eq!(list.get(7), None);
+    assert!(first.auto_reconnect(), "Auto Reconnect is on");
+    assert_eq!(list.iter().collect::<Vec<_>>(), [(0, first)]);
+    for slot in 1..8 {
+        assert_eq!(list.get(slot), None, "slot {slot}");
+    }
+    assert_eq!(list.unreadable().count(), 0, "an empty slot is no error");
 
     let mut again = memory.clone();
     list.store(&mut again)?;
     assert!(again == memory, "what was read is stored as it was");
 
-    let mut bad = memory;
-    let first = Region::new(0x5_1480, 0x5_1481)?;
-    bad.bytes_mut(first)?.copy_from_slice(&[0xFF]);
-    assert!(matches!(
-        AccessPointList::read(&bad),
-        Err(AccessPointError::Entry { slot: 0, .. })
-    ));
     let standard = radio(&[], &[])?;
     assert!(matches!(
         AccessPointList::read(&standard),
@@ -169,11 +149,11 @@ fn access_points_are_read_as_the_radio_stores_them() -> TestResult {
 #[test]
 fn an_access_point_is_stored_in_its_slot() -> TestResult {
     let password = "a".repeat(64);
-    let mut network = AccessPoint::new("テスト", AccessPointSecurity::WpaPskSae, &password, true)?;
+    let mut network = AccessPoint::new("テスト", AccessPointSecurity::WpaPskSae, &password)?;
     assert_eq!(network.ssid(), "テスト");
     assert_eq!(network.security(), AccessPointSecurity::WpaPskSae);
     assert_eq!(network.password(), password);
-    assert!(network.is_enabled(), "the network is enabled");
+    assert!(network.auto_reconnect(), "on unless it is turned off");
     let before = radio(&[ACCESS_POINT_LIST], &[])?;
     let mut list = AccessPointList::default();
     list.set(3, network.clone())?;
@@ -193,7 +173,7 @@ fn an_access_point_is_stored_in_its_slot() -> TestResult {
     expected.push(1);
     expected.extend_from_slice(password.as_bytes());
     expected.push(1);
-    expected.resize(128, 0xFF);
+    expected.resize(128, 0);
     assert_eq!(
         after.bytes(Region::new(0x5_1600, 0x5_1680)?)?,
         expected.as_slice()
@@ -207,11 +187,11 @@ fn an_access_point_is_stored_in_its_slot() -> TestResult {
     network.set_ssid("SSID")?;
     network.set_security(AccessPointSecurity::Open);
     network.set_password("short")?;
-    network.set_enabled(false);
+    network.set_auto_reconnect(false);
     assert_eq!(network.ssid(), "SSID");
     assert_eq!(network.security(), AccessPointSecurity::Open);
     assert_eq!(network.password(), "short");
-    assert!(!network.is_enabled(), "the network is not enabled");
+    assert!(!network.auto_reconnect(), "Auto Reconnect is off");
     list.set(3, network.clone())?;
     let mut changed = after.clone();
     list.store(&mut changed)?;
@@ -220,25 +200,21 @@ fn an_access_point_is_stored_in_its_slot() -> TestResult {
     expected.resize(32, 0);
     expected.push(3);
     expected.extend_from_slice(b"short");
-    expected.resize(98, 0);
-    expected.resize(128, 0xFF);
+    expected.resize(128, 0);
     assert_eq!(
         changed.bytes(Region::new(0x5_1600, 0x5_1680)?)?,
         expected.as_slice()
     );
     list.clear(3)?;
     list.store(&mut changed)?;
-    let mut empty = hex(NO_NETWORK)?;
-    empty.truncate(98);
-    empty.resize(128, 0xFF);
     assert_eq!(
         changed.bytes(Region::new(0x5_1600, 0x5_1680)?)?,
-        empty.as_slice(),
-        "clearing restores the empty fields and keeps the unknown bytes"
+        hex(NO_NETWORK)?.as_slice(),
+        "a cleared slot is like one that was never used"
     );
 
     assert_eq!(
-        AccessPoint::new("x", AccessPointSecurity::Open, &"a".repeat(65), true),
+        AccessPoint::new("x", AccessPointSecurity::Open, &"a".repeat(65)),
         Err(AccessPointError::InvalidPassword)
     );
     assert_eq!(
@@ -258,7 +234,7 @@ fn an_access_point_keeps_the_bytes_without_a_known_meaning() -> TestResult {
     let mut list = AccessPointList::read(&memory)?;
     let mut network = list.get(0).ok_or("slot 0")?.clone();
     assert_eq!(network.security(), AccessPointSecurity::Open);
-    assert!(!network.is_enabled(), "only the value 1 enables a network");
+    assert!(!network.auto_reconnect(), "only the value 1 is on");
     network.set_password("another")?;
     list.set(0, network)?;
     let mut changed = memory;
@@ -277,28 +253,18 @@ fn an_access_point_keeps_the_bytes_without_a_known_meaning() -> TestResult {
 fn paired_devices_are_read_as_the_radio_stores_them() -> TestResult {
     let memory = Configuration::from_d750(&file(0xFF, &[(0x5_1200, &hex(DEVICE)?)])?)?;
     let list = PairedDeviceList::read(&memory)?;
-    let first = list.get(0).ok_or("slot 0")?;
+    let first = list.get(0).ok_or("the first device")?;
     assert_eq!(first.name(), "Test\u{2019}s Laptop");
     assert_eq!(first.address(), [0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
     assert_eq!(first.flags(), [0x00, 0x00, 0x30, 0x01, 0x0e, 0, 0, 0, 0, 0]);
     assert_eq!(first.class(), 0x000e_0130);
-    assert_eq!(list.iter().collect::<Vec<_>>(), [(0, first)]);
-    for slot in 1..11 {
-        assert_eq!(list.get(slot), None, "slot {slot}");
-    }
+    assert_eq!(list.iter().collect::<Vec<_>>(), [first]);
+    assert_eq!(list.len(), 1);
 
     let mut again = memory.clone();
     list.store(&mut again)?;
     assert!(again == memory, "what was read is stored as it was");
 
-    let mut bad = memory;
-    let bytes = bad.bytes_mut(Region::new(0x5_1224, 0x5_1248)?)?;
-    *bytes.get_mut(1).ok_or("a byte of the name")? = 0xFE;
-    *bytes.get_mut(20).ok_or("a byte of the address")? = 0x00;
-    assert!(matches!(
-        PairedDeviceList::read(&bad),
-        Err(PairedDeviceError::Entry { slot: 1, .. })
-    ));
     let standard = radio(&[], &[])?;
     assert!(matches!(
         PairedDeviceList::read(&standard),
@@ -308,7 +274,7 @@ fn paired_devices_are_read_as_the_radio_stores_them() -> TestResult {
 }
 
 #[test]
-fn a_paired_device_is_stored_in_its_slot() -> TestResult {
+fn paired_devices_are_stored_in_the_first_slots() -> TestResult {
     let flags = [0x00, 0x00, 0x30, 0x01, 0x0e, 0, 0, 0, 0, 0];
     let mut device = PairedDevice::new("Headset", [0x00, 0x11, 0x22, 0x33, 0x44, 0x55], flags)?;
     assert_eq!(device.name(), "Headset");
@@ -319,26 +285,24 @@ fn a_paired_device_is_stored_in_its_slot() -> TestResult {
     // The bytes after the tenth slot are kept.
     let before = radio(&[PAIRED_DEVICE_LIST], &[(0x5_1368, 0x77)])?;
     let mut list = PairedDeviceList::default();
-    list.set(9, device.clone())?;
+    list.insert(0, device.clone())?;
     let mut after = before.clone();
     list.store(&mut after)?;
     assert_eq!(
         pages(&before.replacements(&after)?),
         [(0x5_1200, 256), (0x5_1300, 256)]
     );
-    let mut expected = vec![0xFF; 9 * 36];
-    expected.extend(hex(DEVICE)?);
+    // The radio stores a line feed after a short name.
+    let mut expected = hex(DEVICE)?;
+    *expected.get_mut(15).ok_or("a byte of the name")? = b'\n';
+    expected.resize(10 * 36, 0xFF);
     expected.push(0x77);
     expected.resize(0x200, 0);
     assert_eq!(after.bytes(PAIRED_DEVICE_LIST)?, expected.as_slice());
     assert_eq!(PairedDeviceList::read(&after)?, list);
-    list.clear(9)?;
+    assert_eq!(list.remove(0), Some(device.clone()));
     assert_eq!(list, PairedDeviceList::default());
 
-    assert_eq!(
-        list.set(10, device.clone()),
-        Err(PairedDeviceError::SlotOutOfRange { slot: 10 })
-    );
     assert_eq!(
         PairedDevice::new("Headset", [0xFF; 6], flags),
         Err(PairedDeviceError::InvalidAddress)
@@ -347,44 +311,6 @@ fn a_paired_device_is_stored_in_its_slot() -> TestResult {
         device.set_name("a name of 21 letters."),
         Err(PairedDeviceError::InvalidName { .. })
     ));
-    Ok(())
-}
-
-#[test]
-fn the_copies_of_the_reflector_address_are_read_and_stored() -> TestResult {
-    let mut url = REFLECTORS.as_bytes().to_vec();
-    url.resize(96, 0);
-    let places = [0x5_1A01, 0x5_1B01, 0x5_1C01];
-    let memory = Configuration::from_d750(&file(0xFF, &places.map(|place| (place, &*url)))?)?;
-    let mut copies = ReflectorHostsUrlCopies::read(&memory)?;
-    assert_eq!(copies.iter().collect::<Vec<_>>(), [REFLECTORS; 3]);
-    let mut again = memory.clone();
-    copies.store(&mut again)?;
-    assert!(again == memory, "what was read is stored as it was");
-
-    for index in 0..3 {
-        copies.set(index, "http://example.com/hosts.txt")?;
-    }
-    let mut changed = memory.clone();
-    copies.store(&mut changed)?;
-    assert_eq!(
-        pages(&memory.replacements(&changed)?),
-        [(0x5_1A00, 256), (0x5_1B00, 256), (0x5_1C00, 256)]
-    );
-    let mut url = b"http://example.com/hosts.txt".to_vec();
-    url.resize(96, 0);
-    for place in places {
-        let copy = changed.bytes(Region::new(place - 1, place + 97)?)?;
-        assert_eq!(copy, [&[0xFF], url.as_slice(), &[0xFF]].concat());
-    }
-    assert!(matches!(
-        copies.set(0, &"x".repeat(97)),
-        Err(ReflectorHostsUrlError::InvalidUrl { .. })
-    ));
-    assert_eq!(
-        copies.set(3, "http://example.com/"),
-        Err(ReflectorHostsUrlError::IndexOutOfRange { index: 3 })
-    );
     Ok(())
 }
 
@@ -398,7 +324,6 @@ fn a_d750_file_counts_as_a_standard_backup_with_the_radios_lists() -> TestResult
     assert!(configuration.is_standard());
     assert!(configuration.covers(PAIRED_DEVICE_LIST));
     assert!(configuration.covers(ACCESS_POINT_LIST));
-    assert!(configuration.covers(REFLECTOR_HOSTS_URL_COPIES));
     assert_eq!(
         configuration.bytes(Region::new(0x5_1200, 0x5_1224)?)?,
         device.as_slice()
@@ -422,7 +347,7 @@ fn a_restore_writes_the_radios_lists_when_it_is_asked_to() -> TestResult {
             (0x5_1A00, &[0xCC]),
         ],
     )?)?;
-    // The addresses of the reflector list lie among the settings of PM Off.
+    // 0x51A00 lies among the settings of PM Off.
     let always = [(0x40, 0x00, 0x31), (0x5_1A00, 0x00, 0xCC)];
     let devices = (0x5_1200, 0x00, 0xAA);
     let networks = (0x5_1480, 0x00, 0xBB);
@@ -578,7 +503,7 @@ impl DvHostEntry for RawEntry {
 #[test]
 fn no_debug_text_or_error_shows_a_password() -> TestResult {
     let password = "correct horse";
-    let network = AccessPoint::new("Cafe", AccessPointSecurity::Sae, password, true)?;
+    let network = AccessPoint::new("Cafe", AccessPointSecurity::Sae, password)?;
     let mut list = AccessPointList::default();
     list.set(2, network.clone())?;
     let mut memory = radio(&[ACCESS_POINT_LIST], &[])?;
@@ -606,13 +531,14 @@ fn no_debug_text_or_error_shows_a_password() -> TestResult {
     let [network_text, ..] = &texts;
     assert_eq!(
         network_text,
-        "AccessPoint { ssid: \"Cafe\", security: Sae, enabled: true, .. }"
+        "AccessPoint { ssid: \"Cafe\", security: Sae, auto_reconnect: true, .. }"
     );
     let wrong = 0x5_1580 + 33 + u32::try_from(password.len())?;
     memory
         .bytes_mut(Region::new(wrong, wrong + 1)?)?
         .copy_from_slice(&[0x07]);
-    let error = AccessPointList::read(&memory).err().ok_or("error")?;
+    let list = AccessPointList::read(&memory)?;
+    let error = list.unreadable().next().ok_or("slot 2 cannot be read")?;
     assert_eq!(
         error,
         AccessPointError::Entry {
@@ -620,6 +546,8 @@ fn no_debug_text_or_error_shows_a_password() -> TestResult {
             source: Box::new(AccessPointError::InvalidPassword)
         }
     );
-    assert!(!error.to_string().contains(password), "{error}");
+    for text in [error.to_string(), format!("{error:?}"), format!("{list:?}")] {
+        assert!(!text.contains(password), "{text}");
+    }
     Ok(())
 }

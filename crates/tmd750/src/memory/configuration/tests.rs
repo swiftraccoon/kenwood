@@ -8,7 +8,7 @@ use super::fixture::{filled, identity, standard, whole};
 use super::*;
 use crate::file::{D750Header, D750Layout};
 use crate::protocol::mcp::regions::{
-    ACCESS_POINT_LIST, PAIRED_DEVICE_LIST, POSITION_MEMORY, REFLECTOR_HOSTS_URL_COPIES,
+    ACCESS_POINT_LIST, APRS_MESSAGES, APRS_STATIONS, PAIRED_DEVICE_LIST, POSITION_MEMORY,
     startup_picture, writable_regions,
 };
 use crate::types::{FirmwareIdentity, PROFILE_STRIDE, RadioModel, RadioType};
@@ -158,7 +158,8 @@ fn a_file_counts_as_read_where_it_must_hold_something() -> TestResult {
     let history = RxHistory::regions();
     let positions = Region::new(0x2_3400, 0x2_4D00)?;
     let lists = [PAIRED_DEVICE_LIST, ACCESS_POINT_LIST];
-    let parts = POSITION_MEMORY.into_iter().chain(lists);
+    let aprs = [APRS_STATIONS, APRS_MESSAGES].concat();
+    let parts = POSITION_MEMORY.into_iter().chain(lists).chain(aprs);
     let parts: Vec<Region> = parts.chain(history).collect();
     let pictures = Profile::ALL.map(startup_picture);
     for (layout, firmware) in [(D750Layout::Program, "1.00"), (D750Layout::Radio, "1.02")] {
@@ -171,10 +172,6 @@ fn a_file_counts_as_read_where_it_must_hold_something() -> TestResult {
             "the header names the radio"
         );
         assert!(blank.is_standard(), "{layout:?}: the standard regions");
-        assert!(
-            blank.covers(REFLECTOR_HOSTS_URL_COPIES),
-            "{layout:?}: they are among the standard regions"
-        );
         for region in parts.iter().chain(&pictures) {
             assert!(
                 !blank.covers(Region::new(region.start(), region.start() + 1)?),
@@ -184,7 +181,9 @@ fn a_file_counts_as_read_where_it_must_hold_something() -> TestResult {
 
         let last = |region: Region| region.end() as usize - 1;
         let [paired, networks] = lists;
-        for region in [POSITION_MEMORY[1], positions, paired, networks] {
+        let ([.., stations], [.., messages]) = (APRS_STATIONS, APRS_MESSAGES);
+        let records = [POSITION_MEMORY[1], positions, stations, messages];
+        for region in records.into_iter().chain([paired, networks]) {
             *image.get_mut(last(region)).ok_or("a stored byte")? = 0;
         }
         if layout == D750Layout::Program {

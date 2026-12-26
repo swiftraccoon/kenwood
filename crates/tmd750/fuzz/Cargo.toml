@@ -151,6 +151,13 @@ test = false
 [[bin]]
 bench = false
 doc = false
+name = "aprs_record_from_bytes"
+path = "fuzz_targets/aprs_record_from_bytes.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
 name = "startup_picture_from_bmp"
 path = "fuzz_targets/startup_picture_from_bmp.rs"
 test = false
