@@ -538,7 +538,7 @@ async fn input_interrupt_is_recorded_and_retired_without_new_cat() -> TestResult
 #[tokio::test]
 async fn unsupported_firmware_reads_but_cannot_change_modes() -> TestResult {
     let harness = Harness::new()?;
-    let mut script = identity(b"FV 1.03\r");
+    let mut script = identity(b"FV 1.00\r");
     script.expect(b"GW\r", b"GW 0\r");
     script.expect(b"MD 0\r", b"MD 0,0\r");
     script.expect(b"GW\r", b"GW 0\r");
@@ -547,7 +547,10 @@ async fn unsupported_firmware_reads_but_cannot_change_modes() -> TestResult {
     let evidence = session(transport, &mut commands, &harness.cancelled).await;
     assert_eq!(evidence.commands_completed, 1);
     assert!(evidence.operation_error.as_ref().is_some_and(|error| {
-        error.message.contains("writes support only") && error.message.contains("1.03")
+        error.message.contains("writes support only")
+            && error
+                .message
+                .contains("the radio reports TM-D750 / 1.00 / K,2,1")
     }));
     harness.assert_retired_once()
 }
