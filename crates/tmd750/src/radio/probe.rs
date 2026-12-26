@@ -57,12 +57,21 @@ pub enum McpProbeExit {
 }
 
 /// A page that was read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct McpProbeSegment {
     /// Its address and length.
     pub page: Page,
     /// Its bytes.
     pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for McpProbeSegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpProbeSegment")
+            .field("page", &self.page)
+            .field("bytes", &self.data.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// How a probe ended.

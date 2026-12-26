@@ -499,7 +499,7 @@ fn restoration_revalidates_complete_unique_expected_guards() -> TestResult {
 #[test]
 fn identities_domains_and_all_missing_guard_pages_are_typed_refusals() -> TestResult {
     let snapshot = fixture(Profile::PmOff, 1, 0, 1)?;
-    for (firmware, radio_type) in [("1.00", "K,2,1"), ("1.03", "K,2,1"), ("1.02", "J,2,1")] {
+    for (firmware, radio_type) in [("1.00", "K,2,1"), ("1.01", "K,2,1"), ("1.02", "J,2,1")] {
         let mut supplied = identity()?;
         supplied.firmware = FirmwareIdentity::new(firmware)?;
         supplied.radio_type = RadioType::new(radio_type)?;
@@ -704,7 +704,7 @@ async fn late_guard_conflict_prevents_writes_including_exact_restoration() -> Te
 #[tokio::test]
 async fn identity_and_write_target_gates_fail_before_any_page_traffic() -> TestResult {
     let plan = entry_plan()?;
-    for firmware in ["1.00", "1.03"] {
+    for firmware in ["1.00", "1.01"] {
         let mut mock = ready(firmware);
         mock.expect(b"E", &[ACK]);
         let mut radio = Radio::new(mock);
@@ -718,7 +718,7 @@ async fn identity_and_write_target_gates_fail_before_any_page_traffic() -> TestR
         session.exit().await?;
         radio.into_transport().assert_complete();
     }
-    let mut mock = ready("1.03");
+    let mut mock = ready("1.00");
     mock.expect(b"E", &[ACK]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;

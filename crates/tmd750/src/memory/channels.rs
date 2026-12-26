@@ -58,6 +58,7 @@
 use std::fmt;
 
 pub use call::{CallBand, CallChannel, CallChannelEntry, CallMode};
+pub use edit::{ChannelEdit, ChannelNameEdit};
 pub use group::{MEMORY_GROUPS, MemoryGroup};
 pub use weather::WeatherChannelEntry;
 
@@ -71,6 +72,7 @@ use crate::types::{
 };
 
 mod call;
+mod edit;
 mod group;
 #[cfg(test)]
 mod tests;

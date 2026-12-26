@@ -19,8 +19,9 @@
 use std::fmt;
 
 use crate::types::{
-    CrossTone, CrossToneField, DcsCode, DigitalCode, DigitalSquelch, Frequency, OperatingMode,
-    ShiftDirection, StepSize, ToneCode, ToneMode, TransmitSetting, UrCallsign,
+    CrossTone, CrossToneField, DcsCode, DigitalCode, DigitalSquelch, Frequency,
+    MemoryChannelAddress, OperatingMode, ShiftDirection, StepSize, ToneCode, ToneMode,
+    TransmitSetting, UrCallsign,
 };
 
 /// How many fields a [`CatChannelRecord`] has in a command.
@@ -181,6 +182,21 @@ impl CatMemoryChannelRecord {
         matches!(self.channel.transmit, TransmitSetting::Split(_))
     }
 
+    /// The channel as the radio keeps it when it is stored at `address`.
+    ///
+    /// The radio keeps
+    ///
+    /// - an empty URCALL as `CQCQCQ`,
+    /// - reverse off for a channel that transmits on a frequency of its own,
+    /// - no lockout for the limits of a program scan and the priority channel.
+    #[must_use]
+    pub fn kept(mut self, address: MemoryChannelAddress) -> Self {
+        self.channel.ur_call = self.channel.ur_call.kept();
+        self.channel.reverse &= !self.split();
+        self.scan_lockout &= matches!(address, MemoryChannelAddress::Regular(_));
+        self
+    }
+
     /// The 20 fields that follow the number of the channel in a command, separated
     /// by commas.
     #[must_use]
@@ -255,6 +271,30 @@ mod tests {
         );
         assert!(split.scan_lockout);
         assert_eq!(split.channel, split_channel);
+        Ok(())
+    }
+
+    #[test]
+    fn the_radio_drops_what_a_place_or_a_split_channel_cannot_have() -> TestResult {
+        let mut channel = repeater()?;
+        channel.reverse = true;
+        channel.ur_call = UrCallsign::new("")?;
+        let regular = MemoryChannelAddress::regular(21)?;
+        let offset = CatMemoryChannelRecord::from_channel(channel.clone(), true).kept(regular);
+        assert!(offset.channel.reverse, "an offset channel keeps reverse");
+        assert!(offset.scan_lockout, "a regular channel keeps its lockout");
+        assert_eq!(offset.channel.ur_call.as_str(), "CQCQCQ");
+        for place in [
+            MemoryChannelAddress::program_scan_lower(0)?,
+            MemoryChannelAddress::program_scan_upper(0)?,
+            MemoryChannelAddress::Priority,
+        ] {
+            let limit = CatMemoryChannelRecord::from_channel(channel.clone(), true).kept(place);
+            assert!(!limit.scan_lockout, "{place} has no lockout");
+        }
+        channel.transmit = TransmitSetting::Split(Frequency::new(446_000_000)?);
+        let split = CatMemoryChannelRecord::from_channel(channel, true).kept(regular);
+        assert!(!split.channel.reverse, "a split channel has no reverse");
         Ok(())
     }
 

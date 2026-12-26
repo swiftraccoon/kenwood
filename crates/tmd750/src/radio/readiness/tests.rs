@@ -442,13 +442,19 @@ async fn partial_id_and_later_identity_timeouts_never_retry() -> TestResult {
 
 #[tokio::test]
 async fn wrong_or_malformed_identity_and_eof_never_retry() -> TestResult {
-    for response in [b"ID TH-D75\r".as_slice(), b"ID unknown\r", b"?\r", b"\r"] {
+    // Only a refused `ID` is sent once more, on the same connection.
+    for (response, commands) in [
+        (b"ID TH-D75\r".as_slice(), 1),
+        (b"ID unknown\r", 1),
+        (b"\r", 1),
+        (b"?\r", 2),
+    ] {
         let mut script = MockTransport::new();
         script.expect(b"ID\r", response);
         let mut host = FakeHost::new([script, ready_script()]);
         let report = readiness(&mut host, &AtomicBool::new(false)).await?;
         assert_eq!(report.ending, ReadinessEnding::Failed, "{response:?}");
-        host.assert_wire(&[&[b"ID\r"]])?;
+        host.assert_wire(&[&vec![b"ID\r".as_slice(); commands]])?;
     }
     let mut script = MockTransport::new();
     script.expect_eof(b"ID\r");

@@ -7,7 +7,7 @@ use tokio::time::{Instant, advance, sleep, timeout};
 use super::fixture::{Bench, READINGS, Wire};
 use super::*;
 use crate::PcOutput;
-use crate::error::{McpError, TimeoutOperation};
+use crate::error::TimeoutOperation;
 use crate::radio::DEFAULT_TIMEOUT;
 use crate::types::{TncMode, UrCallsign};
 
@@ -472,7 +472,7 @@ async fn a_reading_that_could_end_a_transfer_follows_an_answer() -> TestResult {
     Ok(())
 }
 
-/// Nothing is sent after a command that gets no answer.
+/// Only an `ID` is sent after a command that gets no answer.
 #[tokio::test(start_paused = true)]
 async fn a_radio_that_does_not_answer_hears_no_more_readings() -> TestResult {
     // It returns before the frequency of band A, of band B, and before the tuning
@@ -488,6 +488,7 @@ async fn a_radio_that_does_not_answer_hears_no_more_readings() -> TestResult {
         let found = live.next().await.ok_or("it ended")??;
         sleep(Duration::from_secs(1)).await;
         bench.ignore(silent);
+        bench.ignore("ID");
         let _commands = bench.heard();
         let mut ended = live.next().await;
         while let Some(Ok(_second_event)) = ended {
@@ -498,8 +499,35 @@ async fn a_radio_that_does_not_answer_hears_no_more_readings() -> TestResult {
             "after {found}: {ended:?}"
         );
         assert!(live.next().await.is_none(), "it is over after {found}");
-        assert_eq!(bench.heard(), [silent], "after {found}");
+        assert_eq!(bench.heard(), [silent, "ID"], "after {found}");
     }
+    Ok(())
+}
+
+/// The reply to one reading is lost, for example in the data of a D-STAR call. The
+/// answer to an `ID` shows that the radio is still there.
+#[tokio::test(start_paused = true)]
+async fn a_lost_reply_does_not_end_it() -> TestResult {
+    let bench = Bench::new();
+    let mut live = bench.watch().await?;
+    bench.show("SM 0", ["", "SM 0,5"]);
+    assert_eq!(
+        live.next().await.ok_or("it ended")??.to_string(),
+        "Band A signal: S0 -> S5"
+    );
+    let heard = bench.heard();
+    let asked = ["SM 0", "ID", "SM 0"];
+    assert!(heard.windows(3).any(|three| three == asked), "{heard:?}");
+
+    // A reading that is never answered is an error once, and the others go on.
+    bench.show("SM 0", [""]);
+    let error = live.next().await.ok_or("it ended")?;
+    assert!(matches!(error, Err(Error::Timeout { .. })), "{error:?}");
+    bench.show("SM 1", ["SM 1,3"]);
+    assert_eq!(
+        live.next().await.ok_or("it ended")??.to_string(),
+        "Band B signal: S9 -> S3"
+    );
     Ok(())
 }
 
@@ -686,23 +714,24 @@ async fn readings_go_on_among_output() -> TestResult {
     Ok(())
 }
 
-/// The radio is slow at times, and gets longer than for a command of the caller,
-/// whose own deadline stays.
+/// The radio is slow at times, and then gets the time that the caller has set.
 #[tokio::test(start_paused = true)]
 async fn a_slow_reply_is_waited_for() -> TestResult {
     for (delay, own, answered) in [
-        (3000, DEFAULT_TIMEOUT, true),
-        (6000, DEFAULT_TIMEOUT, false),
-        (6000, Duration::from_secs(8), true),
+        (3000, None, true),
+        (6000, None, false),
+        (6000, Some(Duration::from_secs(8)), true),
+        (3000, Some(Duration::from_secs(2)), false),
     ] {
         let bench = Bench::new();
         let mut radio = bench.connect();
-        radio.set_timeout(own);
+        if let Some(own) = own {
+            radio.set_timeout(own);
+        }
         let mut live = radio.watch().await?;
         bench.show("SM 0", ["SM 0,5"]);
         bench.deliver(Duration::from_millis(delay), usize::MAX);
         let event = live.next().await.ok_or("it ended")?;
-        assert_eq!(live.radio().await.timeout(), own);
         if answered {
             assert_eq!(event?.to_string(), "Band A signal: S0 -> S5");
         } else {
@@ -722,21 +751,43 @@ async fn a_slow_reply_is_waited_for() -> TestResult {
     Ok(())
 }
 
-/// A command of the caller that gets no answer ends it too, because the reply could
-/// still come.
+/// A command of the caller that gets no answer ends it only if the radio answers
+/// nothing else either.
 #[tokio::test(start_paused = true)]
-async fn an_unanswered_command_ends_it() -> TestResult {
+async fn an_unanswered_command_does_not_end_it() -> TestResult {
+    for answers_id in [true, false] {
+        let bench = Bench::new();
+        let mut live = bench.watch().await?;
+        bench.ignore("PC 0");
+        if !answers_id {
+            bench.ignore("ID");
+        }
+        bench.show("SM 0", ["SM 0,5"]);
+        let level = live.radio().await.get_power_level(Band::A).await;
+        assert!(matches!(level, Err(Error::Timeout { .. })), "{level:?}");
+        let next = live.next().await.ok_or("it ended")?;
+        if answers_id {
+            assert_eq!(next?.to_string(), "Band A signal: S0 -> S5");
+        } else {
+            assert!(matches!(next, Err(Error::Timeout { .. })), "{next:?}");
+            assert!(live.next().await.is_none(), "it has ended");
+        }
+    }
+    Ok(())
+}
+
+/// The caller gives up a command of its own while the radio still works on it.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_command_does_not_end_it() -> TestResult {
     let bench = Bench::new();
     let mut live = bench.watch().await?;
-    bench.ignore("PC 0");
-    let level = live.radio().await.get_power_level(Band::A).await;
-    assert!(matches!(level, Err(Error::Timeout { .. })), "{level:?}");
-    let error = live.next().await;
-    assert!(
-        matches!(error, Some(Err(Error::Mcp(McpError::RecoveryRequired)))),
-        "{error:?}"
-    );
-    assert!(live.next().await.is_none(), "it has ended");
+    bench.deliver(Duration::from_millis(300), usize::MAX);
+    let radio = live.radio().await;
+    let dropped = timeout(Duration::from_millis(10), radio.get_power_level(Band::A)).await;
+    assert!(dropped.is_err(), "{dropped:?}");
+    bench.show("SM 0", ["SM 0,5"]);
+    let event = live.next().await.ok_or("it ended")??;
+    assert_eq!(event.to_string(), "Band A signal: S0 -> S5");
     Ok(())
 }
 

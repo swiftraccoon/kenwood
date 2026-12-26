@@ -227,7 +227,15 @@ fn an_access_point_is_stored_in_its_slot() -> TestResult {
         expected.as_slice()
     );
     list.clear(3)?;
-    assert_eq!(list, AccessPointList::default());
+    list.store(&mut changed)?;
+    let mut empty = hex(NO_NETWORK)?;
+    empty.truncate(98);
+    empty.resize(128, 0xFF);
+    assert_eq!(
+        changed.bytes(Region::new(0x5_1600, 0x5_1680)?)?,
+        empty.as_slice(),
+        "clearing restores the empty fields and keeps the unknown bytes"
+    );
 
     assert_eq!(
         AccessPoint::new("x", AccessPointSecurity::Open, &"a".repeat(65), true),

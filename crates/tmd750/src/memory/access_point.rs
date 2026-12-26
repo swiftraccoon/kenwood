@@ -101,6 +101,9 @@ pub struct AccessPoint {
 }
 
 impl AccessPoint {
+    /// Maximum password length in printable ASCII bytes.
+    pub const MAX_PASSWORD_BYTES: usize = PASSWORD.end - PASSWORD.start;
+
     /// A network with this name, security and password, enabled or not.
     ///
     /// # Errors
@@ -187,7 +190,8 @@ impl AccessPoint {
     /// characters and for one that is not printable ASCII.
     pub fn set_password(&mut self, password: &str) -> Result<(), AccessPointError> {
         let bytes = password.as_bytes();
-        if bytes.len() > PASSWORD.len() || !bytes.iter().copied().all(is_printable_ascii) {
+        if bytes.len() > Self::MAX_PASSWORD_BYTES || !bytes.iter().copied().all(is_printable_ascii)
+        {
             return Err(AccessPointError::InvalidPassword);
         }
         self.put(PASSWORD, bytes);
@@ -312,13 +316,50 @@ impl AccessPointList {
         Ok(())
     }
 
-    /// Empty `slot`.
+    /// Empty `slot`, keeping the 30 bytes after the known fields.
     ///
     /// # Errors
     ///
     /// Returns [`AccessPointError::SlotOutOfRange`] past the seventh slot.
     pub fn clear(&mut self, slot: usize) -> Result<(), AccessPointError> {
-        self.set(slot, AccessPoint::default())
+        let entry = self
+            .entries
+            .get_mut(slot)
+            .ok_or(AccessPointError::SlotOutOfRange { slot })?;
+        entry.set_ssid("")?;
+        entry.set_password("")?;
+        entry.set_security(AccessPointSecurity::WpaPskSae);
+        entry.set_enabled(true);
+        Ok(())
+    }
+
+    /// The slot of the network named `ssid`, counted from 0. An empty entry
+    /// has the name `""`.
+    #[must_use]
+    pub fn find_ssid(&self, ssid: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.ssid() == ssid)
+    }
+
+    /// The first slot without a network, counted from 0.
+    #[must_use]
+    pub fn first_empty(&self) -> Option<usize> {
+        self.entries.iter().position(AccessPoint::is_empty)
+    }
+
+    /// Put `network` in place of the network with its name, or into the first
+    /// empty slot, and return the slot it went into.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessPointError::Full`] when every slot holds a network and
+    /// none has the name of `network`.
+    pub fn upsert(&mut self, network: AccessPoint) -> Result<usize, AccessPointError> {
+        let slot = self
+            .find_ssid(&network.ssid())
+            .or_else(|| self.first_empty())
+            .ok_or(AccessPointError::Full)?;
+        self.set(slot, network)?;
+        Ok(slot)
     }
 
     /// Store the list.
@@ -423,15 +464,18 @@ impl ReflectorHostsUrlCopies {
     }
 }
 
-/// Why the Wi-Fi networks cannot be read or changed.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+crate::error::debug_is_message!(AccessPointError);
+
+/// Why the Wi-Fi networks cannot be read or changed. Neither `Display` nor
+/// `Debug` shows the network name or password.
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum AccessPointError {
     /// The networks were not read from the radio.
     #[error("the Wi-Fi networks were not read: {0}")]
     NotRead(#[from] NotRead),
     /// A name has a NUL in it, or no Shift-JIS form of at most 32 bytes.
-    #[error("the name of a Wi-Fi network is not up to 32 bytes of Shift-JIS: {bytes:02X?}")]
+    #[error("a Wi-Fi network name must fit in 32 bytes of Shift-JIS without embedded NULs")]
     InvalidSsid {
         /// The bytes of the name.
         bytes: Vec<u8>,
@@ -455,6 +499,9 @@ pub enum AccessPointError {
         /// The slot that was asked for.
         slot: usize,
     },
+    /// Every slot holds a network.
+    #[error("the access point list is full; clear a slot in Menu 711")]
+    Full,
 }
 
 /// Why the copies of the address of the reflector list cannot be read or
@@ -507,4 +554,126 @@ fn padded_printable_ascii(bytes: &[u8]) -> Option<&str> {
     let text = before_padding(bytes)?;
     let is_text = text.iter().copied().all(is_printable_ascii);
     std::str::from_utf8(text).ok().filter(|_| is_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn network(ssid: &str) -> Result<AccessPoint, AccessPointError> {
+        AccessPoint::new(ssid, AccessPointSecurity::Wpa2Psk, "password", true)
+    }
+
+    #[test]
+    fn clearing_keeps_the_unknown_bytes_of_the_slot() -> TestResult {
+        let mut list = AccessPointList::default();
+        let mut original = network("Home")?;
+        original.bytes[ENTRY_SIZE - 1] = 0x37;
+        list.set(0, original.clone())?;
+        list.clear(0)?;
+        let cleared = list.get(0).ok_or("slot 0")?;
+        assert!(cleared.is_empty(), "both texts are empty");
+        assert_eq!(
+            cleared.bytes.get(98..),
+            original.bytes.get(98..),
+            "reserved bytes"
+        );
+        assert_eq!(
+            cleared.security(),
+            AccessPointSecurity::WpaPskSae,
+            "empty slot security"
+        );
+        assert!(cleared.is_enabled(), "empty slots start enabled");
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_replaces_the_network_with_the_same_ssid() -> TestResult {
+        let mut list = AccessPointList::default();
+        let first = network("Home")?;
+        let second = network("Car")?;
+        assert_eq!(
+            list.upsert(first.clone())?,
+            0,
+            "the first network goes into slot 0"
+        );
+        assert_eq!(
+            list.upsert(second)?,
+            1,
+            "the second network goes into slot 1"
+        );
+        let replacement = AccessPoint::new("Car", AccessPointSecurity::Sae, "other", false)?;
+        assert_eq!(
+            list.upsert(replacement.clone())?,
+            1,
+            "the matching SSID is replaced in place"
+        );
+        assert_eq!(
+            list.get(1),
+            Some(&replacement),
+            "slot 1 holds the replacement"
+        );
+        assert_eq!(list.get(0), Some(&first), "slot 0 is unchanged");
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_uses_the_first_empty_slot() -> TestResult {
+        let mut list = AccessPointList::default();
+        let first = network("Home")?;
+        list.set(0, first)?;
+        let added = network("Car")?;
+        assert_eq!(list.upsert(added.clone())?, 1, "the first empty slot is 1");
+        assert_eq!(list.get(1), Some(&added), "slot 1 holds the added network");
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_reports_full_when_every_slot_is_occupied() -> TestResult {
+        let mut list = AccessPointList::default();
+        for slot in 0..ACCESS_POINT_LIST_ENTRIES {
+            list.set(slot, network(&format!("Net {slot}"))?)?;
+        }
+        assert_eq!(list.first_empty(), None, "no slot is empty");
+        let result = list.upsert(network("Extra")?);
+        assert!(
+            matches!(&result, Err(AccessPointError::Full)),
+            "a full list returns Full: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_list_has_no_network_and_inserts_at_zero() -> TestResult {
+        let mut list = AccessPointList::default();
+        assert_eq!(
+            list.find_ssid("Home"),
+            None,
+            "an empty list has no named network"
+        );
+        assert_eq!(
+            list.first_empty(),
+            Some(0),
+            "slot 0 is the first empty slot"
+        );
+        let added = network("Home")?;
+        assert_eq!(
+            list.upsert(added.clone())?,
+            0,
+            "the first network goes into slot 0"
+        );
+        assert_eq!(list.get(0), Some(&added), "slot 0 holds the added network");
+        Ok(())
+    }
+
+    #[test]
+    fn find_ssid_returns_none_for_a_missing_name() -> TestResult {
+        let mut list = AccessPointList::default();
+        list.set(2, network("Home")?)?;
+        assert_eq!(list.find_ssid("Home"), Some(2), "Home is in slot 2");
+        assert_eq!(list.find_ssid("Car"), None, "Car is not in the list");
+        Ok(())
+    }
 }

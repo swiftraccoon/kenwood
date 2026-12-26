@@ -53,7 +53,7 @@ use checked_newtype::checked_integer_traits;
 use super::{Configuration, MenuFieldId, NotRead};
 use crate::error::{SettingName, ValidationError};
 use crate::types::{
-    Band, Frequency, OperatingMode, Profile, Region, ShiftDirection, StepSize, StoredChannel,
+    Band, Frequency, OperatingMode, Page, Profile, Region, ShiftDirection, StepSize, StoredChannel,
 };
 
 #[cfg(test)]
@@ -448,6 +448,14 @@ pub struct VfoMemory {
 }
 
 impl VfoMemory {
+    /// The pages holding the current record of `band` in this profile.
+    /// Include them in [`Configuration::guarded_replacements`] when copying
+    /// the VFO to a memory channel.
+    #[must_use]
+    pub fn current_pages(profile: Profile, band: Band) -> Vec<Page> {
+        crate::protocol::mcp::regions::pages_holding(&[current(profile, band)])
+    }
+
     /// Where the VFO memory of `profile` is, and its setting Auto Repeater
     /// Offset (Menu 141).
     #[must_use]

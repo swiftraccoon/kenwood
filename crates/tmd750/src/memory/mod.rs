@@ -47,8 +47,8 @@ pub use access_point::{
 };
 pub use bluetooth::{PairedDevice, PairedDeviceError, PairedDeviceList};
 pub use channels::{
-    CallBand, CallChannel, CallChannelEntry, CallMode, Channels, ChannelsError, MEMORY_GROUPS,
-    MemoryGroup, WeatherChannelEntry,
+    CallBand, CallChannel, CallChannelEntry, CallMode, ChannelEdit, ChannelNameEdit, Channels,
+    ChannelsError, MEMORY_GROUPS, MemoryGroup, WeatherChannelEntry,
 };
 pub use configuration::{
     ChangedByte, ChangedPage, Configuration, ConfigurationDiff, ConfigurationError, NotRead,

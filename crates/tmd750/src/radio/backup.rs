@@ -76,20 +76,28 @@ pub enum McpBackupOutcome {
 pub enum BackupExtra {
     /// The position memory ([`regions::POSITION_MEMORY`]): 14 pages.
     PositionMemory,
+    /// Seven saved Wi-Fi networks, including plaintext passwords
+    /// ([`regions::ACCESS_POINT_LIST`]). Keep these four pages private.
+    AccessPoints,
     /// The start-up pictures of all six PM profiles ([`regions::startup_picture`]):
     /// 3,600 pages.
     StartupPictures,
 }
 
 impl BackupExtra {
-    /// Both, in the order in which a backup reads them.
-    pub const ALL: [Self; 2] = [Self::PositionMemory, Self::StartupPictures];
+    /// All extras in read order, including passwords in [`Self::AccessPoints`].
+    pub const ALL: [Self; 3] = [
+        Self::PositionMemory,
+        Self::AccessPoints,
+        Self::StartupPictures,
+    ];
 
     /// Its pages, in the order in which a backup reads them.
     #[must_use]
     pub fn pages(self) -> Vec<Page> {
         let regions = match self {
             Self::PositionMemory => regions::POSITION_MEMORY.to_vec(),
+            Self::AccessPoints => vec![regions::ACCESS_POINT_LIST],
             Self::StartupPictures => Profile::ALL.map(regions::startup_picture).to_vec(),
         };
         regions.into_iter().flat_map(Region::pages).collect()
@@ -116,6 +124,8 @@ pub struct McpBackupReport {
     pub segments: Vec<McpProbeSegment>,
     /// The pages of [`BackupExtra::PositionMemory`], if they were asked for.
     pub position_memory: Vec<McpProbeSegment>,
+    /// The pages of [`BackupExtra::AccessPoints`], including passwords, if requested.
+    pub access_points: Vec<McpProbeSegment>,
     /// The pages of [`BackupExtra::StartupPictures`], if they were asked for.
     pub startup_pictures: Vec<McpProbeSegment>,
     /// How programming mode ended.
@@ -132,6 +142,7 @@ impl McpBackupReport {
             entry_reply: None,
             segments: Vec::new(),
             position_memory: Vec::new(),
+            access_points: Vec::new(),
             startup_pictures: Vec::new(),
             exit: McpProbeExit::NotEntered,
             outcome: McpBackupOutcome::AwaitingCatVerification,
@@ -143,6 +154,7 @@ impl McpBackupReport {
     pub fn has_complete(&self, extra: BackupExtra) -> bool {
         let segments = match extra {
             BackupExtra::PositionMemory => &self.position_memory,
+            BackupExtra::AccessPoints => &self.access_points,
             BackupExtra::StartupPictures => &self.startup_pictures,
         };
         are_pages(segments, &extra.pages())
@@ -154,6 +166,7 @@ impl McpBackupReport {
         match extra {
             None => &mut self.segments,
             Some(BackupExtra::PositionMemory) => &mut self.position_memory,
+            Some(BackupExtra::AccessPoints) => &mut self.access_points,
             Some(BackupExtra::StartupPictures) => &mut self.startup_pictures,
         }
     }
@@ -269,9 +282,9 @@ impl<T: Transport> Radio<T> {
 
     /// Read the settings, channels and lists of all six PM profiles.
     ///
-    /// These are 1,138 pages with 289,962 bytes. The position memory and the
-    /// start-up pictures are not among them;
-    /// [`Self::backup_mcp_with_extras_until_exit`] reads those as well.
+    /// These are 1,138 pages with 289,962 bytes. Use
+    /// [`Self::backup_mcp_with_extras_until_exit`] for position memory,
+    /// saved Wi-Fi networks or start-up pictures.
     ///
     /// This enters programming mode, reads, and leaves it again, and writes
     /// nothing. Afterwards this connection has ended: take it back with
@@ -301,6 +314,8 @@ impl<T: Transport> Radio<T> {
     ///
     /// They are read after the settings, channels and lists, in the order of
     /// [`BackupExtra::ALL`] and each once. `progress` counts all pages.
+    /// Selecting [`BackupExtra::AccessPoints`] includes plaintext passwords
+    /// in the report and in any recording of the connection.
     pub async fn backup_mcp_with_extras_until_exit(
         &mut self,
         extras: &[BackupExtra],

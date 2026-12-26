@@ -40,31 +40,19 @@ async fn commands_and_output_share_a_connection() -> TestResult {
     Ok(())
 }
 
-/// The radio repeats some replies. What it sends by itself at that moment is kept,
-/// also a line that is still coming in when the time for a repetition is over.
+/// The radio repeats some replies. What it sends by itself at that moment is kept.
 #[tokio::test(start_paused = true)]
 async fn a_discarded_repetition_takes_no_output_with_it() -> TestResult {
     let mut transport = MockTransport::new();
-    transport.expect(b"FQ 0\r", b"");
-    transport.queue_read(b"?\r");
-    transport.expect(b"FQ 0\r", b"");
     let (begun, rest) = RMC.split_at(20);
-    transport
-        .queue_read(format!("FQ 0,0145190000\r{GGA}\r\nFQ 0,0145190000\r{begun}").into_bytes());
-    transport.queue_read_delayed(
-        format!("{rest}\r\n").into_bytes(),
-        REPEAT_WINDOW + Duration::from_millis(50),
+    transport.expect(b"FQ 0\r", b"?\r");
+    transport.expect(
+        b"ID\r",
+        format!("ID TM-D750\r{GGA}\r\nID TM-D750\r{begun}").as_bytes(),
     );
+    transport.expect(b"FQ 0\r", format!("{rest}\r\nFQ 0,0145190000\r").as_bytes());
     transport.expect(b"FQ 1\r", b"FQ 1,0446000000\r");
     let mut radio = Radio::new(transport);
-    let rejected = radio.get_frequency(Band::A).await;
-    assert!(
-        matches!(
-            rejected,
-            Err(Error::Protocol(ProtocolError::Rejected { .. }))
-        ),
-        "{rejected:?}"
-    );
     assert_eq!(radio.get_frequency(Band::A).await?.as_hz(), 145_190_000);
     assert_eq!(radio.get_frequency(Band::B).await?.as_hz(), 446_000_000);
     assert_eq!(kept(&mut radio), [GGA, RMC]);
@@ -107,13 +95,12 @@ async fn output_does_not_extend_the_wait_for_a_reply() {
             result,
             Err(Error::Timeout {
                 operation: TimeoutOperation::Command(CommandName::Fq),
-                timeout: DEFAULT_TIMEOUT,
+                timeout: FIRST_REPLY_TIMEOUT,
             })
         ),
         "{result:?}"
     );
-    let waited = started.elapsed();
-    assert!(waited < DEFAULT_TIMEOUT + REPEAT_WINDOW, "{waited:?}");
+    assert_eq!(started.elapsed(), FIRST_REPLY_TIMEOUT);
     assert_eq!(kept(&mut radio), [GGA; 3]);
 }
 
@@ -122,7 +109,7 @@ async fn output_does_not_extend_the_wait_for_a_reply() {
 async fn output_without_a_gap_does_not_keep_a_command_forever() {
     let mut transport = MockTransport::new();
     transport.expect(b"FQ 0\r", b"");
-    let just_before = DEFAULT_TIMEOUT.saturating_sub(Duration::from_millis(1));
+    let just_before = FIRST_REPLY_TIMEOUT.saturating_sub(Duration::from_millis(1));
     transport.queue_read_delayed(b"\n".to_vec(), just_before);
     transport.queue_read_delayed(
         b"$GP\r\n".repeat(4 * OUTPUT_LINES_KEPT),
@@ -160,9 +147,49 @@ async fn next_output_waits_for_what_the_radio_sends_by_itself() -> TestResult {
     assert_eq!(second.to_string(), PACKET);
     assert_eq!(
         radio.next_output().await?,
-        PcOutput::Other(b"19,4807.038,N".to_vec()),
+        PcOutput::DvData(b"19,4807.038,N".to_vec()),
         "the replies to no command are left out"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn next_output_reads_past_the_reply_to_a_dropped_command() -> TestResult {
+    let mut transport = MockTransport::new();
+    transport.pend_when_empty();
+    transport.expect(b"FQ 0\r", b"");
+    transport.queue_read_delayed(
+        format!("FQ 0,0145190000\r{GGA}\r\n").into_bytes(),
+        Duration::from_millis(200),
+    );
+    let mut radio = Radio::new(transport);
+    let dropped =
+        tokio::time::timeout(Duration::from_millis(20), radio.get_frequency(Band::A)).await;
+    assert!(dropped.is_err(), "{dropped:?}");
+    assert_eq!(radio.next_output().await?.to_string(), GGA);
+    Ok(())
+}
+
+/// The data of a D-STAR call that has no line end comes in pieces.
+#[tokio::test(start_paused = true)]
+async fn next_output_returns_dstar_data_with_and_without_a_line_end() -> TestResult {
+    let mut transport = MockTransport::new();
+    transport.pend_when_empty();
+    transport.queue_read(b"Hello from W1AW\r\n\xFF\x00\r".to_vec());
+    transport.queue_read(vec![b'A'; MAX_CAT_LINE_BYTES * 2]);
+    transport.queue_read(b"\r".to_vec());
+    let mut radio = Radio::new(transport);
+    for data in [&b"Hello from W1AW"[..], b"\xFF\x00"] {
+        assert_eq!(radio.next_output().await?, PcOutput::DvData(data.to_vec()));
+    }
+    let mut endless = 0;
+    while endless < MAX_CAT_LINE_BYTES * 2 {
+        match radio.next_output().await? {
+            PcOutput::DvData(piece) => endless += piece.len(),
+            other => return Err(format!("{other:?} is no data").into()),
+        }
+    }
+    assert_eq!(endless, MAX_CAT_LINE_BYTES * 2);
     Ok(())
 }
 
@@ -203,23 +230,6 @@ async fn a_lost_connection_ends_the_wait_for_output() -> TestResult {
         "what came before the loss is still there"
     );
     let blocked = radio.next_output().await;
-    assert!(
-        matches!(blocked, Err(Error::Mcp(McpError::RecoveryRequired))),
-        "{blocked:?}"
-    );
-
-    let mut transport = MockTransport::new();
-    transport.queue_read(vec![b'A'; MAX_CAT_LINE_BYTES + 1]);
-    let mut radio = Radio::new(transport);
-    let endless = radio.next_output().await;
-    assert!(
-        matches!(
-            endless,
-            Err(Error::Protocol(ProtocolError::CatLineTooLong { .. }))
-        ),
-        "{endless:?}"
-    );
-    let blocked = radio.get_frequency(Band::A).await;
     assert!(
         matches!(blocked, Err(Error::Mcp(McpError::RecoveryRequired))),
         "{blocked:?}"

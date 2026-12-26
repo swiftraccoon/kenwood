@@ -5,24 +5,18 @@ use std::fmt;
 use std::pin::Pin;
 use std::time::Duration;
 
-use kenwood_transport::{SerialTransport, Transport};
+use kenwood_transport::Transport;
 use tokio::time::Instant;
 
 use super::{Item, Status, StatusEvent};
-use crate::error::Error;
+use crate::error::{Error, McpError};
 use crate::radio::Radio;
+use crate::transport::SerialTransport;
 use crate::types::Band;
 
 /// The pause after each round of readings, unless [`LiveStatus::set_pause`] sets
 /// another.
 pub const ROUND_PAUSE: Duration = Duration::from_millis(100);
-
-/// The least time that the radio gets to answer a reading.
-///
-/// While the radio turns its Bluetooth on for a program on its other USB port, it
-/// answers no reading. That took it up to 2.2 seconds, more than
-/// [`DEFAULT_TIMEOUT`](crate::radio::DEFAULT_TIMEOUT).
-const REPLY_TIME: Duration = Duration::from_secs(5);
 
 /// How old the last answer may be when a reading is sent that could end the
 /// transfer of another program.
@@ -224,6 +218,9 @@ impl<T: Transport + 'static> LiveStatus<T> {
                     self.found.push_back(Ok(StatusEvent::Output(output)));
                     return;
                 }
+                // The reply to a command of the caller did not come. The next reading
+                // shows whether the radio still answers.
+                Ok(Err(Error::Timeout { .. } | Error::Mcp(McpError::RecoveryRequired))) => return,
                 Ok(Err(error)) => {
                     self.lost = true;
                     self.found.push_back(Err(error));
@@ -249,18 +246,7 @@ impl<T: Transport + 'static> LiveStatus<T> {
             let mut status = self.status.clone();
             let ask_first = item.can_end_a_transfer() && self.answered.elapsed() > FRESH;
             self.reading = Some(Box::pin(async move {
-                let regular = radio.timeout();
-                radio.set_timeout(regular.max(REPLY_TIME));
-                let asked = if ask_first {
-                    radio.get_busy(Band::A).await.map(drop)
-                } else {
-                    Ok(())
-                };
-                let outcome = match asked {
-                    Err(error) if radio.require_cat().is_err() => Err(error),
-                    _ => item.read(&mut radio, &mut status).await,
-                };
-                radio.set_timeout(regular);
+                let outcome = read(item, ask_first, &mut radio, &mut status).await;
                 Finished {
                     radio,
                     status,
@@ -303,6 +289,48 @@ impl<T: Transport + 'static> LiveStatus<T> {
             self.next_round = Instant::now() + self.pause;
         }
     }
+}
+
+/// Read `item`, and a second time when the reply is lost and the radio still
+/// answers.
+///
+/// With `ask_first`, read something harmless before that, and go on only if the
+/// radio answers it.
+///
+/// After an error, the connection takes commands again unless the radio does not
+/// answer or the connection has failed.
+async fn read<T: Transport>(
+    item: Item,
+    ask_first: bool,
+    radio: &mut Radio<T>,
+    status: &mut Status,
+) -> Result<(), Error> {
+    let mut outcome = if ask_first {
+        radio.get_busy(Band::A).await.map(|_is_busy| ())
+    } else {
+        Ok(())
+    };
+    // An `N`, for example, is an answer too.
+    if outcome.is_ok() || radio.require_cat().is_ok() {
+        outcome = item.read(radio, status).await;
+    }
+    if is_unanswered(&outcome) {
+        // `ID` ends no transfer of another program.
+        let _model = radio.read_model().await?;
+        outcome = item.read(radio, status).await;
+    }
+    if is_unanswered(&outcome) {
+        let _model = radio.read_model().await?;
+    }
+    outcome
+}
+
+/// Whether a command was not answered, this one or one before it.
+const fn is_unanswered(outcome: &Result<(), Error>) -> bool {
+    matches!(
+        outcome,
+        Err(Error::Timeout { .. } | Error::Mcp(McpError::RecoveryRequired))
+    )
 }
 
 impl<T: Transport + 'static> Radio<T> {

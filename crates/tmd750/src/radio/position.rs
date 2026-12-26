@@ -238,6 +238,7 @@ mod tests {
     async fn output_that_cannot_be_turned_off_is_an_error() {
         let mut radio = radio(["GP 1,0", "GS 1,0,0,0,1,0"], &["GP 1,1"], &[GGA, RMC], &[]);
         radio.transport.expect(b"GP 1,0\r", b"?\r");
+        radio.transport.expect(b"ID\r", b"ID TM-D750\r");
         let read = radio.read_position().await;
         assert!(
             matches!(read, Err(Error::Protocol(ProtocolError::Rejected { .. }))),

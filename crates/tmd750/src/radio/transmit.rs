@@ -1,13 +1,15 @@
-//! Transmitting, the TNC, VOX, and switching the radio off.
+//! Transmitting, the TNC and VOX.
 
 use std::time::Duration;
 
-use crate::error::{CommandName, Error, ProtocolError};
+use crate::error::Error;
 use crate::protocol::cat::{Command, Response};
-use crate::types::{Band, SelectableTncMode, SelectableVoxMode, TncMode, TncState, VoxMode};
+use crate::types::{
+    Band, BandDisplay, SelectableTncMode, SelectableVoxMode, TncMode, TncState, VoxMode,
+};
 use kenwood_transport::Transport;
 
-use super::{Radio, unexpected};
+use super::{Radio, value_in};
 
 /// How long [`Radio::set_vox`] waits before it returns.
 ///
@@ -16,97 +18,134 @@ use super::{Radio, unexpected};
 pub const VOX_SETTLE: Duration = Duration::from_millis(100);
 
 impl<T: Transport> Radio<T> {
-    /// Begin to transmit (`TX`), on the PTT band with its frequency, mode and
-    /// power.
+    /// Begin to transmit on `band` (`TX`), with its frequency, mode and power.
     ///
-    /// [`Self::get_band_control`] says which band that is. The radio transmits
-    /// until [`Self::receive`], until its time-out timer ends the transmission, or
-    /// until it is switched off. It does not stop when this `Radio` is dropped or
-    /// the connection ends. Use [`Self::transmit_for`] or [`Self::transmit_until`],
-    /// which also end it.
+    /// The radio transmits until [`Self::receive`], until its time-out timer ends the
+    /// transmission ([`Setting::TimeOutTimer`], Menu 111), or until it is switched
+    /// off. It does not stop when this `Radio` is dropped or the connection ends. Use
+    /// [`Self::transmit_for`] or [`Self::transmit_until`], which also end it.
     ///
     /// The person who runs the program is responsible for every transmission and
     /// needs the license for it.
     ///
+    /// # When the radio transmits
+    ///
+    /// - `band` has to be the PTT band. [`Self::set_band_control`] sets that.
+    /// - The display has to show it, because the radio switches a hidden band off.
+    /// - The frequency on which it would transmit has to be in 144 to 148, 222 to 225
+    ///   or 430 to 450 MHz. With a shift, that is not the one on which it receives.
+    ///   These are the ranges of a radio of type K.
+    /// - The band has to be in FM, NFM, DV or DR. DV and DR need a callsign MY
+    ///   ([`Self::set_dstar_callsign`]).
+    /// - The radio must not scan or transmit already.
+    ///
     /// # Errors
     ///
-    /// After [`ProtocolError::NotAvailable`] or [`ProtocolError::Rejected`] the
-    /// radio does not transmit. After an [`Error::Timeout`] or a reply that cannot
-    /// be read, it may. Call [`Self::receive`] then, the one command that is still
-    /// sent. See also the [errors of every command](Self#errors).
-    pub async fn transmit(&mut self) -> Result<(), Error> {
-        self.require_write_target().await?;
-        self.key().await
+    /// - [`Error::NotPttBand`] and [`Error::PttBandHidden`] for the first two rules.
+    ///   Nothing was sent.
+    /// - [`ProtocolError::NotAvailable`] for the others.
+    /// - [`Error::ReleaseUnconfirmed`]: the radio may transmit. After every error of
+    ///   `TX` an `RX` is sent, and the radio did not answer that either. Call
+    ///   [`Self::receive`] again.
+    ///
+    /// After every other one of the [errors of a command](Self#errors) the radio
+    /// does not transmit.
+    ///
+    /// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
+    /// [`Setting::TimeOutTimer`]: crate::Setting::TimeOutTimer
+    pub async fn transmit(&mut self, band: Band) -> Result<(), Error> {
+        self.key(band).await?;
+        // Now it is for the caller to end it.
+        self.release_owed = false;
+        Ok(())
     }
 
     /// End the transmission (`RX`).
     ///
-    /// It is sent to every radio, also when it is not transmitting and after a
-    /// command that failed. When the radio answers, the connection takes commands
-    /// again.
+    /// This is sent to every radio, also when it does not transmit, and after a
+    /// command that was not answered. If a program was stopped while the radio
+    /// transmitted, connect and call this. The radio may take
+    /// [`RELEASE_TIMEOUT`](super::RELEASE_TIMEOUT) to answer.
     ///
     /// # Errors
     ///
     /// Returns the [errors of every command](Self#errors). In programming mode, and
     /// after it, nothing is sent.
     pub async fn receive(&mut self) -> Result<(), Error> {
-        match self.release_command().await? {
-            Response::ReceiveAck => Ok(()),
-            Response::Rejected => Err(ProtocolError::Rejected {
-                command: CommandName::Rx,
-            }
-            .into()),
-            Response::NotAvailable => Err(ProtocolError::NotAvailable {
-                command: CommandName::Rx,
-            }
-            .into()),
-            other => Err(unexpected(CommandName::Rx, &other)),
-        }
+        let command = Command::Receive;
+        let response = self.release_command().await?;
+        value_in(&response, command.name(), |response| {
+            matches!(response, Response::ReceiveAck).then_some(())
+        })?;
+        self.release_owed = false;
+        Ok(())
     }
 
-    /// Transmit until `stop` is ready.
+    /// Transmit on `band` until `stop` is ready.
     ///
     /// `stop` can be any future, such as a time limit or a key that is pressed. It
     /// is first asked after the radio has begun to transmit, and not at all when
-    /// the radio refuses to.
+    /// the radio refuses to. This transmits until a line is entered, and for 30
+    /// seconds at most:
     ///
-    /// If it is not certain whether the radio has begun, this ends the transmission
-    /// at once and returns the error. Await this to its end: when its future is
-    /// dropped, the radio goes on transmitting until [`Self::receive`].
+    /// ```no_run
+    /// use std::time::Duration;
+    ///
+    /// use kenwood_tmd750::{Band, Error, Radio};
+    /// use kenwood_transport::Transport;
+    ///
+    /// async fn talk<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
+    ///     let entered = tokio::task::spawn_blocking(|| std::io::stdin().lines().next());
+    ///     let stop = async {
+    ///         let _entered_or_late = tokio::time::timeout(Duration::from_secs(30), entered).await;
+    ///     };
+    ///     radio.transmit_until(Band::A, stop).await
+    /// }
+    /// ```
+    ///
+    /// Await this to its end. When its future is dropped, the radio goes on
+    /// transmitting, until the next call of a method of this `Radio` ends that first
+    /// or the time-out timer does ([`Setting::TimeOutTimer`], Menu 111).
     ///
     /// # Errors
     ///
     /// Returns [`Error::ReleaseUnconfirmed`] when the radio does not confirm the
     /// end. This is the only error after which it may still transmit. The others
-    /// are those of [`Self::transmit`].
+    /// are those of [`Self::transmit`], which also says when the radio refuses.
+    ///
+    /// [`Setting::TimeOutTimer`]: crate::Setting::TimeOutTimer
     pub async fn transmit_until(
         &mut self,
+        band: Band,
         stop: impl Future<Output = ()> + Send,
     ) -> Result<(), Error> {
-        self.require_write_target().await?;
-        match self.key().await {
-            Ok(()) => {}
-            Err(error) if refused(&error) => return Err(error),
-            Err(error) => return self.release(Some(error)).await,
-        }
+        self.key(band).await?;
         stop.await;
         self.release(None).await
     }
 
-    /// Transmit for `duration`.
+    /// Transmit on `band` for `duration`.
     ///
-    /// ```rust,no_run
+    /// This transmits on band A for two seconds with low power, if nobody else does
+    /// there:
+    ///
+    /// ```no_run
     /// use std::time::Duration;
     ///
-    /// use kenwood_tmd750::types::{Frequency, PowerLevel};
-    /// use kenwood_tmd750::{Error, Radio};
+    /// use kenwood_tmd750::types::{BandControl, Frequency, PowerLevel};
+    /// use kenwood_tmd750::{Band, Error, Radio};
     /// use kenwood_transport::Transport;
     ///
     /// async fn short_test<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
-    ///     let band = radio.get_band_control().await?.ptt;
-    ///     radio.set_power_level(band, PowerLevel::Low).await?;
+    ///     let band = Band::A;
     ///     radio.set_frequency(band, Frequency::from_mhz_str("223.440")?).await?;
-    ///     radio.transmit_for(Duration::from_millis(250)).await
+    ///     radio.set_power_level(band, PowerLevel::Low).await?;
+    ///     let roles = BandControl { control: band, ptt: band };
+    ///     radio.set_band_control(roles).await?;
+    ///     if !radio.get_busy(band).await? {
+    ///         radio.transmit_for(band, Duration::from_secs(2)).await?;
+    ///     }
+    ///     Ok(())
     /// }
     /// ```
     ///
@@ -115,8 +154,9 @@ impl<T: Transport> Radio<T> {
     /// # Errors
     ///
     /// Returns the errors of [`Self::transmit_until`].
-    pub async fn transmit_for(&mut self, duration: Duration) -> Result<(), Error> {
-        self.transmit_until(tokio::time::sleep(duration)).await
+    pub async fn transmit_for(&mut self, band: Band, duration: Duration) -> Result<(), Error> {
+        self.transmit_until(band, tokio::time::sleep(duration))
+            .await
     }
 
     /// Transmit one APRS beacon (`BE`).
@@ -131,6 +171,8 @@ impl<T: Transport> Radio<T> {
     /// # Errors
     ///
     /// Returns the [errors of every command](Self#errors).
+    ///
+    /// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
     pub async fn send_aprs_beacon(&mut self) -> Result<(), Error> {
         self.require_write_target().await?;
         self.query(Command::SendAprsBeacon, |response| {
@@ -142,13 +184,22 @@ impl<T: Transport> Radio<T> {
     /// Turn the TNC off, or turn on APRS mode on `data_band` (`TN`).
     ///
     /// The radio refuses it ([`ProtocolError::NotAvailable`]) while that band is in
-    /// DV or AM mode, and while it transmits.
+    /// DV, DR or AM or hidden, and while it transmits. To turn the TNC off, name a
+    /// band in FM or NFM.
     ///
-    /// In APRS mode, the radio receives and transmits packets itself. With the
-    /// beacon methods Auto and `SmartBeaconing` it also transmits beacons by
-    /// itself. Call [`Self::set_beacon_method`] with
-    /// [`BeaconMethod::Manual`](crate::types::BeaconMethod::Manual) before, if it
-    /// is to transmit only on [`Self::send_aprs_beacon`].
+    /// This does not tune the band, not even with Menu 507 on. Call
+    /// [`Self::set_operating_mode`] and [`Self::set_frequency`] first.
+    ///
+    /// # What the radio transmits by itself
+    ///
+    /// In APRS mode the radio receives and transmits packets by itself. It answers a
+    /// message that has a number and is addressed to its callsign with an
+    /// acknowledgement, whatever the beacon method. With the methods Auto and
+    /// `SmartBeaconing` ([`Self::set_beacon_method`]) it also transmits beacons;
+    /// with Manual, only on [`Self::send_aprs_beacon`]. Turn on TX Inhibit
+    /// ([`Setting::TxInhibit`], Menu 110) when it must not transmit at all.
+    ///
+    /// # KISS mode
     ///
     /// [`Self::enter_kiss`] turns on KISS mode, in which a program has the packets.
     /// While another port of the radio is used for that, this ends it.
@@ -156,6 +207,9 @@ impl<T: Transport> Radio<T> {
     /// # Errors
     ///
     /// Returns the [errors of every command](Self#errors).
+    ///
+    /// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
+    /// [`Setting::TxInhibit`]: crate::Setting::TxInhibit
     pub async fn set_tnc_mode(
         &mut self,
         mode: SelectableTncMode,
@@ -176,8 +230,12 @@ impl<T: Transport> Radio<T> {
     /// Turn VOX off, or on for a microphone or for data (Menu 150, `VX`).
     ///
     /// While it is on, sound that is louder than the gain ([`Self::set_vox_gain`])
-    /// makes the radio transmit. [`SelectableVoxMode`] says from which inputs. This
-    /// returns after [`VOX_SETTLE`].
+    /// makes the radio transmit. [`SelectableVoxMode`] says from which inputs. The
+    /// microphone can also pick up the loudspeaker, so the user manual asks for a
+    /// headset. The Automatic Simplex Checker (ASC) is off while VOX is on.
+    ///
+    /// This returns after [`VOX_SETTLE`], because the radio refuses a second change
+    /// that comes at once.
     ///
     /// # Errors
     ///
@@ -197,32 +255,41 @@ impl<T: Transport> Radio<T> {
         Ok(())
     }
 
-    /// Switch the radio off (`PS 0`).
+    /// Send `TX` if `band` is the PTT band and is shown. After an error, the radio
+    /// does not transmit, unless it is [`Error::ReleaseUnconfirmed`].
     ///
-    /// Firmware 1.02 does not take this command, so this returns
-    /// [`ProtocolError::Rejected`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of every command](Self#errors).
-    pub async fn power_off(&mut self) -> Result<(), Error> {
+    /// After `Ok`, the next method sends `RX` first if nothing else does.
+    async fn key(&mut self, band: Band) -> Result<(), Error> {
         self.require_write_target().await?;
-        self.query(Command::PowerOff, |response| {
-            matches!(response, Response::PowerStatus { on: false }).then_some(())
-        })
-        .await
+        let roles = self.get_band_control().await?;
+        let display = self.get_band_display().await?;
+        if roles.ptt != band {
+            return Err(Error::NotPttBand {
+                band,
+                ptt: roles.ptt,
+            });
+        }
+        // The radio would answer nothing more until it is switched off.
+        if display == BandDisplay::Single && roles.control != band {
+            return Err(Error::PttBandHidden { ptt: band });
+        }
+        self.release_owed = true;
+        match self.send_transmit().await {
+            Ok(()) => Ok(()),
+            Err(error) => self.release(Some(error)).await,
+        }
     }
 
-    /// Send `TX` without checking the radio first.
-    async fn key(&mut self) -> Result<(), Error> {
-        self.query(Command::Transmit, |response| {
+    async fn send_transmit(&mut self) -> Result<(), Error> {
+        let command = Command::Transmit;
+        let response = self.exchange(&command).await?;
+        value_in(&response, command.name(), |response| {
             matches!(response, Response::TransmitAck { .. }).then_some(())
         })
-        .await
     }
 
     /// Send `RX` after a `TX`. `transmit` is what went wrong with that.
-    async fn release(&mut self, transmit: Option<Error>) -> Result<(), Error> {
+    pub(super) async fn release(&mut self, transmit: Option<Error>) -> Result<(), Error> {
         match (self.receive().await, transmit) {
             (Ok(()), None) => Ok(()),
             (Ok(()), Some(transmit)) => Err(transmit),
@@ -232,16 +299,6 @@ impl<T: Transport> Radio<T> {
             }),
         }
     }
-}
-
-/// Whether `TX` was not sent or the radio refused it, so that it does not
-/// transmit.
-const fn refused(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Mcp(_)
-            | Error::Protocol(ProtocolError::Rejected { .. } | ProtocolError::NotAvailable { .. })
-    )
 }
 
 /// What a reply to `TN` says.

@@ -24,9 +24,10 @@
 //! | read or change one thing | the `get_*` and `set_*` methods of [`Radio`] |
 //! | see everything at once, or follow it | [`Radio::read_status`], [`Radio::watch`] |
 //! | step the frequency | [`Radio::frequency_up`], [`Radio::frequency_down`] |
+//! | scan | the radio has no command for it; step or recall channels, and call [`Radio::get_busy`] after each |
 //! | use memory channels | [`Radio::get_memory_channel`], [`Radio::recall_memory_channel`], [`Radio::program_memory_channels`] |
 //! | transmit | [`Radio::transmit_for`], [`Radio::transmit_until`], [`Radio::send_aprs_beacon`] |
-//! | get the position, packets and waypoints | [`Radio::read_position`], [`Radio::next_output`] |
+//! | get the position, packets, waypoints and D-STAR data | [`Radio::read_position`], [`Radio::next_output`] |
 //! | send a command that has no method | [`Radio::send_cat_line`] |
 //! | read and write the memory | [`programming`], or [`session`] for all steps in one call |
 //! | save the settings, channels and lists | [`backup`] |
@@ -37,7 +38,9 @@
 //! On USB, [`UsbRadio`](crate::UsbRadio) opens and closes the connection for
 //! each of its calls and does most of this with one of them.
 //!
-//! What this module says about the radio holds for firmware 1.02.
+//! [`WRITE_TARGETS`] lists the firmware versions and radio types the library
+//! accepts for writes. [Hardware checks](https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750/HARDWARE.md)
+//! list the operations tried on each version and interface.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -47,6 +50,7 @@ use std::time::Duration;
 use crate::error::{CommandName, Error, McpError, ProtocolError, TimeoutOperation};
 use crate::pc_output::PcOutput;
 use crate::protocol::cat::{Command, Response};
+use crate::transport::SerialTransport;
 use crate::types::{
     Band, DvGatewayMode, FirmwareIdentity, OperatingMode, RadioModel, RadioType, SelectableMode,
 };
@@ -61,6 +65,9 @@ pub use transmit::VOX_SETTLE;
 pub mod backup;
 mod cat;
 mod channel_batch;
+mod exchange;
+#[cfg(test)]
+mod exchange_tests;
 #[cfg(test)]
 mod identity_tests;
 #[cfg(test)]
@@ -82,16 +89,35 @@ pub mod session;
 pub mod terminal;
 pub mod text_field_update;
 mod transmit;
+#[cfg(test)]
+mod transmit_tests;
 
-/// How long a write, and the reply to it, may take until [`Radio::set_timeout`]
+/// How long a command, and the reply to it, may take until [`Radio::set_timeout`]
 /// sets something else.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(1500);
+///
+/// The radio answers most commands within some milliseconds. While it switches its
+/// Bluetooth on for a program at another port, it answers nobody for up to
+/// 2.2 seconds.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a reply may take when the radio has not answered yet on this
+/// connection, or has not answered the last command. [`Radio::set_timeout`]
+/// replaces this one, too.
+///
+/// A port in KISS mode never answers, and so it takes this long to find that out.
+pub const FIRST_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// How long the reply to [`Radio::set_bluetooth`] may take.
 ///
 /// The radio starts its Bluetooth anew when it is switched on, and answers
 /// after 1.6 to 2.2 seconds.
 pub const BLUETOOTH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the reply to [`Radio::receive`] may take, which ends a transmission.
+///
+/// In FM the radio answers at once. After a transmission in DV or DR the answer came
+/// after five seconds, with the firmware running in an emulator.
+pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// How long the first reply on a new Bluetooth connection may take.
 ///
@@ -124,28 +150,12 @@ pub const fn bluetooth_first_reply_timeout_after_exit(since_exit: Duration) -> D
     }
 }
 
-/// How long a command goes on reading after a reply that the radio may send
-/// twice.
+/// The greatest length of a line, in bytes without its carriage return.
 ///
-/// The radio answers the command after a volume change twice, and sometimes one
-/// after a `?`. The second answer comes one to two milliseconds after the
-/// first, and is discarded.
-pub const REPEAT_WINDOW: Duration = Duration::from_millis(20);
-
-/// How many commands after a `?` go on reading for [`REPEAT_WINDOW`].
-pub const REJECTION_SETTLE_COMMANDS: u8 = 2;
-
-/// The longest line that is read from the radio, in bytes without its carriage
-/// return.
-///
-/// A longer one is a [`ProtocolError::CatLineTooLong`]. The longest line that
-/// the radio can send is not known.
+/// [`CatLine`](crate::CatLine) takes no longer one. When more bytes come from the
+/// radio without a line end, they are [D-STAR data](PcOutput::DvData), which is
+/// returned in pieces of about this length.
 pub const MAX_CAT_LINE_BYTES: usize = 1024;
-
-/// How many replies to other commands make a command fail. Fewer are discarded.
-///
-/// Empty lines and those that the radio sends by itself do not count.
-pub const MAX_STALE_LINES: usize = 4;
 
 /// How many lines that the radio sent by itself [`Radio`] keeps for
 /// [`Radio::next_output`] and [`Radio::take_output`]. A further one takes the
@@ -155,7 +165,8 @@ pub const OUTPUT_LINES_KEPT: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProtocolState {
     CatReady,
-    /// A command was not answered. Only `RX` is sent, until the radio answers that.
+    /// A command was not answered. Only `ID`, `RX` and the end of KISS mode are
+    /// sent, until the radio answers one of them.
     CatUncertain,
     McpReady,
     RecoveryRequired,
@@ -210,10 +221,16 @@ impl fmt::Display for WriteTarget {
 /// Everything that does so checks the radio first and returns
 /// [`Error::UnsupportedWriteTarget`] for any other, before the command is sent.
 /// What only reads is sent to every TM-D750.
-pub const WRITE_TARGETS: &[WriteTarget] = &[WriteTarget {
-    firmware: "1.02",
-    radio_type: "K,2,1",
-}];
+pub const WRITE_TARGETS: &[WriteTarget] = &[
+    WriteTarget {
+        firmware: "1.02",
+        radio_type: "K,2,1",
+    },
+    WriteTarget {
+        firmware: "1.03",
+        radio_type: "K,2,1",
+    },
+];
 
 /// How far a transfer of several pages is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,12 +291,13 @@ impl fmt::Display for Identity {
 /// [`UsbRadio::connect`](crate::UsbRadio::connect) finds the radio on USB and
 /// returns one. [`Self::new`] and [`Self::new_bluetooth`] take a connection
 /// that the program has opened itself, as [`transport`](crate::transport)
-/// shows.
+/// shows. [`Self::close`] closes it.
 ///
 /// The radio takes commands on both USB ports and on Bluetooth at the same
-/// time, and answers each on the port that it came from. It takes none on a
-/// port that carries packets in KISS mode ([`kiss`]) or that Terminal Mode uses
-/// ([`terminal`]).
+/// time. It answers each command on the port that it came from. The `?` for a
+/// line that it does not know goes to the port that used a known command last.
+/// It takes no commands on a port that carries packets in KISS mode ([`kiss`])
+/// or that Terminal Mode uses ([`terminal`]).
 ///
 /// # What a change does
 ///
@@ -292,9 +310,13 @@ impl fmt::Display for Identity {
 ///    sent,
 /// 3. reads the setting back and compares it again.
 ///
-/// So after `Ok` the radio reports the new value. Nothing is sent twice, and
-/// nothing is taken back after an error. The methods that do something else,
-/// such as transmitting, say what `Ok` means there.
+/// So after `Ok` the radio reports the new value. Nothing is taken back after an
+/// error. The methods that do something else, such as transmitting, say what `Ok`
+/// means there.
+///
+/// A radio that scans refuses the first change (`N`) and ends the scan. So a
+/// method that sets something or goes to a channel sends its command once more
+/// after an `N`.
 ///
 /// # What stays
 ///
@@ -309,54 +331,70 @@ impl fmt::Display for Identity {
 /// | Error | What happened | The connection |
 /// |---|---|---|
 /// | [`ProtocolError::Rejected`] | the radio answered `?`: it does not take the command or the value | goes on |
-/// | [`ProtocolError::NotAvailable`] | the radio answered `N`: it does not take the command in its present state | goes on |
+/// | [`ProtocolError::NotAvailable`] | the radio answered `N`: it transmits, scans, or is in a mode that does not have the setting | goes on |
 /// | [`ProtocolError::EchoMismatch`], [`ProtocolError::ReadbackMismatch`] | the radio reports another value than was sent, and may have set that | goes on |
-/// | [`ProtocolError::FieldParse`], [`ProtocolError::FieldCount`] from a method that only reads | the reply holds something that this crate does not know | goes on |
+/// | [`ProtocolError::UnexpectedIdentity`] | the radio is another model | takes no commands |
+/// | any other [`ProtocolError`] | the reply holds something that this crate does not know | goes on |
 /// | [`Error::UnsupportedWriteTarget`] | this crate does not change this radio; the command was not sent | goes on |
-/// | [`Error::Timeout`] | the command or its reply took too long; the radio may have carried it out | has ended |
+/// | [`Error::Timeout`] | the command or its reply took too long | takes no commands before [`Self::identify`] |
+/// | [`McpError::RecoveryRequired`] | an earlier command was not answered; nothing was sent | takes no commands before [`Self::identify`] |
 /// | [`Error::Transport`] | the port or the Bluetooth connection failed | has ended |
-/// | any other [`ProtocolError`] | what came is no reply to the command | has ended |
-/// | [`McpError::RecoveryRequired`] | the connection had ended before; nothing was sent | has ended |
 /// | [`McpError::SessionActive`] | the radio is in programming mode; nothing was sent | goes on with [`Self::mcp_session`] |
 /// | [`McpError::ConnectionRetired`] | the radio left programming mode or was reset; nothing was sent | has ended |
 ///
-/// When the connection has ended, take the transport back with
-/// [`Self::into_transport`], close it and open a new one. A new `Radio` around
-/// the old transport does not help. There is one exception, so that a program
-/// can always end a transmission: [`Self::receive`] is sent even after a
-/// command failed, and when the radio answers it, the connection goes on.
+/// After an [`Error::Timeout`], [`Self::identify`] brings the connection back if
+/// the radio answers it. A write that timed out may have been carried out, so
+/// read it back. [`Self::receive`], which ends a transmission, is sent after a
+/// timeout, too. When the connection has ended, close it and open a new one.
 ///
-/// # Time limits and dropped futures
+/// # Time limits
 ///
-/// Each write and each reply may take [`DEFAULT_TIMEOUT`], or what
-/// [`Self::set_timeout`] sets. Await every method to its end: dropping its
-/// future while a command is on its way ends the connection like a timeout.
-/// Only [`Self::next_output`] may be dropped at any time.
+/// Each command and each reply may take [`DEFAULT_TIMEOUT`], and the first reply
+/// on a connection [`FIRST_REPLY_TIMEOUT`]. [`Self::set_timeout`] sets another
+/// limit.
+///
+/// # Dropped futures
+///
+/// A future may be dropped, as `tokio::select!` does. The radio carries out a
+/// command that it has got all the same, so a setting can be changed or not after
+/// this. The next method first waits for the reply to the dropped command, and
+/// discards it. After a dropped [`Self::transmit_until`] it first ends the
+/// transmission.
+///
+/// [`Self::next_output`] and [`LiveStatus::next`](crate::LiveStatus::next) lose
+/// nothing when they are dropped. In [programming mode](programming), await every
+/// method to its end.
 ///
 /// # What else arrives
 ///
-/// A command reads until its reply comes. A reply to another command, left over
-/// from a program that used the port before, is discarded; [`MAX_STALE_LINES`]
-/// of them make the command fail.
+/// A command reads until its reply comes, and discards what is left of an earlier
+/// one. After a `?` it sends `ID` and reads up to the answer, because the `?` can
+/// be for the line of another program. A reading is sent once more then.
 ///
-/// GPS data, received packets and waypoints arrive without a command when the
-/// radio is set to send them ([`PcOutput`]), also before a reply. They are
-/// never taken for one, and [`Self::next_output`] returns them. A program that
-/// leaves them switched on has to keep reading, with commands or with
-/// [`Self::next_output`], because the operating system holds only so much until
-/// then.
+/// GPS data, received packets, waypoints and the data of D-STAR calls arrive
+/// without a command, also in front of a reply. [`PcOutput`] says when, and
+/// [`Self::next_output`] returns them. A program that leaves them switched on has
+/// to keep reading, with commands or with [`Self::next_output`], because the
+/// operating system holds only so much until then.
 #[derive(Debug)]
-pub struct Radio<T: Transport> {
+pub struct Radio<T: Transport = SerialTransport> {
     transport: T,
-    timeout: Duration,
+    /// What [`Self::set_timeout`] has set.
+    timeout: Option<Duration>,
     next_reply_timeout: Option<Duration>,
     identity: Option<Identity>,
     receive_buffer: VecDeque<u8>,
     /// What the radio sent by itself while a command waited for its reply.
     output: VecDeque<PcOutput>,
     protocol_state: ProtocolState,
+    /// Whether the radio has not answered yet, or has not answered the last command.
+    is_silent: bool,
+    /// The command that a dropped future has left without its reply.
+    unanswered: Option<Box<exchange::Unanswered>>,
+    /// Whether an `RX` has to be sent first, because the radio may transmit and
+    /// nobody waits for the end.
+    release_owed: bool,
     mcp_entry_reply: Option<Vec<u8>>,
-    settle_commands: u8,
     last_step: Option<tokio::time::Instant>,
     /// When the last exchange in programming mode was complete.
     last_mcp_exchange: Option<tokio::time::Instant>,
@@ -373,14 +411,16 @@ impl<T: Transport> Radio<T> {
     pub const fn new(transport: T) -> Self {
         Self {
             transport,
-            timeout: DEFAULT_TIMEOUT,
+            timeout: None,
             next_reply_timeout: None,
             identity: None,
             receive_buffer: VecDeque::new(),
             output: VecDeque::new(),
             protocol_state: ProtocolState::CatReady,
+            is_silent: true,
+            unanswered: None,
+            release_owed: false,
             mcp_entry_reply: None,
-            settle_commands: 0,
             last_step: None,
             last_mcp_exchange: None,
             silence: Duration::ZERO,
@@ -409,18 +449,19 @@ impl<T: Transport> Radio<T> {
         radio
     }
 
-    /// Set how long each write and each reply may take.
+    /// Set how long each command and each reply may take, also the first one.
     ///
     /// A method that sends several commands gives this time to each of them. A
     /// reply that has begun to arrive by then is still read to its end. The reply
-    /// to [`Self::set_bluetooth`] gets at least [`BLUETOOTH_WRITE_TIMEOUT`].
+    /// to [`Self::set_bluetooth`] gets at least [`BLUETOOTH_WRITE_TIMEOUT`], and the
+    /// one to [`Self::receive`] at least [`RELEASE_TIMEOUT`].
     pub const fn set_timeout(&mut self, timeout: Duration) {
-        self.timeout = timeout;
+        self.timeout = Some(timeout);
     }
 
-    /// The deadline that [`Self::set_timeout`] sets.
-    pub(crate) const fn timeout(&self) -> Duration {
-        self.timeout
+    /// The time that [`Self::set_timeout`] sets.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout.unwrap_or(DEFAULT_TIMEOUT)
     }
 
     /// Give the reply to the next command up to `timeout`, if that is longer than
@@ -439,10 +480,28 @@ impl<T: Transport> Radio<T> {
         self.identity.as_ref()
     }
 
-    /// Take the connection back, to close it.
+    /// Close the connection. This does not leave programming mode.
     ///
-    /// This sends nothing. It does not leave programming mode, and it does not make
-    /// a connection usable again that [has ended](Self#errors).
+    /// After a dropped [`Self::transmit_until`], this ends the transmission first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ReleaseUnconfirmed`] when the radio does not confirm the end
+    /// of that transmission, and [`Error::Transport`] when closing fails. The
+    /// connection is gone after either.
+    pub async fn close(mut self) -> Result<(), Error> {
+        let released = if self.release_owed {
+            self.release(None).await
+        } else {
+            Ok(())
+        };
+        let closed = self.transport.close().await.map_err(Error::Transport);
+        released.and(closed)
+    }
+
+    /// Take the connection back, to use it for something else.
+    ///
+    /// This sends nothing, and it does not leave programming mode.
     #[must_use]
     pub fn into_transport(self) -> T {
         self.transport
@@ -453,18 +512,19 @@ impl<T: Transport> Radio<T> {
     ///
     /// Nothing is remembered unless all three are answered.
     ///
+    /// This is sent after a command that was not answered, too. When the radio
+    /// answers, the connection takes commands again.
+    ///
+    /// A program that was stopped can leave part of a command at the port, and the
+    /// radio refuses that together with the `ID`. This sends a second `ID` then.
+    ///
     /// # Errors
     ///
     /// Returns [`ProtocolError::UnexpectedIdentity`] for another model, and the
     /// [errors of every command](Self#errors).
     pub async fn identify(&mut self) -> Result<Identity, Error> {
         tracing::debug!("identifying radio");
-        let model = self
-            .query(Command::Identify, |response| match response {
-                Response::Identity { model } => Some(*model),
-                _ => None,
-            })
-            .await?;
+        let model = self.read_model().await?;
         let firmware = self
             .query(Command::FirmwareVersion, |response| match response {
                 Response::FirmwareVersion { version } => Some(version.clone()),
@@ -512,9 +572,13 @@ impl<T: Transport> Radio<T> {
     /// Set the mode of `band` to FM, DV, AM or NFM (`MD`).
     ///
     /// The radio refuses it ([`ProtocolError::NotAvailable`]) while the band is not
-    /// in VFO mode, and refuses a mode that the band does not have at its
-    /// frequency. DR is a tuning mode: [`Self::set_tuning_mode`] with
+    /// in VFO mode, while it transmits, and for the band that single band display
+    /// hides ([`Self::set_band_display`]). DR is a tuning mode:
+    /// [`Self::set_tuning_mode`] with
     /// [`TuningMode::DStarRepeater`](crate::types::TuningMode::DStarRepeater).
+    ///
+    /// If `band` is the data band of the TNC, DV and AM turn APRS and KISS mode off.
+    /// FM does not turn them on again; call [`Self::set_tnc_mode`].
     ///
     /// # Errors
     ///
@@ -536,18 +600,6 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Set `band` to DV, the digital voice mode of D-STAR.
-    ///
-    /// This is [`Self::set_operating_mode`] with [`SelectableMode::Dv`]. It does
-    /// not switch on DV Gateway Mode (Menu 650).
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of every command](Self#errors).
-    pub async fn enter_dstar(&mut self, band: Band) -> Result<(), Error> {
-        self.set_operating_mode(band, SelectableMode::Dv).await
-    }
-
     /// Read DV Gateway Mode (Menu 650, `GW`).
     ///
     /// No command changes it; [`terminal`] does so in programming mode.
@@ -563,62 +615,14 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Send one command and return the reply that answers it.
-    pub(crate) async fn command(&mut self, command: &Command) -> Result<Response, Error> {
-        self.require_cat()?;
-        self.exchange(command).await
-    }
-
-    /// Send `RX`, also after a command that was not answered, and return its reply.
-    ///
-    /// The reply makes the connection usable again. In every other state this
-    /// returns the error of [`Self::require_cat`], so no command gets into
-    /// programming mode.
-    pub(crate) async fn release_command(&mut self) -> Result<Response, Error> {
-        if self.protocol_state != ProtocolState::CatUncertain {
-            self.require_cat()?;
-        }
-        self.exchange(&Command::Receive).await
-    }
-
-    /// Write `command` and read until a line answers it.
-    async fn exchange(&mut self, command: &Command) -> Result<Response, Error> {
-        let timeout = self.send(command).await?;
-        self.await_reply(command, timeout).await
-    }
-
-    /// Write `command` and return how long its reply may take.
-    ///
-    /// The connection is not usable until [`Self::await_reply`] has returned a
-    /// reply.
-    async fn send(&mut self, command: &Command) -> Result<Duration, Error> {
-        self.protocol_state = ProtocolState::CatUncertain;
-        let timeout = self.reply_timeout(command);
-        self.write_all(&command.encode()).await?;
-        Ok(timeout)
-    }
-
-    /// Send one command and take the value out of its reply.
-    ///
-    /// `?` becomes [`ProtocolError::Rejected`] and `N`
-    /// [`ProtocolError::NotAvailable`]. A reply that `extract` takes nothing out of
-    /// becomes [`ProtocolError::UnexpectedResponse`].
+    /// Send one command and take the value out of its reply, as [`value_in`] does.
     pub(crate) async fn query<V>(
         &mut self,
         command: Command,
         extract: fn(&Response) -> Option<V>,
     ) -> Result<V, Error> {
-        match self.command(&command).await? {
-            Response::Rejected => Err(ProtocolError::Rejected {
-                command: command.name(),
-            }
-            .into()),
-            Response::NotAvailable => Err(ProtocolError::NotAvailable {
-                command: command.name(),
-            }
-            .into()),
-            other => extract(&other).ok_or_else(|| unexpected(command.name(), &other)),
-        }
+        let response = self.command(&command).await?;
+        value_in(&response, command.name(), extract)
     }
 
     /// Change a setting: check the radio, send `write`, compare the value in the
@@ -687,21 +691,8 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// How long the reply to `command` may take. Uses up what
-    /// [`Self::set_next_reply_timeout`] has set.
-    fn reply_timeout(&mut self, command: &Command) -> Duration {
-        let regular = if matches!(command, Command::SetBluetooth { .. }) {
-            self.timeout.max(BLUETOOTH_WRITE_TIMEOUT)
-        } else {
-            self.timeout
-        };
-        self.next_reply_timeout
-            .take()
-            .map_or(regular, |next| next.max(regular))
-    }
-
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let timeout = self.timeout;
+        let timeout = self.timeout();
         tokio::time::timeout(timeout, self.transport.write(bytes))
             .await
             .map_err(|_| Error::Timeout {
@@ -711,13 +702,24 @@ impl<T: Transport> Radio<T> {
             .map_err(Error::Transport)
     }
 
+    /// Check that the radio takes commands: that it has answered the last one, does
+    /// not transmit for a dropped future, and is in normal operation.
     pub(crate) fn require_cat(&self) -> Result<(), Error> {
+        self.require_normal_operation()?;
+        if self.protocol_state == ProtocolState::CatUncertain || self.release_owed {
+            return Err(McpError::RecoveryRequired.into());
+        }
+        Ok(())
+    }
+
+    /// Check that the radio is not in programming mode and the connection has not
+    /// ended, so that a line can be sent, also after a command that was not
+    /// answered.
+    fn require_normal_operation(&self) -> Result<(), Error> {
         match self.protocol_state {
-            ProtocolState::CatReady => Ok(()),
+            ProtocolState::CatReady | ProtocolState::CatUncertain => Ok(()),
             ProtocolState::McpReady => Err(McpError::SessionActive.into()),
-            ProtocolState::CatUncertain | ProtocolState::RecoveryRequired => {
-                Err(McpError::RecoveryRequired.into())
-            }
+            ProtocolState::RecoveryRequired => Err(McpError::RecoveryRequired.into()),
             ProtocolState::Retired => Err(McpError::ConnectionRetired.into()),
         }
     }
@@ -778,6 +780,23 @@ impl<T: Transport> Radio<T> {
 
     pub(crate) fn set_baud(&mut self, baud: NonZeroU32) -> Result<(), Error> {
         self.transport.set_baud_rate(baud).map_err(Error::Transport)
+    }
+}
+
+/// Take the value out of the reply to `command`.
+///
+/// `?` becomes [`ProtocolError::Rejected`] and `N`
+/// [`ProtocolError::NotAvailable`]. A reply that `extract` takes nothing out of
+/// becomes [`ProtocolError::UnexpectedResponse`].
+fn value_in<V>(
+    response: &Response,
+    command: CommandName,
+    extract: fn(&Response) -> Option<V>,
+) -> Result<V, Error> {
+    match response {
+        Response::Rejected => Err(ProtocolError::Rejected { command }.into()),
+        Response::NotAvailable => Err(ProtocolError::NotAvailable { command }.into()),
+        other => extract(other).ok_or_else(|| unexpected(command, other)),
     }
 }
 

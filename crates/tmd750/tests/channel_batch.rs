@@ -104,7 +104,10 @@ async fn a_batch_stops_at_its_first_failure_and_reports_what_finished() -> TestR
         format!("ME {STORED_995}\r").as_bytes(),
     );
     mock.expect(b"ME 995\r", format!("ME {STORED_995}\r").as_bytes());
-    mock.expect(format!("ME {STORED_996}\r").as_bytes(), b"N\r");
+    // The first one can be for a scan, which it ends.
+    for _ in 0..2 {
+        mock.expect(format!("ME {STORED_996}\r").as_bytes(), b"N\r");
+    }
     let mut radio = Radio::new(mock);
     let stored = record(&mut radio).await?;
     let first = MemoryChannelAddress::regular(995)?;

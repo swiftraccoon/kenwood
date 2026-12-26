@@ -89,10 +89,11 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::transmit::tnc_reply;
 use super::{ProtocolState, Radio};
-use crate::error::{Error, ProtocolError, TimeoutOperation};
+use crate::error::{CommandName, Error, ProtocolError, TimeoutOperation};
 use crate::pc_output::PcOutput;
-use crate::protocol::cat::Command;
+use crate::protocol::cat::{Command, LINE_TERMINATOR};
 use crate::radio::Identity;
+use crate::transport::SerialTransport;
 use crate::types::{Band, OperatingMode, SelectableTncMode, TncMode, TncState};
 
 /// How long the radio takes to hand the port over after it has answered the
@@ -120,6 +121,13 @@ const QUIET: Duration = Duration::from_millis(50);
 
 /// The longest wait for that.
 const QUIET_LIMIT: Duration = Duration::from_secs(2);
+
+/// Asks a D-STAR modem for its version. Each of its messages begins with the first
+/// byte, its length, and what it is.
+const MODEM_VERSION_REQUEST: [u8; 3] = [0xE0, 0x03, 0x00];
+
+/// How long a modem may take to answer that.
+const MODEM_REPLY_TIME: Duration = Duration::from_millis(300);
 
 /// A radio in KISS mode, from [`Radio::enter_kiss`].
 ///
@@ -152,7 +160,7 @@ const QUIET_LIMIT: Duration = Duration::from_secs(2);
 ///
 /// [`UsbRadio::enter_kiss`]: crate::UsbRadio::enter_kiss
 #[derive(Debug)]
-pub struct KissSession<T: Transport + 'static> {
+pub struct KissSession<T: Transport + 'static = SerialTransport> {
     link: KissLink<T>,
     data_band: Band,
     tnc_before: TncState,
@@ -163,7 +171,7 @@ pub struct KissSession<T: Transport + 'static> {
 /// mode.
 #[derive(Debug)]
 struct Kept {
-    timeout: Duration,
+    timeout: Option<Duration>,
     identity: Option<Identity>,
     output: VecDeque<PcOutput>,
 }
@@ -184,9 +192,7 @@ impl<T: Transport + 'static> KissSession<T> {
     /// # use kenwood_tmd750::radio::kiss::KissSession;
     /// use kenwood_tmd750::types::{SelectableTncMode, TncMode};
     ///
-    /// # async fn example(
-    /// #     kiss: KissSession<kenwood_transport::SerialTransport>,
-    /// # ) -> Result<(), kenwood_tmd750::Error> {
+    /// # async fn example(kiss: KissSession) -> Result<(), kenwood_tmd750::Error> {
     /// let before = kiss.tnc_before();
     /// let mut radio = kiss.exit().await?;
     /// if before.mode == TncMode::Aprs {
@@ -294,8 +300,8 @@ impl<T: Transport + 'static> KissSession<T> {
     ///
     /// The TNC is off after this, on the data band from before KISS mode
     /// ([`tnc_before`](Self::tnc_before)). The radio refuses that band while it is
-    /// in DV or AM mode, and while the radio transmits. Then the band of KISS mode
-    /// stays, and this is no error.
+    /// in DV, DR or AM or hidden, and while the radio transmits. Then the band of
+    /// KISS mode stays, and this is no error.
     ///
     /// Await this to its end. Dropping its future closes the connection, and KISS
     /// mode may stay on.
@@ -539,37 +545,78 @@ impl<T: Transport> Radio<T> {
     /// # }
     /// ```
     ///
-    /// Like [`receive`](Self::receive), this is sent after a command that failed,
-    /// too, and makes the connection usable again.
+    /// Like [`identify`](Self::identify), this is sent after a command that was not
+    /// answered, too, and makes the connection usable again.
     ///
     /// # Errors
     ///
     /// Returns the [errors of every command](Self#errors). In programming mode, and
     /// after it, nothing is sent.
     pub async fn end_kiss(&mut self) -> Result<(), Error> {
-        if self.protocol_state != ProtocolState::CatUncertain {
-            self.require_cat()?;
-        }
+        self.require_normal_operation()?;
         self.protocol_state = ProtocolState::CatUncertain;
         let _tnc = self.end_kiss_here().await?;
         Ok(())
     }
 
-    /// [`Self::identify`] for a new connection. When a program has left KISS mode
-    /// on at this port, no answer comes, but perhaps a packet. This ends KISS mode
-    /// then.
+    /// [`Self::identify`] for the first exchange on a new connection, whatever an
+    /// earlier program has left at the port.
+    ///
+    /// - What stands in front of the first `ID` makes the radio refuse both. Then
+    ///   [`Self::identify`] asks again.
+    /// - The `?` for that can go to another port, so that nothing comes here. This
+    ///   asks again then.
+    /// - In KISS mode the radio answers nothing, but perhaps a packet comes. This
+    ///   ends KISS mode when the second `ID` has no answer either.
+    ///
+    /// When the port stays silent, the error says why, as far as that can be told.
     pub(crate) async fn identify_or_end_kiss(&mut self) -> Result<Identity, Error> {
-        let identified = self.identify().await;
-        let is_other_radio = matches!(
-            identified,
-            Err(Error::Protocol(ProtocolError::UnexpectedIdentity { .. }))
-        );
-        let is_silent = self.protocol_state == ProtocolState::CatUncertain && !is_other_radio;
-        if is_silent && self.end_kiss().await.is_ok() {
-            self.identify().await
-        } else {
-            identified
+        const ENDS: [&[u8]; 4] = [&[], &[], &END, &END_AFTER_A_PART];
+        for end in ENDS {
+            if !end.is_empty() {
+                self.write_all(end).await?;
+                self.drop_packets().await?;
+                self.output.clear();
+            }
+            match self.identify().await {
+                Err(Error::Timeout {
+                    operation: TimeoutOperation::Command(CommandName::Id),
+                    ..
+                }) => {}
+                identified => return identified,
+            }
         }
+        if self.is_modem().await? {
+            Err(Error::ModemOnThisPort)
+        } else {
+            Err(Error::Silent)
+        }
+    }
+
+    /// Whether a D-STAR modem answers at this port, which takes no commands.
+    async fn is_modem(&mut self) -> Result<bool, Error> {
+        self.receive_buffer.clear();
+        self.write_all(&MODEM_VERSION_REQUEST).await?;
+        let started = Instant::now();
+        while started.elapsed() < MODEM_REPLY_TIME {
+            let left = MODEM_REPLY_TIME.saturating_sub(started.elapsed());
+            if let Ok(received) = timeout(left, self.receive_more()).await {
+                received?;
+            }
+        }
+        let received = self.receive_buffer.make_contiguous();
+        if received
+            .windows(MODEM_VERSION_REQUEST.len())
+            .any(|start| matches!(start, [0xE0, _, 0x00]))
+        {
+            return Ok(true);
+        }
+        // If the radio takes commands after all, this ends the line that the request
+        // has begun.
+        self.write_all(&[LINE_TERMINATOR]).await?;
+        self.drop_packets().await?;
+        self.receive_buffer.clear();
+        Ok(false)
     }
 
     /// The radio after KISS mode. It takes no commands before
@@ -676,8 +723,8 @@ impl<T: Transport> Radio<T> {
     /// End KISS mode, which can still be on at another port, and put the TNC back
     /// to `mode` on the data band from before.
     ///
-    /// The radio refuses a band that is in DV or AM mode, and any band while it
-    /// transmits. Then only KISS mode ends.
+    /// The radio refuses a band that is in DV, DR or AM or hidden, and any band while
+    /// it transmits. Then only KISS mode ends.
     async fn put_tnc_back(
         &mut self,
         mode: SelectableTncMode,
@@ -705,36 +752,38 @@ impl<T: Transport> Radio<T> {
 
     /// Find out what the TNC does after [`END`] was sent.
     async fn tnc_after_end(&mut self) -> Result<TncState, Error> {
-        match self.ask_after_end().await {
-            Err(Error::Timeout {
-                operation: TimeoutOperation::Command(_),
-                ..
-            }) => {
-                // The radio was in the middle of a frame, and the question is now in
-                // the next one. More delimiters than needed must not be sent: those
-                // that come after the end begin a frame for the next KISS mode.
-                self.write_all(&END_AFTER_A_PART).await?;
-                self.ask_after_end().await
-            }
-            answer => answer,
-        }
-    }
-
-    /// Ask what the TNC does.
-    async fn ask_after_end(&mut self) -> Result<TncState, Error> {
-        sleep(END_PAUSE).await;
         self.drop_packets().await?;
-        self.mark_cat_ready();
-        match self.get_tnc_mode().await {
-            // KISS mode was off, so the bytes that end it began this line.
-            Err(Error::Protocol(ProtocolError::Rejected { .. })) => self.get_tnc_mode().await,
-            answer => answer,
+        // If KISS mode was off, the bytes that end it stand in front of the first
+        // question. The `?` for that can go to another port.
+        for _ in 0..2 {
+            match self.ask_after_end().await {
+                Err(Error::Timeout {
+                    operation: TimeoutOperation::Command(_),
+                    ..
+                }) => {}
+                answer => return answer,
+            }
         }
+        // The radio was in the middle of a frame, and the questions are now in the
+        // next one. More delimiters than needed must not be sent: those that come
+        // after the end begin a frame for the next KISS mode.
+        self.write_all(&END_AFTER_A_PART).await?;
+        self.drop_packets().await?;
+        self.ask_after_end().await
     }
 
-    /// Drop the packets that came before the end of KISS mode, and keep the lines
-    /// that have come after it.
+    /// Ask what the TNC does, on a connection that may not take commands yet.
+    async fn ask_after_end(&mut self) -> Result<TncState, Error> {
+        self.unanswered = None;
+        self.is_silent = true;
+        self.mark_cat_ready();
+        self.get_tnc_mode().await
+    }
+
+    /// After the end of KISS mode was sent, drop the packets that came before it,
+    /// and keep the lines that have come after it.
     async fn drop_packets(&mut self) -> Result<(), Error> {
+        sleep(END_PAUSE).await;
         let started = Instant::now();
         while started.elapsed() < QUIET_LIMIT {
             match timeout(QUIET, self.receive_more()).await {

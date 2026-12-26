@@ -221,7 +221,7 @@ fn assert_data(report: &McpBackupReport, pages: &[Page]) {
 #[tokio::test]
 async fn guarded_backup_refuses_unqualified_identity_before_gateway_or_entry() -> TestResult {
     for (firmware, radio_type) in [
-        (b"FV 1.03\r".as_slice(), b"TY K,2,1\r".as_slice()),
+        (b"FV 1.01\r".as_slice(), b"TY K,2,1\r".as_slice()),
         (b"FV 1.02\r".as_slice(), b"TY K,2,2\r".as_slice()),
     ] {
         let mut mock = MockTransport::new();
@@ -252,7 +252,7 @@ async fn guarded_backup_requires_gateway_off_without_a_second_identity() -> Test
     for reply in [
         b"GW 2\r".as_slice(),
         b"GW 3\r".as_slice(),
-        b"?\r".as_slice(),
+        b"N\r".as_slice(),
     ] {
         let mut mock = MockTransport::new();
         identity(&mut mock);
@@ -433,6 +433,7 @@ fn pages_of(regions: &[(u32, u32)]) -> Result<Vec<Page>, Box<dyn std::error::Err
 async fn a_backup_reads_its_extras_after_the_standard_pages() -> TestResult {
     let standard = expected_pages()?;
     let position = pages_of(&[(311_296, 314_624), (315_136, 315_392)])?;
+    let networks = pages_of(&[(0x5_1480, 0x5_1800)])?;
     let pictures = pages_of(&[
         (393_216, 546_816),
         (649_216, 802_816),
@@ -443,14 +444,16 @@ async fn a_backup_reads_its_extras_after_the_standard_pages() -> TestResult {
     ])?;
     assert_eq!((position.len(), pictures.len()), (14, 3_600));
     let (memory, screen) = (BackupExtra::PositionMemory, BackupExtra::StartupPictures);
+    let wifi = BackupExtra::AccessPoints;
     for extras in [
         [memory].as_slice(),
+        &[wifi],
         &[screen],
         // Each once, and in the order of the addresses.
-        &[screen, memory, screen],
+        &[screen, wifi, memory, wifi, screen],
     ] {
         let mut all = standard.clone();
-        for (extra, pages) in [(memory, &position), (screen, &pictures)] {
+        for (extra, pages) in [(memory, &position), (wifi, &networks), (screen, &pictures)] {
             all.extend(pages.iter().filter(|_| extras.contains(&extra)));
         }
         let mut radio = Radio::new(DepartingEndpoint::new(script(&all)));
@@ -467,6 +470,7 @@ async fn a_backup_reads_its_extras_after_the_standard_pages() -> TestResult {
         assert_data(&report, &standard);
         for (extra, segments, pages) in [
             (memory, &report.position_memory, &position),
+            (wifi, &report.access_points, &networks),
             (screen, &report.startup_pictures, &pictures),
         ] {
             let read: Vec<Page> = segments.iter().map(|segment| segment.page).collect();

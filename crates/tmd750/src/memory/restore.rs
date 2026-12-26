@@ -25,7 +25,9 @@
 //! decide which profile is in use, what the radio transmits by itself, how it
 //! connects to other devices and when it turns itself off, and they keep the
 //! value that the radio has. [`RestoreExtra`] names what can be restored
-//! besides.
+//! besides. [`UsbRadio::restore`] skips a uniform Wi-Fi list. For a backup
+//! known to include an empty list use [`crate::UsbRadio::restore_with_access_points`].
+//! A [`RestorePlan`] needs [`RestoreExtra::AccessPoints`] to include networks.
 //!
 //! [`McpSession::compare_exchange_pages`]: crate::radio::McpSession::compare_exchange_pages
 //! [`UsbRadio::restore`]: crate::UsbRadio::restore

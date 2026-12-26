@@ -376,7 +376,7 @@ impl PagePatch {
 /// | [`POSITION_MEMORY`](regions::POSITION_MEMORY) | the stored positions | on request |
 /// | [`startup_picture`](regions::startup_picture) | the start-up picture of one profile | on request |
 /// | [`PAIRED_DEVICE_LIST`](regions::PAIRED_DEVICE_LIST) | the paired Bluetooth devices | never |
-/// | [`ACCESS_POINT_LIST`](regions::ACCESS_POINT_LIST) | the WLAN access points | never |
+/// | [`ACCESS_POINT_LIST`](regions::ACCESS_POINT_LIST) | the WLAN access points and passwords | on request |
 ///
 /// Kenwood's program MCP-D750 transfers the first four, but not the last two.
 /// This crate reads and writes them all.

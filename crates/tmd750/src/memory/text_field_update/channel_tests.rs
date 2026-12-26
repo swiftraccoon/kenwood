@@ -261,7 +261,7 @@ fn unnamed_is_sixteen_nuls_clearing_is_a_change_and_noops_are_rejected() -> Test
 #[test]
 fn preparation_rejects_other_identities_and_partial_pages() -> TestResult {
     let unnamed = unnamed_999_page()?;
-    for (firmware, radio_type) in [("1.03", "K,2,1"), ("1.02", "J,2,1")] {
+    for (firmware, radio_type) in [("1.00", "K,2,1"), ("1.02", "J,2,1")] {
         let identity = Identity {
             model: RadioModel::TmD750,
             firmware: FirmwareIdentity::new(firmware)?,

@@ -636,7 +636,7 @@ async fn mass_storage_ends_without_waiting_for_the_port() -> TestResult {
 async fn writing_needs_a_known_firmware_and_the_gateway_off() -> TestResult {
     let folder = Folder::new()?;
     let mut radio = fresh()?;
-    radio.host().machine().firmware = "1.03";
+    radio.host().machine().firmware = "1.00";
     let [beep, status] = two_pages()?;
     for changes in [vec![beep, status], vec![Setting::VoxGain.to(7)?]] {
         let error = failed(radio.change_settings(folder.file("a.d750"), changes).await)?;

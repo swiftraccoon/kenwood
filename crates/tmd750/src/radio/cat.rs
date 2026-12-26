@@ -385,10 +385,9 @@ impl<T: Transport> Radio<T> {
     /// is turned on. At every start the radio takes the volume from the position of
     /// the control.
     ///
-    /// The radio answers the next command after this one twice. It is the one that
-    /// reads the volume back, so this waits [`REPEAT_WINDOW`](super::REPEAT_WINDOW)
-    /// for the second answer. If a program on another port of the radio sends a
-    /// command in between, that program gets two answers.
+    /// An `ID` follows the change, because the radio answers the next command twice.
+    /// If a program on another port of the radio sends a command in between, that
+    /// program gets two answers.
     ///
     /// # Errors
     ///
@@ -1484,12 +1483,7 @@ impl<T: Transport> Radio<T> {
     /// replies here.
     pub async fn send_cat_line(&mut self, line: &CatLine) -> Result<Response, Error> {
         self.require_write_target().await?;
-        let command = Command::Raw { line: line.clone() };
-        let response = self.command(&command).await?;
-        if command.sets_volume() {
-            let _identity = self.command(&Command::Identify).await?;
-        }
-        Ok(response)
+        self.command(&Command::Raw { line: line.clone() }).await
     }
 }
 

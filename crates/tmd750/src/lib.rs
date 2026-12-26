@@ -44,7 +44,7 @@ pub use memory::{
 };
 pub use pc_output::PcOutput;
 pub use protocol::cat::{Command, Response};
-pub use protocol::line::CatLine;
+pub use protocol::line::{CatLine, CatMnemonic};
 pub use protocol::mcp::regions;
 pub use radio::backup::{BackupExtra, McpBackupOutcome, McpBackupReport, McpBackupStage};
 pub use radio::kiss::{KissModeError, KissSession};

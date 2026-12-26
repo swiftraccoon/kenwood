@@ -80,9 +80,9 @@ use nmea_codec::Fix;
 
 use crate::error::{Error, FileError, McpError, debug_is_message};
 use crate::file::{D750File, D750Layout, UnreadFill};
-use crate::memory::Configuration;
-use crate::memory::restore::{RestoreError, RestorePlan};
-use crate::protocol::mcp::regions::menu_regions;
+use crate::memory::restore::{RestoreError, RestoreExtra, RestorePlan};
+use crate::memory::{AccessPointError, Configuration};
+use crate::protocol::mcp::regions::{ACCESS_POINT_LIST, menu_regions};
 use crate::radio::readiness::{
     CloseFailure, ControlHost, ControlStage, ReadinessError, ReadinessReport, SettleOutcome,
     SystemControlHost, await_settled,
@@ -565,6 +565,11 @@ impl<H: ControlHost> UsbRadio<H> {
     /// their value; [`RestoreReport::kept`] lists those for which the file holds
     /// another one.
     ///
+    /// A Wi-Fi list containing more than one byte value is restored and the
+    /// backup includes the radio's networks. A missing or uniform list leaves
+    /// networks alone. An empty list and zero fill can be identical. To clear
+    /// networks from a known empty backup, use [`Self::restore_with_access_points`].
+    ///
     /// Start-up pictures, which a file of the official program holds, are left out:
     /// [`StartupPicture::read`](crate::StartupPicture::read) takes one from the
     /// file, and [`Self::change_startup_picture_in`] stores it.
@@ -578,18 +583,58 @@ impl<H: ControlHost> UsbRadio<H> {
         backup: impl AsRef<Path>,
         file: impl AsRef<Path>,
     ) -> Result<RestoreReport, UsbRadioError> {
-        let backup = backup.as_ref().to_owned();
-        let wanted = open_d750(file.as_ref())?;
+        self.restore_file(backup.as_ref(), file.as_ref(), false)
+            .await
+    }
+
+    /// Restore a backup known to include the Wi-Fi list, even when it is empty.
+    ///
+    /// Like [`Self::restore`], but **a zeroed list clears all saved networks**.
+    /// Use this with a backup made by [`Self::change_memory_with_access_points`].
+    /// A standard backup exported with [`UnreadFill::Zero`] looks the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::restore`]. A missing, erased or invalid
+    /// list returns [`Failure::AccessPoints`] before the radio is opened.
+    pub async fn restore_with_access_points(
+        &mut self,
+        backup: impl AsRef<Path>,
+        file: impl AsRef<Path>,
+    ) -> Result<RestoreReport, UsbRadioError> {
+        self.restore_file(backup.as_ref(), file.as_ref(), true)
+            .await
+    }
+
+    async fn restore_file(
+        &mut self,
+        backup: &Path,
+        file: &Path,
+        require_access_points: bool,
+    ) -> Result<RestoreReport, UsbRadioError> {
+        let backup = backup.to_owned();
+        let wanted = open_d750(file, require_access_points)?;
+        let access_points = wanted.configuration().covers(ACCESS_POINT_LIST);
+        let pages = if access_points {
+            memory::settings_and_access_point_pages()
+        } else {
+            standard_pages()
+        };
         durable_file::check_new(&backup).map_err(Failure::from)?;
         let finished = self
             .session(
                 Access::Write,
-                &standard_pages(),
+                &pages,
                 Further::NONE,
                 move |identity, pages| {
                     let settings = Settings::new(captured(identity, pages))?;
                     let target = settings.hold_back(&wanted);
-                    let plan = RestorePlan::new(settings.configuration(), &target, &[])?;
+                    let extras: &[RestoreExtra] = if access_points {
+                        &[RestoreExtra::AccessPoints]
+                    } else {
+                        &[]
+                    };
+                    let plan = RestorePlan::new(settings.configuration(), &target, extras)?;
                     let writes = Writes {
                         backup: (!plan.replacements().is_empty())
                             .then(|| backup_of(backup, settings.configuration()))
@@ -775,17 +820,23 @@ fn captured(identity: Identity, pages: Vec<(Page, Vec<u8>)>) -> Configuration {
         .unwrap_or_else(|_| unreachable!("a session reads each page once and whole"))
 }
 
-/// Read the settings, and the memory that they are part of, from the `.d750`
-/// file to restore.
-fn open_d750(file: &Path) -> Result<Settings, Failure> {
-    let bytes = std::fs::read(file).map_err(|source| Failure::File {
+/// Check the settings and any networks to restore before opening the radio.
+fn open_d750(file: &Path, require_access_points: bool) -> Result<Settings, Failure> {
+    let contents = std::fs::read(file).map_err(|source| Failure::File {
         file: file.to_owned(),
         source,
     })?;
-    Settings::from_d750(&bytes).map_err(|source| Failure::Contents {
+    let contents_error = |source: SettingsError| Failure::Contents {
         file: file.to_owned(),
         source: Box::new(source),
-    })
+    };
+    let saved = D750File::from_bytes(&contents).map_err(|source| contents_error(source.into()))?;
+    let configuration = Configuration::read_d750(&saved, require_access_points)
+        .map_err(|source| contents_error(source.into()))?;
+    if require_access_points || configuration.covers(ACCESS_POINT_LIST) {
+        let _networks = crate::memory::AccessPointList::read(&configuration)?;
+    }
+    Settings::new(configuration).map_err(contents_error)
 }
 
 /// The backup of `configuration`, to be saved at `path`.
@@ -865,7 +916,11 @@ pub enum Failure {
     /// The settings could not be taken from the radio's memory.
     #[error(transparent)]
     Settings(#[from] SettingsError),
-    /// The function given to [`UsbRadio::change_memory`] returned this error. A
+    /// The Wi-Fi list could not be read from the radio or the restore file.
+    #[error(transparent)]
+    AccessPoints(#[from] AccessPointError),
+    /// The function given to [`UsbRadio::change_memory`] or
+    /// [`UsbRadio::change_memory_with_access_points`] returned this error. A
     /// [`ConfigurationError`](crate::memory::ConfigurationError) can also mean
     /// that it exchanged the memory for one that does not fit the radio.
     #[error("{0}")]

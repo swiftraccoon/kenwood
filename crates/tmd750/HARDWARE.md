@@ -1,7 +1,7 @@
 # What was tried on a radio
 
-One TM-D750 was used, with firmware 1.02 and the type `K,2,1` (its answers to
-`FV` and `TY`). The tables name the connection:
+The tables cover one TM-D750 with firmware 1.02 and type `K,2,1` (its answers
+to `FV` and `TY`). The letters name the connection.
 
 - **M**: the USB port of the main unit
 - **P**: the USB port of the operation panel
@@ -9,6 +9,26 @@ One TM-D750 was used, with firmware 1.02 and the type `K,2,1` (its answers to
 
 **Same** means that a full backup made afterwards was equal to the one from
 before, byte for byte.
+
+## Firmware 1.03
+
+On firmware 1.03, type `K,2,1`, the operation panel USB port on macOS
+answered the identity and status commands. A standard backup completed,
+and the identity after restart matched. All settings read by CAT agreed
+with the backup in PM Off. A same-value band A volume write produced
+two replies to the first readback and one to the next read.
+
+On this connection a write of the Menu 984 page at `0x50500` received
+no acknowledgement within 1.5 seconds. The session stopped without
+readback or an exit command. After operator recovery the standard backup
+matched the original byte for byte. The cause is unverified. Treat a
+missing acknowledgement as an incomplete exchange. Restore normal
+operation before sending further commands, then check the stored values.
+
+With Menu 984 set to USB (Panel) at the radio, `Radio::enter_kiss` on
+band A and `KissSession::exit` worked on panel USB. After a receive
+timeout the radio answered CAT again with the TNC off on band A and
+Gateway Off. No packets arrived during this check.
 
 ## Commands
 
@@ -40,7 +60,7 @@ before, byte for byte.
 | `Radio::probe_mcp` and a full backup | M, P, B | |
 | `radio::session::backup`, with the wait for the panel's port and a new identity check at the end | P | yes |
 | `UsbRadio::read_settings`, equal to the values in a full backup; the file of `UsbRadio::back_up`, equal to it byte for byte | M, P | |
-| `UsbRadio::read_memory`: the paired devices and the Wi-Fi networks, which no backup holds | P | |
+| `UsbRadio::read_memory` reads the paired devices and Wi-Fi networks that standard backups omit | P | |
 | A page asked for at each of the two places that the radio refuses to read: it answered nothing more until it was turned off and on. This library does not ask for them | M, P | |
 | One setting changed, which changed its byte only, and set back | M; back over P | yes |
 | A change worked out from an old backup, stopped before its first write | M | |
@@ -81,25 +101,70 @@ All of them were written in programming mode, unless it says otherwise.
 | Configuration file, exported with Menu 800 | the header that this library writes is the same; 17 received D-STAR calls read, one of them with a position |
 | Repeater list with 1,455 rows, callsign list and hotspot list without entries | the files that this library writes from the stored lists are the same, byte for byte |
 
+## Panel Linux and QuickBoot
+
+The operation panel runs OpenSTLinux on the STM32MP1 EX-5240 board with Linux
+6.1.158. The kernel package's boot file list names the A/B device trees
+`stm32mp151a-ex5240-mx-falcon-a.dtb` and `stm32mp151a-ex5240-mx-falcon-b.dtb`.
+
+The panel uses Ubiquitous QuickBoot. The `ubiquitous-snapshot` package
+`1.0-r0.10` owns `/home/root/falcon.ko`, `/home/root/snap.sh` and
+`/home/root/snap_platform`; `ubiquitous-biosfiles` `1.0-r0.0` lists
+`/boot/bios.bin` and `/boot/s-bios.bin`. `/etc/build` names `meta-ubiquitous`.
+The kernel contains a built-in Falcon block and storage driver
+(`drivers/falcon/block.c` and `storage_common.c`, `Falcon Block device
+driver`), and the kernel package has `kernel/drivers/falcon/block.ko` in
+`modules.builtin`. Upstream Linux 6.1 has no `drivers/falcon` directory.
+
+`falcon.ko` is a newBSD snapshot driver built from `ubiquitous-snapshot/1.0-r0`
+with the `jk-ex5240-0s` platform target and `vermagic=6.1.158 SMP preempt
+mod_unload modversions ARMv7 p2v8`. It is not in `/lib/modules` or
+`modules.dep`; `snap.sh` loads it on demand with `insmod`, creates
+`/dev/falcon`, and controls it through `/proc/falcon`. `snap.sh` supports
+QuickBoot banks `0,1,2...` and hibernation banks `0h,1h,2h...`; `snap_platform`
+removes `hci_uart` and remounts `/vendor` read-only before the snapshot, then
+remounts `/vendor` read-write and modprobes `hci_uart` on resume. `imgutil`
+uses `/dev/falcon` for snapshot image operations, and `ex5240-Head_main` runs
+`bash /home/root/snap.sh`.
+
+The QuickBoot banks are `p16` and `p17` (`qbbank1` and `qbbank2`, 256 MiB
+each, `UBIQ` at offset `0x30`). QuickBoot resume preserves `boot_id` and
+uptime; it is not a cold boot. The leading explanation for the panel's ext4
+corruption after installing files is a resumed kernel using stale filesystem
+metadata.
+
+Not known:
+
+- what the Falcon driver's `learning` and `idleload` modes do; the proc files
+  and script options are known, but their behavior is not verified
+- where `ubiquitous-biosfiles` places `/boot/bios.bin` and `/boot/s-bios.bin`
+  on the running system; the firmware 1.02 root filesystem has an empty `/boot`
+- what triggers `ex5240-Head_main` to run `snap.sh`; the call is present, but
+  the condition is not verified
+
 ## Only tried in the emulator
 
 [`tmd750-emu`](https://github.com/swiftraccoon/kenwood/tree/main/crates/tmd750-emu)
-runs firmware 1.02 of the main unit without a radio. Its test `radio_firmware`
-uses every command and every setting of this library with it. Only there were
-tried:
+runs the main unit firmware without a radio. Its `radio_firmware` tests
+exercise commands and settings on 1.02 and 1.03. The following checks
+used the emulator.
 
 - the writes of `UsbRadio::change_settings`, `UsbRadio::change_memory`,
   `UsbRadio::restore` and `UsbRadio::change_startup_picture`; the changes in the
   tables above write their pages in the same way
+- writing the last Wi-Fi slot with `UsbRadio::change_memory_with_access_points`
+  and reading it after restart with `BackupExtra::AccessPoints`
+- listening in KISS mode on panel USB at both Menu 505 settings, including
+  the return to commands after a receive timeout
 - reading the history of received D-STAR calls from the radio, not from a file
 - a channel in narrow FM
 - the answer that no memory card is ready
 - setting the clock, a partial reset and a full reset
 - most settings in the profiles PM1 to PM5, and most levels of the volume
 - packets and waypoints that the radio passes on
-- a session in KISS mode (`Radio::enter_kiss`, `UsbRadio::enter_kiss`): packets
-  in both directions, its end, and the refusal at a port that Menu 984 does not
-  name
+- packets in both directions during a KISS session, automatic selection
+  of the USB port by `UsbRadio::enter_kiss` and the refusal at a port
+  that Menu 984 does not name
 - the next call after a program was stopped in KISS mode, between two packets
   and in the middle of one
 - the data band of `TN`, which the radio keeps as Menu 506 and refuses while
@@ -115,7 +180,7 @@ tried:
 ## Not tried
 
 - `UsbRadio::enter_kiss` with both USB ports connected
-- other firmware than 1.02, and other types than `K,2,1`
+- firmware other than 1.02 and 1.03, and types other than `K,2,1`
 - importing a file written by this library, at the radio (Menus 810 and 812 to
   814) or in the program MCP-D750
 - restoring a file that the radio (Menu 800) or MCP-D750 wrote

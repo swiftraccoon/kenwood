@@ -94,7 +94,9 @@ async fn dstar_selection_requires_matching_echo_and_readback() -> TestResult {
     mock.expect(b"MD 0,1\r", b"MD 0,1\r");
     mock.expect(b"MD 0\r", b"MD 0,1\r");
     let mut radio = Radio::new(mock);
-    radio.enter_dstar(Band::A).await?;
+    radio
+        .set_operating_mode(Band::A, SelectableMode::Dv)
+        .await?;
     radio.into_transport().assert_complete();
     Ok(())
 }
@@ -209,6 +211,7 @@ async fn mode_selection_reports_a_rejected_or_unavailable_write() -> TestResult 
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
     mock.expect(b"MD 0,1\r", b"N\r");
+    mock.expect(b"MD 0,1\r", b"N\r");
     let mut radio = Radio::new(mock);
     let result = radio.set_operating_mode(Band::A, SelectableMode::Dv).await;
     assert!(
@@ -225,6 +228,7 @@ async fn mode_selection_reports_a_rejected_or_unavailable_write() -> TestResult 
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
     mock.expect(b"MD 0,1\r", b"?\r");
+    mock.expect(b"ID\r", b"ID TM-D750\r");
     let mut radio = Radio::new(mock);
     let result = radio.set_operating_mode(Band::A, SelectableMode::Dv).await;
     assert!(
@@ -749,6 +753,7 @@ async fn weather_channels_are_named_read_and_recalled() -> TestResult {
     mock.expect(b"MR 1,A01\r", b"MR 1,A01\r");
     mock.expect(b"MR 1\r", b"MR A01\r");
     mock.expect(b"MR 0,A01\r", b"N\r");
+    mock.expect(b"MR 0,A01\r", b"N\r");
     mock.expect(b"MR 1,A01\r", b"MR 1,A01\r");
     mock.expect(b"MR 1\r", b"MR A02\r");
     let mut radio = Radio::new(mock);
@@ -904,121 +909,6 @@ async fn echo_mismatch_is_a_protocol_error() -> TestResult {
 }
 
 #[tokio::test]
-async fn transmit_keys_and_receive_unkeys_in_that_order() -> TestResult {
-    // The answer to `TX` names the control band, whichever band transmits.
-    for answer in [b"TX 0\r", b"TX 1\r"] {
-        let mut mock = MockTransport::new();
-        scripted_live_identity(&mut mock);
-        mock.expect(b"TX\r", answer);
-        mock.expect(b"RX\r", b"RX\r");
-        let mut radio = Radio::new(mock);
-        radio.transmit().await?;
-        radio.receive().await?;
-        radio.into_transport().assert_complete();
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn transmit_refuses_an_unqualified_target_before_keying() -> TestResult {
-    let mut mock = MockTransport::new();
-    scripted_identity(&mut mock);
-    let mut radio = Radio::new(mock);
-    let result = radio.transmit().await;
-    assert!(
-        matches!(result, Err(Error::UnsupportedWriteTarget { .. })),
-        "{result:?}"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn transmit_for_keys_waits_at_least_the_duration_then_unkeys() -> TestResult {
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(b"TX\r", b"TX 1\r");
-    mock.expect(b"RX\r", b"RX\r");
-    let mut radio = Radio::new(mock);
-    let duration = std::time::Duration::from_millis(30);
-    let started = tokio::time::Instant::now();
-    radio.transmit_for(duration).await?;
-    assert!(
-        started.elapsed() >= duration,
-        "the transmitter stays keyed for the requested duration"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn transmit_until_keys_before_awaiting_the_stop_and_then_releases() -> TestResult {
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(b"TX\r", b"TX 0\r");
-    mock.expect(b"RX\r", b"RX\r");
-    mock.expect(b"TX\r", b"TX 1\r");
-    mock.expect(b"RX\r", b"RX\r");
-    let mut radio = Radio::new(mock);
-    let hold = std::time::Duration::from_millis(30);
-    let started = tokio::time::Instant::now();
-    radio.transmit_until(tokio::time::sleep(hold)).await?;
-    assert!(
-        started.elapsed() >= hold,
-        "the transmitter stays keyed until the stop future resolves"
-    );
-    radio.transmit_until(std::future::ready(())).await?;
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn transmit_until_returns_a_refused_transmit_without_awaiting_the_stop() -> TestResult {
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(b"TX\r", b"N\r");
-    let mut radio = Radio::new(mock);
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        radio.transmit_until(std::future::pending::<()>()),
-    )
-    .await?;
-    assert!(
-        matches!(
-            result,
-            Err(Error::Protocol(ProtocolError::NotAvailable {
-                command: CommandName::Tx
-            }))
-        ),
-        "{result:?}"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_refused_transmit_is_not_available_and_sends_no_receive() -> TestResult {
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(b"TX\r", b"N\r");
-    let mut radio = Radio::new(mock);
-    let result = radio
-        .transmit_for(std::time::Duration::from_millis(1))
-        .await;
-    assert!(
-        matches!(
-            result,
-            Err(Error::Protocol(ProtocolError::NotAvailable {
-                command: CommandName::Tx
-            }))
-        ),
-        "{result:?}"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
 async fn tnc_mode_writes_echo_and_read_back() -> TestResult {
     use kenwood_tmd750::types::{SelectableTncMode, TncMode};
 
@@ -1088,169 +978,6 @@ async fn an_aprs_beacon_request_sends_be_and_requires_its_acknowledgement() -> T
 }
 
 #[tokio::test]
-async fn power_off_sends_ps_0_and_requires_its_echo() -> TestResult {
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(b"PS 0\r", b"PS 0\r");
-    let mut radio = Radio::new(mock);
-    radio.power_off().await?;
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn receive_still_releases_the_transmitter_after_an_unanswered_transmit() -> TestResult {
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect_hang(b"TX\r");
-    mock.expect(b"RX\r", b"RX\r");
-    mock.expect(b"MD 0\r", b"MD 0,0\r");
-    let mut radio = Radio::new(mock);
-    radio.set_timeout(std::time::Duration::from_millis(20));
-    let keyed = radio.transmit().await;
-    assert!(
-        matches!(
-            keyed,
-            Err(Error::Timeout {
-                operation: TimeoutOperation::Command(CommandName::Tx),
-                ..
-            })
-        ),
-        "{keyed:?}"
-    );
-    let blocked = radio.get_operating_mode(Band::A).await;
-    assert!(
-        matches!(blocked, Err(Error::Mcp(McpError::RecoveryRequired))),
-        "an uncertain CAT connection refuses ordinary commands: {blocked:?}"
-    );
-    radio.receive().await?;
-    assert_eq!(
-        radio.get_operating_mode(Band::A).await?,
-        OperatingMode::Fm,
-        "a correlated RX reply resynchronizes the connection"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn transmit_until_releases_a_key_up_it_could_not_confirm() -> TestResult {
-    for malformed in [false, true] {
-        let mut mock = MockTransport::new();
-        scripted_live_identity(&mut mock);
-        if malformed {
-            mock.expect(b"TX\r", b"TX 2\r");
-        } else {
-            mock.expect_hang(b"TX\r");
-        }
-        mock.expect(b"RX\r", b"RX\r");
-        let mut radio = Radio::new(mock);
-        radio.set_timeout(std::time::Duration::from_millis(20));
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            radio.transmit_until(std::future::pending::<()>()),
-        )
-        .await?;
-        assert!(
-            matches!(
-                result,
-                Err(Error::Timeout {
-                    operation: TimeoutOperation::Command(CommandName::Tx),
-                    ..
-                } | Error::Protocol(ProtocolError::FieldParse { .. }))
-            ),
-            "the TX failure returns once RX released the transmitter: {result:?}"
-        );
-        radio.into_transport().assert_complete();
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_unacknowledged_release_is_the_error_that_may_leave_the_transmitter_keyed() -> TestResult
-{
-    for acknowledged in [true, false] {
-        let mut mock = MockTransport::new();
-        scripted_live_identity(&mut mock);
-        if acknowledged {
-            mock.expect(b"TX\r", b"TX 1\r");
-        } else {
-            mock.expect_hang(b"TX\r");
-        }
-        mock.expect_hang(b"RX\r");
-        let mut radio = Radio::new(mock);
-        radio.set_timeout(std::time::Duration::from_millis(20));
-        let result = radio.transmit_until(std::future::ready(())).await;
-        let Err(Error::ReleaseUnconfirmed { transmit, release }) = &result else {
-            return Err(format!("expected ReleaseUnconfirmed, got {result:?}").into());
-        };
-        assert_eq!(
-            transmit.is_none(),
-            acknowledged,
-            "the TX failure is kept when there was one: {result:?}"
-        );
-        assert!(
-            matches!(
-                release.as_ref(),
-                Error::Timeout {
-                    operation: TimeoutOperation::Command(CommandName::Rx),
-                    ..
-                }
-            ),
-            "{result:?}"
-        );
-        radio.into_transport().assert_complete();
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_second_answer_after_a_volume_change_is_discarded() -> TestResult {
-    use kenwood_tmd750::types::VolumeLevel;
-
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    for level in ["AG 1,002\r", "AG 1,000\r"] {
-        let answer = level.as_bytes();
-        mock.expect(answer, answer);
-        mock.expect_reads(b"AG 1\r", [answer.to_vec(), answer.to_vec()]);
-    }
-    let mut radio = Radio::new(mock);
-    for level in [2, 0] {
-        radio.set_volume(Band::B, VolumeLevel::new(level)?).await?;
-    }
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-/// The radio may carry out twice what follows a volume change, so that is an `ID`
-/// and never the caller's next command.
-#[tokio::test]
-async fn an_identity_query_follows_a_line_that_sets_the_volume() -> TestResult {
-    use kenwood_tmd750::protocol::line::CatLine;
-
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    let identity = b"ID TM-D750\r";
-    mock.expect(b"AG 1,050\r", b"AG 1,050\r");
-    mock.expect_reads(b"ID\r", [identity.to_vec(), identity.to_vec()]);
-    mock.expect(b"AG 1\r", b"AG 1,050\r");
-    mock.expect(b"FQ 1\r", b"FQ 1,0446000000\r");
-    let mut radio = Radio::new(mock);
-    for line in ["AG 1,050", "AG 1"] {
-        let response = radio.send_cat_line(&CatLine::new(line)?).await?;
-        assert_eq!(
-            response,
-            Response::from_bytes(b"AG 1,050\r")?,
-            "the reply is the one to the line: {line}"
-        );
-    }
-    assert_eq!(radio.get_frequency(Band::B).await?.as_hz(), 446_000_000);
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
 async fn volume_is_read_and_set_per_band() -> TestResult {
     use kenwood_tmd750::types::VolumeLevel;
 
@@ -1258,8 +985,10 @@ async fn volume_is_read_and_set_per_band() -> TestResult {
     mock.expect(b"AG 1\r", b"AG 1,097\r");
     scripted_live_identity(&mut mock);
     mock.expect(b"AG 1,100\r", b"AG 1,100\r");
+    mock.expect(b"ID\r", b"ID TM-D750\rID TM-D750\r");
     mock.expect(b"AG 1\r", b"AG 1,100\r");
     mock.expect(b"AG 0,000\r", b"AG 0,000\r");
+    mock.expect(b"ID\r", b"ID TM-D750\rID TM-D750\r");
     mock.expect(b"AG 0\r", b"AG 0,097\r");
     let mut radio = Radio::new(mock);
     assert_eq!(radio.get_volume(Band::B).await?, VolumeLevel::new(97)?);
@@ -1309,13 +1038,13 @@ async fn data_connector_band_and_speed_are_read_and_set() -> TestResult {
 #[tokio::test]
 async fn a_caller_written_line_passes_the_write_gate_and_returns_its_reply() -> TestResult {
     use kenwood_tmd750::CatLine;
-    use kenwood_tmd750::protocol::cat::Response;
 
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
     mock.expect(b"EB\r", b"EB 1\r");
     mock.expect(b"XX 7\r", b"XX 7\r");
     mock.expect(b"ZZ\r", b"?\r");
+    mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"YY\r", b"N\r");
     let mut radio = Radio::new(mock);
     assert_eq!(
@@ -1406,6 +1135,7 @@ async fn a_refused_reset_leaves_the_connection_usable() -> TestResult {
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
     mock.expect(b"SR 0\r", b"?\r");
+    mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"SR 1\r", b"N\r");
     mock.expect(b"MD 0\r", b"MD 0,0\r");
     let mut radio = Radio::new(mock);
@@ -1466,7 +1196,7 @@ async fn a_reset_with_an_unknown_outcome_is_an_error_and_blocks_the_connection()
     );
 
     for mut radio in [silent, unwritten] {
-        let blocked = radio.identify().await;
+        let blocked = radio.get_operating_mode(Band::A).await;
         assert!(
             matches!(blocked, Err(Error::Mcp(McpError::RecoveryRequired))),
             "{blocked:?}"
@@ -1570,26 +1300,6 @@ async fn an_unset_clock_reads_as_not_available() -> TestResult {
             }))
         ),
         "{unavailable:?}"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn power_off_reports_the_firmware_rejection_of_ps_0() -> TestResult {
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(b"PS 0\r", b"?\r");
-    let mut radio = Radio::new(mock);
-    let result = radio.power_off().await;
-    assert!(
-        matches!(
-            result,
-            Err(Error::Protocol(ProtocolError::Rejected {
-                command: CommandName::Ps
-            }))
-        ),
-        "{result:?}"
     );
     radio.into_transport().assert_complete();
     Ok(())

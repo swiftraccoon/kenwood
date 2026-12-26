@@ -43,6 +43,7 @@ pub use stored::{
     FLAG_RECORD_SIZE, PHYSICAL_CHANNEL_COUNT, PhysicalChannel, RouteField, StoredCallsign,
     StoredChannel, StoredChannelEntry, StoredChannelFlag, StoredMode,
 };
+pub use tune::{ChannelTone, ChannelTransmit};
 pub use tuning::{
     BandControl, CurrentMemorySelector, MemoryChannelAddress, ProgramScanIndex, RegularChannel,
     ShiftDirection, TuningMode, UnnamedChannel, WeatherChannel,
@@ -58,4 +59,5 @@ pub mod profile;
 pub mod settings;
 pub mod signaling;
 pub mod stored;
+pub mod tune;
 pub mod tuning;

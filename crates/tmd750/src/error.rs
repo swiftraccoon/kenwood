@@ -67,7 +67,7 @@ pub(crate) use debug_is_message;
 
 /// Why a method of [`Radio`](crate::Radio) failed.
 ///
-/// [`Radio`](crate::Radio#errors) lists which errors end the connection.
+/// [`Radio`](crate::Radio#errors) lists after which errors the connection goes on.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -92,6 +92,8 @@ pub enum Error {
     /// Sending something, or the answer to it, took too long.
     ///
     /// It is not known whether the radio has received it and has carried it out.
+    /// After a command, [`Radio::identify`](crate::Radio::identify) brings the
+    /// connection back if the radio answers it.
     #[error("{operation} timed out after {timeout:?}")]
     Timeout {
         /// What took too long.
@@ -99,6 +101,30 @@ pub enum Error {
         /// How long it was waited for.
         timeout: std::time::Duration,
     },
+    /// The radio answers nothing at this port.
+    ///
+    /// - It may be off.
+    /// - In D-STAR data mode, the port of Menu 985
+    ///   ([`Setting::DvInterface`](crate::Setting::DvInterface)) takes no commands.
+    /// - If a program was stopped while it read or wrote the memory, the radio
+    ///   answers nothing until it is turned off and on.
+    #[error(
+        "the radio does not answer at this port; check that it is on. In D-STAR data mode (F, \
+         then FROM) the port of Menu 985 takes no commands. If a program was stopped while it \
+         read or wrote the memory, turn the radio off and on"
+    )]
+    Silent,
+    /// This port of the radio is a D-STAR modem now and takes no commands.
+    ///
+    /// Terminal Mode
+    /// ([`Setting::DvGatewayMode`](crate::Setting::DvGatewayMode), Menu 650) does
+    /// this to the port that Menu 986 names
+    /// ([`Setting::DvGatewayInterface`](crate::Setting::DvGatewayInterface)).
+    #[error(
+        "this port is a D-STAR modem now: Terminal Mode (Menu 650) is on and Menu 986 names this \
+         port; use another port of the radio, or turn Menu 650 off at the radio"
+    )]
+    ModemOnThisPort,
     /// The band does not receive the frequency that was asked for. The radio has
     /// tuned it to another one nearby.
     #[error("band {band} tuned {tuned}, not the requested {requested}")]
@@ -114,12 +140,45 @@ pub enum Error {
     ///
     /// [`Radio::set_band_control`](crate::Radio::set_band_control) makes `band` the
     /// control band.
-    #[error("band {band} is not the control band (band {control}); select it with BC first")]
+    #[error(
+        "band {band} is not the control band (band {control}); select it with \
+         Radio::set_band_control first"
+    )]
     NotControlBand {
         /// The band that was to be stepped.
         band: crate::types::Band,
         /// The control band.
         control: crate::types::Band,
+    },
+    /// The radio transmits only on its PTT band, and `band` is the other one. It was
+    /// not told to transmit.
+    ///
+    /// [`Radio::set_band_control`](crate::Radio::set_band_control) makes `band` the
+    /// PTT band.
+    #[error(
+        "band {band} is not the PTT band (band {ptt}); select it with Radio::set_band_control \
+         first"
+    )]
+    NotPttBand {
+        /// The band that was to transmit.
+        band: crate::types::Band,
+        /// The PTT band.
+        ptt: crate::types::Band,
+    },
+    /// Single band display hides the PTT band, so it is switched off. The radio was
+    /// not told to transmit.
+    ///
+    /// Show both bands with
+    /// [`Radio::set_band_display`](crate::Radio::set_band_display), or make the band
+    /// that is shown the PTT band with
+    /// [`Radio::set_band_control`](crate::Radio::set_band_control).
+    #[error(
+        "single band display hides the PTT band (band {ptt}); show both bands, or make the other \
+         one the PTT band"
+    )]
+    PttBandHidden {
+        /// The PTT band.
+        ptt: crate::types::Band,
     },
     /// DV Gateway Mode (Menu 650) is not off, so programming mode was not entered.
     #[error("DV Gateway Mode (Menu 650) is {observed} and has to be Off")]
@@ -419,12 +478,6 @@ pub enum ValidationError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProtocolError {
-    /// A line from the radio is longer than this crate reads.
-    #[error("CAT line exceeds the {limit}-byte limit")]
-    CatLineTooLong {
-        /// The greatest length in bytes, without the carriage return.
-        limit: usize,
-    },
     /// A line from the radio has bytes that are not ASCII.
     #[error("CAT line is not ASCII: {}", .line.escape_ascii())]
     NonAsciiLine {
@@ -494,7 +547,8 @@ pub enum ProtocolError {
         /// The command.
         command: CommandName,
     },
-    /// The radio answered `N`: it does not take the command in its present state.
+    /// The radio answered `N`: it does not take the command in its present state. It
+    /// transmits, scans, or is in a mode that does not have the setting.
     #[error("{command} answered N; it is unavailable in the radio's current state")]
     NotAvailable {
         /// The command.
@@ -552,26 +606,32 @@ pub enum McpError {
     ///
     /// [`Radio::mcp_session`](crate::Radio::mcp_session) goes on with the session.
     #[error(
-        "programming mode is active; exit MCP, release this connection, and identify a fresh connection before using CAT"
+        "the radio is in programming mode and takes no commands; end the session with \
+         McpSession::exit, then open a new connection"
     )]
     SessionActive,
     /// The radio is not in programming mode. Nothing was sent.
     #[error("programming mode is not active")]
     SessionNotActive,
-    /// The connection has ended, because something that was sent before had no
-    /// proper answer. Nothing more was sent.
+    /// Something that was sent before had no proper answer. Nothing more was sent.
     ///
-    /// Close it and open a new one. If the radio was in programming mode, turn it
-    /// off and on first.
+    /// After a command, [`Radio::identify`](crate::Radio::identify) brings the
+    /// connection back if the radio answers it. If the radio was in programming
+    /// mode, turn it off and on and open a new connection.
     #[error(
-        "radio protocol state is uncertain; restore normal mode and establish a fresh connection"
+        "an earlier request got no proper answer, so nothing more is sent here; after a command, \
+         call Radio::identify; in programming mode, turn the radio off and on and open a new \
+         connection"
     )]
     RecoveryRequired,
     /// The radio left programming mode by itself, because nothing was sent for too
     /// long; see [`SESSION_IDLE_LIMIT`](crate::radio::SESSION_IDLE_LIMIT).
     ///
     /// The request that showed it changed nothing. Turn the radio off and on.
-    #[error("the radio gave up programming mode, because nothing was sent to it for {silence:.1?}")]
+    #[error(
+        "the radio gave up programming mode, because nothing was sent to it for {silence:.1?}; \
+         turn the radio off and on"
+    )]
     SessionExpired {
         /// How long nothing was sent.
         silence: std::time::Duration,
@@ -580,7 +640,7 @@ pub enum McpError {
     /// reset. Nothing was sent.
     ///
     /// Close it and open a new one.
-    #[error("the radio ended this connection; close it and prove identity on a fresh connection")]
+    #[error("the radio has ended this connection; open a new one")]
     ConnectionRetired,
     /// The radio refuses to read a page that touches one of
     /// [`regions::REFUSED`](crate::protocol::mcp::regions::REFUSED). The page was

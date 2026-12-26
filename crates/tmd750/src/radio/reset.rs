@@ -1,11 +1,11 @@
 //! Resetting the radio.
 
-use crate::error::{CommandName, Error, ProtocolError};
-use crate::protocol::cat::{Command, Response};
+use crate::error::{CommandName, Error};
+use crate::protocol::cat::Command;
 use crate::types::ResetKind;
 use kenwood_transport::{Transport, TransportError};
 
-use super::{Radio, unexpected};
+use super::{Radio, value_in};
 
 impl<T: Transport> Radio<T> {
     /// Put the radio back to its defaults (`SR`). It starts again.
@@ -26,26 +26,19 @@ impl<T: Transport> Radio<T> {
     /// was reset. After an [`Error::Timeout`], the connection stayed open without a
     /// reply, and the radio may have been reset. See also the [errors of every
     /// command](Self#errors).
+    ///
+    /// [`ProtocolError::Rejected`]: crate::ProtocolError::Rejected
+    /// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
     pub async fn reset(&mut self, kind: ResetKind) -> Result<(), Error> {
         self.require_write_target().await?;
-        self.require_cat()?;
-        let command = Command::Reset { kind };
-        let timeout = self.send(&command).await?;
-        match self.await_reply(&command, timeout).await {
+        self.ready().await?;
+        match self.exchange(&Command::Reset { kind }).await {
             Err(Error::Transport(TransportError::Read(_) | TransportError::Disconnected(_))) => {
                 self.mark_retired();
                 Ok(())
             }
-            Ok(Response::Rejected) => Err(ProtocolError::Rejected {
-                command: CommandName::Sr,
-            }
-            .into()),
-            Ok(Response::NotAvailable) => Err(ProtocolError::NotAvailable {
-                command: CommandName::Sr,
-            }
-            .into()),
-            Ok(other) => Err(unexpected(CommandName::Sr, &other)),
-            Err(error) => Err(error),
+            // The only replies are the two refusals.
+            refused => value_in(&refused?, CommandName::Sr, |_| None),
         }
     }
 }

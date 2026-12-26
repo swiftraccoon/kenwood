@@ -329,7 +329,7 @@ async fn stale_final_byte_of_a_later_page_prevents_every_write_and_intent() -> T
 
 #[tokio::test]
 async fn duplicates_and_unsupported_firmware_fail_before_page_traffic() -> TestResult {
-    for firmware in ["1.02", "1.03"] {
+    for firmware in ["1.02", "1.01"] {
         let replacement = PageReplacement::new(page(512, 256)?, &[0; 256], &[1; 256])?;
         let mut mock = ready(firmware);
         mock.expect(b"E", &[ACK]);
@@ -359,7 +359,7 @@ async fn duplicates_and_unsupported_firmware_fail_before_page_traffic() -> TestR
                 matches!(
                     result,
                     Err(Error::UnsupportedWriteTarget { ref actual })
-                        if actual.firmware.as_str() == "1.03"
+                        if actual.firmware.as_str() == "1.01"
                 ),
                 "compare-and-exchange admits only a write target"
             );
@@ -381,7 +381,7 @@ async fn duplicates_and_unsupported_firmware_fail_before_page_traffic() -> TestR
 
 #[tokio::test]
 async fn noops_and_empty_batches_never_dispatch_but_still_enforce_scope() -> TestResult {
-    for firmware in ["1.02", "1.03"] {
+    for firmware in ["1.02", "1.01"] {
         let replacement = PageReplacement::new(page(8, 40)?, &[0xA5; 40], &[0xA5; 40])?;
         let mut mock = ready(firmware);
         if firmware == "1.02" {

@@ -1,7 +1,11 @@
 use super::*;
 use crate::memory::configuration::fixture;
 use crate::protocol::channel::parse_memory_channel;
-use crate::types::PHYSICAL_CHANNEL_COUNT;
+use crate::types::{
+    ChannelTone, ChannelTransmit, CrossTone, DcsCode, DigitalCode, DigitalSquelch, OffsetFrequency,
+    PHYSICAL_CHANNEL_COUNT, SelectableMode, ShiftDirection, StepSize, ToneCode, ToneMode,
+    TransmitSetting, UrCallsign,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -206,6 +210,134 @@ fn a_stored_channel_has_the_code_lockout_and_record_that_me_stores() -> TestResu
     expected.put(0xE500, &STORED_RECORD)?;
     assert!(after == expected, "the group and the name stay");
     assert_eq!(pages, [0x2F00, 0xE500], "the pages to write");
+    Ok(())
+}
+
+#[test]
+fn an_edit_preserves_the_route_repeaters_and_unknown_bits() -> TestResult {
+    let mut before = empty_channels()?;
+    let address = regular(996)?;
+    let start = record_region(996).start();
+    before.put(flag_region(996).start(), &[2, 1, 9, 0xAB])?;
+    before.put(start, &STORED_RECORD)?;
+    before.put(start + 9, &[0x1B])?;
+    before.put(start + 14, &[0x06])?;
+    before.put(start + 23, b"W1AW   BW1AW   G")?;
+    let (after, pages) = changed(&before, |channels| {
+        let edit = ChannelEdit {
+            ur_call: Some(UrCallsign::new("CQCQCQ")?),
+            digital_squelch: Some(DigitalSquelch::Code),
+            digital_code: Some(DigitalCode::new(42)?),
+            ..ChannelEdit::default()
+        };
+        channels.edit(address, &edit)?;
+        Ok(())
+    })?;
+    let mut expected = before;
+    expected.put(start + 14, b"\x05CQCQCQ\0\0")?;
+    expected.put(start + 39, &[42])?;
+    assert!(after == expected, "only URCALL, squelch and code changed");
+    assert_eq!(pages, [0xE600]);
+    Ok(())
+}
+
+#[test]
+fn an_edit_can_program_a_repeater_and_change_it_to_a_split() -> TestResult {
+    let mut channels = Channels::read(&empty_channels()?)?;
+    let address = regular(40)?;
+    let offset = OffsetFrequency::new(600_000)?;
+    let tone = ToneCode::from_decihertz(885).ok_or("88.5 Hz")?;
+    let dcs = DcsCode::from_code(23).ok_or("D023")?;
+    let edit = ChannelEdit {
+        source: Some(record()?),
+        frequency: Some(Frequency::from_mhz_str("146.940")?),
+        transmit: Some(ChannelTransmit::Minus(offset)),
+        mode: Some(SelectableMode::Fm),
+        tone: Some(ChannelTone::ToneDcs(tone, dcs)),
+        scan_lockout: Some(false),
+        name: Some(ChannelNameEdit::Set(ChannelNameText::new("Club")?)),
+        group: Some(MemoryGroup::new(29)?),
+        ..ChannelEdit::default()
+    };
+    channels.edit(address, &edit)?;
+    let entry = channels.entry(address)?;
+    let stored = entry.record().ok_or("empty")?;
+    assert_eq!(entry.name().text(), "Club");
+    assert_eq!(entry.flag().group(), 29);
+    assert!(!entry.flag().scan_lockout(), "scan the channel");
+    assert_eq!(
+        entry.flag().band(),
+        Some(BandCode::for_frequency(stored.receive_frequency))
+    );
+    assert_eq!(stored.mode.mode(), OperatingMode::Fm);
+    assert!(!stored.mode_flag, "FM");
+    assert_eq!(stored.shift, ShiftDirection::Minus);
+    assert_eq!(stored.transmit, TransmitSetting::Offset(offset));
+    assert_eq!(stored.tone_mode, ToneMode::CrossTone);
+    assert_eq!(stored.cross_tone.combination(), Some(CrossTone::ToneDcs));
+    assert_eq!((stored.tone_code, stored.dcs_code), (tone, dcs));
+
+    let transmit = Frequency::from_mhz_str("446.100")?;
+    channels.edit(
+        address,
+        &ChannelEdit {
+            transmit: Some(ChannelTransmit::Split(transmit)),
+            transmit_step: Some(StepSize::Hz12500),
+            tone: Some(ChannelTone::Off),
+            name: Some(ChannelNameEdit::Clear),
+            ..ChannelEdit::default()
+        },
+    )?;
+    let entry = channels.entry(address)?;
+    let stored = entry.record().ok_or("empty")?;
+    assert_eq!(stored.shift, ShiftDirection::Simplex);
+    assert_eq!(stored.transmit, TransmitSetting::Split(transmit));
+    assert_eq!(stored.transmit_step, StepSize::Hz12500);
+    assert_eq!(stored.tone_mode, ToneMode::Off);
+    assert_eq!(stored.tone_code, tone, "the inactive code stays");
+    assert_eq!(entry.name().text(), "");
+    assert_eq!(entry.flag().group(), 29);
+    Ok(())
+}
+
+#[test]
+fn refused_channel_edits_change_nothing() -> TestResult {
+    let mut channels = Channels::read(&empty_channels()?)?;
+    let before = channels.clone();
+    let address = regular(40)?;
+    let mut edit = ChannelEdit {
+        group: Some(MemoryGroup::new(1)?),
+        name: Some(ChannelNameEdit::Set(ChannelNameText::new("Club")?)),
+        ..ChannelEdit::default()
+    };
+    assert!(
+        matches!(
+            channels.edit(address, &edit),
+            Err(ChannelsError::Empty { .. })
+        ),
+        "no record"
+    );
+    edit.source = Some(record()?);
+    assert!(
+        matches!(
+            channels.edit(MemoryChannelAddress::Priority, &edit),
+            Err(ChannelsError::GroupFixed { .. })
+        ),
+        "fixed group"
+    );
+    edit.frequency = Some(Frequency::new(Frequency::MAX_HZ)?);
+    edit.transmit = Some(ChannelTransmit::Plus(OffsetFrequency::new(1)?));
+    assert!(
+        matches!(
+            channels.edit(address, &edit),
+            Err(ChannelsError::Channel {
+                source: ValidationError::FrequencyOutOfRange { .. },
+                ..
+            })
+        ),
+        "above the last frequency"
+    );
+    assert_eq!(channels, before);
     Ok(())
 }
 

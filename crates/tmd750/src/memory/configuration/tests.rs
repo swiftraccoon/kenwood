@@ -443,6 +443,15 @@ fn pages_that_a_change_relies_on_are_compared_too() -> TestResult {
         ],
         "each page once, in address order, changed or not"
     );
+    for guard in [page(8, 39)?, page(0, 8)?, page(256, 1)?] {
+        assert_eq!(
+            before.guarded_replacements(&after, [guard]),
+            Err(ConfigurationError::NotWritable {
+                address: guard.address().as_u32()
+            }),
+            "a guard must cover a canonical writable page"
+        );
+    }
     Ok(())
 }
 

@@ -46,16 +46,21 @@
 //! - Stop following before another program reads or writes the radio in programming
 //!   mode, as [`UsbRadio::read_settings`] and [`UsbRadio::back_up`] do, even if it
 //!   uses the radio's other USB port. A reading that arrives just as programming mode
-//!   begins can take the answer that the other program waits for, and the radio then
-//!   has to be turned off and on. Once it has begun, the radio answers no reading and
-//!   [`LiveStatus::next`] ends with a timeout. The few readings that would end the
-//!   transfer are sent only right after the answer to another one.
+//!   begins can take the answer that the other program waits for. That program fails
+//!   then, and the radio can stay in programming mode. Once it has begun, the radio
+//!   answers no reading and [`LiveStatus::next`] ends with a timeout. The few
+//!   readings that would end the transfer are sent only right after the answer to
+//!   another one.
 //! - The radio takes every reading for a sign of use. While they go on, it does not
-//!   turn itself off (Auto Power Off, Menu 991), and it may not send its automatic
-//!   D-STAR reply (Menu 61A).
+//!   turn itself off (Auto Power Off, Menu 991).
+//! - What other stations send as data in D-STAR calls comes in at the port that
+//!   Menu 985 names ([`Setting::DvInterface`]), and a line of it can look like a
+//!   reply. Let that menu name a port that no program uses for commands.
 //!
-//! Both come from firmware 1.02 running in an emulator, not from a radio.
+//! The first two were tried with firmware 1.02 and 1.03 running in an emulator, not
+//! on a radio. The third was not tried.
 //!
+//! [`Setting::DvInterface`]: crate::Setting::DvInterface
 //! [`UsbRadio::back_up`]: crate::UsbRadio::back_up
 //! [`UsbRadio::read_settings`]: crate::UsbRadio::read_settings
 //! [`UsbRadio::read_status`]: crate::UsbRadio::read_status

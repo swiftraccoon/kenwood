@@ -1,4 +1,5 @@
-//! What the radio sends by itself: GPS data, received packets and waypoints.
+//! What the radio sends by itself: GPS data, received packets, waypoints, and the
+//! data of D-STAR calls.
 //!
 //! Everything else that the radio sends is the reply to a command. These lines
 //! come without one, on the port that the radio's menu names. It calls them PC
@@ -20,15 +21,21 @@ use nmea_codec::Sentence;
 /// | the data of its GPS receiver | [`Setting::GpsPcOutput`] is on (Menu 403, or [`Radio::set_gps_settings`]) | [`Setting::GpsOutputInterface`] (Menu 982) |
 /// | the packets that its TNC receives in APRS mode | [`Setting::AprsPcOutput`] is "Raw Packets" (Menu 590) | [`Setting::AprsOutputInterface`] (Menu 983) |
 /// | a waypoint for each position in such a packet | [`Setting::AprsPcOutput`] is "Waypoint" | the same |
+/// | the data in received D-STAR calls | as [`Setting::DvDataFrameOutput`] says (Menu 618), which is "All" at first | [`Setting::DvInterface`] (Menu 985) |
 ///
-/// The user manual names times without output: while the radio is in KISS mode,
-/// or in DV or DR mode, and on the port that DV Gateway Mode uses.
+/// The user manual names times without the first three: while the radio is in
+/// KISS mode, or in DV or DR mode, and on the port that DV Gateway Mode uses.
 ///
 /// [`Radio::set_gps_sentences`] (Menu 405) chooses the sentences of the
 /// receiver. They have the talker `GP` when [`Setting::GpsSatelliteInfoOutput`]
 /// (Menu 404) is "GPS", and otherwise the receiver's own, `GN` for example.
 ///
-/// The `Display` of all three is one line of text.
+/// # D-STAR data
+///
+/// Other stations decide what is in the data of a D-STAR call. A GPS sentence in
+/// it looks like one of the radio's own receiver, and a line in it that looks like
+/// the reply to a command is taken for one. So set Menu 985 to a port that no
+/// program uses for commands. How this data comes was not tried on a radio.
 ///
 /// [`Radio::set_gps_sentences`]: crate::Radio::set_gps_sentences
 /// [`Radio::set_gps_settings`]: crate::Radio::set_gps_settings
@@ -37,6 +44,8 @@ use nmea_codec::Sentence;
 /// [`Setting::GpsOutputInterface`]: crate::Setting::GpsOutputInterface
 /// [`Setting::AprsPcOutput`]: crate::Setting::AprsPcOutput
 /// [`Setting::AprsOutputInterface`]: crate::Setting::AprsOutputInterface
+/// [`Setting::DvDataFrameOutput`]: crate::Setting::DvDataFrameOutput
+/// [`Setting::DvInterface`]: crate::Setting::DvInterface
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum PcOutput {
@@ -49,9 +58,13 @@ pub enum PcOutput {
     /// without layer 3. One without information can have been a frame of a
     /// connection between two stations. KISS mode tells them apart.
     Packet(Ax25Packet),
-    /// Something else, or one of these that cannot be read, as it came.
+    /// Data from a D-STAR call, as it came: everything that is neither one of the
+    /// others nor the reply to a command.
     ///
-    /// The first line on a new connection can be the rest of one that began before.
+    /// It ends where a line does. Data without line ends comes in pieces. The first
+    /// one on a new connection can also be the rest of a line that began before.
+    DvData(Vec<u8>),
+    /// A sentence or a packet that cannot be read, as it came.
     Other(Vec<u8>),
 }
 
@@ -60,8 +73,14 @@ impl PcOutput {
     ///
     /// The reply to a command never looks like it: that is one character, or has a
     /// space after two letters.
+    ///
+    /// This does not recognize every [`Self::DvData`]. A line that this returns
+    /// `None` for is one when it is no reply either.
     pub(crate) fn from_line(line: &[u8]) -> Option<Self> {
-        let known = if line.starts_with(b"$") {
+        let known = if line.starts_with(b"$$") {
+            // The position in a D-STAR call: `$$CRC`, a checksum and a packet.
+            Some(Self::DvData(line.to_vec()))
+        } else if line.starts_with(b"$") {
             Sentence::parse(line).ok().map(Self::Sentence)
         } else if has_source(line) {
             Ax25Packet::from_text(line).ok().map(Self::Packet)
@@ -73,11 +92,12 @@ impl PcOutput {
 }
 
 impl fmt::Display for PcOutput {
+    /// One line of text. Bytes that are no text are escaped.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sentence(sentence) => sentence.fmt(formatter),
             Self::Packet(packet) => packet.fmt(formatter),
-            Self::Other(line) => line.escape_ascii().fmt(formatter),
+            Self::DvData(line) | Self::Other(line) => line.escape_ascii().fmt(formatter),
         }
     }
 }
@@ -159,8 +179,19 @@ mod tests {
                 line.escape_ascii()
             );
         }
-        let shown = PcOutput::Other(b"$\x1b[2J\xFF".to_vec()).to_string();
-        assert_eq!(shown, r"$\x1b[2J\xff");
+        for shown in [PcOutput::Other, PcOutput::DvData] {
+            assert_eq!(shown(b"$\x1b[2J\xFF".to_vec()).to_string(), r"$\x1b[2J\xff");
+        }
+    }
+
+    /// No sentence begins with two dollar signs.
+    #[test]
+    fn the_position_of_a_d_star_call_is_no_sentence() {
+        let line = b"$$CRC6F42,N0CALL>API51,DSTAR*:!4807.03N/01131.00E-Test";
+        assert_eq!(
+            PcOutput::from_line(line),
+            Some(PcOutput::DvData(line.to_vec()))
+        );
     }
 
     #[test]

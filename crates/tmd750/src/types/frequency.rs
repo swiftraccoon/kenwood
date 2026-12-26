@@ -137,6 +137,21 @@ impl OffsetFrequency {
     /// The largest offset, 29.95 MHz.
     pub const MAX_HZ: u32 = 29_950_000;
 
+    /// Read an unsigned offset in megahertz, such as `0.600`, with up to
+    /// six digits after the decimal point. The shift direction is separate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::InvalidMegahertzText`] for invalid decimal
+    /// text or a value above `u32::MAX` hertz, and
+    /// [`ValidationError::OffsetOutOfRange`] above [`Self::MAX_HZ`].
+    pub fn from_mhz_str(text: &str) -> Result<Self, ValidationError> {
+        let hz = megahertz_text_hz(text).ok_or_else(|| ValidationError::InvalidMegahertzText {
+            text: text.to_owned(),
+        })?;
+        Self::new(hz)
+    }
+
     /// Check an offset in hertz.
     ///
     /// # Errors
@@ -443,6 +458,19 @@ mod tests {
 
     #[test]
     fn megahertz_text_is_exact() -> TestResult {
+        assert_eq!(OffsetFrequency::from_mhz_str("0.600")?.as_hz(), 600_000);
+        assert_eq!(
+            OffsetFrequency::from_mhz_str("29.950000")?.as_hz(),
+            OffsetFrequency::MAX_HZ
+        );
+        assert!(
+            matches!(
+                OffsetFrequency::from_mhz_str("29.950001"),
+                Err(ValidationError::OffsetOutOfRange { .. })
+            ),
+            "one hertz too high"
+        );
+        assert!(OffsetFrequency::from_mhz_str("-0.6").is_err(), "unsigned");
         assert_eq!(Frequency::from_mhz_str("145.190")?.as_hz(), 145_190_000);
         assert_eq!(Frequency::from_mhz_str("446")?.as_hz(), 446_000_000);
         assert_eq!(Frequency::from_mhz_str("144.390000")?.as_hz(), 144_390_000);

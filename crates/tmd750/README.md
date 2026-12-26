@@ -209,12 +209,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+Use [`Channels::edit`] with a [`memory::ChannelEdit`] to program the shift or
+split, signaling, D-STAR fields, name, group and scan lockout together. Omit
+the source to edit a stored channel in place.
+
 Every list is read, changed and stored in this way. The module `memory` has a
 type for each: channels with their names and groups, the callsign, repeater and
 hotspot lists, DTMF and `EchoLink` memories, Mic-E codes, and the VFO of each
 profile. `memory.change_settings` changes settings in the same call.
 `memory::card` turns the callsign, repeater and hotspot lists into files of the
 memory card, and back.
+
+To include all seven Wi-Fi networks in a programming mode backup, pass
+`BackupExtra::AccessPoints` to `Radio::backup_mcp_with_extras_until_exit`.
+Check `report.has_complete(BackupExtra::AccessPoints)` before reading
+`memory::AccessPointList` from `Configuration::from_backup(&report)`.
+Keep the report and any recordings private. These pages include plaintext
+passwords. A standard backup omits them.
+
+`UsbRadio::restore` leaves Wi-Fi networks alone when the access point list
+contains a single repeated byte. An empty list can look like zero fill.
+Use `restore_with_access_points` only with a backup known to include the
+list. In that call a zeroed list removes every network.
 
 ## Use a file in place of the radio
 
@@ -243,8 +259,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   back afterwards.
 - A setting with which the radio transmits by itself, or loses the computer,
   needs `Change::allow_transmit` or `Change::allow_disconnect`.
-- Writing needs firmware 1.02 and the type `K,2,1`, and in programming mode a
-  radio with DV Gateway Mode (Menu 650) off.
+- Writing needs firmware 1.02 or 1.03 and the type `K,2,1`, and in programming
+  mode a radio with DV Gateway Mode (Menu 650) off.
 
 No write is tried again or taken back by itself. If a call fails, its error says
 whether anything was written, where the backup is, and whether you have to turn
@@ -253,7 +269,8 @@ use it, not even over another port: what it sends can end the transfer.
 
 ## Limits
 
-- Tested with one TM-D750, firmware 1.02, type `K,2,1`.
+- Tested with one TM-D750, type `K,2,1`. Checks on firmware 1.03 cover
+  fewer operations than those on 1.02.
   [`HARDWARE.md`] lists what was tried on it, and what never was.
 - You are responsible for what you transmit.
 - The API is experimental and changes without notice.

@@ -15,7 +15,9 @@ use super::schema::FieldDescriptor;
 use super::startup_picture::StartupPicture;
 use crate::error::{SchemaError, ValidationError};
 use crate::file::D750File;
-use crate::protocol::mcp::regions::{menu_regions, pages_holding, writable_page_for};
+use crate::protocol::mcp::regions::{
+    ACCESS_POINT_LIST, menu_regions, pages_holding, writable_page_for,
+};
 use crate::radio::Identity;
 use crate::radio::backup::McpBackupReport;
 use crate::radio::programming::PageReplacement;
@@ -131,6 +133,7 @@ impl Configuration {
                 .segments
                 .iter()
                 .chain(&report.position_memory)
+                .chain(&report.access_points)
                 .chain(&report.startup_pictures)
                 .map(|segment| (segment.page, segment.data.clone())),
         )
@@ -146,7 +149,7 @@ impl Configuration {
     /// and the start-up picture of a profile count as read if the file reaches
     /// that far and holds more than one value there, because whoever writes a
     /// file fills what was not read with a single value. A list without a paired
-    /// device can look like that, too.
+    /// device or an empty list of access points can look like that, too.
     ///
     /// # Errors
     ///
@@ -155,10 +158,24 @@ impl Configuration {
     ///
     /// [`D750Header::identity`]: crate::file::D750Header::identity
     pub fn from_d750(file: &D750File) -> Result<Self, ConfigurationError> {
+        Self::read_d750(file, false)
+    }
+
+    /// Count a zeroed access point list as read only when the caller knows
+    /// the backup included that list. Zero is also a fill for unread pages.
+    pub(crate) fn read_d750(
+        file: &D750File,
+        include_empty_access_points: bool,
+    ) -> Result<Self, ConfigurationError> {
         let identity = file.header().identity();
         let image = file.image_bytes();
         let stored = |region: Region| image.get(region.start() as usize..region.end() as usize);
         let mut regions = menu_regions();
+        if include_empty_access_points
+            && stored(ACCESS_POINT_LIST).is_some_and(|bytes| bytes.iter().all(|&byte| byte == 0))
+        {
+            regions.push(ACCESS_POINT_LIST);
+        }
         let pictures = Profile::ALL.map(StartupPicture::regions);
         let others = [
             PairedDeviceList::regions(),
@@ -384,10 +401,17 @@ impl Configuration {
         Ok(replacements)
     }
 
-    /// [`Self::replacements`] and, among them, each of the pages `relied_on`,
-    /// the ones that stay as they are too: the radio is asked about those
-    /// before anything is written.
-    pub(crate) fn guarded_replacements(
+    /// [`Self::replacements`] plus the pages that a change relies on, once
+    /// each in address order. A programming session compares even unchanged
+    /// pages before writing. For a channel copy include the source and
+    /// destination pages from [`crate::Channels::entry_pages`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::replacements`], [`ConfigurationError::NotRead`]
+    /// for a missing guard and [`ConfigurationError::NotWritable`] for a guard
+    /// that [`writable_page_for`] does not return.
+    pub fn guarded_replacements(
         &self,
         changed: &Self,
         relied_on: impl IntoIterator<Item = Page>,
@@ -398,6 +422,11 @@ impl Configuration {
             .map(|replacement| (replacement.page().address(), replacement))
             .collect();
         for page in relied_on {
+            if writable_page_for(page.address()) != Some(page) {
+                return Err(ConfigurationError::NotWritable {
+                    address: page.address().as_u32(),
+                });
+            }
             if let Entry::Vacant(place) = replacements.entry(page.address()) {
                 let _same = place.insert(self.replacement(changed, page)?);
             }

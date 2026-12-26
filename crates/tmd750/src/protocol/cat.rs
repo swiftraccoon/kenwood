@@ -400,18 +400,10 @@ pub enum Command {
         /// The line to send.
         line: CatLine,
     },
-    /// `PS 0`: switch the radio off. The radio refuses it with `?`.
-    PowerOff,
 }
 
 impl Command {
-    /// The two characters that the command begins with, or `raw` for [`Self::Raw`].
-    #[must_use]
-    pub const fn mnemonic(&self) -> &'static str {
-        self.name().as_str()
-    }
-
-    /// The name that errors have for the command.
+    /// The two characters that the command begins with. Errors name it with them.
     #[must_use]
     pub const fn name(&self) -> CommandName {
         match *self {
@@ -419,7 +411,7 @@ impl Command {
             Self::FirmwareVersion => CommandName::Fv,
             Self::RadioType => CommandName::Ty,
             Self::SerialInformation => CommandName::Ae,
-            Self::PowerStatus | Self::PowerOff => CommandName::Ps,
+            Self::PowerStatus => CommandName::Ps,
             Self::RealTimeClock | Self::SetRealTimeClock { .. } => CommandName::Rt,
             Self::GetOperatingMode { .. } | Self::SetOperatingMode { .. } => CommandName::Md,
             Self::GetGatewayMode => CommandName::Gw,
@@ -466,7 +458,7 @@ impl Command {
             Self::Receive => CommandName::Rx,
             Self::SendAprsBeacon => CommandName::Be,
             Self::Reset { .. } => CommandName::Sr,
-            Self::Raw { .. } => CommandName::Raw,
+            Self::Raw { ref line } => CommandName::Raw(line.mnemonic()),
         }
     }
 
@@ -519,8 +511,43 @@ impl Command {
                 | Self::SendAprsBeacon
                 | Self::Reset { .. }
                 | Self::Raw { .. }
-                | Self::PowerOff
         )
+    }
+
+    /// Whether to send the command once more after this refusal.
+    ///
+    /// - A `?` can be the answer to something that stood at the port in front of the
+    ///   command. A reading is sent again.
+    /// - An `N` can mean that the radio was scanning. The first change ends the scan
+    ///   and is refused, and the second one is taken.
+    ///
+    /// [`Self::Receive`] is sent again after both, because the radio goes on
+    /// transmitting when it has not taken it.
+    pub(crate) const fn is_sent_again_after(&self, refusal: &Response) -> bool {
+        let ends_a_transmission = matches!(self, Self::Receive);
+        match refusal {
+            Response::Rejected => !self.is_write() || ends_a_transmission,
+            Response::NotAvailable => self.sets_a_value() || ends_a_transmission,
+            _ => false,
+        }
+    }
+
+    /// Whether the command sets a value or goes to a channel, so that the radio is
+    /// in the same state when it gets it twice.
+    ///
+    /// This is not so for a step, a transmission, a reset and [`Self::Raw`].
+    const fn sets_a_value(&self) -> bool {
+        self.is_write()
+            && !matches!(
+                self,
+                Self::FrequencyUp
+                    | Self::FrequencyDown
+                    | Self::Transmit
+                    | Self::Receive
+                    | Self::SendAprsBeacon
+                    | Self::Reset { .. }
+                    | Self::Raw { .. }
+            )
     }
 
     /// Whether the command changes a band's volume. The radio answers the command
@@ -528,7 +555,7 @@ impl Command {
     pub(crate) fn sets_volume(&self) -> bool {
         match self {
             Self::SetVolume { .. } => true,
-            Self::Raw { line } => line.mnemonic() == "AG" && line.as_str().contains(','),
+            Self::Raw { line } => line.as_str().starts_with("AG") && line.as_str().contains(','),
             _ => false,
         }
     }
@@ -536,17 +563,16 @@ impl Command {
     /// The bytes to send, with the carriage return.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = if let Self::Raw { line } = self {
-            line.as_str().as_bytes().to_vec()
+        let mut text = if let Self::Raw { line } = self {
+            line.to_string()
         } else {
-            let mnemonic = self.mnemonic();
-            self.argument().map_or_else(
-                || mnemonic.as_bytes().to_vec(),
-                |argument| format!("{mnemonic} {argument}").into_bytes(),
-            )
-        };
-        bytes.push(LINE_TERMINATOR);
-        bytes
+            let name = self.name();
+            self.argument()
+                .map_or_else(|| name.to_string(), |argument| format!("{name} {argument}"))
+        }
+        .into_bytes();
+        text.push(LINE_TERMINATOR);
+        text
     }
 
     /// What follows the two characters, or `None` for a command without arguments.
@@ -657,8 +683,7 @@ impl Command {
             | Self::SetAprsCallsign { .. }
             | Self::SetTncMode { .. }
             | Self::EnterKiss { .. }
-            | Self::SetVox { .. }
-            | Self::PowerOff => self.memory_and_global_argument(),
+            | Self::SetVox { .. } => self.memory_and_global_argument(),
         }
     }
 
@@ -666,7 +691,7 @@ impl Command {
     /// `None` for all others.
     fn memory_and_global_argument(&self) -> Option<String> {
         match *self {
-            Self::GetAmHighCut | Self::GetMemoryCard | Self::PowerOff => Some("0".to_owned()),
+            Self::GetAmHighCut | Self::GetMemoryCard => Some("0".to_owned()),
             Self::SetAmHighCut { cut } => Some(format!("0,{}", cut.as_raw())),
             Self::SetRealTimeClock { clock } => Some(clock.to_wire_string()),
             Self::Reset { kind } => Some(kind.as_raw().to_string()),
@@ -749,9 +774,7 @@ impl Command {
             Self::FirmwareVersion => matches!(response, Response::FirmwareVersion { .. }),
             Self::RadioType => matches!(response, Response::RadioType(_)),
             Self::SerialInformation => matches!(response, Response::SerialInformation(_)),
-            Self::PowerStatus | Self::PowerOff => {
-                matches!(response, Response::PowerStatus { .. })
-            }
+            Self::PowerStatus => matches!(response, Response::PowerStatus { .. }),
             Self::Transmit => matches!(response, Response::TransmitAck { .. }),
             Self::Receive => matches!(response, Response::ReceiveAck),
             Self::SendAprsBeacon => matches!(response, Response::AprsBeaconAck),
@@ -766,7 +789,7 @@ impl Command {
             Self::FrequencyUp => matches!(response, Response::FrequencyUpAck),
             Self::FrequencyDown => matches!(response, Response::FrequencyDownAck),
             Self::Reset { .. } => false,
-            Self::Raw { ref line } => line.mnemonic() == response.mnemonic(),
+            Self::Raw { ref line } => line.mnemonic().as_str() == response.mnemonic(),
             Self::GetOperatingMode { .. }
             | Self::SetOperatingMode { .. }
             | Self::GetFrequency { .. }
@@ -1708,7 +1731,7 @@ mod tests {
         for (command, expected) in cases {
             assert_eq!(command.encode(), expected, "{command:?}");
             assert_eq!(
-                Some(command.mnemonic().as_bytes()),
+                Some(command.name().as_str().as_bytes()),
                 expected.get(..2),
                 "{command:?}"
             );
@@ -2118,7 +2141,7 @@ mod tests {
             record: record.clone(),
         };
         assert_eq!(write.encode(), format!("{LINE}\r").into_bytes());
-        assert_eq!(write.mnemonic(), "FO");
+        assert_eq!(write.name(), CommandName::Fo);
         assert!(write.is_write());
         assert!(write.correlates(&Response::ChannelRecord {
             band: Band::B,
@@ -2683,14 +2706,8 @@ mod tests {
                 },
                 b"TN 0,0\r",
             ),
-            (Command::PowerOff, b"PS 0\r"),
         ]);
-        for command in [
-            Command::Transmit,
-            Command::Receive,
-            Command::SendAprsBeacon,
-            Command::PowerOff,
-        ] {
+        for command in [Command::Transmit, Command::Receive, Command::SendAprsBeacon] {
             assert!(command.is_write(), "{command:?}");
         }
         for (line, control_band) in [(b"TX 0", Band::A), (b"TX 1", Band::B)] {
@@ -2723,7 +2740,6 @@ mod tests {
                 data_band: Band::B
             })
         );
-        assert!(Command::PowerOff.correlates(&Response::PowerStatus { on: false }));
         for malformed in [b"TX".as_slice(), b"TX 2", b"TX 0,1", b"RX 0", b"BE 1"] {
             assert!(
                 Response::from_bytes(malformed).is_err(),
@@ -2761,7 +2777,8 @@ mod tests {
             line: CatLine::new("EB 1")?,
         };
         assert_eq!(raw.encode(), b"EB 1\r");
-        assert_eq!(raw.name(), CommandName::Raw);
+        assert!(matches!(raw.name(), CommandName::Raw(_)), "{raw:?}");
+        assert_eq!(raw.name().to_string(), "EB", "errors name the line");
         assert!(raw.is_write(), "a line of unknown effect counts as a write");
         assert!(raw.correlates(&Response::ExternalDataBand(Band::B)));
         assert!(raw.correlates(&Response::Rejected));
@@ -2773,6 +2790,54 @@ mod tests {
         };
         assert!(unknown.correlates(&Response::from_bytes(b"XX 7")?));
         assert!(!unknown.correlates(&Response::from_bytes(b"YY 7")?));
+        Ok(())
+    }
+
+    /// A step would be taken twice, a second `TX` would transmit where a scan has
+    /// stopped, and nobody knows what a line of the caller does.
+    #[test]
+    fn only_what_does_no_more_the_second_time_is_sent_again() -> TestResult {
+        let band = Band::A;
+        let set = Command::SetFrequency {
+            band,
+            frequency: Frequency::new(145_190_000)?,
+        };
+        let recall = Command::RecallMemoryChannel {
+            band,
+            address: MemoryChannelAddress::regular(1)?,
+        };
+        let clear = Command::ClearMemoryChannel {
+            address: MemoryChannelAddress::regular(1)?,
+        };
+        let reset = Command::Reset {
+            kind: ResetKind::Vfo,
+        };
+        let raw = Command::Raw {
+            line: CatLine::new("FQ 0,0145190000")?,
+        };
+        for (command, after_question_mark, after_n) in [
+            (Command::GetFrequency { band }, true, false),
+            (set, false, true),
+            (recall, false, true),
+            (clear, false, true),
+            (Command::EnterKiss { data_band: band }, false, true),
+            (Command::Receive, true, true),
+            (Command::FrequencyUp, false, false),
+            (Command::FrequencyDown, false, false),
+            (Command::Transmit, false, false),
+            (Command::SendAprsBeacon, false, false),
+            (reset, false, false),
+            (raw, false, false),
+        ] {
+            let again = |refusal| command.is_sent_again_after(&refusal);
+            assert_eq!(
+                again(Response::Rejected),
+                after_question_mark,
+                "{command:?}"
+            );
+            assert_eq!(again(Response::NotAvailable), after_n, "{command:?}");
+            assert!(!again(Response::ReceiveAck), "{command:?}");
+        }
         Ok(())
     }
 

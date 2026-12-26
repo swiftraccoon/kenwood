@@ -23,10 +23,40 @@ macro_rules! labels {
             }
         }
     };
+    // The last variant holds its name.
+    (
+        $(#[$doc:meta])* $name:ident { $($(#[$variant_doc:meta])* $variant:ident => $label:literal,)* }
+        $(#[$other_doc:meta])* $other:ident($other_name:ty)
+    ) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$variant_doc])* $variant,)*
+            $(#[$other_doc])*
+            $other($other_name),
+        }
+
+        impl $name {
+            /// The name as messages have it.
+            #[must_use]
+            pub const fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$variant => $label,)*
+                    Self::$other(name) => name.as_str(),
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.pad(self.as_str())
+            }
+        }
+    };
 }
 
 labels! {
-    /// A command, in an error.
+    /// A command, in an error. Its name is the two characters that it begins with.
     CommandName {
         /// The model.
         Id => "ID",
@@ -120,11 +150,11 @@ labels! {
         Ag => "AG",
         /// Reset the radio.
         Sr => "SR",
-        /// A line that the caller has written.
-        Raw => "raw",
         /// The first five bytes of an answer in programming mode.
         McpHeader => "MCP header",
     }
+    /// A line that the caller has written, by its first two characters.
+    Raw(crate::protocol::line::CatMnemonic)
 }
 
 labels! {
