@@ -1,14 +1,16 @@
 //! Putting a configuration back into the radio.
 //!
-//! [`RestorePlan`] compares what the radio holds with what it is to hold, a
-//! backup or a `.d750` file, and lists the pages to write:
+//! [`UsbRadio::restore`] and [`UsbRadio::restore_with`] do all of it in one
+//! call. [`RestorePlan`] is the part of it that needs no radio: it compares what
+//! the radio holds with what it is to hold, a backup or a `.d750` file, and
+//! lists the pages to write:
 //!
 //! ```
 //! use kenwood_tmd750::memory::Configuration;
-//! use kenwood_tmd750::memory::restore::{RestoreError, RestorePlan};
+//! use kenwood_tmd750::memory::restore::{OperatingModes, RestoreError, RestorePlan};
 //!
 //! fn plan(now: &Configuration, saved: &Configuration) -> Result<RestorePlan, RestoreError> {
-//!     let plan = RestorePlan::new(now, saved, &[])?;
+//!     let plan = RestorePlan::new(now, saved, &[], OperatingModes::Keep)?;
 //!     for kept in plan.kept() {
 //!         println!("{} keeps its value", kept.field().name());
 //!     }
@@ -17,28 +19,33 @@
 //! ```
 //!
 //! [`McpSession::compare_exchange_pages`] writes the pages.
-//! [`UsbRadio::restore`] does all of it in one call.
 //!
-//! What a standard backup reads is restored: the settings of all six profiles,
-//! the channels, the lists and the state of the bands. The settings of the
-//! operating modes ([`MenuWritePolicy::OperatingMode`]) are an exception. They
-//! decide which profile is in use, what the radio transmits by itself, how it
-//! connects to other devices and when it turns itself off, and they keep the
-//! value that the radio has. [`RestoreExtra`] names what can be restored
-//! besides. [`UsbRadio::restore`] skips a uniform Wi-Fi list. For a backup
-//! known to include an empty list use [`crate::UsbRadio::restore_with_access_points`].
-//! A [`RestorePlan`] needs [`RestoreExtra::AccessPoints`] to include networks.
+//! # What is restored
+//!
+//! What a standard backup reads: the settings of all six profiles, the channels,
+//! the lists and the state of the bands. A [`MemoryPart`] is restored besides
+//! when it is asked for.
+//!
+//! The settings of the operating modes ([`MenuWritePolicy::OperatingMode`]) keep
+//! the value that the radio has, unless [`OperatingModes::Restore`] asks for
+//! them. They decide which profile is in use, what the radio transmits by
+//! itself, how it connects to other devices and when it turns itself off.
+//!
+//! These always stay as they are in the radio:
+//!
+//! - The list of the recorded voice messages. The recordings are not part of a
+//!   backup, so the list of another day would not fit them.
+//! - The D-STAR data mode, which the keys `[F]` and `[FROM]` turn on and off. In
+//!   it the radio transmits what a computer writes to the port of Menu 985.
+//! - Whether the radio starts as a cross-band repeater or for wireless remote
+//!   control. It does not enter programming mode then.
 //!
 //! [`McpSession::compare_exchange_pages`]: crate::radio::McpSession::compare_exchange_pages
 //! [`UsbRadio::restore`]: crate::UsbRadio::restore
+//! [`UsbRadio::restore_with`]: crate::UsbRadio::restore_with
 
-use std::fmt;
-
-use super::{
-    AccessPointList, Configuration, ConfigurationError, MenuFieldId, MenuWritePolicy, NotRead,
-    PairedDeviceList, StartupPicture,
-};
-use crate::protocol::mcp::regions::{POSITION_MEMORY, menu_regions};
+use super::{Configuration, ConfigurationError, MemoryPart, MenuFieldId, MenuWritePolicy, NotRead};
+use crate::protocol::mcp::regions::menu_regions;
 use crate::radio::programming::PageReplacement;
 use crate::types::{Profile, Region};
 
@@ -46,50 +53,25 @@ use crate::types::{Profile, Region};
 #[path = "restore_tests.rs"]
 mod tests;
 
-/// What is restored only when it is asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum RestoreExtra {
-    /// The Wi-Fi networks that the radio knows ([`AccessPointList`]).
-    AccessPoints,
-    /// The devices that are paired over Bluetooth ([`PairedDeviceList`]).
-    PairedDevices,
-    /// The stored positions ([`PositionMemory`](super::position::PositionMemory)).
-    PositionMemory,
-    /// The start-up picture of a profile ([`StartupPicture`]).
-    StartupPicture(Profile),
-    /// The settings of the operating modes, which otherwise keep the value that
-    /// the radio has. [`RestorePlan::kept`] then lists none.
-    OperatingModes,
-}
+/// What always stays as it is in the radio: the D-STAR data mode, the list of
+/// the voice messages, and the byte for a special way to start. The other such
+/// byte, 6, is in no region that is restored.
+const OWN_BYTES: [Region; 3] = [
+    Region::const_new(0x1A22, 0x1A23),
+    Region::const_new(0x4_CE00, 0x4_CE80),
+    Region::const_new(0x4_F002, 0x4_F003),
+];
 
-impl RestoreExtra {
-    /// Where it is in the memory, besides what a standard backup reads. The
-    /// radio has to be read there too before a plan can be made.
-    #[must_use]
-    pub fn regions(self) -> Vec<Region> {
-        match self {
-            Self::AccessPoints => AccessPointList::regions(),
-            Self::PairedDevices => PairedDeviceList::regions(),
-            Self::PositionMemory => POSITION_MEMORY.to_vec(),
-            Self::StartupPicture(profile) => StartupPicture::regions(profile),
-            Self::OperatingModes => Vec::new(),
-        }
-    }
-}
-
-impl fmt::Display for RestoreExtra {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AccessPoints => formatter.write_str("the access points"),
-            Self::PairedDevices => formatter.write_str("the paired Bluetooth devices"),
-            Self::PositionMemory => formatter.write_str("the position memory"),
-            Self::StartupPicture(profile) => {
-                write!(formatter, "the start-up picture of {profile}")
-            }
-            Self::OperatingModes => formatter.write_str("the settings of the operating modes"),
-        }
-    }
+/// What a restore does with the settings of the operating modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OperatingModes {
+    /// They keep the value that the radio has.
+    #[default]
+    Keep,
+    /// They get the value that was saved. The radio can then transmit by itself,
+    /// and a port can stop taking commands, if that was so when the
+    /// configuration was saved.
+    Restore,
 }
 
 /// A setting of the operating modes that keeps its value although the restored
@@ -124,7 +106,7 @@ pub struct RestorePlan {
 
 impl RestorePlan {
     /// Work out how a radio that holds `current` gets what `saved` holds, with
-    /// the `extras` that are asked for.
+    /// the `parts` that are asked for.
     ///
     /// Both have to be of the same model and type. The firmware has to be the
     /// same too, unless `saved` comes from a file: the official program writes
@@ -132,24 +114,27 @@ impl RestorePlan {
     ///
     /// # Errors
     ///
-    /// Returns [`RestoreError::Configuration`] for a configuration of another
-    /// radio, [`RestoreError::Incomplete`] when `saved` holds less than a
-    /// standard backup, [`RestoreError::NotHeld`] when it does not hold one of
-    /// the `extras`, and [`RestoreError::RadioNotRead`] when `current` does not
-    /// hold what is to be restored.
+    /// Returns [`RestoreError::NotRestorable`] for
+    /// [`MemoryPart::ReceivedLists`], [`RestoreError::Configuration`] for a
+    /// configuration of another radio, [`RestoreError::Incomplete`] when `saved`
+    /// holds less than a standard backup, [`RestoreError::NotHeld`] when it does
+    /// not hold one of the `parts`, and [`RestoreError::RadioNotRead`] when
+    /// `current` does not hold what is to be restored.
     pub fn new(
         current: &Configuration,
         saved: &Configuration,
-        extras: &[RestoreExtra],
+        parts: &[MemoryPart],
+        modes: OperatingModes,
     ) -> Result<Self, RestoreError> {
+        check_parts(parts)?;
         current.check_same(saved)?;
         let mut regions = menu_regions();
         saved.require(&regions).map_err(RestoreError::Incomplete)?;
-        for extra in extras {
-            let places = extra.regions();
+        for part in parts.iter().copied() {
+            let places = part.regions();
             saved
                 .require(&places)
-                .map_err(|_| RestoreError::NotHeld { extra: *extra })?;
+                .map_err(|_| RestoreError::NotHeld { part })?;
             regions.extend(places);
         }
         let mut restored = current.clone();
@@ -159,10 +144,18 @@ impl RestorePlan {
                 .map_err(RestoreError::RadioNotRead)?;
             place.copy_from_slice(saved.bytes(region).map_err(RestoreError::Incomplete)?);
         }
-        let kept = if extras.contains(&RestoreExtra::OperatingModes) {
-            Vec::new()
-        } else {
-            keep_operating_modes(current, &mut restored).map_err(RestoreError::RadioNotRead)?
+        for region in OWN_BYTES {
+            let own = current.bytes(region).map_err(RestoreError::RadioNotRead)?;
+            let place = restored
+                .bytes_mut(region)
+                .map_err(RestoreError::RadioNotRead)?;
+            place.copy_from_slice(own);
+        }
+        let kept = match modes {
+            OperatingModes::Keep => {
+                keep_operating_modes(current, &mut restored).map_err(RestoreError::RadioNotRead)?
+            }
+            OperatingModes::Restore => Vec::new(),
         };
         Ok(Self {
             replacements: current.replacements(&restored)?,
@@ -182,6 +175,12 @@ impl RestorePlan {
     pub fn kept(&self) -> &[KeptField] {
         &self.kept
     }
+}
+
+/// Refuse a part that no restore puts back.
+pub(crate) fn check_parts(parts: &[MemoryPart]) -> Result<(), RestoreError> {
+    let refused = parts.iter().copied().find(|part| !part.is_restorable());
+    refused.map_or(Ok(()), |part| Err(RestoreError::NotRestorable { part }))
 }
 
 /// Give the settings of the operating modes in `restored` the values that they
@@ -228,13 +227,19 @@ pub enum RestoreError {
     #[error(transparent)]
     Configuration(#[from] ConfigurationError),
     /// It holds less than a standard backup.
-    #[error("what is to be restored is not complete: {0}")]
+    #[error("the saved configuration is not complete: {0}")]
     Incomplete(#[source] NotRead),
-    /// It does not hold an extra that was asked for.
-    #[error("what is to be restored does not hold {extra}")]
+    /// It does not hold a part that was asked for.
+    #[error("the saved configuration does not hold {part}")]
     NotHeld {
-        /// The extra.
-        extra: RestoreExtra,
+        /// The part.
+        part: MemoryPart,
+    },
+    /// The radio fills this part by itself.
+    #[error("{part} can be saved, but not restored")]
+    NotRestorable {
+        /// The part.
+        part: MemoryPart,
     },
     /// The radio was not read where it is to be changed.
     #[error("the radio was not read where it is to be changed: {0}")]

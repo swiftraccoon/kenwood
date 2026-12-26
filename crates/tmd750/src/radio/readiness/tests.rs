@@ -127,10 +127,15 @@ struct FakeHost {
     snapshots: VecDeque<Vec<SerialCandidate>>,
     snapshot: Vec<SerialCandidate>,
     opens: usize,
+    /// The path of the port that was opened last.
+    opened: Option<String>,
     enumerations: usize,
     enumeration_cost: Duration,
     open_cost: Duration,
-    open_error: Option<io::ErrorKind>,
+    /// Why the next opens fail.
+    open_errors: VecDeque<io::ErrorKind>,
+    /// Whether closing fails in the host, not in the connection.
+    fail_host: bool,
     waits: usize,
     cancel_on_wait: Option<(usize, Arc<AtomicBool>)>,
     stages: Vec<ControlStage>,
@@ -158,10 +163,12 @@ impl FakeHost {
             snapshots: VecDeque::new(),
             snapshot: vec![endpoint()],
             opens: 0,
+            opened: None,
             enumerations: 0,
             enumeration_cost: Duration::ZERO,
             open_cost: Duration::ZERO,
-            open_error: None,
+            open_errors: VecDeque::new(),
+            fail_host: false,
             waits: 0,
             cancel_on_wait: None,
             stages: Vec::new(),
@@ -252,19 +259,20 @@ impl ControlHost for FakeHost {
         selected: &SerialCandidate,
         baud: NonZeroU32,
     ) -> Result<Self::Connection, TransportError> {
-        assert_eq!(selected, &endpoint(), "only the pinned endpoint may open");
+        assert_eq!(selected.pid, endpoint().pid, "only the panel may open");
         assert_eq!(baud.get(), 9600, "preserve the selected CAT baud");
         self.shared
             .record(Seen::Open(self.opens))
             .and_then(|()| self.shared.advance(self.open_cost))
             .map_err(TransportError::Disconnected)?;
-        self.opens += 1;
-        if let Some(kind) = self.open_error {
+        self.opened = Some(selected.path.clone());
+        if let Some(kind) = self.open_errors.pop_front() {
             return Err(TransportError::Open {
                 path: selected.path.clone(),
                 source: io::Error::new(kind, "open failed"),
             });
         }
+        self.opens += 1;
         self.connections
             .pop_front()
             .ok_or_else(|| TransportError::Open {
@@ -297,6 +305,14 @@ impl ControlHost for FakeHost {
         })
     }
 
+    async fn close(&mut self, connection: Connection) -> Result<(), CloseFailure> {
+        close_within(connection, CLOSE_BUDGET).await?;
+        if self.fail_host {
+            return Err(CloseFailure::Host("the record was not written".into()));
+        }
+        Ok(())
+    }
+
     fn stage(&mut self, stage: ControlStage) {
         self.stages.push(stage);
     }
@@ -307,6 +323,22 @@ fn endpoint() -> SerialCandidate {
         path: "/dev/cu.readiness-panel".to_owned(),
         vid: Some(KENWOOD_VID),
         pid: Some(TMD750_PANEL_PID),
+    }
+}
+
+/// The panel's port of this or another radio under another path.
+fn panel_at(path: &str) -> SerialCandidate {
+    SerialCandidate {
+        path: path.to_owned(),
+        ..endpoint()
+    }
+}
+
+/// The main unit's port, which has the path of [`endpoint`].
+fn main_unit() -> SerialCandidate {
+    SerialCandidate {
+        pid: Some(TMD750_MAIN_PID),
+        ..endpoint()
     }
 }
 
@@ -384,7 +416,6 @@ async fn silent_id_then_matching_identity_retries_only_after_release_and_reselec
         first.outcome,
         ReadinessOutcome::Failed(ReadinessError::Cat(Error::Timeout { .. }))
     ));
-    assert_eq!(first.retry, RetryAdmission::SilentIdentityTimeout);
     assert!(
         first
             .connection
@@ -393,30 +424,38 @@ async fn silent_id_then_matching_identity_retries_only_after_release_and_reselec
     );
     let last = report.attempts.last().ok_or("last attempt")?;
     assert!(last.outcome.is_matched());
-    assert_eq!(last.retry, RetryAdmission::Terminal);
     assert_eq!(
         last.connection
             .as_ref()
             .and_then(|connection| connection.identity.as_ref()),
         Some(&identity()?)
     );
+    assert_eq!(report.endpoint(), Some(&endpoint()));
     Ok(())
 }
 
-#[tokio::test]
-async fn repeated_silence_stops_at_the_open_attempt_cap() -> TestResult {
-    let mut host = FakeHost::new((0..=MAXIMUM_OPEN_ATTEMPTS).map(|_| silent_script()));
+#[tokio::test(start_paused = true)]
+async fn repeated_silence_ends_with_the_budget() -> TestResult {
+    // The clock of the host moves only in its waits, so that this many attempts fit.
+    let usable = READINESS_BUDGET.saturating_sub(ATTEMPT_ALLOWANCE);
+    let attempts = usize::try_from(usable.as_secs() / RETRY_INTERVAL.as_secs())? + 1;
+    let mut host = FakeHost::new((0..=attempts).map(|_| silent_script()));
     let report = readiness(&mut host, &AtomicBool::new(false)).await?;
-    assert_eq!(report.ending, ReadinessEnding::AttemptCapExhausted);
+    assert_eq!(report.ending, ReadinessEnding::BudgetExhausted);
     assert!(!report.succeeded());
+    assert_eq!(report.endpoint(), None);
     let identity_only: &[&[u8]] = &[b"ID\r"];
-    host.assert_wire(&[identity_only; MAXIMUM_OPEN_ATTEMPTS])?;
-    assert_eq!(report.attempts.len(), MAXIMUM_OPEN_ATTEMPTS);
+    host.assert_wire(&vec![identity_only; attempts])?;
+    assert_eq!(report.attempts.len(), attempts);
+    assert!(matches!(
+        report.last_error(),
+        Some(ReadinessError::Cat(Error::Timeout { .. }))
+    ));
     Ok(())
 }
 
-#[tokio::test]
-async fn partial_id_and_later_identity_timeouts_never_retry() -> TestResult {
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_or_strange_answer_is_asked_for_again() -> TestResult {
     let mut partial = MockTransport::new();
     partial.expect_partial_then_hang(b"ID\r", b"ID TM-");
     let mut firmware = MockTransport::new();
@@ -426,42 +465,31 @@ async fn partial_id_and_later_identity_timeouts_never_retry() -> TestResult {
     radio_type.expect(b"ID\r", b"ID TM-D750\r");
     radio_type.expect(b"FV\r", b"FV 1.02\r");
     radio_type.expect_hang(b"TY\r");
-    let cases: [(MockTransport, &[&[u8]]); 3] = [
+    let mut ended = MockTransport::new();
+    ended.expect_eof(b"ID\r");
+    let mut cases: Vec<(MockTransport, &[&[u8]])> = vec![
         (partial, &[b"ID\r"]),
         (firmware, &[b"ID\r", b"FV\r"]),
         (radio_type, IDENTITY_WRITES),
+        (ended, &[b"ID\r"]),
     ];
+    // Only a refused `ID` is sent once more, on the same connection.
+    let strange: [(&[u8], &[&[u8]]); 3] = [
+        (b"ID unknown\r", &[b"ID\r"]),
+        (b"?\r", &[b"ID\r", b"ID\r"]),
+        (b"\r", &[b"ID\r"]),
+    ];
+    for (response, commands) in strange {
+        let mut script = MockTransport::new();
+        script.expect(b"ID\r", response);
+        cases.push((script, commands));
+    }
     for (script, commands) in cases {
         let mut host = FakeHost::new([script, ready_script()]);
         let report = readiness(&mut host, &AtomicBool::new(false)).await?;
-        assert_eq!(report.ending, ReadinessEnding::Failed);
-        host.assert_wire(&[commands])?;
+        assert!(report.succeeded(), "{report:?}");
+        host.assert_wire(&[commands, IDENTITY_WRITES])?;
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn wrong_or_malformed_identity_and_eof_never_retry() -> TestResult {
-    // Only a refused `ID` is sent once more, on the same connection.
-    for (response, commands) in [
-        (b"ID TH-D75\r".as_slice(), 1),
-        (b"ID unknown\r", 1),
-        (b"\r", 1),
-        (b"?\r", 2),
-    ] {
-        let mut script = MockTransport::new();
-        script.expect(b"ID\r", response);
-        let mut host = FakeHost::new([script, ready_script()]);
-        let report = readiness(&mut host, &AtomicBool::new(false)).await?;
-        assert_eq!(report.ending, ReadinessEnding::Failed, "{response:?}");
-        host.assert_wire(&[&vec![b"ID\r".as_slice(); commands]])?;
-    }
-    let mut script = MockTransport::new();
-    script.expect_eof(b"ID\r");
-    let mut host = FakeHost::new([script, ready_script()]);
-    let report = readiness(&mut host, &AtomicBool::new(false)).await?;
-    assert_eq!(report.ending, ReadinessEnding::Failed);
-    host.assert_wire(&[&[b"ID\r"]])?;
     Ok(())
 }
 
@@ -480,8 +508,8 @@ async fn complete_but_different_firmware_never_retries() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn transport_and_cleanup_failures_never_retry() -> TestResult {
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_breaks_is_opened_again() -> TestResult {
     for fault in [
         Fault::Read,
         Fault::Write,
@@ -492,42 +520,69 @@ async fn transport_and_cleanup_failures_never_retry() -> TestResult {
     ] {
         let mut host = FakeHost::new([silent_script(), ready_script()]);
         host.first()?.fault = fault;
-        let report = tokio::time::timeout(
-            Duration::from_secs(10),
-            readiness(&mut host, &AtomicBool::new(false)),
-        )
-        .await??;
-        assert!(!report.succeeded(), "{fault:?} must remain terminal");
-        host.assert_wire(&[&[b"ID\r"]])?;
-        if matches!(fault, Fault::Close | Fault::CloseTimeout) {
-            assert!(
-                !report.released(),
-                "{fault:?} leaves the handle unconfirmed"
-            );
-        }
+        let report = readiness(&mut host, &AtomicBool::new(false)).await?;
+        assert!(report.succeeded(), "{fault:?}: {report:?}");
+        host.assert_wire(&[&[b"ID\r"], IDENTITY_WRITES])?;
+        assert_eq!(
+            report.released(),
+            !matches!(fault, Fault::Close | Fault::CloseTimeout),
+            "{fault:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_match_whose_port_was_not_closed_is_asked_for_again() -> TestResult {
+    let mut host = FakeHost::new([ready_script(), ready_script()]);
+    host.first()?.fault = Fault::Close;
+    let report = readiness(&mut host, &AtomicBool::new(false)).await?;
+    assert!(report.succeeded(), "{report:?}");
+    host.assert_wire(&[IDENTITY_WRITES, IDENTITY_WRITES])?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_of_the_host_is_final() -> TestResult {
+    for script in [ready_script(), silent_script()] {
+        let mut host = FakeHost::new([script, ready_script()]);
+        host.fail_host = true;
+        let report = readiness(&mut host, &AtomicBool::new(false)).await?;
+        assert_eq!(report.ending, ReadinessEnding::Failed);
+        assert_eq!(host.opens, 1);
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn open_failure_is_terminal_without_protocol_traffic() -> TestResult {
+async fn a_port_that_does_not_open_yet_is_tried_again() -> TestResult {
     let mut host = FakeHost::new([ready_script()]);
-    host.open_error = Some(io::ErrorKind::PermissionDenied);
+    host.open_errors = VecDeque::from([
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::ResourceBusy,
+        io::ErrorKind::NotFound,
+    ]);
     let report = readiness(&mut host, &AtomicBool::new(false)).await?;
-    assert_eq!(report.ending, ReadinessEnding::Failed);
-    assert_eq!(host.opens, 1, "never retry a failed open");
-    assert!(matches!(
-        report.attempts.first().map(|attempt| &attempt.outcome),
-        Some(ReadinessOutcome::Failed(ReadinessError::Open(_)))
-    ));
+    assert!(report.succeeded(), "{report:?}");
     assert!(report.released(), "a failed open holds nothing");
-    let seen = host.seen()?;
-    assert!(
-        !seen
-            .iter()
-            .any(|event| event.starts_with("Write") || event.starts_with("Close")),
-        "a failed open produces neither CAT nor a close: {seen:?}"
-    );
+    assert_eq!(report.attempts.len(), 4);
+    for attempt in report.attempts.iter().take(3) {
+        assert!(
+            matches!(
+                attempt.outcome,
+                ReadinessOutcome::Failed(ReadinessError::Open(_))
+            ),
+            "{attempt:?}"
+        );
+    }
+    host.assert_wire(&[IDENTITY_WRITES])?;
+
+    let mut busy = FakeHost::new([]);
+    busy.open_errors = std::iter::repeat_n(io::ErrorKind::ResourceBusy, 100).collect();
+    let report = readiness(&mut busy, &AtomicBool::new(false)).await?;
+    assert_eq!(report.ending, ReadinessEnding::BudgetExhausted);
+    assert!(matches!(report.last_error(), Some(ReadinessError::Open(_))));
+    busy.assert_wire(&[])?;
     Ok(())
 }
 
@@ -584,20 +639,20 @@ async fn cancellation_during_retry_wait_prevents_another_open() -> TestResult {
 }
 
 #[tokio::test]
-async fn changed_endpoint_metadata_after_silence_prevents_reopen() -> TestResult {
-    let mut changed = endpoint();
-    changed.pid = Some(TMD750_MAIN_PID);
-    let mut host = FakeHost::new([silent_script(), ready_script()]);
-    host.snapshots = VecDeque::from([vec![endpoint()], vec![changed]]);
+async fn a_port_is_followed_to_its_new_path() -> TestResult {
+    // The main unit's port comes back first and takes the path of the panel's.
+    let moved = panel_at("/dev/cu.moved");
+    let mut host = FakeHost::new([ready_script()]);
+    host.snapshots = VecDeque::from([
+        Vec::new(),
+        vec![main_unit()],
+        vec![main_unit(), moved.clone()],
+    ]);
     let report = readiness(&mut host, &AtomicBool::new(false)).await?;
-    assert_eq!(report.ending, ReadinessEnding::Failed);
-    assert!(matches!(
-        report.attempts.last().map(|attempt| &attempt.outcome),
-        Some(ReadinessOutcome::Failed(ReadinessError::Reenumeration(
-            ReenumerationRejection::SelectedEndpointChanged { .. }
-        )))
-    ));
-    host.assert_wire(&[&[b"ID\r"]])?;
+    assert!(report.succeeded(), "{report:?}");
+    assert_eq!(report.endpoint(), Some(&moved));
+    assert_eq!(host.opened.as_ref(), Some(&moved.path));
+    host.assert_wire(&[IDENTITY_WRITES])?;
     Ok(())
 }
 
@@ -912,20 +967,25 @@ async fn a_failed_close_replaces_a_match_but_never_an_earlier_failure() -> TestR
 }
 
 #[tokio::test]
-async fn an_ambiguous_endpoint_is_rejected_before_any_open() -> TestResult {
+async fn one_of_several_ports_is_not_guessed() -> TestResult {
+    let others = vec![panel_at("/dev/cu.first"), panel_at("/dev/cu.second")];
     let mut host = FakeHost::new([ready_script()]);
-    let mut other = endpoint();
-    other.path = "/dev/cu.other-panel".to_owned();
-    host.snapshot.push(other);
+    host.snapshot = others.clone();
     let report = readiness(&mut host, &AtomicBool::new(false)).await?;
     assert_eq!(report.ending, ReadinessEnding::Failed);
-    assert!(matches!(
-        report.attempts.first().map(|attempt| &attempt.outcome),
-        Some(ReadinessOutcome::Failed(ReadinessError::Reenumeration(
-            ReenumerationRejection::AmbiguousEndpoints { .. }
-        )))
-    ));
+    let error = report.last_error().ok_or("no error")?;
+    assert_eq!(
+        error.to_string(),
+        "the port did not come back, and it can be any of /dev/cu.first, /dev/cu.second"
+    );
     host.assert_wire(&[])?;
+
+    // The port from before is found among them as soon as it is back.
+    let mut host = FakeHost::new([ready_script()]);
+    host.snapshots = VecDeque::from([others.clone(), [others, vec![endpoint()]].concat()]);
+    let report = readiness(&mut host, &AtomicBool::new(false)).await?;
+    assert_eq!(report.endpoint(), Some(&endpoint()));
+    host.assert_wire(&[IDENTITY_WRITES])?;
     Ok(())
 }
 
@@ -1141,22 +1201,37 @@ async fn an_endpoint_that_never_stays_enumerated_is_unsettled_at_the_budget() ->
 }
 
 #[tokio::test]
-async fn changed_endpoint_metadata_ends_the_settle_wait() -> TestResult {
-    let mut changed = endpoint();
-    changed.pid = Some(TMD750_MAIN_PID);
+async fn a_new_path_restarts_the_quiet_period() -> TestResult {
+    let moved = panel_at("/dev/cu.moved");
     let mut host = FakeHost::new(Vec::new());
-    host.snapshots = VecDeque::from([vec![endpoint()], vec![changed]]);
+    host.snapshots = VecDeque::from([
+        vec![endpoint()],
+        vec![endpoint()],
+        vec![main_unit(), moved.clone()],
+    ]);
+    let report = await_settled(&mut host, &endpoint(), &AtomicBool::new(false)).await;
+    assert!(report.settled(), "{report:?}");
+    assert_eq!(report.endpoint, moved);
+    assert_eq!(
+        report.elapsed,
+        SETTLE_QUIET.saturating_add(SETTLE_POLL_INTERVAL.saturating_mul(2))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_settle_wait_does_not_guess_among_several_ports() -> TestResult {
+    let mut host = FakeHost::new(Vec::new());
+    host.snapshot = vec![panel_at("/dev/cu.first"), panel_at("/dev/cu.second")];
     let report = await_settled(&mut host, &endpoint(), &AtomicBool::new(false)).await;
     assert!(
         matches!(
-            report.outcome,
-            SettleOutcome::Failed(ReadinessError::Reenumeration(
-                ReenumerationRejection::SelectedEndpointChanged { .. }
-            ))
+            &report.outcome,
+            SettleOutcome::Failed(ReadinessError::Ambiguous { paths }) if paths.len() == 2
         ),
         "{report:?}"
     );
-    assert_eq!(report.enumerations.len(), 2);
+    assert_eq!(report.elapsed, SETTLE_BUDGET);
     Ok(())
 }
 

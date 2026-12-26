@@ -14,6 +14,7 @@
 //!
 //! | To | Use |
 //! |---|---|
+//! | enter the mode over USB, and get the modem at the other USB port | [`UsbRadio::start_terminal`](crate::UsbRadio::start_terminal) |
 //! | enter the mode, get the modem and put the old settings back later | [`TerminalLifecycle`](lifecycle::TerminalLifecycle) |
 //! | work out which pages change | [`TerminalPlan`] |
 //! | write a plan in one programming session | [`program_terminal`](session::program_terminal) |

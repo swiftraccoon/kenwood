@@ -1,17 +1,22 @@
-use std::sync::Mutex;
+use std::io;
 use std::sync::atomic::AtomicUsize;
 
 use super::simulator::{Computer, Fault, MASS_STORAGE, port, steps};
 use super::*;
+use crate::error::{Error, McpError};
 use crate::protocol::mcp::regions;
 use crate::radio::{Progress, SESSION_IDLE_LIMIT};
-use crate::settings::Menu;
 use crate::settings::fixture::{factory, stored};
-use crate::types::{Band, Profile};
+use crate::settings::{Menu, PlanError, SettingsError};
+use crate::types::{Band, Profile, ResetKind};
 
+mod ending;
 mod kiss;
 mod memory;
+mod ports;
+mod reset;
 mod startup_picture;
+mod terminal;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -57,6 +62,20 @@ fn fresh() -> Result<UsbRadio<Computer>, Box<dyn std::error::Error>> {
     Ok(found(Computer::with(&factory()?))?)
 }
 
+/// The port of the main unit in most tests.
+const MAIN_UNIT: &str = "/dev/cu.usbmodem101";
+
+/// The port of the panel.
+const PANEL: &str = "/dev/cu.usbmodem0x001";
+
+/// A computer with a radio as it leaves the factory, connected by both of its
+/// ports.
+fn both() -> Result<Computer, Box<dyn std::error::Error>> {
+    let mut computer = Computer::with(&factory()?);
+    computer.ports.push(port(PANEL, true));
+    Ok(computer)
+}
+
 /// Record the steps of every later call.
 fn watch(radio: &mut UsbRadio<Computer>) -> Arc<Mutex<Vec<SessionStep>>> {
     let steps = Arc::new(Mutex::new(Vec::new()));
@@ -85,10 +104,25 @@ fn set_fault(radio: &UsbRadio<Computer>, fault: Fault) {
     radio.host().machine().fault = Some(fault);
 }
 
+/// What the radio heard so far.
+fn heard(radio: &UsbRadio<Computer>) -> Vec<String> {
+    radio.host().machine().heard.clone()
+}
+
 /// Whether the radio was in programming mode at any time.
 fn was_programmed(radio: &UsbRadio<Computer>) -> bool {
+    heard(radio).iter().any(|line| line == "0M PROGRAM")
+}
+
+/// How often a port was opened and closed.
+fn opens_and_closes(radio: &UsbRadio<Computer>) -> (usize, usize) {
     let machine = radio.host().machine();
-    machine.heard.iter().any(|line| line == "0M PROGRAM")
+    (machine.opens, machine.closes)
+}
+
+/// The error of a call that has to fail.
+fn failed<T>(result: Result<T, UsbRadioError>) -> Result<UsbRadioError, &'static str> {
+    result.err().ok_or("the call has to fail")
 }
 
 /// A plan can be made from settings that were read earlier and written in a
@@ -180,9 +214,8 @@ async fn changes_are_saved_written_and_undone() -> TestResult {
     assert_eq!(now.get_in(Setting::BeepVolume, Profile::Pm1), "Level 1");
     assert_eq!(now.get_in(Setting::BeepVolume, Profile::Pm2), "Level 5");
 
-    let undo = report.undo().to_vec();
     let undone = radio
-        .change_settings(folder.file("between.d750"), undo)
+        .change_settings(folder.file("between.d750"), report.undo())
         .await?;
     assert_eq!(undone.changed().len(), 3);
     assert!(memory(&radio) == original, "every byte is back");
@@ -198,41 +231,25 @@ fn work_long() {
 fn kept_alive(radio: &UsbRadio<Computer>) -> usize {
     let address = regions::SMALLEST_PAGE.address().as_u32();
     let read = format!("R {address:06X}");
-    let heard = &radio.host().machine().heard;
-    heard.iter().filter(|line| **line == read).count() - 1
+    heard(radio).iter().filter(|line| **line == read).count() - 1
 }
 
 #[tokio::test]
 async fn slow_planning_does_not_end_the_session() -> TestResult {
-    let mut radio = fresh()?;
-    let plan = |_identity, pages: Vec<(Page, Vec<u8>)>| {
+    let plan = |_identity: Identity, pages: Vec<(Page, Vec<u8>)>| {
         work_long();
-        let nothing = Writes {
-            backup: None,
-            replacements: Vec::new(),
-            returns: true,
-        };
-        Ok((nothing, pages.len()))
+        Ok((Writes::default(), Planned::reading(pages.len())))
     };
-    let pages = [regions::SMALLEST_PAGE];
-    let finished = radio
-        .session(Access::Read, &pages, Further::NONE, plan)
-        .await;
-    let (planned, concluded) = radio.conclude(finished);
-    assert_eq!((planned, concluded?), (Some(1), None));
+    let request = || Request::new(Access::Read, vec![regions::SMALLEST_PAGE]);
+    let mut radio = fresh()?;
+    assert_eq!(radio.session(request(), plan).await?, (1, None));
     assert!(kept_alive(&radio) > 1, "again and again");
 
-    let address = regions::SMALLEST_PAGE.address().as_u32();
     let mut breaks = fresh()?;
-    set_fault(&breaks, Fault::BreakOnSecondRead(address));
-    let finished = breaks
-        .session(Access::Read, &pages, Further::NONE, plan)
-        .await;
-    let error = failed(breaks.conclude(finished).1)?;
-    assert!(
-        matches!(error.failure(), Failure::Radio(Error::Transport(_))),
-        "{error}"
-    );
+    let address = regions::SMALLEST_PAGE.address().as_u32();
+    set_fault(&breaks, Fault::BreakOnRead(address, 2));
+    let error = failed(breaks.session(request(), plan).await)?;
+    assert!(matches!(error.failure(), Failure::CutOff), "{error}");
     Ok(())
 }
 
@@ -275,13 +292,15 @@ fn a_session_that_breaks_while_the_backup_is_saved_is_an_error() -> TestResult {
     let backup = folder.file("copy.d750");
     let mut radio = fresh()?;
     let address = regions::SMALLEST_PAGE.address().as_u32();
-    set_fault(&radio, Fault::BreakOnSecondRead(address));
+    set_fault(&radio, Fault::BreakOnRead(address, 2));
     let error = failed(with_a_slow_disk(&mut radio, async |radio| {
         radio.back_up(&backup).await
     })?)?;
+    assert!(matches!(error.failure(), Failure::CutOff), "{error}");
+    let session = error.session().ok_or("it had begun a session")?;
     assert!(
-        matches!(error.failure(), Failure::Radio(Error::Transport(_))),
-        "{error}"
+        matches!(session.error, Some(Error::Transport(_))),
+        "{session:?}"
     );
     assert!(error.needs_power_cycle(), "the radio waits for a page");
     assert_eq!(error.backup_file(), Some(backup.as_path()));
@@ -306,9 +325,8 @@ async fn commands_leave_the_radio_in_operation() -> TestResult {
     assert_eq!(report.backup_file(), None);
     assert_eq!(radio.read_setting(Setting::VoxGain).await?, "7");
     assert!(!was_programmed(&radio), "commands did it all");
-    let undo = report.undo().to_vec();
     let _undone = radio
-        .change_settings(folder.file("before.d750"), undo)
+        .change_settings(folder.file("before.d750"), report.undo())
         .await?;
     assert!(memory(&radio) == original, "every byte is back");
     assert_eq!(folder.files()?, 0);
@@ -355,18 +373,13 @@ async fn nothing_to_change_writes_nothing() -> TestResult {
     );
     assert_eq!(report.backup_file(), None);
     assert_eq!(taken(&steps_seen), steps(EVERYTHING, false, 0));
-    assert_eq!(radio.host().machine().opens, 2, "a session and a check");
+    assert_eq!(opens_and_closes(&radio), (2, 2), "a session and a check");
     let report = radio.change_settings(folder.file("a.d750"), []).await?;
     assert_eq!(report.changed(), []);
-    assert_eq!(radio.host().machine().opens, 2, "nothing was asked for");
+    assert_eq!(opens_and_closes(&radio), (2, 2), "nothing was asked for");
     assert_eq!(radio.host().machine().writes(), 0);
     assert_eq!(folder.files()?, 0);
     Ok(())
-}
-
-/// The error of a call that has to fail.
-fn failed<T>(result: Result<T, UsbRadioError>) -> Result<UsbRadioError, &'static str> {
-    result.err().ok_or("the call has to fail")
 }
 
 #[tokio::test]
@@ -417,7 +430,7 @@ async fn what_can_be_refused_early_does_not_reach_the_radio() -> TestResult {
     }
     let error = failed(radio.back_up(&taken).await)?;
     assert!(matches!(error.failure(), Failure::Backup(_)), "{error}");
-    assert_eq!(radio.host().machine().opens, 0);
+    assert_eq!(opens_and_closes(&radio), (0, 0));
     assert_eq!(std::fs::read_to_string(taken)?, "mine");
     Ok(())
 }
@@ -455,11 +468,18 @@ async fn a_break_while_writing_leaves_the_way_back() -> TestResult {
     assert!(error.needs_power_cycle(), "the radio waits for a page");
     assert_eq!(error.backup_file(), Some(backup.as_path()));
     assert_eq!(error.undo().len(), 2);
+    let [uncertain] = error.uncertain() else {
+        return Err(format!("the last page holds one setting: {error}").into());
+    };
+    assert_eq!(uncertain.setting(), Setting::AprsStatusText1);
+    assert_eq!(uncertain.after(), "Hello");
     assert_eq!(
         error.to_string(),
         format!(
-            "transport read failed: broken pipe; some of the changes may be made; \
-             the backup is {}; turn the radio off and on before the next call",
+            "the radio did not confirm the last change; some of the changes were made; \
+             {} holds its old or its new value; the backup is {}; \
+             turn the radio off and on, then read the settings or restore the backup",
+            Setting::AprsStatusText1,
             backup.display()
         )
     );
@@ -480,8 +500,8 @@ async fn memory_that_changed_in_the_meantime_is_left_alone() -> TestResult {
     assert_eq!(
         error.to_string(),
         format!(
-            "the radio changed its memory after it was read; try again; nothing was changed; \
-             the backup is {}",
+            "the radio changed its memory after it was read; nothing was changed; \
+             the backup is {}; try again",
             backup.display()
         )
     );
@@ -492,6 +512,35 @@ async fn memory_that_changed_in_the_meantime_is_left_alone() -> TestResult {
         radio.host().machine().writes(),
         0,
         "not even the first page"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_that_the_radio_does_not_keep_is_an_error() -> TestResult {
+    let folder = Folder::new()?;
+    let plan = factory()?.plan(two_pages()?)?;
+    let first = plan.replacements().first().ok_or("two pages")?.page();
+    let mut radio = fresh()?;
+    set_fault(&radio, Fault::Forgets(first.address().as_u32()));
+    let backup = folder.file("before.d750");
+    let error = failed(radio.change_settings(&backup, two_pages()?).await)?;
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the radio does not hold what was written to it; {} holds its old or its new value; \
+             the backup is {}; read the settings to see what the radio holds, or restore the \
+             backup",
+            Setting::BeepVolume,
+            backup.display()
+        )
+    );
+    assert_eq!(error.written(), Written::Partly);
+    assert!(!error.needs_power_cycle(), "the session ended in order");
+    assert_eq!(
+        radio.host().machine().writes(),
+        2,
+        "once more, and no other page"
     );
     Ok(())
 }
@@ -519,18 +568,26 @@ async fn a_file_that_appears_in_the_meantime_is_kept() -> TestResult {
 
 #[tokio::test]
 async fn a_failure_after_writing_says_that_the_changes_are_made() -> TestResult {
-    for (fault, power_cycle, message) in [
+    for (fault, power_cycle, reason, advice) in [
         (
             Fault::ExitUnanswered,
             true,
-            "turn the radio off and on before the next call",
+            "the radio stopped answering after the last change",
+            "; turn the radio off and on",
         ),
         (
             Fault::PortStaysAway,
             false,
-            "the radio does not answer after programming mode",
+            "the port of the radio has not come back after its restart",
+            "; check the cable, or turn the radio off and on",
         ),
-        (Fault::CloseFails, false, "the connection was not closed"),
+        (
+            Fault::HostFails,
+            false,
+            "the connection is closed, but the host did not finish its work on it: \
+             the record was not written",
+            "",
+        ),
     ] {
         let folder = Folder::new()?;
         let backup = folder.file("before.d750");
@@ -541,12 +598,13 @@ async fn a_failure_after_writing_says_that_the_changes_are_made() -> TestResult 
         assert_eq!(error.needs_power_cycle(), power_cycle, "{fault:?}");
         assert_eq!(error.backup_file(), Some(backup.as_path()), "{fault:?}");
         assert_eq!(error.undo().len(), 2, "{fault:?}");
-        assert!(error.to_string().contains(message), "{error}");
-        assert!(
-            error
-                .to_string()
-                .contains("; the changes were made before that"),
-            "{error}"
+        assert_eq!(error.uncertain(), [], "{fault:?}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{reason}; the changes were made; the backup is {}{advice}",
+                backup.display()
+            )
         );
         assert!(error.session().is_some(), "{fault:?}");
     }
@@ -556,10 +614,10 @@ async fn a_failure_after_writing_says_that_the_changes_are_made() -> TestResult 
 #[tokio::test]
 async fn a_failure_while_reading_changed_nothing() -> TestResult {
     for (fault, power_cycle) in [
-        (Fault::PortBusy, false),
+        (Fault::PortBusy(UsbRole::MainUnit), false),
         (Fault::ExitUnanswered, true),
         (Fault::PortStaysAway, false),
-        (Fault::CloseFails, false),
+        (Fault::HostFails, false),
     ] {
         let mut radio = fresh()?;
         set_fault(&radio, fault);
@@ -568,13 +626,6 @@ async fn a_failure_while_reading_changed_nothing() -> TestResult {
         assert_eq!(error.needs_power_cycle(), power_cycle, "{fault:?}");
         assert_eq!(error.backup_file(), None, "{fault:?}");
     }
-    let mut radio = fresh()?;
-    set_fault(&radio, Fault::PortBusy);
-    let error = failed(radio.read_setting(Setting::VoxGain).await)?;
-    let text = "failed to open serial port at /dev/cu.usbmodem101: resource busy; \
-                nothing was changed";
-    assert_eq!(error.to_string(), text);
-    assert_eq!(format!("{error:?}"), format!("UsbRadioError({text:?})"));
     Ok(())
 }
 
@@ -582,7 +633,7 @@ async fn a_failure_while_reading_changed_nothing() -> TestResult {
 async fn a_command_that_fails_later_keeps_what_was_made() -> TestResult {
     let folder = Folder::new()?;
     let mut radio = fresh()?;
-    set_fault(&radio, Fault::CloseFails);
+    set_fault(&radio, Fault::HostFails);
     let error = failed(
         radio
             .change_settings(folder.file("a.d750"), [Setting::VoxGain.to(7)?])
@@ -600,40 +651,27 @@ async fn a_command_that_fails_later_keeps_what_was_made() -> TestResult {
     Ok(())
 }
 
+/// A connection that does not close properly is dropped, and what was done on it
+/// is done.
 #[tokio::test]
-async fn mass_storage_ends_without_waiting_for_the_port() -> TestResult {
+async fn a_failure_to_close_is_none_of_the_call() -> TestResult {
     let folder = Folder::new()?;
-    let mut radio = fresh()?;
-    let steps_seen = watch(&mut radio);
-    let change = Setting::UsbFunction.to("Mass Storage")?.allow_disconnect();
-    let report = radio
-        .change_settings(folder.file("before.d750"), [change])
+    let failing = || -> Result<_, Box<dyn std::error::Error>> {
+        let radio = fresh()?;
+        set_fault(&radio, Fault::CloseFails);
+        Ok(radio)
+    };
+    let report = failing()?
+        .change_settings(folder.file("before.d750"), two_pages()?)
         .await?;
-    assert_eq!(report.changed().len(), 1);
-    assert_eq!(
-        radio.host().machine().memory.get(0x5_0547),
-        Some(&MASS_STORAGE)
-    );
-    let mut expected = steps(EVERYTHING, true, 1);
-    let _restarting = expected.pop();
-    assert_eq!(taken(&steps_seen), expected);
-    assert_eq!(radio.host().machine().opens, 1);
-    assert!(
-        matches!(
-            found(Computer {
-                machine: Arc::clone(&radio.host().machine),
-                ports: Vec::new(),
-                elapsed: std::time::Duration::ZERO,
-            }),
-            Err(FindError::NoRadio)
-        ),
-        "the port is gone"
-    );
+    assert_eq!(report.changed().len(), 2);
+    assert_eq!(failing()?.read_setting(Setting::VoxGain).await?, "4");
+    let _status = failing()?.read_status().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn writing_needs_a_known_firmware_and_the_gateway_off() -> TestResult {
+async fn writing_needs_a_known_firmware() -> TestResult {
     let folder = Folder::new()?;
     let mut radio = fresh()?;
     radio.host().machine().firmware = "1.00";
@@ -650,83 +688,12 @@ async fn writing_needs_a_known_firmware_and_the_gateway_off() -> TestResult {
         assert_eq!(error.written(), Written::Nothing, "{error}");
         assert_eq!(error.undo(), []);
     }
-    radio.host().machine().firmware = "1.02";
-    radio.host().machine().gateway = 2;
-    let error = failed(
-        radio
-            .change_settings(folder.file("a.d750"), two_pages()?)
-            .await,
-    )?;
-    assert_eq!(
-        error.to_string(),
-        "DV Gateway Mode (Menu 650) is Terminal and has to be Off; nothing was changed"
-    );
     assert!(!was_programmed(&radio), "both were refused before that");
-    radio.host().machine().firmware = "1.03";
     assert_eq!(
         radio.read_settings().await?.get(Setting::BeepVolume),
         "Level 5",
-        "reading needs neither"
+        "reading works with any"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_call_stops_before_it_writes() -> TestResult {
-    let folder = Folder::new()?;
-    let reading = |done| {
-        SessionStep::Reading(Progress {
-            done,
-            total: EVERYTHING,
-        })
-    };
-    for (number, at, saved) in [
-        (0, reading(1), false),
-        (1, reading(EVERYTHING), false),
-        (2, SessionStep::SavingBackup, true),
-    ] {
-        let backup = folder.file(&format!("{number}.d750"));
-        let mut radio = fresh()?;
-        let stop = radio.stop_handle();
-        radio.on_progress(move |step| {
-            if step == at {
-                stop.stop();
-            }
-        });
-        let error = failed(radio.change_settings(&backup, two_pages()?).await)?;
-        assert!(matches!(error.failure(), Failure::Stopped), "{error}");
-        assert!(
-            error
-                .to_string()
-                .starts_with("stopped; nothing was changed"),
-            "{error}"
-        );
-        assert!(!error.needs_power_cycle(), "the session ended in order");
-        assert_eq!(backup.exists(), saved, "{at}");
-        assert_eq!(error.backup_file().is_some(), saved, "{at}");
-        assert_eq!(radio.host().machine().writes(), 0, "{at}");
-        assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4", "{at}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_call_that_writes_finishes() -> TestResult {
-    let folder = Folder::new()?;
-    let mut radio = fresh()?;
-    let stop = radio.stop_handle();
-    radio.on_progress(move |step| {
-        if matches!(step, SessionStep::Writing(Progress { done: 1, .. })) {
-            stop.stop();
-        }
-    });
-    let report = radio
-        .change_settings(folder.file("before.d750"), two_pages()?)
-        .await?;
-    assert_eq!(report.changed().len(), 2);
-    let error = failed(radio.read_setting(Setting::VoxGain).await)?;
-    assert!(matches!(error.failure(), Failure::Stopped), "the next call");
-    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
     Ok(())
 }
 
@@ -738,12 +705,7 @@ async fn a_backup_puts_everything_back() -> TestResult {
     let steps_seen = watch(&mut radio);
     let configuration = radio.back_up(&old).await?;
     assert!(configuration.is_standard(), "the file holds everything");
-    assert_eq!(taken(&steps_seen), {
-        let mut expected = steps(EVERYTHING, true, 0);
-        expected.truncate(EVERYTHING + 1);
-        expected.push(SessionStep::Restarting);
-        expected
-    });
+    assert_eq!(taken(&steps_seen), steps(EVERYTHING, true, 0));
     let original = memory(&radio);
     let nothing = radio.restore(folder.file("none.d750"), &old).await?;
     assert_eq!(
@@ -838,10 +800,10 @@ async fn a_file_that_cannot_be_restored_does_not_reach_the_radio() -> TestResult
     assert!(error.to_string().starts_with(&start), "{error}");
     let good = folder.file("good.d750");
     let _configuration = radio.back_up(&good).await?;
-    let opens = radio.host().machine().opens;
+    let opens = opens_and_closes(&radio);
     let error = failed(radio.restore(&text, &good).await)?;
     assert!(matches!(error.failure(), Failure::Backup(_)), "{error}");
-    assert_eq!(radio.host().machine().opens, opens);
+    assert_eq!(opens_and_closes(&radio), opens);
     Ok(())
 }
 
@@ -881,6 +843,7 @@ fn a_program_that_ends_with_an_error_prints_its_message() -> TestResult {
     let _text = printed(Menu::new("000"))?;
     let _text = printed(Settings::from_d750(b"no such file"))?;
     let _text = printed(settings.plan([Setting::Vox.to("On (AF)")?]))?;
+    let _text = printed(Err::<(), _>(UsbRadioError::from(Failure::Stopped)))?;
     Ok(())
 }
 
@@ -894,7 +857,7 @@ async fn the_status_is_read_and_followed() -> TestResult {
         status.band(Band::A).frequency().to_string(),
         "145.190000 MHz"
     );
-    assert_eq!(radio.host().machine().closes, 1);
+    assert_eq!(opens_and_closes(&radio), (1, 1));
 
     let mut live = radio.watch().await?;
     assert_eq!(live.status(), &status);
@@ -905,28 +868,88 @@ async fn the_status_is_read_and_followed() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn the_position_is_read() -> TestResult {
-    const DATA: &str = "GS 1,0,0,0,1,0\r\
-        $GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n\
-        $GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n";
-    let mut radio = fresh()?;
+/// Menu 982 names the port that gets the data of the receiver.
+#[tokio::test(start_paused = true)]
+async fn the_position_is_read_at_either_port() -> TestResult {
+    let mut radio = found(both()?)?;
     let _off = radio.host().machine().readings.insert("GP", "GP 0,0");
     let error = failed(radio.read_position().await)?;
     assert!(
         matches!(error.failure(), Failure::Radio(Error::GpsOff)),
         "{error}"
     );
-    let _on = radio.host().machine().readings.insert("GP", "GP 1,1");
-    let _data = radio.host().machine().readings.insert("GS", DATA);
-    let fix = radio.read_position().await?.ok_or("a fix")?;
-    assert_eq!(fix.position().to_string(), "48.117300, 11.516667");
-    let (opens, closes) = {
-        let machine = radio.host().machine();
-        (machine.opens, machine.closes)
-    };
-    assert_eq!((opens, closes), (2, 2));
-    assert!(!was_programmed(&radio), "commands do it all");
+    assert_eq!(opens_and_closes(&radio), (1, 1), "no other port tried");
+    for (gps_port, ports) in [(UsbRole::MainUnit, 1), (UsbRole::OperationPanel, 2)] {
+        let mut radio = found(both()?)?;
+        radio.host().machine().gps_port = Some(gps_port);
+        let fix = radio.read_position().await?.ok_or("a fix")?;
+        assert_eq!(fix.position().to_string(), "48.117300, 11.516667");
+        assert_eq!(opens_and_closes(&radio), (ports, ports), "{gps_port:?}");
+        assert_eq!(radio.port(), MAIN_UNIT, "the port for commands stays");
+        assert!(!was_programmed(&radio), "commands do it all");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_position_that_goes_elsewhere_is_an_error() -> TestResult {
+    let elsewhere = "no GPS data came within 5s; Menu 982 names the port that gets it; nothing \
+                     was changed; set the menu to USB (Main Unit), USB (Panel) or Bluetooth, \
+                     whichever the computer is connected to";
+    let mut main_unit_only = fresh()?;
+    main_unit_only.host().machine().gps_port = Some(UsbRole::OperationPanel);
+    let mut to_bluetooth = found(both()?)?;
+    to_bluetooth.host().machine().gps_port = None;
+    let mut another_radio = found(both()?)?;
+    another_radio.host().machine().gps_port = Some(UsbRole::OperationPanel);
+    another_radio.host().machine().panel_serial = "B7654321";
+    for (radio, ports) in [
+        (&mut main_unit_only, 1),
+        (&mut to_bluetooth, 2),
+        (&mut another_radio, 2),
+    ] {
+        let error = failed(radio.read_position().await)?;
+        assert_eq!(error.to_string(), elsewhere);
+        assert_eq!(opens_and_closes(radio), (ports, ports), "all closed");
+    }
+
+    let mut busy = found(both()?)?;
+    busy.host().machine().gps_port = Some(UsbRole::OperationPanel);
+    set_fault(&busy, Fault::PortBusy(UsbRole::OperationPanel));
+    let error = failed(busy.read_position().await)?;
+    assert!(
+        matches!(error.failure(), Failure::OtherPortInUse { port } if port == PANEL),
+        "{error}"
+    );
+
+    let mut stopped = found(both()?)?;
+    stopped.host().machine().gps_port = Some(UsbRole::OperationPanel);
+    stopped.stop_when(tokio::time::sleep(std::time::Duration::from_secs(2)));
+    let error = failed(stopped.read_position().await)?;
+    assert_eq!(error.to_string(), "stopped; nothing was changed");
+    assert_eq!(opens_and_closes(&stopped), (1, 1), "no other port tried");
+    Ok(())
+}
+
+/// The radio sends the data of its receiver only for the time of a call. The next
+/// call waits until a dropped one has ended that.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_call_ends_the_gps_data() -> TestResult {
+    let mut radio = fresh()?;
+    radio.host().machine().gps_port = None;
+    let _before = radio.host().machine().readings.insert("GP", "GP 1,0");
+    let two_seconds = std::time::Duration::from_secs(2);
+    let dropped = tokio::time::timeout(two_seconds, radio.read_position()).await;
+    assert!(dropped.is_err(), "it waits for the data");
+    assert_eq!(
+        heard(&radio).last().map(String::as_str),
+        Some("GP"),
+        "read back"
+    );
+    assert!(heard(&radio).contains(&"GP 1,1".to_owned()), "it is on");
+    let status = radio.read_status().await?;
+    assert!(!status.gps().pc_output, "it is off again");
+    assert_eq!(opens_and_closes(&radio), (2, 2), "all closed");
     Ok(())
 }
 
@@ -940,49 +963,79 @@ async fn a_status_that_cannot_be_read_leaves_no_open_port() -> TestResult {
         assert!(matches!(error.failure(), Failure::Radio(_)), "{error}");
         assert_eq!(error.written(), Written::Nothing);
     }
-    let (opens, closes) = {
-        let machine = radio.host().machine();
-        (machine.opens, machine.closes)
-    };
-    assert_eq!((opens, closes), (2, 2));
-
-    let _before = radio.host().machine().readings.insert("BT", "BT 0");
-    set_fault(&radio, Fault::CloseFails);
-    let error = failed(radio.read_status().await)?;
-    assert!(matches!(error.failure(), Failure::Close(_)), "{error}");
+    assert_eq!(opens_and_closes(&radio), (2, 2));
     Ok(())
 }
 
+/// The port that was asked for is taken, whatever else is connected.
+#[test]
+fn a_radio_is_found_by_one_of_its_ports() -> TestResult {
+    let at =
+        |role| UsbRadio::find_port_with(both()?, role).map_err(Box::<dyn std::error::Error>::from);
+    assert_eq!(at(UsbRole::MainUnit)?.port(), MAIN_UNIT);
+    assert_eq!(at(UsbRole::OperationPanel)?.port(), PANEL);
+
+    let settings = factory()?;
+    for (ports, role, text) in [
+        (
+            vec![port(MAIN_UNIT, false)],
+            UsbRole::OperationPanel,
+            "no TM-D750 was found at the USB port of its operation panel: connect it and turn the \
+             radio on",
+        ),
+        (
+            vec![port(PANEL, true)],
+            UsbRole::MainUnit,
+            "no TM-D750 was found at the USB port of its main unit: connect it and turn the radio \
+             on",
+        ),
+        (
+            vec![port(MAIN_UNIT, false), port(PANEL, true)],
+            UsbRole::MassStorage,
+            "a TM-D750 that is a drive has no port for commands: set Menu 980 to COM+AF In/Out",
+        ),
+        (
+            vec![
+                port(MAIN_UNIT, false),
+                port(PANEL, true),
+                port("COM5", true),
+            ],
+            UsbRole::OperationPanel,
+            "more than one TM-D750 was found, at /dev/cu.usbmodem0x001, COM5; name one with \
+             UsbRadio::at",
+        ),
+    ] {
+        let mut computer = Computer::with(&settings);
+        computer.ports = ports;
+        let error = UsbRadio::find_port_with(computer, role).err();
+        assert_eq!(error.ok_or("no such port")?.to_string(), text);
+    }
+    Ok(())
+}
+
+/// Linux has links to its serial ports whose names do not change.
+#[cfg(unix)]
 #[tokio::test]
-async fn the_panel_has_to_be_steady_first() -> TestResult {
+async fn a_port_is_named_by_a_symbolic_link() -> TestResult {
+    let folder = Folder::new()?;
+    let device = folder.file("ttyACM0");
+    let link = folder.file("usb-JVC_KENWOOD_TM-D750-if00");
+    std::fs::write(&device, "")?;
+    std::os::unix::fs::symlink(&device, &link)?;
+    let path = std::fs::canonicalize(&device)?;
+    let path = path.to_str().ok_or("a path")?;
     let mut computer = Computer::with(&factory()?);
-    computer.ports = vec![port("/dev/cu.usbmodem0x001", true)];
-    let mut radio = found(computer)?;
-    let steps_seen = watch(&mut radio);
-    let _settings = radio.read_settings().await?;
-    let steps = taken(&steps_seen);
-    assert_eq!(steps.first(), Some(&SessionStep::Settling));
-    let quiet = crate::radio::readiness::SETTLE_QUIET;
-    assert!(
-        radio.host().elapsed >= quiet,
-        "it waited before the session"
-    );
-    let after_session = radio.host().elapsed;
-    let _connection = radio.connect().await?;
-    assert!(
-        radio.host().elapsed >= after_session + quiet,
-        "the port goes away once more after a session"
-    );
-    let steady = radio.host().elapsed;
-    let _connection = radio.connect().await?;
-    assert_eq!(radio.host().elapsed, steady, "it is steady now");
+    computer.ports = vec![port(path, false)];
+    let mut radio = UsbRadio::at_with(computer, link.to_str().ok_or("a path")?)?;
+    assert_eq!(radio.port(), path, "the port itself, which is listed");
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
     Ok(())
 }
 
 #[test]
 fn a_radio_is_found_by_its_ports() -> TestResult {
-    let main = || port("/dev/cu.usbmodem101", false);
-    let panel = || port("/dev/cu.usbmodem0x001", true);
+    let main = || port(MAIN_UNIT, false);
+    let panel = || port(PANEL, true);
     let other = SerialCandidate {
         path: "/dev/cu.usbmodem1101".to_owned(),
         vid: Some(0x2166),
@@ -995,9 +1048,9 @@ fn a_radio_is_found_by_its_ports() -> TestResult {
         computer
     };
     let both = vec![other.clone(), panel(), main()];
-    assert_eq!(found(with(both.clone()))?.port(), "/dev/cu.usbmodem101");
+    assert_eq!(found(with(both.clone()))?.port(), MAIN_UNIT);
     let only_panel = vec![other.clone(), panel()];
-    assert_eq!(found(with(only_panel))?.port(), "/dev/cu.usbmodem0x001");
+    assert_eq!(found(with(only_panel))?.port(), PANEL);
     let error = found(with(vec![other])).err().ok_or("no TM-D750")?;
     assert!(matches!(error, FindError::NoRadio), "{error}");
     let second = port("/dev/cu.usbmodem201", false);
@@ -1008,8 +1061,8 @@ fn a_radio_is_found_by_its_ports() -> TestResult {
         "more than one TM-D750 was found, at /dev/cu.usbmodem101, /dev/cu.usbmodem201; \
          name one with UsbRadio::at"
     );
-    let named = UsbRadio::at_with(with(both.clone()), "/dev/cu.usbmodem0x001")?;
-    assert_eq!(named.port(), "/dev/cu.usbmodem0x001");
+    let named = UsbRadio::at_with(with(both.clone()), PANEL)?;
+    assert_eq!(named.port(), PANEL);
     for wrong in ["/dev/cu.usbmodem1101", "/dev/cu.nothing"] {
         let error = UsbRadio::at_with(with(both.clone()), wrong).err();
         let error = error.ok_or("no port of a TM-D750")?;
@@ -1037,12 +1090,15 @@ const _: fn(UsbRadio) = |mut radio| {
         let _value = radio.read_setting(Setting::Beep).await?;
         let _status = radio.read_status().await?;
         let _event = radio.watch().await?.next().await;
+        let _position = radio.read_position().await?;
         let mut kiss = radio.enter_kiss(Band::A).await?;
         let _received = kiss.receive().await;
         let _connection = kiss.exit().await;
         let _report = radio.change_settings("a.d750", []).await?;
         let _configuration = radio.back_up("b.d750").await?;
         let _report = radio.restore("c.d750", "b.d750").await?;
+        let _modem = radio.start_terminal("d.d750").await?;
+        let _held = radio.reset("e.d750", ResetKind::Vfo).await?;
         Ok::<(), UsbRadioError>(())
     });
 };

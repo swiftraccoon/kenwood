@@ -625,13 +625,9 @@ async fn failed_host_retirement_stops_before_reopen_after_successful_close() -> 
     assert_eq!(report.error, Some(TransitionError::RetirementFailed));
     let attempt = report.attempts.first().ok_or("missing original attempt")?;
     assert!(attempt.probe_error.is_some());
-    assert_eq!(
-        attempt
-            .retirement_error
-            .as_ref()
-            .ok_or("lost host retirement failure")?
-            .to_string(),
-        "host release failed: scripted capture retirement failure"
+    assert!(
+        matches!(attempt.retirement_error, Some(CloseFailure::Host(_))),
+        "lost host retirement failure: {attempt:?}"
     );
     assert_eq!(host.retirements, [1]);
     assert!(!events(&log)?.contains(&Seen::Open));

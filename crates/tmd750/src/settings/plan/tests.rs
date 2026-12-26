@@ -61,7 +61,7 @@ fn a_plan_says_what_changes_and_how_to_undo_it() -> TestResult {
     );
     assert_eq!(plan.after().get(Setting::BeepVolume), "Level 3");
     assert_eq!(settings.get(Setting::BeepVolume), "Level 5");
-    let back = plan.after().plan(plan.undo().to_vec())?;
+    let back = plan.after().plan(plan.undo())?;
     assert_eq!(settings.differences(back.after()), []);
     Ok(())
 }
@@ -286,10 +286,10 @@ fn a_value_with_an_effect_has_to_be_allowed() -> TestResult {
     // The permission belongs to one change, and the undo of such a value needs
     // its own.
     let on = settings.plan([Setting::Vox.to("On (AF)")?.allow_transmit()])?;
-    let off = on.after().plan(on.undo().to_vec())?;
+    let off = on.after().plan(on.undo())?;
     assert!(
         matches!(
-            off.after().plan(off.undo().to_vec()),
+            off.after().plan(off.undo()),
             Err(PlanError::NotAllowed {
                 setting: Setting::Vox,
                 effect: Effect::Transmits,
@@ -626,7 +626,7 @@ fn letters_beyond_ascii_are_stored_in_the_form_of_the_radio() -> TestResult {
         assert_eq!((value.as_str(), value.is_recognized()), (name, true));
     }
     let renamed = after.plan([Setting::Profile2Name.to("HOME")?])?;
-    let undo = renamed.undo().to_vec();
+    let undo = renamed.undo();
     assert_eq!(renamed.after().plan(undo)?.after(), after);
     Ok(())
 }
@@ -649,7 +649,7 @@ fn an_aprs_speed_can_go_back_to_its_default() -> TestResult {
         lines,
         ["APRS Stopped Speed: Default", "APRS Moving Speed: Default"]
     );
-    let back = faster.after().plan(faster.undo().to_vec())?;
+    let back = faster.after().plan(faster.undo())?;
     assert_eq!(back.after(), &factory);
 
     let default = |setting: Setting| setting.to("Default");

@@ -6,18 +6,19 @@
 //! after an error:
 //!
 //! ```rust,no_run
-//! use kenwood_tmd750::transport::{DEFAULT_BAUD, open_serial};
+//! use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort};
 //! use kenwood_tmd750::{Band, Error, OperatingMode, Radio};
 //! use kenwood_transport::Transport;
 //!
-//! async fn mode_of_band_a<T: Transport>(radio: &mut Radio<T>) -> Result<OperatingMode, Error> {
+//! async fn mode_of_band_a(radio: &mut Radio<RadioPort>) -> Result<OperatingMode, Error> {
 //!     let _identity = radio.identify().await?;
 //!     radio.get_operating_mode(Band::A).await
 //! }
 //!
 //! #[tokio::main(flavor = "current_thread")]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut radio = Radio::new(open_serial("/dev/cu.usbmodem101", DEFAULT_BAUD)?);
+//!     let port = RadioPort::open("/dev/cu.usbmodem101", DEFAULT_BAUD)?;
+//!     let mut radio = Radio::new(port);
 //!     let mode = mode_of_band_a(&mut radio).await;
 //!     let closed = radio.into_transport().close().await;
 //!     println!("Band A: {}", mode?);
@@ -28,7 +29,7 @@
 //!
 //! | To | Use |
 //! |---|---|
-//! | find the port | [`discover_serial`] |
+//! | find the port | [`discover_serial`], [`named_port`] |
 //! | find the radio among the paired Bluetooth devices | [`bluetooth`] |
 //! | find the port again after the radio was gone from USB | [`readiness`](crate::radio::readiness), or [`reenumeration`] |
 //!
@@ -40,7 +41,7 @@
 use std::num::NonZeroU32;
 
 use kenwood_transport::serial::{
-    CloseMode, FlowControl, LineState, SerialOptions, SerialTransport as SerialIo,
+    CloseMode, FlowControl, LineState, SerialOptions, SerialTransport,
 };
 use kenwood_transport::{Transport, TransportError};
 
@@ -105,11 +106,11 @@ impl SerialCandidate {
     }
 }
 
-/// List the serial ports of the computer: those of a TM-D750 first, then others
-/// of JVCKENWOOD, then all others. It opens none of them.
+/// List the serial ports of the computer, each once: those of a TM-D750 first,
+/// then others of JVCKENWOOD, then all others. It opens none of them.
 ///
-/// macOS has two names for each port and lists both;
-/// [`deduplicate_aliases`](reenumeration::deduplicate_aliases) keeps one.
+/// macOS has two names for each port, `/dev/cu.` and `/dev/tty.` with the same
+/// ending. This lists the first.
 ///
 /// # Errors
 ///
@@ -119,21 +120,70 @@ pub fn discover_serial() -> Result<Vec<SerialCandidate>, TransportError> {
         path: "<enumeration>".to_owned(),
         source: error.into(),
     })?;
-    let candidates = ports
-        .into_iter()
-        .map(|port| {
-            let (vid, pid) = match &port.port_type {
-                tokio_serial::SerialPortType::UsbPort(usb) => (Some(usb.vid), Some(usb.pid)),
-                _ => (None, None),
-            };
-            SerialCandidate {
-                path: port.port_name,
-                vid,
-                pid,
-            }
-        })
-        .collect();
-    Ok(prioritize(candidates))
+    let candidates = ports.into_iter().map(|port| {
+        let (vid, pid) = match &port.port_type {
+            tokio_serial::SerialPortType::UsbPort(usb) => (Some(usb.vid), Some(usb.pid)),
+            _ => (None, None),
+        };
+        SerialCandidate {
+            path: port.port_name,
+            vid,
+            pid,
+        }
+    });
+    Ok(prioritize(without_second_names(candidates)))
+}
+
+/// Keep `/dev/cu.` of the two names that macOS has for a port.
+fn without_second_names(
+    candidates: impl IntoIterator<Item = SerialCandidate>,
+) -> Vec<SerialCandidate> {
+    let mut ports: Vec<SerialCandidate> = Vec::new();
+    for candidate in candidates {
+        let other = ports.iter_mut().find(|port| {
+            port.path == candidate.path || is_second_macos_name(&port.path, &candidate.path)
+        });
+        match other {
+            None => ports.push(candidate),
+            Some(port) if candidate.path.starts_with("/dev/cu.") => *port = candidate,
+            Some(_) => {}
+        }
+    }
+    ports
+}
+
+/// Whether `first` and `second` are the two names that macOS has for one port.
+fn is_second_macos_name(first: &str, second: &str) -> bool {
+    let is_pair = |first: &str, second: &str| {
+        first
+            .strip_prefix("/dev/cu.")
+            .is_some_and(|name| second.strip_prefix("/dev/tty.") == Some(name))
+    };
+    is_pair(first, second) || is_pair(second, first)
+}
+
+/// The port in `ports`, a list of [`discover_serial`], that `path` names.
+///
+/// `path` is the path of the port, the other name that macOS has for it, or a
+/// symbolic link to it, such as `/dev/serial/by-id/usb-...` on Linux.
+///
+/// ```no_run
+/// use kenwood_tmd750::transport::{discover_serial, named_port};
+///
+/// let ports = discover_serial()?;
+/// if let Some(port) = named_port("/dev/tty.usbmodem101", &ports) {
+///     assert_eq!(port.path, "/dev/cu.usbmodem101");
+/// }
+/// # Ok::<(), kenwood_transport::TransportError>(())
+/// ```
+#[must_use]
+pub fn named_port<'a>(path: &str, ports: &'a [SerialCandidate]) -> Option<&'a SerialCandidate> {
+    let listed = |path: &str| {
+        let is_named =
+            |port: &&SerialCandidate| port.path == path || is_second_macos_name(&port.path, path);
+        ports.iter().find(is_named)
+    };
+    listed(path).or_else(|| listed(std::fs::canonicalize(path).ok()?.to_str()?))
 }
 
 /// Put ports into the order of [`discover_serial`]. Those of the same kind keep
@@ -147,18 +197,20 @@ pub fn prioritize(candidates: Vec<SerialCandidate>) -> Vec<SerialCandidate> {
     tmd750.into_iter().chain(kenwood).chain(other).collect()
 }
 
-/// A serial port with the settings that the radio needs: flow control with RTS
-/// and CTS, and DTR and RTS switched on.
+/// An open serial port of the radio, with the settings that the radio needs: flow
+/// control with RTS and CTS, and DTR and RTS switched on.
+///
+/// [`UsbRadio`](crate::UsbRadio) opens the ports of the radio as this type.
 ///
 /// [`Transport::reopen`] returns [`TransportError::ReopenUnsupported`]: when a
 /// port comes back, another device can have its path. Open it anew, and
 /// [identify](crate::Radio::identify) the radio again.
 #[derive(Debug)]
-pub struct SerialTransport {
-    inner: SerialIo,
+pub struct RadioPort {
+    inner: SerialTransport,
 }
 
-impl SerialTransport {
+impl RadioPort {
     /// Open the port at `path`.
     ///
     /// This blocks the thread until the operating system has opened the port. It
@@ -174,12 +226,12 @@ impl SerialTransport {
     /// Panics in a Tokio runtime that was built without I/O.
     pub fn open(path: &str, baud: NonZeroU32) -> Result<Self, TransportError> {
         Ok(Self {
-            inner: SerialIo::open(path, serial_options(baud))?,
+            inner: SerialTransport::open(path, serial_options(baud))?,
         })
     }
 }
 
-impl Transport for SerialTransport {
+impl Transport for RadioPort {
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         self.inner.write(data).await
     }
@@ -208,22 +260,80 @@ const fn serial_options(baud: NonZeroU32) -> SerialOptions {
     }
 }
 
-/// Open the port at `path`, as [`SerialTransport::open`] does.
-///
-/// # Errors
-///
-/// Returns the errors of [`SerialTransport::open`].
-///
-/// # Panics
-///
-/// Panics in a Tokio runtime that was built without I/O.
-pub fn open_serial(path: &str, baud: NonZeroU32) -> Result<SerialTransport, TransportError> {
-    SerialTransport::open(path, baud)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn main_unit(path: &str) -> SerialCandidate {
+        SerialCandidate {
+            path: path.to_owned(),
+            vid: Some(KENWOOD_VID),
+            pid: Some(TMD750_MAIN_PID),
+        }
+    }
+
+    #[test]
+    fn each_port_is_listed_once_and_in_order() {
+        let ports = [
+            "/dev/tty.usbmodem101",
+            "/dev/cu.usbmodem201",
+            "/dev/cu.usbmodem101",
+            "/dev/tty.usbmodem201",
+            "/dev/cu.usbmodem201",
+            "/dev/ttyACM0",
+            "/dev/cu.ttyACM0",
+        ]
+        .map(main_unit);
+        let paths: Vec<String> = without_second_names(ports)
+            .into_iter()
+            .map(|port| port.path)
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/dev/cu.usbmodem101",
+                "/dev/cu.usbmodem201",
+                "/dev/ttyACM0",
+                "/dev/cu.ttyACM0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_port_is_named_by_its_path_or_the_other_macos_name() {
+        let ports = ["/dev/cu.usbmodem101", "/dev/ttyACM0", "COM5"].map(main_unit);
+        for (path, found) in [
+            ("/dev/cu.usbmodem101", Some("/dev/cu.usbmodem101")),
+            ("/dev/tty.usbmodem101", Some("/dev/cu.usbmodem101")),
+            ("/dev/ttyACM0", Some("/dev/ttyACM0")),
+            ("COM5", Some("COM5")),
+            ("COM6", None),
+            ("/dev/cu.usbmodem10", None),
+            ("/dev/tty.", None),
+            ("", None),
+        ] {
+            let named = named_port(path, &ports).map(|port| port.path.as_str());
+            assert_eq!(named, found, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_port_is_named_by_a_symbolic_link() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("tmd750-link-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let (device, link) = (folder.join("ttyACM0"), folder.join("by-id"));
+        std::fs::write(&device, [])?;
+        std::os::unix::fs::symlink("ttyACM0", &link)?;
+        let device = device.to_str().ok_or("not text")?;
+        let ports = [main_unit("/dev/ttyACM1"), main_unit(device)];
+        let named = named_port(link.to_str().ok_or("not text")?, &ports).cloned();
+        std::fs::remove_dir_all(&folder)?;
+        assert_eq!(named.as_ref(), ports.last());
+        Ok(())
+    }
 
     #[test]
     fn usb_roles_follow_the_kenwood_product_ids_only() {
@@ -274,7 +384,7 @@ mod tests {
 
     #[test]
     fn open_without_a_runtime_is_a_typed_error() {
-        let result = SerialTransport::open("/dev/tmd750-test", DEFAULT_BAUD);
+        let result = RadioPort::open("/dev/tmd750-test", DEFAULT_BAUD);
         assert!(
             matches!(result, Err(TransportError::Open { .. })),
             "{result:?}"

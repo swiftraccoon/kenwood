@@ -152,8 +152,8 @@ used the emulator.
 - the writes of `UsbRadio::change_settings`, `UsbRadio::change_memory`,
   `UsbRadio::restore` and `UsbRadio::change_startup_picture`; the changes in the
   tables above write their pages in the same way
-- writing the last Wi-Fi slot with `UsbRadio::change_memory_with_access_points`
-  and reading it after restart with `BackupExtra::AccessPoints`
+- writing the last Wi-Fi slot with `UsbRadio::change_memory_with` and reading it
+  after restart with `MemoryPart::AccessPoints`
 - listening in KISS mode on panel USB at both Menu 505 settings, including
   the return to commands after a receive timeout
 - reading the history of received D-STAR calls from the radio, not from a file

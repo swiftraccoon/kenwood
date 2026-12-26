@@ -34,6 +34,7 @@
 //! | comparing two configurations | [`Configuration::diff`] |
 //! | the pages to write after a change | [`Configuration::replacements`] |
 //! | one name or callsign, written in one session and checked in a second | [`TextFieldUpdate`] |
+//! | naming what a backup has only on request | [`MemoryPart`] |
 //! | restoring a saved configuration | [`UsbRadio::restore`], [`restore::RestorePlan`] |
 //! | changes in a `.d750` file | [`Configuration::store`] |
 //! | lists as files of the microSD card | [`card`] |
@@ -64,6 +65,7 @@ pub(crate) use my_callsigns::{
     MY_CALLSIGN_ENTRY_SIZE, MY_CALLSIGN_LIST_ADDRESS, MY_CALLSIGN_SELECTION_ADDRESS,
 };
 pub use my_callsigns::{MyCallsignError, MyCallsignList};
+pub use part::MemoryPart;
 pub use schema::{FieldDescriptor, PatchPlanner, PatchSet};
 pub use startup_picture::{StartupPicture, StartupPictureError};
 pub use stored_text::{StoredText, StoredTextError};
@@ -98,6 +100,7 @@ mod menu_patch;
 mod menu_policy;
 pub mod mic_e;
 mod my_callsigns;
+pub mod part;
 pub mod position;
 mod record;
 pub mod repeater_list;

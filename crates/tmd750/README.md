@@ -63,7 +63,7 @@ The settings from before are in before.d750.
 ## One call for each thing
 
 Each call of `UsbRadio` opens the port and checks that a TM-D750 answers. All
-but `connect`, `watch` and `enter_kiss` close it again:
+but `connect`, `watch`, `enter_kiss` and `start_terminal` close it again:
 
 | To | Call | The radio |
 | --- | --- | --- |
@@ -220,17 +220,11 @@ profile. `memory.change_settings` changes settings in the same call.
 `memory::card` turns the callsign, repeater and hotspot lists into files of the
 memory card, and back.
 
-To include all seven Wi-Fi networks in a programming mode backup, pass
-`BackupExtra::AccessPoints` to `Radio::backup_mcp_with_extras_until_exit`.
-Check `report.has_complete(BackupExtra::AccessPoints)` before reading
-`memory::AccessPointList` from `Configuration::from_backup(&report)`.
-Keep the report and any recordings private. These pages include plaintext
-passwords. A standard backup omits them.
-
-`UsbRadio::restore` leaves Wi-Fi networks alone when the access point list
-contains a single repeated byte. An empty list can look like zero fill.
-Use `restore_with_access_points` only with a backup known to include the
-list. In that call a zeroed list removes every network.
+A standard backup leaves out the Wi-Fi networks, the paired devices, the stored
+positions, the start-up pictures and what the radio received. `back_up_with`,
+`change_memory_with` and `restore_with` take a list of the parts that you want
+besides (`memory::MemoryPart`). The file says which parts it holds. One with the
+Wi-Fi networks holds their passwords as plain text.
 
 ## Use a file in place of the radio
 
@@ -259,13 +253,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   back afterwards.
 - A setting with which the radio transmits by itself, or loses the computer,
   needs `Change::allow_transmit` or `Change::allow_disconnect`.
-- Writing needs firmware 1.02 or 1.03 and the type `K,2,1`, and in programming
-  mode a radio with DV Gateway Mode (Menu 650) off.
+- Writing needs firmware 1.02 or 1.03 and the type `K,2,1`.
 
 No write is tried again or taken back by itself. If a call fails, its error says
-whether anything was written, where the backup is, and whether you have to turn
-the radio off and on. While a call has stopped the radio, no other program may
-use it, not even over another port: what it sends can end the transfer.
+whether anything was written, which settings are in doubt, where the backup is
+and what to do next. While a call has stopped the radio, no other program may use
+it, not even over Bluetooth: what it sends can end the transfer. When both USB
+ports of the radio are connected, the call keeps the other one open meanwhile,
+and does not begin if another program has it.
 
 ## Limits
 

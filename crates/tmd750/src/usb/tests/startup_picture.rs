@@ -74,7 +74,7 @@ async fn a_picture_is_stored_and_shown_and_taken_back() -> TestResult {
     );
     assert_eq!(back.undo(), [], "it was on already");
     let _report = radio
-        .change_settings(folder.file("between.d750"), report.undo().to_vec())
+        .change_settings(folder.file("between.d750"), report.undo())
         .await?;
     assert!(memory(&radio) == original, "every byte is back");
     Ok(())
@@ -99,10 +99,7 @@ async fn a_picture_that_the_radio_holds_is_not_written_again() -> TestResult {
         nothing.to_string(),
         "Nothing to change: the radio shows this picture already."
     );
-    assert_eq!(
-        (nothing.backup_file(), nothing.undo()),
-        (None, [].as_slice())
-    );
+    assert_eq!((nothing.backup_file(), nothing.undo()), (None, Vec::new()));
     assert_eq!(radio.host().machine().writes(), 1);
     assert_eq!(folder.files()?, 0, "there is nothing to go back to");
     Ok(())
@@ -180,7 +177,7 @@ async fn without_a_known_profile_no_picture_is_read() -> TestResult {
         "{error}"
     );
     assert!(!error.needs_power_cycle(), "the radio is left in order");
-    let heard = radio.host().machine().heard.clone();
+    let heard = heard(&radio);
     let reads = heard.iter().filter(|line| line.starts_with('R')).count();
     assert_eq!(reads, Settings::pages().len());
     Ok(())
@@ -195,17 +192,20 @@ async fn a_picture_needs_what_other_changes_need() -> TestResult {
     let mut radio = black()?;
     let error = failed(radio.change_startup_picture(&taken, &red).await)?;
     assert!(matches!(error.failure(), Failure::Backup(_)), "{error}");
-    assert_eq!(radio.host().machine().opens, 0, "the radio is left alone");
+    assert_eq!(opens_and_closes(&radio), (0, 0), "the radio is left alone");
     assert_eq!(std::fs::read(&taken)?, b"a picture");
 
-    radio.host().machine().gateway = 1;
+    radio.host().machine().firmware = "1.00";
     let error = failed(
         radio
             .change_startup_picture(folder.file("new.bmp"), &red)
             .await,
     )?;
     assert!(
-        matches!(error.failure(), Failure::Radio(Error::GatewayNotOff { .. })),
+        matches!(
+            error.failure(),
+            Failure::Radio(Error::UnsupportedWriteTarget { .. })
+        ),
         "{error}"
     );
     assert_eq!(error.written(), Written::Nothing);

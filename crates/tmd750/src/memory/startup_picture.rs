@@ -20,8 +20,8 @@
 //! }
 //! ```
 //!
-//! A standard backup does not hold the pictures; they are one of the
-//! [extras](crate::radio::backup::BackupExtra) that a backup can take.
+//! A standard backup does not hold the pictures; each is one of the
+//! [parts](crate::memory::MemoryPart) that a backup takes on request.
 //!
 //! # Stored format
 //!

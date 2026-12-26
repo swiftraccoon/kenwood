@@ -1,18 +1,16 @@
 //! Parts of the radio's memory, read or changed in one call.
 
-use std::any::Any;
 use std::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 
-use super::{Failure, UsbRadio, UsbRadioError, backup_of, captured, standard_pages};
-use crate::memory::{AccessPointList, Configuration};
-use crate::protocol::mcp::regions::{menu_regions, pages_holding};
+use super::{Failure, Planned, UsbRadio, UsbRadioError, captured, pages_with, writes};
+use crate::memory::{Configuration, MemoryPart};
+use crate::protocol::mcp::regions::pages_holding;
 use crate::radio::programming::require_readable;
 use crate::radio::readiness::ControlHost;
-use crate::radio::session::{Access, Further, Writes};
+use crate::radio::session::{Access, Request, Writes};
 use crate::settings::{Difference, Settings};
-use crate::types::{Page, Region};
+use crate::types::Region;
 
 /// What a change of the memory did, and what the function that made it
 /// returned.
@@ -103,14 +101,10 @@ impl<H: ControlHost> UsbRadio<H> {
     /// # }
     /// ```
     ///
-    /// Firmware 1.02 gives everything that a standard backup reads, the
-    /// [position memory](crate::memory::position), the
-    /// [start-up pictures](crate::memory::startup_picture), the
-    /// [paired devices](crate::memory::bluetooth), the
-    /// [Wi-Fi networks](crate::memory::access_point) and the
-    /// [history of D-STAR calls](crate::memory::rx_history). A radio that
-    /// refuses a page answers nothing after that, and has to be turned off and
-    /// on ([`UsbRadioError::needs_power_cycle`]).
+    /// Firmware 1.02 and 1.03 give everything that a standard backup reads and
+    /// every [`MemoryPart`]. A radio that refuses a page answers nothing after
+    /// that, and has to be turned off and on
+    /// ([`UsbRadioError::needs_power_cycle`]).
     ///
     /// This uses programming mode: the radio stops receiving and starts again.
     ///
@@ -127,31 +121,7 @@ impl<H: ControlHost> UsbRadio<H> {
         for page in &pages {
             require_readable(*page).map_err(|error| Failure::Radio(error.into()))?;
         }
-        self.read(&pages, None).await
-    }
-
-    /// Read the settings and the Wi-Fi networks of the radio.
-    ///
-    /// One programming session reads the pages of a standard backup and the
-    /// [access point list](crate::memory::AccessPointList). The settings are
-    /// read as by [`Self::read_settings`], and the networks as by
-    /// [`AccessPointList::read`].
-    ///
-    /// This uses programming mode: the radio stops receiving and starts again.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`UsbRadioError`]; reading changes nothing.
-    /// [`Failure::Settings`] holds a settings error and
-    /// [`Failure::AccessPoints`] an error of the access point list.
-    pub async fn read_settings_and_access_points(
-        &mut self,
-    ) -> Result<(Settings, AccessPointList), UsbRadioError> {
-        let pages = settings_and_access_point_pages();
-        let configuration = self.read(&pages, None).await?;
-        let networks = AccessPointList::read(&configuration).map_err(Failure::AccessPoints)?;
-        let settings = Settings::new(configuration).map_err(Failure::Settings)?;
-        Ok((settings, networks))
+        self.read(Access::Read, pages, None).await
     }
 
     /// Change the radio's channels, lists and settings.
@@ -198,14 +168,10 @@ impl<H: ControlHost> UsbRadio<H> {
     /// or loses the computer is refused; only [`Self::change_settings`] can allow
     /// one.
     ///
-    /// What a standard backup leaves out, as [`Self::back_up`] says, `change`
-    /// cannot read or change either: it gets [`NotRead`](crate::memory::NotRead).
-    /// For the Wi-Fi networks, use [`Self::change_memory_with_access_points`],
-    /// which reads and writes them in the same session. To change anything else
-    /// that a standard backup leaves out, read it with [`Self::read_memory`], and
-    /// write what [`Configuration::replacements`] returns in a programming
-    /// session of your own: [`Self::connect`], [`Radio::enter_mcp`] and
-    /// [`McpSession::compare_exchange_pages`].
+    /// What a standard backup leaves out, `change` cannot read or change either:
+    /// it gets [`NotRead`](crate::memory::NotRead). For the Wi-Fi networks, the
+    /// stored positions and every other [`MemoryPart`] use
+    /// [`Self::change_memory_with`].
     ///
     /// # Errors
     ///
@@ -215,9 +181,6 @@ impl<H: ControlHost> UsbRadio<H> {
     /// # Panics
     ///
     /// Panics when `change` does, once the session has ended.
-    ///
-    /// [`Radio::enter_mcp`]: crate::Radio::enter_mcp
-    /// [`McpSession::compare_exchange_pages`]: crate::radio::McpSession::compare_exchange_pages
     pub async fn change_memory<T: Send + 'static>(
         &mut self,
         backup: impl AsRef<Path>,
@@ -225,29 +188,22 @@ impl<H: ControlHost> UsbRadio<H> {
         + Send
         + 'static,
     ) -> Result<MemoryReport<T>, UsbRadioError> {
-        let pages = standard_pages();
-        self.change_memory_pages(backup, &pages, change).await
+        self.change_memory_with(backup, &[], change).await
     }
 
-    /// Change the radio's channels, lists, settings and Wi-Fi networks.
-    ///
-    /// Like [`Self::change_memory`], but the function `change` also gets the
-    /// [access point list](crate::memory::AccessPointList), which it can read
-    /// and store with [`AccessPointList::read`] and [`AccessPointList::store`].
-    /// One programming session reads the pages of a standard backup and of the
-    /// access point list, saves all of them in `backup`, and writes what
-    /// `change` has changed.
+    /// [`Self::change_memory`] with more `parts` of the memory, which `change`
+    /// can read and change too, and which the new file `backup` holds as well.
     ///
     /// ```no_run
     /// use kenwood_tmd750::memory::{
-    ///     AccessPoint, AccessPointList, AccessPointSecurity,
+    ///     AccessPoint, AccessPointList, AccessPointSecurity, MemoryPart,
     /// };
     /// use kenwood_tmd750::{Setting, UsbRadio};
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut radio = UsbRadio::find()?;
     /// let report = radio
-    ///     .change_memory_with_access_points("before.d750", |memory| {
+    ///     .change_memory_with("before.d750", &[MemoryPart::AccessPoints], |memory| {
     ///         let mut networks = AccessPointList::read(memory)?;
     ///         let network = AccessPoint::new(
     ///             "Home",
@@ -265,93 +221,49 @@ impl<H: ControlHost> UsbRadio<H> {
     /// # }
     /// ```
     ///
-    /// The backup is a `.d750` file that holds the access points too. Use
-    /// [`Self::restore_with_access_points`] to restore even an empty list.
-    /// Everything else is as [`Self::change_memory`] says.
+    /// [`Self::restore_with`] and the same parts put the backup back.
     ///
     /// # Errors
     ///
     /// Returns [`UsbRadioError`]. [`UsbRadioError::written`] tells whether
-    /// anything was changed. [`Failure::Change`] holds the error of `change`.
+    /// anything was changed. [`Failure::Change`] holds the error of `change`, and
+    /// a [`ConfigurationError::NotWritable`](crate::memory::ConfigurationError::NotWritable)
+    /// when it changed [`MemoryPart::ReceivedLists`].
     ///
     /// # Panics
     ///
     /// Panics when `change` does, once the session has ended.
-    pub async fn change_memory_with_access_points<T: Send + 'static>(
+    pub async fn change_memory_with<T: Send + 'static>(
         &mut self,
         backup: impl AsRef<Path>,
+        parts: &[MemoryPart],
         change: impl FnOnce(&mut Configuration) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
         + Send
         + 'static,
     ) -> Result<MemoryReport<T>, UsbRadioError> {
-        let pages = settings_and_access_point_pages();
-        self.change_memory_pages(backup, &pages, change).await
-    }
-
-    /// Change the memory of `pages` in one programming session.
-    async fn change_memory_pages<T: Send + 'static>(
-        &mut self,
-        backup: impl AsRef<Path>,
-        pages: &[Page],
-        change: impl FnOnce(&mut Configuration) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
-        + Send
-        + 'static,
-    ) -> Result<MemoryReport<T>, UsbRadioError> {
-        let backup = backup.as_ref().to_owned();
-        durable_file::check_new(&backup).map_err(Failure::from)?;
-        let finished = self
-            .session(
-                Access::Write,
-                pages,
-                Further::NONE,
-                move |identity, pages| {
-                    let settings = Settings::new(captured(identity, pages))?;
-                    changed_by(change, &settings, backup)
-                },
-            )
-            .await;
-        let (planned, concluded) = self.conclude(finished);
-        let report = planned
-            .transpose()
-            .unwrap_or_else(|panic| resume_unwind(panic));
-        let backup = concluded?;
-        let report =
-            report.unwrap_or_else(|| unreachable!("a session that succeeds has called `change`"));
+        let path = backup.as_ref().to_owned();
+        durable_file::check_new(&path).map_err(Failure::from)?;
+        let request = Request::new(Access::Write, pages_with(parts));
+        let (report, backup) = self
+            .session(request, move |identity, pages| {
+                let settings = Settings::new(captured(identity, pages))?;
+                changed_by(change, settings, path)
+            })
+            .await?;
         Ok(MemoryReport { backup, ..report })
     }
 }
 
-/// The pages of a standard backup and of the Wi-Fi networks.
-pub(super) fn settings_and_access_point_pages() -> Vec<Page> {
-    let mut regions = menu_regions();
-    regions.extend(AccessPointList::regions());
-    pages_holding(&regions)
-}
-
-/// What `change` returned and did, or the value it panicked with.
-type Changed<T> = Result<MemoryReport<T>, Box<dyn Any + Send>>;
-
 /// Call `change` with the memory of `before`, check what it did, and work out
-/// what to write.
+/// what to write after saving a backup at `path`.
 fn changed_by<T>(
     change: impl FnOnce(&mut Configuration) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
-    before: &Settings,
-    backup: PathBuf,
-) -> Result<(Writes, Changed<T>), Failure> {
+    before: Settings,
+    path: PathBuf,
+) -> Result<(Writes, Planned<MemoryReport<T>>), Failure> {
     let held = before.configuration();
     let mut memory = held.clone();
-    // A panic that went on from here would leave the radio in programming mode.
-    let value = match catch_unwind(AssertUnwindSafe(|| change(&mut memory))) {
-        Ok(value) => value.map_err(Failure::Change)?,
-        Err(panic) => {
-            let nothing = Writes {
-                backup: None,
-                replacements: Vec::new(),
-                returns: true,
-            };
-            return Ok((nothing, Err(panic)));
-        }
-    };
+    let value = change(&mut memory).map_err(Failure::Change)?;
     let replacements = held
         .replacements(&memory)
         .map_err(|error| Failure::Change(error.into()))?;
@@ -362,12 +274,11 @@ fn changed_by<T>(
         memory: before.differs_beyond_settings(&after),
         backup: None,
     };
-    let writes = Writes {
-        backup: (!replacements.is_empty())
-            .then(|| backup_of(backup, held))
-            .transpose()?,
-        replacements,
-        returns: true,
+    let writes = writes(path, held, &replacements)?;
+    let planned = Planned {
+        before: Some(before),
+        undo: Vec::new(),
+        value: report,
     };
-    Ok((writes, Ok(report)))
+    Ok((writes, planned))
 }

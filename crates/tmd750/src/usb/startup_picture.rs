@@ -3,11 +3,11 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use super::{Failure, UsbRadio, UsbRadioError, captured};
+use super::{Failure, Planned, UsbRadio, UsbRadioError, captured};
 use crate::memory::StartupPicture;
 use crate::protocol::mcp::regions;
 use crate::radio::readiness::ControlHost;
-use crate::radio::session::{Access, BackupFile, Finished, Further, Writes};
+use crate::radio::session::{Access, BackupFile, Further, Request, Writes};
 use crate::settings::{Change, Difference, Setting, Settings};
 use crate::types::Profile;
 
@@ -46,8 +46,8 @@ impl StartupPictureReport {
     /// The change that turns [`Setting::CustomStartupScreen`] off again, for
     /// [`UsbRadio::change_settings`]. Empty when it was on before.
     #[must_use]
-    pub fn undo(&self) -> &[Change] {
-        &self.undo
+    pub fn undo(&self) -> Vec<Change> {
+        self.undo.clone()
     }
 }
 
@@ -179,19 +179,12 @@ impl<H: ControlHost> UsbRadio<H> {
         &mut self,
         profile: Option<Profile>,
     ) -> Result<StartupPicture, UsbRadioError> {
-        let finished = self
+        let (picture, _file) = self
             .picture_session(Access::Read, profile, |held, _settings, _profile| {
-                let nothing = Writes {
-                    backup: None,
-                    replacements: Vec::new(),
-                    returns: true,
-                };
-                Ok((nothing, held))
+                Ok((Writes::default(), Planned::reading(held)))
             })
-            .await;
-        let (read, concluded) = self.conclude(finished);
-        let _file = concluded?;
-        Ok(read.unwrap_or_else(|| unreachable!("a session that succeeds has read the picture")))
+            .await?;
+        Ok(picture)
     }
 
     /// Store `picture` in `profile`, or in the profile in use.
@@ -203,7 +196,7 @@ impl<H: ControlHost> UsbRadio<H> {
     ) -> Result<StartupPictureReport, UsbRadioError> {
         durable_file::check_new(backup).map_err(Failure::from)?;
         let (picture, path) = (picture.clone(), backup.to_owned());
-        let finished = self
+        let ((turned_on, undo), backup) = self
             .picture_session(Access::Write, profile, move |held, settings, profile| {
                 let before = settings.configuration();
                 let mut after = before.clone();
@@ -227,55 +220,53 @@ impl<H: ControlHost> UsbRadio<H> {
                 let writes = Writes {
                     backup,
                     replacements,
-                    returns: true,
                 };
-                Ok((writes, plan.into_report()))
+                let planned = Planned {
+                    undo: plan.undo(),
+                    value: plan.into_report(),
+                    before: Some(settings),
+                };
+                Ok((writes, planned))
             })
-            .await;
-        let (planned, concluded) = self.conclude(finished);
-        let (turned_on, undo) = planned.unwrap_or_default();
-        match concluded {
-            Ok(backup) => Ok(StartupPictureReport {
-                turned_on,
-                undo,
-                backup,
-            }),
-            Err(error) => Err(error.with_undo(undo)),
-        }
+            .await?;
+        Ok(StartupPictureReport {
+            turned_on,
+            undo,
+            backup,
+        })
     }
 
     /// Run a programming session that reads the settings and the picture of
     /// `profile`, or of the profile in use, which `prepare` gets with them.
-    async fn picture_session<R: Send + 'static>(
+    async fn picture_session<T: Send + 'static>(
         &mut self,
         access: Access,
         profile: Option<Profile>,
-        prepare: impl FnOnce(StartupPicture, &Settings, Profile) -> Result<(Writes, R), Failure>
+        prepare: impl FnOnce(StartupPicture, Settings, Profile) -> Result<(Writes, Planned<T>), Failure>
         + Send
         + 'static,
-    ) -> Finished<R, Failure> {
+    ) -> Result<(T, Option<PathBuf>), UsbRadioError> {
         let picture = |profile: Profile| regions::startup_picture(profile).pages();
         let further = Further {
             count: picture(Profile::PmOff).len(),
-            pages: &|read| {
+            pages: Box::new(move |read| {
                 // When the radio names no profile that there is, no picture is read,
                 // and `Settings::new` says so below.
                 let profile = profile.or_else(|| Settings::profile_in_use(read));
                 profile.map(picture).unwrap_or_default()
-            },
+            }),
         };
-        self.session(
-            access,
-            Settings::pages(),
-            further,
-            move |identity, pages| {
-                let settings = Settings::new(captured(identity, pages))?;
-                let profile = profile.unwrap_or_else(|| settings.active_profile());
-                let held = StartupPicture::read(settings.configuration(), profile)
-                    .unwrap_or_else(|_| unreachable!("the session read this picture"));
-                prepare(held, &settings, profile)
-            },
-        )
+        let request = Request {
+            further: Some(further),
+            ..Request::new(access, Settings::pages().to_vec())
+        };
+        self.session(request, move |identity, pages| {
+            let settings = Settings::new(captured(identity, pages))?;
+            let profile = profile.unwrap_or_else(|| settings.active_profile());
+            let held = StartupPicture::read(settings.configuration(), profile)
+                .unwrap_or_else(|_| unreachable!("the session read this picture"));
+            prepare(held, settings, profile)
+        })
         .await
     }
 }

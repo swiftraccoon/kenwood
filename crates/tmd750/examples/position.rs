@@ -1,7 +1,7 @@
 //! Print where the radio is, by its GPS receiver.
 //!
 //! Finds the radio on USB. For a moment the radio sends the data of its receiver to
-//! the computer, and then everything is as before.
+//! the computer, and then everything is as before. Ctrl-C ends the program in order.
 //!
 //! Run: `cargo run -p kenwood-tmd750 --example position`
 
@@ -28,7 +28,10 @@ use kenwood_tmd750::UsbRadio;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    match UsbRadio::find()?.read_position().await? {
+    let mut radio = UsbRadio::find()?;
+    // If the program is killed here, the radio goes on sending.
+    radio.stop_when(tokio::signal::ctrl_c());
+    match radio.read_position().await? {
         Some(fix) => println!("{fix}"),
         None => println!("the receiver has no fix yet"),
     }

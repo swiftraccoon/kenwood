@@ -33,14 +33,20 @@
 //! | 8 | 8 | `V` and the firmware: `V1.02` | its own version: `V1.00` |
 //! | 16 | 7 | `TM-D750` | `TM-D750` |
 //! | 32 | 1 | 0 | 0 |
+//! | 64 | 64 | | the comment of its user, in the code page of the computer |
 //! | 128 | 3 | the radio's type: `K21` for `K,2,1` | the same |
 //! | 256 | | the memory up to the start-up pictures | the whole memory |
 //!
 //! A new file has `0xFF` in all other places of the header, and after the
-//! version. The program stores a comment there. Reading a file checks the
-//! places in the table and keeps the others as they are. It does not check the
+//! version and the comment. Reading a file checks the places in the table, but
+//! for the comment, and keeps the others as they are. It does not check the
 //! last byte of the first eight in a file of the radio, nor whether the header
 //! names a version and a type, which only [`D750Header::identity`] needs.
+//!
+//! A file does not say which of its bytes were read from a radio. A file that
+//! this crate makes therefore names in its comment what it holds besides a
+//! standard backup, such as `With networks, positions`. [`D750Header::parts`]
+//! reads that.
 //!
 //! The first bytes of the memory are not stored as the radio holds them. A file
 //! of the radio has `0xFF` in the bytes 0 to 5. One of the program has a code
@@ -51,9 +57,11 @@
 //! here.
 
 use std::fmt;
+use std::iter::repeat;
 
 use crate::error::{FileError, ValidationError};
-use crate::memory::Configuration;
+use crate::memory::part::{note_of, parts_in};
+use crate::memory::{Configuration, MemoryPart};
 use crate::protocol::mcp::regions::{STARTUP_BITMAP, menu_regions};
 use crate::radio::Identity;
 use crate::types::{FirmwareIdentity, IMAGE_LENGTH, RadioModel, RadioType, Region};
@@ -69,6 +77,10 @@ const VERSION: usize = 8;
 const VERSION_SIZE: usize = MODEL - VERSION;
 const MODEL: usize = 16;
 const ZERO: usize = 32;
+/// Where the comment is in a header.
+const COMMENT: usize = 64;
+/// The room for the comment, up to the type.
+const COMMENT_SIZE: usize = TYPE - COMMENT;
 const TYPE: usize = 128;
 
 /// Whose `.d750` file it is: they differ in their header and in how much of the
@@ -126,6 +138,14 @@ impl D750Layout {
             gaps.push(gap(start, end));
         }
         gaps
+    }
+
+    /// Whether such a file has room for `part`. Only that of the program has
+    /// room for a start-up picture.
+    #[must_use]
+    pub fn has_room_for(self, part: MemoryPart) -> bool {
+        let mut regions = part.regions().into_iter();
+        regions.all(|region| region.end() as usize <= self.image_size())
     }
 
     /// How many of the first bytes of the memory such a file has in a form of
@@ -234,6 +254,27 @@ impl D750Header {
         }
         FirmwareIdentity::new(&version)
     }
+
+    /// What the file holds besides a standard backup, if its comment says so.
+    ///
+    /// A file that this crate made says it when there is something. `None` is
+    /// for a file with another comment or none. [`Configuration::from_d750`]
+    /// then goes by the bytes.
+    #[must_use]
+    pub fn parts(&self) -> Option<Vec<MemoryPart>> {
+        let comment: [u8; COMMENT_SIZE] = field(&self.bytes, COMMENT);
+        let text = comment.split(|byte| *byte == 0xFF).next()?;
+        parts_in(std::str::from_utf8(text).ok()?)
+    }
+
+    /// Say in the comment that the file holds `parts`.
+    fn name_parts(&mut self, parts: &[MemoryPart]) {
+        let note = note_of(parts).into_bytes();
+        let places = self.bytes.iter_mut().skip(COMMENT).take(COMMENT_SIZE);
+        for (place, byte) in places.zip(note.into_iter().chain(repeat(0xFF))) {
+            *place = byte;
+        }
+    }
 }
 
 /// The `N` bytes of a header from `offset` on.
@@ -341,7 +382,8 @@ impl D750File {
     /// Make a file with what was read from a radio.
     ///
     /// `memory` has to hold what a standard backup reads. What else it holds
-    /// goes into the file too, as far as the file reaches. All other bytes,
+    /// goes into the file too, as far as the file reaches, and the header names
+    /// each [`MemoryPart`] among it ([`D750Header::parts`]). All other bytes,
     /// which [`D750Layout::unread`] lists, get the value `fill`: the radio
     /// writes its own bytes there, and the official program those of the file
     /// that is open in it. To change a file that is there already, use
@@ -373,11 +415,22 @@ impl D750File {
         image.resize(layout.image_size(), fill.byte());
         let mut new = Self { header, image };
         new.put(memory);
+        let mut parts = memory.parts();
+        parts.retain(|part| layout.has_room_for(*part));
+        if !parts.is_empty() {
+            new.header.name_parts(&parts);
+        }
         Ok(new)
     }
 
-    /// Put in what `memory` holds, as far as the file reaches.
+    /// Put in what `memory` holds, as far as the file reaches. A header that
+    /// names the parts of the file names those of `memory` too.
     pub(crate) fn put(&mut self, memory: &Configuration) {
+        if let Some(mut parts) = self.header.parts() {
+            parts.extend(memory.parts());
+            parts.retain(|part| self.layout().has_room_for(*part));
+            self.header.name_parts(&parts);
+        }
         let own_bytes = self.layout().own_bytes();
         for (page, bytes) in memory.pages() {
             let start = page.address().as_usize();

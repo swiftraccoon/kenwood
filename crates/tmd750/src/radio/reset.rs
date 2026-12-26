@@ -12,6 +12,8 @@ impl<T: Transport> Radio<T> {
     ///
     /// [`ResetKind`] says what each kind of reset erases. The radio keeps no copy,
     /// so save a [backup](super::backup) first.
+    /// [`UsbRadio::reset`](crate::UsbRadio::reset) does so, and waits for the radio
+    /// afterwards.
     ///
     /// The radio gives no reply. Both USB ports disappear at once and are back
     /// within seconds, and `Ok` means that this connection has ended that way.

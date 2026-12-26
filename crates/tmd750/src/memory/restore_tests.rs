@@ -65,11 +65,26 @@ fn changes(plan: &RestorePlan) -> Vec<(u32, u8, u8)> {
         .collect()
 }
 
+/// The plan of a restore as [`UsbRadio::restore`](crate::UsbRadio::restore)
+/// makes it.
+fn plan(current: &Configuration, saved: &Configuration) -> Result<RestorePlan, RestoreError> {
+    plan_with(current, saved, &[])
+}
+
+/// The same with `parts`.
+fn plan_with(
+    current: &Configuration,
+    saved: &Configuration,
+    parts: &[MemoryPart],
+) -> Result<RestorePlan, RestoreError> {
+    RestorePlan::new(current, saved, parts, OperatingModes::Keep)
+}
+
 #[test]
 fn a_restore_writes_every_page_whose_bytes_differ() -> TestResult {
     let current = standard("1.02", &[(0x40, 0x31)])?;
     let target = standard("1.02", &[(0x41, 0x32), (0x1_0010, b'A'), (0x1_0110, b'B')])?;
-    let plan = RestorePlan::new(&current, &target, &[])?;
+    let plan = plan(&current, &target)?;
     let pages: Vec<u32> = plan
         .replacements()
         .iter()
@@ -87,8 +102,42 @@ fn a_restore_writes_every_page_whose_bytes_differ() -> TestResult {
         "the bytes that differ"
     );
     assert_eq!(plan.kept(), [], "no setting of the operating modes differs");
-    let nothing = RestorePlan::new(&current, &current, &[])?;
+    let nothing = RestorePlan::new(&current, &current, &[], OperatingModes::Restore)?;
     assert_eq!(nothing.replacements(), [], "the radio holds it already");
+    Ok(())
+}
+
+#[test]
+fn the_radio_keeps_its_own_bytes() -> TestResult {
+    let own = [0x1A22, 0x4_CE00, 0x4_CE7F, 0x4_F002];
+    let beside = [0x1A21, 0x1A23, 0x4_CDFF, 0x4_CE80, 0x4_F001, 0x4_F003];
+    let all = || own.into_iter().chain(beside);
+    let current = standard(
+        "1.02",
+        &all().map(|address| (address, 1)).collect::<Vec<_>>(),
+    )?;
+    let saved = standard(
+        "1.02",
+        &all().map(|address| (address, 2)).collect::<Vec<_>>(),
+    )?;
+    // The last two hold settings of the operating modes.
+    let [settings @ .., _, _] = beside;
+    for (modes, restored) in [
+        (OperatingModes::Keep, settings.as_slice()),
+        (OperatingModes::Restore, &beside),
+    ] {
+        let plan = RestorePlan::new(&current, &saved, &[], modes)?;
+        let expected = restored.iter().map(|address| (*address, 1, 2));
+        assert!(changes(&plan).into_iter().eq(expected), "{modes:?}");
+    }
+    let before_the_settings = Region::new(0, 8)?;
+    assert!(
+        !menu_regions()
+            .into_iter()
+            .chain(MemoryPart::ALL.into_iter().flat_map(MemoryPart::regions))
+            .any(|region| region.overlaps(before_the_settings)),
+        "byte 6 starts a radio in a special way, and nothing writes it"
+    );
     Ok(())
 }
 
@@ -105,7 +154,7 @@ fn the_operating_modes_keep_their_settings() -> TestResult {
         "1.02",
         &[(bluetooth_address, 1), (gateway_address, 1), (beep, 0)],
     )?;
-    let plan = RestorePlan::new(&current, &target, &[])?;
+    let plan = plan(&current, &target)?;
     assert_eq!(changes(&plan), [(beep, 1, 0)], "another setting changes");
     let kept: Vec<(MenuFieldId, Option<Profile>)> = plan
         .kept()
@@ -116,7 +165,7 @@ fn the_operating_modes_keep_their_settings() -> TestResult {
     assert!(kept.contains(&(bluetooth, bluetooth_profile)), "{kept:?}");
     assert!(kept.contains(&(gateway, gateway_profile)), "{kept:?}");
 
-    let plan = RestorePlan::new(&current, &target, &[RestoreExtra::OperatingModes])?;
+    let plan = RestorePlan::new(&current, &target, &[], OperatingModes::Restore)?;
     let mut expected = [
         (bluetooth_address, 0, 1),
         (gateway_address, 0, 1),
@@ -135,7 +184,7 @@ fn a_shared_byte_keeps_only_the_bits_of_the_operating_modes() -> TestResult {
     let current = standard("1.02", &[(byte, 0b00)])?;
     for (saved, kept) in [(0b11, 1), (0b01, 0)] {
         let target = standard("1.02", &[(byte, saved)])?;
-        let plan = RestorePlan::new(&current, &target, &[])?;
+        let plan = plan(&current, &target)?;
         assert_eq!(
             changes(&plan),
             [(byte, 0b00, 0b01)],
@@ -177,7 +226,7 @@ fn every_setting_of_the_operating_modes_is_kept_in_every_profile() -> TestResult
     }
     let current = standard("1.02", &[])?;
     let target = standard("1.02", &patches)?;
-    let plan = RestorePlan::new(&current, &target, &[])?;
+    let plan = plan(&current, &target)?;
     assert_eq!(plan.kept().len(), kept, "each field in each profile");
     let changed = changes(&plan);
     assert_ne!(changed, [], "bits beside them change");
@@ -223,7 +272,7 @@ fn a_file_restores_what_a_standard_backup_reads() -> TestResult {
             &identity(version)?,
             "{layout:?}: another version than that of the radio"
         );
-        let plan = RestorePlan::new(&current, &saved, &[])?;
+        let plan = plan(&current, &saved)?;
         assert_eq!(changes(&plan), [(0x40, 0x00, 0x31)], "{layout:?}");
         assert_eq!(plan.kept(), [], "{layout:?}");
     }
@@ -238,7 +287,7 @@ fn another_radio_or_firmware_is_refused() -> TestResult {
         d750(D750Layout::Program, "E,2,1", &[])?,
         d750(D750Layout::Radio, "K,2,2", &[])?,
     ] {
-        let refused = RestorePlan::new(&current, &saved, &[]);
+        let refused = plan(&current, &saved);
         assert!(
             matches!(
                 refused,
@@ -252,25 +301,25 @@ fn another_radio_or_firmware_is_refused() -> TestResult {
     Ok(())
 }
 
-/// A standard backup, and what the extras need besides, all of it `fill`.
-fn whole(fill: u8, extras: &[RestoreExtra]) -> Result<Configuration, Box<dyn std::error::Error>> {
+/// A standard backup and `parts`, all of it `fill`.
+fn whole(fill: u8, parts: &[MemoryPart]) -> Result<Configuration, Box<dyn std::error::Error>> {
     let mut regions = menu_regions();
-    regions.extend(extras.iter().flat_map(|extra| extra.regions()));
+    regions.extend(parts.iter().flat_map(|part| part.regions()));
     let pages = regions.into_iter().flat_map(Region::pages);
     let pages = pages.map(|page| (page, vec![fill; page.len()]));
     Ok(Configuration::from_pages(identity("1.02")?, pages)?)
 }
 
-const EXTRAS: [RestoreExtra; 4] = [
-    RestoreExtra::PairedDevices,
-    RestoreExtra::AccessPoints,
-    RestoreExtra::PositionMemory,
-    RestoreExtra::StartupPicture(Profile::Pm2),
+const PARTS: [MemoryPart; 4] = [
+    MemoryPart::PairedDevices,
+    MemoryPart::AccessPoints,
+    MemoryPart::PositionMemory,
+    MemoryPart::StartupPicture(Profile::Pm2),
 ];
 
 #[test]
-fn an_extra_is_restored_when_it_is_asked_for() -> TestResult {
-    let current = whole(0, &EXTRAS)?;
+fn a_part_is_restored_when_it_is_asked_for() -> TestResult {
+    let current = whole(0, &PARTS)?;
     let places = [
         (0x5_1200, 0x5_1200),
         (0x5_1500, 0x5_1480),
@@ -284,17 +333,17 @@ fn an_extra_is_restored_when_it_is_asked_for() -> TestResult {
             .bytes_mut(Region::new(address, address + 1)?)?
             .fill(0x77);
     }
-    let without = RestorePlan::new(&current, &saved, &[])?;
+    let without = plan(&current, &saved)?;
     assert_eq!(changes(&without), [(0x40, 0, 0x31)], "none is asked for");
-    for (extra, (address, page)) in EXTRAS.into_iter().zip(places) {
-        let plan = RestorePlan::new(&current, &saved, &[extra])?;
+    for (part, (address, page)) in PARTS.into_iter().zip(places) {
+        let plan = plan_with(&current, &saved, &[part])?;
         assert_eq!(
             changes(&plan),
             [(0x40, 0, 0x31), (address, 0, 0x77)],
-            "{extra}"
+            "{part}"
         );
         let last = plan.replacements().last().ok_or("a second page")?;
-        assert_eq!(last.page().address().as_u32(), page, "{extra}");
+        assert_eq!(last.page().address().as_u32(), page, "{part}");
     }
     let mut expected: Vec<(u32, u8, u8)> = places
         .iter()
@@ -302,45 +351,58 @@ fn an_extra_is_restored_when_it_is_asked_for() -> TestResult {
         .collect();
     expected.push((0x40, 0, 0x31));
     expected.sort_unstable();
-    let all = RestorePlan::new(&current, &saved, &EXTRAS)?;
+    let all = plan_with(&current, &saved, &PARTS)?;
     assert_eq!(changes(&all), expected, "all of them, in address order");
-    let twice = [EXTRAS, EXTRAS].concat();
+    let twice = [PARTS, PARTS].concat();
     assert_eq!(
-        RestorePlan::new(&current, &saved, &twice)?,
+        plan_with(&current, &saved, &twice)?,
         all,
-        "an extra that is named twice"
+        "a part that is named twice"
     );
     Ok(())
 }
 
 #[test]
-fn an_extra_has_to_be_in_both() -> TestResult {
-    let whole = whole(0, &EXTRAS)?;
+fn a_part_has_to_be_in_both() -> TestResult {
+    let whole = whole(0, &PARTS)?;
     let standard = standard("1.02", &[])?;
     let filled = d750(D750Layout::Program, "K,2,1", &[])?;
-    for (extra, name) in EXTRAS.into_iter().zip([
+    for (part, name) in PARTS.into_iter().zip([
         "the paired Bluetooth devices",
-        "the access points",
+        "the Wi-Fi networks",
         "the position memory",
         "the start-up picture of PM2",
     ]) {
-        assert!(!extra.regions().is_empty(), "{extra} has a place");
         for saved in [&standard, &filled] {
-            let refused = RestorePlan::new(&whole, saved, &[extra]).err();
-            let error = refused.ok_or("an extra that is not held")?;
-            assert_eq!(error, RestoreError::NotHeld { extra }, "{name}");
+            let refused = plan_with(&whole, saved, &[part]).err();
+            let error = refused.ok_or("a part that is not held")?;
+            assert_eq!(error, RestoreError::NotHeld { part }, "{name}");
             assert_eq!(
                 error.to_string(),
-                format!("what is to be restored does not hold {name}"),
+                format!("the saved configuration does not hold {name}"),
                 "the error names it"
             );
         }
-        let refused = RestorePlan::new(&standard, &whole, &[extra]);
+        let refused = plan_with(&standard, &whole, &[part]);
         assert!(
             matches!(refused, Err(RestoreError::RadioNotRead(_))),
             "{name}: {refused:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn what_the_radio_receives_is_not_put_back() -> TestResult {
+    let whole = whole(0, &MemoryPart::ALL)?;
+    let refused = plan_with(&whole, &whole, &MemoryPart::ALL).err();
+    let error = refused.ok_or("the received lists")?;
+    let part = MemoryPart::ReceivedLists;
+    assert_eq!(error, RestoreError::NotRestorable { part });
+    assert_eq!(
+        error.to_string(),
+        "the received stations, messages and calls can be saved, but not restored"
+    );
     Ok(())
 }
 
@@ -354,12 +416,12 @@ fn less_than_a_standard_backup_is_not_restored() -> TestResult {
         region: Region::new(8, 48)?,
     };
     assert_eq!(
-        RestorePlan::new(&standard, &part, &[]),
+        plan(&standard, &part),
         Err(RestoreError::Incomplete(missing)),
         "the saved one"
     );
     assert_eq!(
-        RestorePlan::new(&part, &standard, &[]),
+        plan(&part, &standard),
         Err(RestoreError::RadioNotRead(missing)),
         "the radio's"
     );

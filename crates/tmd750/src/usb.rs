@@ -2,9 +2,9 @@
 //!
 //! [`UsbRadio`] finds the radio and opens, checks and closes the connection for
 //! every call. Read what the radio is set to, change any number of settings
-//! together, change its channels and lists, save a backup and put one back, choose
-//! the picture it shows when it is turned on, send and receive packets, or see
-//! [what it is doing](crate::status):
+//! together, change its channels and lists, save a backup and put one back, reset
+//! it, choose the picture it shows when it is turned on, send and receive packets,
+//! use it as a D-STAR modem, or see [what it is doing](crate::status):
 //!
 //! ```no_run
 //! use kenwood_tmd750::{Setting, UsbRadio};
@@ -12,6 +12,7 @@
 //! #[tokio::main(flavor = "current_thread")]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut radio = UsbRadio::find()?;
+//!     radio.stop_when(tokio::signal::ctrl_c());
 //!
 //!     let settings = radio.read_settings().await?;
 //!     println!("Beep volume: {}", settings.get(Setting::BeepVolume));
@@ -40,6 +41,22 @@
 //! of both bands from the controls on its panel, so what
 //! [`Radio::set_volume`] and [`Radio::set_squelch`] have set lasts only until then.
 //!
+//! # Ending a call early
+//!
+//! A radio that is left in programming mode answers nothing until it is turned off
+//! and on. So a call has to leave that mode before it ends:
+//!
+//! - [`UsbRadio::stop_when`] stops it on a signal such as Ctrl-C, and
+//!   [`UsbRadio::stop_handle`] from another task. The call leaves programming mode
+//!   and returns [`Failure::Stopped`], within a second in most cases. One that has
+//!   begun to write finishes first.
+//! - A call that is dropped, by [`tokio::time::timeout`] or [`tokio::select!`], is
+//!   stopped in the same way. It ends in the background, and the next call waits for
+//!   that. Do not end the program before.
+//!
+//! If the program is killed in programming mode, turn the radio off and on. The
+//! backup has what the radio held before.
+//!
 //! # Packets
 //!
 //! [`UsbRadio::enter_kiss`] makes the radio a modem for packets, such as those of
@@ -47,88 +64,106 @@
 //! there, and one of its ports takes no commands then. The next call at that port
 //! ends the mode first.
 //!
+//! # D-STAR modem
+//!
+//! [`UsbRadio::start_terminal`] makes the radio a modem for a program that connects
+//! to D-STAR reflectors. One USB port of the radio is the modem then, and the other
+//! one goes on taking commands. The radio stays in this mode, too, until a call
+//! turns it off.
+//!
 //! # What protects the radio
 //!
 //! - A value that a setting does not accept is refused where it is typed, by
 //!   [`Setting::to`]; settings that exclude one another are refused before
 //!   anything is written.
-//! - [`UsbRadio::change_settings`], [`UsbRadio::change_memory`] and
-//!   [`UsbRadio::restore`] save the radio's settings, channels and lists in a new
-//!   file before they write, and [`UsbRadio::change_startup_picture`] the old
-//!   picture. They never overwrite a file.
+//! - [`UsbRadio::change_settings`], [`UsbRadio::change_memory`],
+//!   [`UsbRadio::restore`] and [`UsbRadio::reset`] save the radio's settings,
+//!   channels and lists in a new file before they write, and
+//!   [`UsbRadio::change_startup_picture`] the old picture. They never overwrite a
+//!   file.
 //! - Only the parts of the memory that change are written. Each is read again
 //!   just before, and compared with what the change was worked out from, and read
 //!   back afterwards.
-//! - Writing needs a radio of [`WRITE_TARGETS`](crate::WRITE_TARGETS), and in
-//!   programming mode one with DV Gateway Mode (Menu 650) off.
+//! - Writing needs a radio of [`WRITE_TARGETS`](crate::WRITE_TARGETS).
 //! - Values with which the radio transmits by itself or loses the computer need
 //!   [`Change::allow_transmit`] or [`Change::allow_disconnect`].
+//! - What another program sends to the radio could end programming mode halfway.
+//!   When the radio's other USB port is connected too, a call keeps it open
+//!   meanwhile, and fails before it begins if another program has it.
 //!
 //! No write is tried again or taken back by itself. When a call fails,
 //! [`UsbRadioError`] says whether anything was written and what to do.
 
-use std::error::Error as _;
 use std::fmt;
-use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use kenwood_transport::TransportError;
 use nmea_codec::Fix;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
-use crate::error::{Error, FileError, McpError, debug_is_message};
+use crate::error::{Error, FileError};
 use crate::file::{D750File, D750Layout, UnreadFill};
-use crate::memory::restore::{RestoreError, RestoreExtra, RestorePlan};
-use crate::memory::{AccessPointError, Configuration};
-use crate::protocol::mcp::regions::{ACCESS_POINT_LIST, menu_regions};
-use crate::radio::readiness::{
-    CloseFailure, ControlHost, ControlStage, ReadinessError, ReadinessReport, SettleOutcome,
-    SystemControlHost, await_settled,
-};
-use crate::radio::session::{
-    Access, BackupFile, Finished, Further, Session, SessionExit, Writes, read_then_write,
-};
+use crate::memory::restore::{OperatingModes, RestoreError, RestorePlan, check_parts};
+use crate::memory::{AccessPointList, Configuration, MemoryPart};
+use crate::protocol::mcp::regions::{menu_regions, pages_holding};
+use crate::radio::programming::PageReplacement;
+use crate::radio::readiness::{ControlHost, ControlStage, SystemControlHost};
+use crate::radio::session::{Access, BackupFile, Request, Writes};
 use crate::radio::{Identity, Radio};
 use crate::settings::{
-    Change, ChangeReport, CommandError, PlanError, RestoreReport, Setting, Settings, SettingsError,
-    Value, check_changes,
+    Change, ChangeReport, CommandError, RestoreReport, Setting, Settings, Value, check_changes,
 };
 use crate::status::{LiveStatus, Status};
-use crate::transport::reenumeration::deduplicate_aliases;
-use crate::transport::{DEFAULT_BAUD, SerialCandidate, UsbRole};
-use crate::types::{Page, Region};
+use crate::transport::{DEFAULT_BAUD, SerialCandidate, UsbRole, named_port};
+use crate::types::Page;
 
-pub use crate::radio::session::{SessionReport, SessionStep};
+use error::Details;
+use port::Condition;
+use session::Planned;
+
+pub use crate::radio::session::{SessionExit, SessionReport, SessionStep};
+pub use error::{Failure, FindError, UsbRadioError, Written};
 pub use memory::MemoryReport;
 pub use startup_picture::StartupPictureReport;
 
+mod error;
 mod kiss;
 mod memory;
+mod port;
+mod reset;
+mod session;
 #[cfg(test)]
 mod simulator;
 mod startup_picture;
+mod terminal;
 #[cfg(test)]
 mod tests;
 
 /// A TM-D750 on USB.
 ///
 /// It keeps no connection open: each call opens the port, checks that a TM-D750
-/// answers, and closes the port.
+/// answers, and closes the port. It follows the radio when the port gets another
+/// name at a restart.
 ///
-/// Await each call to its end. One that is dropped halfway can leave the radio in
-/// programming mode, where it stays until it is turned off and on. To end a call
-/// early, use [`Self::stop_handle`].
+/// A call that is dropped leaves the radio in order, but only in the background:
+/// see [how to end a call early](self#ending-a-call-early).
 pub struct UsbRadio<H = SystemControlHost> {
     host: H,
     endpoint: SerialCandidate,
     baud: NonZeroU32,
-    observer: Option<Box<dyn FnMut(SessionStep) + Send>>,
+    observer: Observer,
     stop: StopHandle,
-    /// Whether the radio has started again and the panel's port was not steady
-    /// since.
-    restarted: bool,
+    condition: Condition,
+    /// Whether the panel's port was steady since the radio started, as far as is
+    /// known.
+    is_steady: bool,
+    /// The radio that answered the last time.
+    identity: Option<Identity>,
+    /// The session of a call that may have been dropped.
+    running: Option<JoinHandle<SessionExit>>,
 }
 
 impl<H: fmt::Debug> fmt::Debug for UsbRadio<H> {
@@ -139,7 +174,7 @@ impl<H: fmt::Debug> fmt::Debug for UsbRadio<H> {
             .field("endpoint", &self.endpoint)
             .field("baud", &self.baud)
             .field("stop", &self.stop)
-            .field("restarted", &self.restarted)
+            .field("condition", &self.condition)
             .finish_non_exhaustive()
     }
 }
@@ -160,8 +195,29 @@ impl UsbRadio {
         Self::find_with(SystemControlHost::new())
     }
 
-    /// The radio at `port`, such as `/dev/cu.usbmodem101` or `COM5`. Nothing is
-    /// opened yet.
+    /// Find the radio by the USB port of its main unit, or by the one of its
+    /// operation panel. Nothing is opened yet.
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::{UsbRadio, UsbRole};
+    ///
+    /// let radio = UsbRadio::find_port(UsbRole::OperationPanel)?;
+    /// println!("The panel is at {}", radio.port());
+    /// # Ok::<(), kenwood_tmd750::usb::FindError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FindError::NoPort`] when no TM-D750 is connected that way, which is
+    /// always so for [`UsbRole::MassStorage`], and [`FindError::Several`] when
+    /// several are.
+    pub fn find_port(role: UsbRole) -> Result<Self, FindError> {
+        Self::find_port_with(SystemControlHost::new(), role)
+    }
+
+    /// The radio at `port`, such as `/dev/cu.usbmodem101` or `COM5`, or at the port
+    /// to which the symbolic link `port` points, such as one in `/dev/serial/by-id`.
+    /// Nothing is opened yet.
     ///
     /// # Errors
     ///
@@ -180,23 +236,28 @@ impl<H: ControlHost> UsbRadio<H> {
     ///
     /// Returns the errors of [`UsbRadio::find`].
     pub fn find_with(mut host: H) -> Result<Self, FindError> {
-        let ports = deduplicate_aliases(host.enumerate()?);
-        for role in [UsbRole::MainUnit, UsbRole::OperationPanel] {
-            let found: Vec<&SerialCandidate> = ports
-                .iter()
-                .filter(|port| port.usb_role() == Some(role))
-                .collect();
-            match found.as_slice() {
-                [] => {}
-                [endpoint] => return Ok(Self::new(host, (*endpoint).clone())),
-                several => {
-                    return Err(FindError::Several {
-                        ports: several.iter().map(|port| port.path.clone()).collect(),
-                    });
-                }
-            }
-        }
-        Err(FindError::NoRadio)
+        let ports = host.enumerate()?;
+        let endpoint = match only_port(&ports, UsbRole::MainUnit)? {
+            Some(endpoint) => Some(endpoint),
+            None => only_port(&ports, UsbRole::OperationPanel)?,
+        };
+        let endpoint = endpoint.ok_or(FindError::NoRadio)?;
+        Ok(Self::new(host, endpoint.clone()))
+    }
+
+    /// [`UsbRadio::find_port`] with a host of your own.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`UsbRadio::find_port`].
+    pub fn find_port_with(mut host: H, role: UsbRole) -> Result<Self, FindError> {
+        let ports = host.enumerate()?;
+        let endpoint = match role {
+            UsbRole::MainUnit | UsbRole::OperationPanel => only_port(&ports, role)?,
+            UsbRole::MassStorage => None,
+        };
+        let endpoint = endpoint.ok_or(FindError::NoPort { role })?;
+        Ok(Self::new(host, endpoint.clone()))
     }
 
     /// [`UsbRadio::at`] with a host of your own.
@@ -205,14 +266,14 @@ impl<H: ControlHost> UsbRadio<H> {
     ///
     /// Returns the errors of [`UsbRadio::at`].
     pub fn at_with(mut host: H, port: &str) -> Result<Self, FindError> {
-        let endpoint = host.enumerate()?.into_iter().find(|candidate| {
-            candidate.path == port
-                && matches!(
-                    candidate.usb_role(),
-                    Some(UsbRole::MainUnit | UsbRole::OperationPanel)
-                )
+        let ports = host.enumerate()?;
+        let endpoint = named_port(port, &ports).filter(|port| {
+            matches!(
+                port.usb_role(),
+                Some(UsbRole::MainUnit | UsbRole::OperationPanel)
+            )
         });
-        endpoint.map_or_else(
+        endpoint.cloned().map_or_else(
             || {
                 Err(FindError::NotTmD750 {
                     port: port.to_owned(),
@@ -227,9 +288,12 @@ impl<H: ControlHost> UsbRadio<H> {
             host,
             endpoint,
             baud: DEFAULT_BAUD,
-            observer: None,
+            observer: Observer::default(),
             stop: StopHandle::default(),
-            restarted: false,
+            condition: Condition::Answers,
+            is_steady: true,
+            identity: None,
+            running: None,
         }
     }
 
@@ -248,19 +312,53 @@ impl<H: ControlHost> UsbRadio<H> {
     /// Call `observer` at each step of a call in programming mode, for a display
     /// of its progress. It takes the place of the observer set before.
     ///
+    /// The radio waits while `observer` runs, so it has to return at once. When it
+    /// panics, the call leaves programming mode before it panics too.
+    ///
     /// ```no_run
     /// # let mut radio = kenwood_tmd750::UsbRadio::find()?;
     /// radio.on_progress(|step| println!("{step}"));
     /// # Ok::<(), kenwood_tmd750::usb::FindError>(())
     /// ```
     pub fn on_progress(&mut self, observer: impl FnMut(SessionStep) + Send + 'static) {
-        self.observer = Some(Box::new(observer));
+        self.observer.set(Box::new(observer));
     }
 
     /// A handle that stops a call from another task or a signal handler.
     #[must_use]
     pub fn stop_handle(&self) -> StopHandle {
         self.stop.clone()
+    }
+
+    /// Stop the running call, or the next one, when `signal` ends, whatever it
+    /// returns.
+    ///
+    /// It is for one stop: call it again for another signal. With Ctrl-C the program
+    /// goes on after the call has failed with [`Failure::Stopped`]:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::UsbRadio;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut radio = UsbRadio::find()?;
+    /// radio.stop_when(tokio::signal::ctrl_c());
+    /// let _saved = radio.back_up("radio.d750").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A program that waits for the same signal between two calls does that with
+    /// [`StopHandle::stopped`].
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime.
+    pub fn stop_when(&self, signal: impl Future + Send + 'static) {
+        let stop = self.stop_handle();
+        let _detached = tokio::spawn(async move {
+            let _output = signal.await;
+            stop.stop();
+        });
     }
 
     /// Open a connection for commands, and check that a TM-D750 answers.
@@ -271,6 +369,9 @@ impl<H: ControlHost> UsbRadio<H> {
     ///
     /// If a program was stopped in KISS mode at this port, the radio does not answer.
     /// This ends the mode then, which takes two to four seconds.
+    ///
+    /// The radio may be turned off and on, or reset, while you have the connection.
+    /// The next call waits up to a minute for it.
     ///
     /// ```no_run
     /// use kenwood_tmd750::{Band, UsbRadio};
@@ -288,38 +389,9 @@ impl<H: ControlHost> UsbRadio<H> {
     /// Returns [`UsbRadioError`] when the port does not open or no TM-D750
     /// answers.
     pub async fn connect(&mut self) -> Result<Radio<H::Connection>, UsbRadioError> {
-        let endpoint = self.endpoint.clone();
-        self.connect_to(&endpoint).await
-    }
-
-    /// Open a connection to one of the radio's ports.
-    async fn connect_to(
-        &mut self,
-        endpoint: &SerialCandidate,
-    ) -> Result<Radio<H::Connection>, UsbRadioError> {
-        self.check_stop()?;
-        if self.restarted {
-            let settle = await_settled(&mut self.host, endpoint, &self.stop.0).await;
-            match settle.outcome {
-                SettleOutcome::Settled => self.restarted = false,
-                SettleOutcome::NotRequired => {}
-                SettleOutcome::Cancelled => self.check_stop()?,
-                SettleOutcome::Failed(error) => return Err(Failure::PortUnsteady(error).into()),
-            }
-        }
-        self.host.stage(ControlStage::Commands);
-        let connection = self
-            .host
-            .open(endpoint, self.baud)
-            .map_err(|error| Failure::Radio(error.into()))?;
-        let mut radio = Radio::new(connection);
-        match radio.identify_or_end_kiss().await {
-            Ok(_identity) => Ok(radio),
-            Err(error) => {
-                let _closed = self.host.close(radio.into_transport()).await;
-                Err(Failure::Radio(error).into())
-            }
-        }
+        let (radio, _identity) = self.open(ControlStage::Commands).await?;
+        self.condition = Condition::MayRestart;
+        Ok(radio)
     }
 
     /// Read every setting of the radio, in all six profiles.
@@ -330,7 +402,8 @@ impl<H: ControlHost> UsbRadio<H> {
     ///
     /// Returns [`UsbRadioError`]; reading changes nothing.
     pub async fn read_settings(&mut self) -> Result<Settings, UsbRadioError> {
-        let configuration = self.read(Settings::pages(), None).await?;
+        let pages = Settings::pages().to_vec();
+        let configuration = self.read(Access::Read, pages, None).await?;
         Ok(Settings::new(configuration).map_err(Failure::Settings)?)
     }
 
@@ -345,11 +418,11 @@ impl<H: ControlHost> UsbRadio<H> {
         if !setting.has_command() {
             return Ok(self.read_settings().await?.get(setting));
         }
-        let mut radio = self.connect().await?;
+        let (mut radio, _identity) = self.open(ControlStage::Commands).await?;
         let value = radio.get_setting(setting).await;
-        let closed = self.host.close(radio.into_transport()).await;
-        let value = value.map_err(Failure::from_command)?;
-        closed.map_err(Failure::Close)?;
+        let closed = self.close(radio.into_transport()).await;
+        let value = value.map_err(Failure::of_command)?;
+        closed?;
         Ok(value)
     }
 
@@ -373,18 +446,21 @@ impl<H: ControlHost> UsbRadio<H> {
     ///
     /// Returns [`UsbRadioError`]; reading changes nothing.
     pub async fn read_status(&mut self) -> Result<Status, UsbRadioError> {
-        let mut radio = self.connect().await?;
+        let (mut radio, _identity) = self.open(ControlStage::Commands).await?;
         let status = radio.read_status().await;
-        let closed = self.host.close(radio.into_transport()).await;
+        let closed = self.close(radio.into_transport()).await;
         let status = status.map_err(Failure::Radio)?;
-        closed.map_err(Failure::Close)?;
+        closed?;
         Ok(status)
     }
 
     /// Read where the radio is, or `None` while its GPS receiver has no fix.
     ///
     /// This uses commands, and the radio stays in operation. For the time of the call
-    /// it sends the data of its receiver to the computer.
+    /// it sends the data of its receiver to the port that Menu 982
+    /// ([`Setting::GpsOutputInterface`]) names. This tries [`port`](Self::port) first,
+    /// and then the other USB port of the radio if it is connected. No data within five
+    /// seconds means that it is the wrong port.
     ///
     /// ```no_run
     /// use kenwood_tmd750::UsbRadio;
@@ -401,15 +477,20 @@ impl<H: ControlHost> UsbRadio<H> {
     /// # Errors
     ///
     /// Returns [`UsbRadioError`]. Its cause is [`Error::GpsOff`] when the receiver is
-    /// off, and [`Error::NoGpsData`] when the radio sends the data to another port than
-    /// this one ([`Setting::GpsOutputInterface`]). When the connection fails during the
-    /// call, the radio can go on sending; [`Setting::GpsPcOutput`] turns that off.
+    /// off, and [`Error::NoGpsData`] when the menu names Bluetooth or a port that is
+    /// not connected. When the connection fails during the call, the radio can go on
+    /// sending; [`Setting::GpsPcOutput`] turns that off.
     pub async fn read_position(&mut self) -> Result<Option<Fix>, UsbRadioError> {
-        let mut radio = self.connect().await?;
-        let fix = radio.read_position().await;
-        let closed = self.host.close(radio.into_transport()).await;
+        let (radio, _identity) = self.open(ControlStage::Commands).await?;
+        let (mut radio, mut fix) = self.position_over(radio).await?;
+        if let Err(error @ Error::NoGpsData { .. }) = fix {
+            let other = self.reopen_at_other_port(radio).await?;
+            let other = other.ok_or(Failure::Radio(error))?;
+            (radio, fix) = self.position_over(other).await?;
+        }
+        let closed = self.close(radio.into_transport()).await;
         let fix = fix.map_err(Failure::Radio)?;
-        closed.map_err(Failure::Close)?;
+        closed?;
         Ok(fix)
     }
 
@@ -435,15 +516,12 @@ impl<H: ControlHost> UsbRadio<H> {
     /// # Errors
     ///
     /// Returns [`UsbRadioError`]; reading changes nothing.
-    pub async fn watch(&mut self) -> Result<LiveStatus<H::Connection>, UsbRadioError>
-    where
-        H::Connection: 'static,
-    {
+    pub async fn watch(&mut self) -> Result<LiveStatus<H::Connection>, UsbRadioError> {
         let mut radio = self.connect().await?;
         match radio.read_status().await {
             Ok(status) => Ok(LiveStatus::new(radio, status)),
             Err(error) => {
-                let _closed = self.host.close(radio.into_transport()).await;
+                let _closed = self.close(radio.into_transport()).await;
                 Err(Failure::Radio(error).into())
             }
         }
@@ -473,11 +551,16 @@ impl<H: ControlHost> UsbRadio<H> {
     /// println!("{report}");
     ///
     /// // Put the old value back.
-    /// let undo = report.undo().to_vec();
-    /// let _report = radio.change_settings("between.d750", undo).await?;
+    /// let _report = radio
+    ///     .change_settings("between.d750", report.undo())
+    ///     .await?;
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// A change that takes the port in use away from commands
+    /// ([`Settings::port_taken_by`]) needs [`Change::allow_disconnect`]. The call
+    /// then returns when the change is written, and does not wait for the radio.
     ///
     /// # Errors
     ///
@@ -488,7 +571,7 @@ impl<H: ControlHost> UsbRadio<H> {
         backup: impl AsRef<Path>,
         changes: impl IntoIterator<Item = Change>,
     ) -> Result<ChangeReport, UsbRadioError> {
-        let backup = backup.as_ref().to_owned();
+        let path = backup.as_ref().to_owned();
         let changes: Vec<Change> = changes.into_iter().collect();
         check_changes(&changes).map_err(Failure::Refused)?;
         if changes.is_empty() {
@@ -500,42 +583,31 @@ impl<H: ControlHost> UsbRadio<H> {
         {
             return self.change_by_command(changes).await;
         }
-        durable_file::check_new(&backup).map_err(Failure::from)?;
-        let finished = self
-            .session(
-                Access::Write,
-                &standard_pages(),
-                Further::NONE,
-                move |identity, pages| {
-                    let settings = Settings::new(captured(identity, pages))?;
-                    let plan = settings.plan(changes)?;
-                    let writes = Writes {
-                        backup: (!plan.replacements().is_empty())
-                            .then(|| backup_of(backup, settings.configuration()))
-                            .transpose()?,
-                        replacements: plan.replacements().to_vec(),
-                        returns: plan.after().get(Setting::UsbFunction) != "Mass Storage",
-                    };
-                    Ok((writes, plan.into_report()))
-                },
-            )
-            .await;
-        let (planned, concluded) = self.conclude(finished);
-        let (differences, undo) = planned.unwrap_or_default();
-        match concluded {
-            Ok(backup) => Ok(ChangeReport::new(differences, undo, backup)),
-            Err(error) => Err(error.with_undo(undo)),
-        }
+        durable_file::check_new(&path).map_err(Failure::from)?;
+        let request = Request::new(Access::Write, pages_with(&[]));
+        let ((differences, undo), backup) = self
+            .session(request, move |identity, pages| {
+                let settings = Settings::new(captured(identity, pages))?;
+                let plan = settings.plan(changes)?;
+                let writes = writes(path, settings.configuration(), plan.replacements())?;
+                let planned = Planned {
+                    undo: plan.undo(),
+                    value: plan.into_report(),
+                    before: Some(settings),
+                };
+                Ok((writes, planned))
+            })
+            .await?;
+        Ok(ChangeReport::new(differences, undo, backup))
     }
 
-    /// Save the radio's settings and memory in the new file `file`.
+    /// Save the radio's settings, channels and lists in the new file `file`.
     ///
     /// The file is laid out like one that the radio saves (Menu 800). It holds
     /// the settings of all six profiles, the memory channels, the repeater and
-    /// callsign lists and the other lists of the menu. It leaves out the start-up
-    /// pictures ([`Self::read_startup_picture`]), the position memory, the history
-    /// of received D-STAR calls, the paired Bluetooth devices and the wireless
-    /// networks. On Unix only its owner can read it: it holds
+    /// callsign lists and the other lists of the menu. Everything else that the
+    /// radio stores is a [`MemoryPart`], which [`Self::back_up_with`] adds. On
+    /// Unix only the owner of the file can read it: it holds
     /// [`Setting::RemoteControlCode`].
     ///
     /// [`Self::restore`] puts the file back and leaves alone what is not in it;
@@ -551,28 +623,53 @@ impl<H: ControlHost> UsbRadio<H> {
         &mut self,
         file: impl AsRef<Path>,
     ) -> Result<Configuration, UsbRadioError> {
-        let file = file.as_ref().to_owned();
-        durable_file::check_new(&file).map_err(Failure::from)?;
-        self.read(&standard_pages(), Some(file)).await
+        self.back_up_with(file, &[]).await
     }
 
-    /// Put the settings and memory of the `.d750` file `file` back into the radio
-    /// that it came from, after saving what the radio holds now in the new file
-    /// `backup`, like [`Self::back_up`].
+    /// [`Self::back_up`] with more `parts` of the memory in the file.
+    ///
+    /// With [`MemoryPart::AccessPoints`] the file holds the passwords of the
+    /// Wi-Fi networks as plain text. With a start-up picture it is laid out like
+    /// a file of the official program, which has room for the pictures. The file
+    /// names its parts ([`D750Header::parts`](crate::file::D750Header::parts)).
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::memory::MemoryPart;
+    /// use kenwood_tmd750::UsbRadio;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// // Everything that can be saved, the Wi-Fi passwords included.
+    /// let mut radio = UsbRadio::find()?;
+    /// let _saved = radio.back_up_with("whole.d750", &MemoryPart::ALL).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsbRadioError`]; reading changes nothing.
+    pub async fn back_up_with(
+        &mut self,
+        file: impl AsRef<Path>,
+        parts: &[MemoryPart],
+    ) -> Result<Configuration, UsbRadioError> {
+        let file = file.as_ref().to_owned();
+        durable_file::check_new(&file).map_err(Failure::from)?;
+        self.read(Access::Read, pages_with(parts), Some(file)).await
+    }
+
+    /// Put the settings, channels and lists of the `.d750` file `file` back into
+    /// the radio that it came from, after saving what the radio holds now in the
+    /// new file `backup`, like [`Self::back_up`].
     ///
     /// Settings that decide what the radio transmits by itself, how it connects to
     /// other devices, when it turns itself off and which profile is in use keep
     /// their value; [`RestoreReport::kept`] lists those for which the file holds
-    /// another one.
+    /// another one. [`memory::restore`](crate::memory::restore) says what else
+    /// always stays as it is in the radio.
     ///
-    /// A Wi-Fi list containing more than one byte value is restored and the
-    /// backup includes the radio's networks. A missing or uniform list leaves
-    /// networks alone. An empty list and zero fill can be identical. To clear
-    /// networks from a known empty backup, use [`Self::restore_with_access_points`].
-    ///
-    /// Start-up pictures, which a file of the official program holds, are left out:
-    /// [`StartupPicture::read`](crate::StartupPicture::read) takes one from the
-    /// file, and [`Self::change_startup_picture_in`] stores it.
+    /// A [`MemoryPart`] in the file is left out. [`Self::restore_with`] puts it
+    /// back too.
     ///
     /// # Errors
     ///
@@ -583,75 +680,51 @@ impl<H: ControlHost> UsbRadio<H> {
         backup: impl AsRef<Path>,
         file: impl AsRef<Path>,
     ) -> Result<RestoreReport, UsbRadioError> {
-        self.restore_file(backup.as_ref(), file.as_ref(), false)
-            .await
+        self.restore_with(backup, file, &[]).await
     }
 
-    /// Restore a backup known to include the Wi-Fi list, even when it is empty.
+    /// [`Self::restore`] with more `parts` of the memory. The new file `backup`
+    /// holds the same parts.
     ///
-    /// Like [`Self::restore`], but **a zeroed list clears all saved networks**.
-    /// Use this with a backup made by [`Self::change_memory_with_access_points`].
-    /// A standard backup exported with [`UnreadFill::Zero`] looks the same.
+    /// The file has to hold them. One that [`Self::back_up_with`] made says so
+    /// itself, and an empty list in it empties the list of the radio. Of a file
+    /// that somebody else made, only a part with more than one value counts as
+    /// held ([`Configuration::from_d750`]).
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::restore`]. A missing, erased or invalid
-    /// list returns [`Failure::AccessPoints`] before the radio is opened.
-    pub async fn restore_with_access_points(
+    /// Returns [`UsbRadioError`]. [`Failure::Contents`] with
+    /// [`RestoreError::NotHeld`] is for a part that the file does not hold, and
+    /// [`Failure::Restore`] with [`RestoreError::NotRestorable`] for
+    /// [`MemoryPart::ReceivedLists`]; neither opens the radio.
+    /// [`UsbRadioError::written`] tells whether anything was changed.
+    pub async fn restore_with(
         &mut self,
         backup: impl AsRef<Path>,
         file: impl AsRef<Path>,
+        parts: &[MemoryPart],
     ) -> Result<RestoreReport, UsbRadioError> {
-        self.restore_file(backup.as_ref(), file.as_ref(), true)
-            .await
-    }
-
-    async fn restore_file(
-        &mut self,
-        backup: &Path,
-        file: &Path,
-        require_access_points: bool,
-    ) -> Result<RestoreReport, UsbRadioError> {
-        let backup = backup.to_owned();
-        let wanted = open_d750(file, require_access_points)?;
-        let access_points = wanted.configuration().covers(ACCESS_POINT_LIST);
-        let pages = if access_points {
-            memory::settings_and_access_point_pages()
-        } else {
-            standard_pages()
-        };
-        durable_file::check_new(&backup).map_err(Failure::from)?;
-        let finished = self
-            .session(
-                Access::Write,
-                &pages,
-                Further::NONE,
-                move |identity, pages| {
-                    let settings = Settings::new(captured(identity, pages))?;
-                    let target = settings.hold_back(&wanted);
-                    let extras: &[RestoreExtra] = if access_points {
-                        &[RestoreExtra::AccessPoints]
-                    } else {
-                        &[]
-                    };
-                    let plan = RestorePlan::new(settings.configuration(), &target, extras)?;
-                    let writes = Writes {
-                        backup: (!plan.replacements().is_empty())
-                            .then(|| backup_of(backup, settings.configuration()))
-                            .transpose()?,
-                        replacements: plan.replacements().to_vec(),
-                        returns: true,
-                    };
-                    let report = RestoreReport::new(&settings, &wanted, plan.replacements());
-                    Ok((writes, report))
-                },
-            )
-            .await;
-        let (report, concluded) = self.conclude(finished);
-        let backup = concluded?;
-        Ok(report
-            .unwrap_or_else(|| unreachable!("a session that succeeds has planned"))
-            .with_backup(backup))
+        let path = backup.as_ref().to_owned();
+        let parts = parts.to_vec();
+        let wanted = open_d750(file.as_ref(), &parts)?;
+        durable_file::check_new(&path).map_err(Failure::from)?;
+        let request = Request::new(Access::Write, pages_with(&parts));
+        let (report, backup) = self
+            .session(request, move |identity, pages| {
+                let settings = Settings::new(captured(identity, pages))?;
+                let target = settings.hold_back(&wanted);
+                let held = settings.configuration();
+                let plan = RestorePlan::new(held, &target, &parts, OperatingModes::Keep)?;
+                let writes = writes(path, held, plan.replacements())?;
+                let planned = Planned {
+                    value: RestoreReport::new(&settings, &wanted, plan.replacements()),
+                    undo: Vec::new(),
+                    before: Some(settings),
+                };
+                Ok((writes, planned))
+            })
+            .await?;
+        Ok(report.with_backup(backup))
     }
 
     /// Change settings with their commands.
@@ -659,159 +732,76 @@ impl<H: ControlHost> UsbRadio<H> {
         &mut self,
         changes: Vec<Change>,
     ) -> Result<ChangeReport, UsbRadioError> {
-        let mut radio = self.connect().await?;
+        let (mut radio, _identity) = self.open(ControlStage::Commands).await?;
         let outcome = radio.set_settings(changes).await;
-        let closed = self.host.close(radio.into_transport()).await;
-        let report = match outcome {
-            Ok(report) => report,
-            Err(CommandError::Interrupted { source, undo }) => {
-                let error = UsbRadioError::new(Failure::Radio(source), Written::Partly);
-                return Err(error.with_undo(undo));
+        let closed = self.close(radio.into_transport()).await;
+        match (outcome, closed) {
+            (Ok(report), Ok(())) => Ok(report),
+            (Ok(report), Err(failure)) => Err(UsbRadioError::after(&report, failure)),
+            (
+                Err(CommandError::Interrupted {
+                    source,
+                    uncertain,
+                    undo,
+                }),
+                _,
+            ) => Err(Details {
+                uncertain,
+                undo,
+                ..Details::new(Failure::Radio(*source), Written::Partly)
             }
-            Err(error) => return Err(Failure::from_command(error).into()),
-        };
-        let written = if report.changed().is_empty() {
-            Written::Nothing
-        } else {
-            Written::Everything
-        };
-        match closed {
-            Ok(()) => Ok(report),
-            Err(failure) => Err(UsbRadioError::new(Failure::Close(failure), written)
-                .with_undo(report.undo().to_vec())),
+            .into()),
+            (Err(error), _) => Err(Failure::of_command(error).into()),
         }
     }
 
     /// Read `pages` in one session, and save them in `file` when it is given.
     async fn read(
         &mut self,
-        pages: &[Page],
+        access: Access,
+        pages: Vec<Page>,
         file: Option<PathBuf>,
     ) -> Result<Configuration, UsbRadioError> {
-        let finished = self
-            .session(
-                Access::Read,
-                pages,
-                Further::NONE,
-                move |identity, pages| {
-                    let configuration = captured(identity, pages);
-                    let backup = file.map(|file| backup_of(file, &configuration));
-                    let writes = Writes {
-                        backup: backup.transpose()?,
-                        replacements: Vec::new(),
-                        returns: true,
-                    };
-                    Ok((writes, configuration))
-                },
-            )
-            .await;
-        let (read, concluded) = self.conclude(finished);
-        let _file = concluded?;
-        Ok(read.unwrap_or_else(|| unreachable!("a session that succeeds has read every page")))
-    }
-
-    /// Run one programming session.
-    async fn session<R: Send + 'static>(
-        &mut self,
-        access: Access,
-        pages: &[Page],
-        further: Further<'_>,
-        prepare: impl FnOnce(Identity, Vec<(Page, Vec<u8>)>) -> Result<(Writes, R), Failure>
-        + Send
-        + 'static,
-    ) -> Finished<R, Failure> {
-        let Self {
-            host,
-            endpoint,
-            baud,
-            observer,
-            stop,
-            restarted,
-        } = self;
-        let finished = read_then_write(
-            host,
-            Session {
-                endpoint,
-                baud: *baud,
-                access,
-                pages,
-                further,
-                cancelled: &stop.0,
-            },
-            prepare,
-            &mut |step| {
-                if let Some(observer) = observer {
-                    observer(step);
-                }
-            },
-        )
-        .await;
-        *restarted |= finished.report.exit != SessionExit::NotEntered;
-        finished
-    }
-
-    /// What the session prepared, and its outcome with the file it saved.
-    fn conclude<R>(
-        &self,
-        mut finished: Finished<R, Failure>,
-    ) -> (Option<R>, Result<Option<PathBuf>, UsbRadioError>) {
-        (finished.prepared.take(), self.outcome(finished))
-    }
-
-    /// Turn the outcome of a session into a result, with the file it saved.
-    fn outcome<R>(&self, finished: Finished<R, Failure>) -> Result<Option<PathBuf>, UsbRadioError> {
-        let Finished {
-            mut report,
-            backup,
-            refusal,
-            gone,
-            ..
-        } = finished;
-        let written = if report.journal.possibly_written.is_empty() {
-            Written::Nothing
-        } else if report.compare_exchange.is_some() {
-            Written::Everything
-        } else {
-            Written::Partly
-        };
-        let returned = report
-            .readiness
-            .as_ref()
-            .is_some_and(ReadinessReport::succeeded);
-        let failure = if let Some(refusal) = refusal {
-            refusal
-        } else if report.cancelled {
-            let _stopped = self.stop.reset();
-            Failure::Stopped
-        } else if let SettleOutcome::Failed(error) = report.settle.outcome {
-            return Err(Failure::PortUnsteady(error).into());
-        } else if let Some(error) = report.error.take().or_else(|| report.exit_error.take()) {
-            Failure::from_session(error)
-        } else if let Some(Err(failure)) = report.close.take_if(|close| close.is_err()) {
-            Failure::Close(failure)
-        } else if returned || gone {
-            return Ok(backup);
-        } else {
-            Failure::NoAnswer
-        };
-        let mut error = UsbRadioError::new(failure, written);
-        error.0.backup = backup;
-        error.0.session = Some(report);
-        Err(error)
-    }
-
-    /// Fail when the stop handle was used, and allow the next call.
-    fn check_stop(&self) -> Result<(), UsbRadioError> {
-        if self.stop.reset() {
-            return Err(Failure::Stopped.into());
-        }
-        Ok(())
+        let request = Request::new(access, pages);
+        let (configuration, _file) = self
+            .session(request, move |identity, pages| {
+                let configuration = captured(identity, pages);
+                let backup = file.map(|file| backup_of(file, &configuration));
+                let writes = Writes {
+                    backup: backup.transpose()?,
+                    replacements: Vec::new(),
+                };
+                Ok((writes, Planned::reading(configuration)))
+            })
+            .await?;
+        Ok(configuration)
     }
 }
 
-/// Every page of a complete backup.
-fn standard_pages() -> Vec<Page> {
-    menu_regions().into_iter().flat_map(Region::pages).collect()
+/// The port of this kind among `ports`, if there is exactly one.
+fn only_port(
+    ports: &[SerialCandidate],
+    role: UsbRole,
+) -> Result<Option<&SerialCandidate>, FindError> {
+    let mut found = ports.iter().filter(|port| port.usb_role() == Some(role));
+    let first = found.next();
+    match (first, found.next()) {
+        (Some(first), Some(second)) => Err(FindError::Several {
+            ports: [first, second]
+                .into_iter()
+                .chain(found)
+                .map(|port| port.path.clone())
+                .collect(),
+        }),
+        (first, _) => Ok(first),
+    }
+}
+
+/// The pages of a standard backup and of `parts`, in address order.
+fn pages_with(parts: &[MemoryPart]) -> Vec<Page> {
+    let mut regions = menu_regions();
+    regions.extend(parts.iter().flat_map(|part| part.regions()));
+    pages_holding(&regions)
 }
 
 /// The pages that one session read.
@@ -820,31 +810,61 @@ fn captured(identity: Identity, pages: Vec<(Page, Vec<u8>)>) -> Configuration {
         .unwrap_or_else(|_| unreachable!("a session reads each page once and whole"))
 }
 
-/// Check the settings and any networks to restore before opening the radio.
-fn open_d750(file: &Path, require_access_points: bool) -> Result<Settings, Failure> {
-    let contents = std::fs::read(file).map_err(|source| Failure::File {
+/// Read a file to restore, and check that it holds settings and `parts`.
+fn open_d750(file: &Path, parts: &[MemoryPart]) -> Result<Settings, Failure> {
+    check_parts(parts)?;
+    let bytes = std::fs::read(file).map_err(|source| Failure::File {
         file: file.to_owned(),
         source,
     })?;
-    let contents_error = |source: SettingsError| Failure::Contents {
+    settings_of(&bytes, parts).map_err(|source| Failure::Contents {
         file: file.to_owned(),
-        source: Box::new(source),
-    };
-    let saved = D750File::from_bytes(&contents).map_err(|source| contents_error(source.into()))?;
-    let configuration = Configuration::read_d750(&saved, require_access_points)
-        .map_err(|source| contents_error(source.into()))?;
-    if require_access_points || configuration.covers(ACCESS_POINT_LIST) {
-        let networks = crate::memory::AccessPointList::read(&configuration)?;
-        if let Some(error) = networks.unreadable().next() {
-            return Err(error.into());
-        }
-    }
-    Settings::new(configuration).map_err(contents_error)
+        source,
+    })
 }
 
-/// The backup of `configuration`, to be saved at `path`.
+/// The settings in the bytes of a `.d750` file that has to hold `parts`.
+fn settings_of(
+    bytes: &[u8],
+    parts: &[MemoryPart],
+) -> Result<Settings, Box<dyn std::error::Error + Send + Sync>> {
+    let saved = Configuration::from_d750(&D750File::from_bytes(bytes)?)?;
+    let held = saved.parts();
+    if let Some(part) = parts.iter().copied().find(|part| !held.contains(part)) {
+        return Err(RestoreError::NotHeld { part }.into());
+    }
+    if parts.contains(&MemoryPart::AccessPoints)
+        && let Some(error) = AccessPointList::read(&saved)?.unreadable().next()
+    {
+        return Err(error.into());
+    }
+    Ok(Settings::new(saved)?)
+}
+
+/// To write `replacements` over `held`, which is saved at `path` first. When there
+/// are none, no file is written either.
+fn writes(
+    path: PathBuf,
+    held: &Configuration,
+    replacements: &[PageReplacement],
+) -> Result<Writes, FileError> {
+    let backup = (!replacements.is_empty()).then(|| backup_of(path, held));
+    Ok(Writes {
+        backup: backup.transpose()?,
+        replacements: replacements.to_vec(),
+    })
+}
+
+/// The backup of `configuration`, to be saved at `path`: a file like that of the
+/// radio, unless only that of the program has room for it.
 fn backup_of(path: PathBuf, configuration: &Configuration) -> Result<BackupFile, FileError> {
-    let file = D750File::from_configuration(configuration, D750Layout::Radio, UnreadFill::Erased)?;
+    let mut parts = configuration.parts().into_iter();
+    let layout = if parts.all(|part| D750Layout::Radio.has_room_for(part)) {
+        D750Layout::Radio
+    } else {
+        D750Layout::Program
+    };
+    let file = D750File::from_configuration(configuration, layout, UnreadFill::Erased)?;
     let contents = file.to_bytes();
     Ok(BackupFile { path, contents })
 }
@@ -852,274 +872,100 @@ fn backup_of(path: PathBuf, configuration: &Configuration) -> Result<BackupFile,
 /// Stops the running call of the [`UsbRadio`] it came from, or the next one.
 ///
 /// The call ends with [`Failure::Stopped`] at the next point where the radio can
-/// be left in order, before anything is written. A call that has begun to write
-/// finishes.
+/// be left in order, before anything is written. It does not wait until the radio
+/// answers again; the next call does.
+///
+/// A call that has begun to write finishes and returns its result. The next one is
+/// stopped then.
 #[derive(Debug, Clone, Default)]
-pub struct StopHandle(Arc<AtomicBool>);
+pub struct StopHandle(Arc<Stop>);
+
+/// A stop that was asked for, until a call or the program takes it.
+#[derive(Debug, Default)]
+struct Stop {
+    is_set: AtomicBool,
+    /// Told each time `is_set` becomes true.
+    asked: Notify,
+}
 
 impl StopHandle {
     /// Stop the call.
     pub fn stop(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.is_set.store(true, Ordering::Relaxed);
+        self.0.asked.notify_waiters();
+    }
+
+    /// Wait until someone asks for a stop, and take it: it stops no call then.
+    ///
+    /// This is for a program that has given Ctrl-C to [`UsbRadio::stop_when`] and does
+    /// work of its own until Ctrl-C, such as with the modem of
+    /// [`UsbRadio::start_terminal`]. If it waited for Ctrl-C itself, the same Ctrl-C
+    /// would stop its next call, too.
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::UsbRadio;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut radio = UsbRadio::find()?;
+    /// radio.stop_when(tokio::signal::ctrl_c());
+    /// let (modem, report) = radio.start_terminal("before.d750").await?;
+    ///
+    /// // Use the modem until Ctrl-C.
+    /// radio.stop_handle().stopped().await;
+    ///
+    /// drop(modem);
+    /// let _report = radio
+    ///     .change_settings("between.d750", report.undo())
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn stopped(&self) {
+        loop {
+            let asked = self.0.asked.notified();
+            if self.reset() {
+                return;
+            }
+            asked.await;
+        }
+    }
+
+    /// What says whether it was used and no call was stopped yet.
+    fn flag(&self) -> &AtomicBool {
+        &self.0.is_set
+    }
+
+    /// Whether it was used and no call was stopped yet.
+    fn is_set(&self) -> bool {
+        self.flag().load(Ordering::Relaxed)
     }
 
     /// Whether it was used, and allow the next call.
     fn reset(&self) -> bool {
-        self.0.swap(false, Ordering::Relaxed)
+        self.flag().swap(false, Ordering::Relaxed)
     }
 }
 
-debug_is_message!(FindError, UsbRadioError);
+/// What a program does at each step.
+type Watch = Box<dyn FnMut(SessionStep) + Send>;
 
-/// Why no radio was selected.
-#[derive(thiserror::Error)]
-#[non_exhaustive]
-pub enum FindError {
-    /// No port of a TM-D750 is there.
-    #[error(
-        "no TM-D750 was found on USB: connect the main unit or the panel and turn the radio on; \
-         with Mass Storage in Menu 980 it has no port for commands"
-    )]
-    NoRadio,
-    /// More than one TM-D750 is connected.
-    #[error("more than one TM-D750 was found, at {}; name one with UsbRadio::at", ports.join(", "))]
-    Several {
-        /// The names of the ports.
-        ports: Vec<String>,
-    },
-    /// The port is not there or belongs to something else.
-    #[error("{port} is no USB port of a TM-D750")]
-    NotTmD750 {
-        /// The name of the port.
-        port: String,
-    },
-    /// The computer's ports could not be listed.
-    #[error(transparent)]
-    Ports(#[from] TransportError),
-}
+/// The observer that [`UsbRadio::on_progress`] sets. The task of a session has it
+/// too.
+#[derive(Clone, Default)]
+struct Observer(Arc<Mutex<Option<Watch>>>);
 
-/// What a failed call had written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Written {
-    /// Nothing: the radio holds what it held.
-    Nothing,
-    /// Some of the changes, or possibly some.
-    Partly,
-    /// All of the changes; what failed came afterwards.
-    Everything,
-}
-
-/// Why a call failed.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum Failure {
-    /// The changes are refused.
-    #[error(transparent)]
-    Refused(#[from] PlanError),
-    /// The settings could not be taken from the radio's memory.
-    #[error(transparent)]
-    Settings(#[from] SettingsError),
-    /// The Wi-Fi list could not be read from the radio or the restore file.
-    #[error(transparent)]
-    AccessPoints(#[from] AccessPointError),
-    /// The function given to [`UsbRadio::change_memory`] or
-    /// [`UsbRadio::change_memory_with_access_points`] returned this error. A
-    /// [`ConfigurationError`](crate::memory::ConfigurationError) can also mean
-    /// that it exchanged the memory for one that does not fit the radio.
-    #[error("{0}")]
-    Change(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The file does not fit the radio.
-    #[error(transparent)]
-    Restore(#[from] RestoreError),
-    /// The backup could not be saved.
-    /// [`durable_file::Error::took_effect`] tells whether it is there all the
-    /// same.
-    #[error("the backup {0}")]
-    Backup(#[from] durable_file::Error),
-    /// The radio's memory could not be written as a `.d750` file.
-    #[error(transparent)]
-    Export(#[from] FileError),
-    /// The file to restore could not be read.
-    #[error("{} was not read: {source}", file.display())]
-    File {
-        /// The file.
-        file: PathBuf,
-        /// Why.
-        source: io::Error,
-    },
-    /// The file to restore holds no settings of a TM-D750.
-    #[error("{} cannot be restored: {source}", file.display())]
-    Contents {
-        /// The file.
-        file: PathBuf,
-        /// Why.
-        source: Box<SettingsError>,
-    },
-    /// [`StopHandle::stop`] ended the call.
-    #[error("stopped")]
-    Stopped,
-    /// The panel's port kept coming and going.
-    #[error("the port is not steady: {0}")]
-    PortUnsteady(#[source] ReadinessError),
-    /// The radio changed its memory after it was read, before anything was
-    /// written to it.
-    #[error("the radio changed its memory after it was read; try again")]
-    MemoryChanged {
-        /// The address of the page that changed.
-        page: u32,
-    },
-    /// The radio or the connection to it failed.
-    #[error(transparent)]
-    Radio(#[from] Error),
-    /// The connection could not be closed.
-    #[error("the connection was not closed: {0}")]
-    Close(#[source] CloseFailure),
-    /// The radio left programming mode and did not answer again.
-    #[error("the radio does not answer after programming mode")]
-    NoAnswer,
-}
-
-impl Failure {
-    /// What stopped a programming session. Which pages were written stands in
-    /// [`SessionReport::journal`].
-    fn from_session(error: Error) -> Self {
-        match error {
-            Error::Mcp(McpError::Interrupted { source, .. }) => Self::from_session(*source),
-            Error::Mcp(McpError::CompareMismatch { address, .. }) => {
-                Self::MemoryChanged { page: address }
-            }
-            error => Self::Radio(error),
-        }
+impl Observer {
+    fn lock(&self) -> MutexGuard<'_, Option<Watch>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The failure of a command that changed nothing.
-    fn from_command(error: CommandError) -> Self {
-        match error {
-            CommandError::Plan(error) => Self::Refused(error),
-            CommandError::Radio(source) | CommandError::Interrupted { source, .. } => {
-                Self::Radio(source)
-            }
-            CommandError::NoCommand { .. } | CommandError::NamedProfile { .. } => {
-                unreachable!("only settings of the profile in use with a command get here")
-            }
+    fn set(&self, observer: Watch) {
+        *self.lock() = Some(observer);
+    }
+
+    fn step(&self, step: SessionStep) {
+        if let Some(observer) = self.lock().as_mut() {
+            observer(step);
         }
     }
 }
-
-/// A call that failed, and where that leaves the radio.
-///
-/// Its text says what failed and why, whether anything was changed, where the
-/// backup is and whether the radio has to be turned off and on. The methods say
-/// it to a program.
-pub struct UsbRadioError(Box<Details>);
-
-struct Details {
-    failure: Failure,
-    written: Written,
-    backup: Option<PathBuf>,
-    undo: Vec<Change>,
-    session: Option<SessionReport>,
-}
-
-impl UsbRadioError {
-    fn new(failure: Failure, written: Written) -> Self {
-        Self(Box::new(Details {
-            failure,
-            written,
-            backup: None,
-            undo: Vec::new(),
-            session: None,
-        }))
-    }
-
-    fn with_undo(mut self, undo: Vec<Change>) -> Self {
-        if self.written() != Written::Nothing {
-            self.0.undo = undo;
-        }
-        self
-    }
-
-    /// What failed.
-    #[must_use]
-    pub const fn failure(&self) -> &Failure {
-        &self.0.failure
-    }
-
-    /// Whether anything was written.
-    #[must_use]
-    pub const fn written(&self) -> Written {
-        self.0.written
-    }
-
-    /// The file with what the radio held before, when it was saved before the call
-    /// failed: a `.d750` file, or the old picture from
-    /// [`UsbRadio::change_startup_picture`].
-    #[must_use]
-    pub fn backup_file(&self) -> Option<&Path> {
-        self.0.backup.as_deref()
-    }
-
-    /// The changes that put the old values of settings back. Empty when nothing was
-    /// written, and for [`UsbRadio::restore`] and [`UsbRadio::change_memory`],
-    /// which only the backup takes back.
-    #[must_use]
-    pub fn undo(&self) -> &[Change] {
-        &self.0.undo
-    }
-
-    /// Whether the radio may still be in programming mode. Turn it off and on
-    /// before the next call.
-    #[must_use]
-    pub fn needs_power_cycle(&self) -> bool {
-        self.session().is_some_and(|session| {
-            matches!(
-                session.exit,
-                SessionExit::NotAcknowledged | SessionExit::RecoveryRequired
-            )
-        })
-    }
-
-    /// How far the programming session got, when the port was opened for one. The
-    /// error that ended it is left out here: [`Self::failure`] has it.
-    #[must_use]
-    pub const fn session(&self) -> Option<&SessionReport> {
-        self.0.session.as_ref()
-    }
-}
-
-impl From<Failure> for UsbRadioError {
-    fn from(failure: Failure) -> Self {
-        Self::new(failure, Written::Nothing)
-    }
-}
-
-impl fmt::Display for UsbRadioError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut message = self.failure().to_string();
-        let mut cause = self.failure().source();
-        while let Some(error) = cause {
-            let reason = error.to_string();
-            if !message.contains(&reason) {
-                message.push_str(": ");
-                message.push_str(&reason);
-            }
-            cause = error.source();
-        }
-        formatter.write_str(&message)?;
-        formatter.write_str(match self.written() {
-            Written::Nothing => "; nothing was changed",
-            Written::Partly => "; some of the changes may be made",
-            Written::Everything => "; the changes were made before that",
-        })?;
-        if let Some(backup) = self.backup_file() {
-            write!(formatter, "; the backup is {}", backup.display())?;
-        }
-        if self.needs_power_cycle() {
-            formatter.write_str("; turn the radio off and on before the next call")?;
-        }
-        Ok(())
-    }
-}
-
-/// `source` is `None`: the `Display` text holds the causes already.
-impl std::error::Error for UsbRadioError {}

@@ -2,7 +2,7 @@
 //!
 //! Finds the radio on USB. The radio stops receiving while its settings are read
 //! or written, and starts again afterwards. A change saves the radio's settings,
-//! memory channels and lists in a new file first.
+//! memory channels and lists in a new file first. Ctrl-C ends the program in order.
 //!
 //! Every setting, or those whose name holds each of some words:
 //! `cargo run -p kenwood-tmd750 --example settings`
@@ -44,6 +44,8 @@ fn change(text: &str) -> Result<Change, Box<dyn std::error::Error>> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let mut radio = UsbRadio::find()?;
+    // A program that is killed here would leave the radio in programming mode.
+    radio.stop_when(tokio::signal::ctrl_c());
 
     if let [option, backup, changes @ ..] = arguments.as_slice()
         && option == "--change"

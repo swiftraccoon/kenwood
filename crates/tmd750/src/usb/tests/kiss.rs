@@ -5,7 +5,6 @@ use kiss_link::Received;
 use tokio::time::timeout;
 
 use super::*;
-use crate::transport::UsbRole;
 use crate::usb::simulator::KISS;
 
 /// A radio at both of its USB ports, whose Menu 984 names `kiss_port`, or
@@ -13,8 +12,7 @@ use crate::usb::simulator::KISS;
 fn with_both_ports(
     kiss_port: Option<UsbRole>,
 ) -> Result<UsbRadio<Computer>, Box<dyn std::error::Error>> {
-    let mut computer = Computer::with(&factory()?);
-    computer.ports.push(port("/dev/cu.usbmodem0x001", true));
+    let computer = both()?;
     computer.machine().kiss_port = kiss_port;
     Ok(found(computer)?)
 }
@@ -22,12 +20,6 @@ fn with_both_ports(
 /// The mode of the TNC and its band.
 fn tnc(radio: &UsbRadio<Computer>) -> (u8, u8) {
     radio.host().machine().tnc
-}
-
-/// How often a port was opened and closed.
-fn opens_and_closes(radio: &UsbRadio<Computer>) -> (usize, usize) {
-    let machine = radio.host().machine();
-    (machine.opens, machine.closes)
 }
 
 #[tokio::test(start_paused = true)]
@@ -127,10 +119,10 @@ async fn the_panel_has_to_be_steady_before_kiss_mode() -> TestResult {
     let mut radio = with_both_ports(Some(UsbRole::OperationPanel))?;
     let _settings = radio.read_settings().await?;
     let _status = radio.read_status().await?;
-    let before = radio.host().elapsed;
+    let before = radio.host().now();
     let kiss = radio.enter_kiss(Band::A).await?;
     let quiet = crate::radio::readiness::SETTLE_QUIET;
-    assert!(radio.host().elapsed >= before + quiet, "it waited");
+    assert!(radio.host().now() >= before + quiet, "it waited");
     drop(kiss);
     Ok(())
 }

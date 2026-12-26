@@ -26,9 +26,9 @@ use kenwood_tmd750::file::{
     D750File, D750Header, D750Layout, DvHostEntry, DvHostError, ReflectorHostEntry,
     RepeaterHostEntry, parse_dv_host, write_dv_host,
 };
-use kenwood_tmd750::memory::restore::{RestoreExtra, RestorePlan};
+use kenwood_tmd750::memory::restore::{OperatingModes, RestorePlan};
 use kenwood_tmd750::memory::{
-    AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, Configuration,
+    AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, Configuration, MemoryPart,
     PairedDevice, PairedDeviceError, PairedDeviceList,
 };
 use kenwood_tmd750::protocol::mcp::regions::{ACCESS_POINT_LIST, PAIRED_DEVICE_LIST, menu_regions};
@@ -351,25 +351,25 @@ fn a_restore_writes_the_radios_lists_when_it_is_asked_to() -> TestResult {
     let always = [(0x40, 0x00, 0x31), (0x5_1A00, 0x00, 0xCC)];
     let devices = (0x5_1200, 0x00, 0xAA);
     let networks = (0x5_1480, 0x00, 0xBB);
-    for (extras, others) in [
+    for (parts, others) in [
         (vec![], vec![]),
-        (vec![RestoreExtra::PairedDevices], vec![devices]),
-        (vec![RestoreExtra::AccessPoints], vec![networks]),
+        (vec![MemoryPart::PairedDevices], vec![devices]),
+        (vec![MemoryPart::AccessPoints], vec![networks]),
         (
-            vec![RestoreExtra::AccessPoints, RestoreExtra::PairedDevices],
+            vec![MemoryPart::AccessPoints, MemoryPart::PairedDevices],
             vec![devices, networks],
         ),
     ] {
-        let plan = RestorePlan::new(&current, &saved, &extras)?;
+        let plan = RestorePlan::new(&current, &saved, &parts, OperatingModes::Keep)?;
         let mut expected = [&always, others.as_slice()].concat();
         expected.sort_unstable();
-        assert_eq!(changes(&plan), expected, "{extras:?}");
+        assert_eq!(changes(&plan), expected, "{parts:?}");
         let written: Vec<(u32, usize)> = expected
             .iter()
             .map(|(address, ..)| if *address == 0x40 { 0x38 } else { *address })
             .map(|page| (page, if page == 0x38 { 200 } else { 256 }))
             .collect();
-        assert_eq!(pages(plan.replacements()), written, "{extras:?}");
+        assert_eq!(pages(plan.replacements()), written, "{parts:?}");
     }
     Ok(())
 }

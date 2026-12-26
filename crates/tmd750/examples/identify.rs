@@ -28,7 +28,7 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_tmd750::transport::{DEFAULT_BAUD, discover_serial, open_serial};
+use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort, discover_serial};
 use kenwood_tmd750::types::{RealTimeClock, SerialInformation};
 use kenwood_tmd750::{Band, DvGatewayMode, Error, Identity, OperatingMode, Radio};
 use kenwood_transport::{Transport, TransportError};
@@ -105,7 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => select_port()?,
     };
     println!("Opening {port} at {DEFAULT_BAUD} baud");
-    let mut radio = Radio::new(open_serial(&port, DEFAULT_BAUD)?);
+    let mut radio = Radio::new(RadioPort::open(&port, DEFAULT_BAUD)?);
     // Keep the owner even if a query fails; close must still be attempted.
     let operation = read_snapshot(&mut radio).await;
     let mut transport = radio.into_transport();

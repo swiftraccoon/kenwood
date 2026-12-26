@@ -1,13 +1,15 @@
+use std::error::Error as _;
 use std::panic::resume_unwind;
 
 use super::*;
 use crate::memory::{
-    AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, ChannelNameText, Channels,
-    ChannelsError, ConfigurationError, NotRead,
+    AccessPoint, AccessPointError, AccessPointSecurity, ChannelNameText, Channels, ChannelsError,
+    ConfigurationError, NotRead,
 };
 use crate::protocol::channel::parse_memory_channel;
 use crate::protocol::mcp::regions::{ACCESS_POINT_LIST, REFUSED};
-use crate::types::MemoryChannelAddress;
+use crate::types::{MemoryChannelAddress, Region};
+use crate::usb::simulator::MAIN_UNIT_IS_BACK;
 
 type ChangeResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -57,30 +59,125 @@ fn empty_access_points(radio: &UsbRadio<Computer>) {
     }
 }
 
-#[tokio::test]
-async fn settings_and_access_points_are_read_together() -> TestResult {
-    let mut radio = fresh()?;
-    empty_access_points(&radio);
-    let steps_seen = watch(&mut radio);
-    let (settings, networks) = radio.read_settings_and_access_points().await?;
-    assert_eq!(
-        taken(&steps_seen),
-        steps(EVERYTHING + 4, false, 0),
-        "the settings and the four pages of the access point list"
-    );
-    assert_eq!(settings.differences(&factory()?), [], "the settings");
-    assert!(networks.is_empty(), "no network is stored");
-    assert_eq!(radio.host().machine().writes(), 0, "nothing was written");
+/// The part with the Wi-Fi networks.
+const NETWORKS: &[MemoryPart] = &[MemoryPart::AccessPoints];
+
+/// The Wi-Fi networks that `radio` holds.
+async fn networks_of(
+    radio: &mut UsbRadio<Computer>,
+) -> Result<AccessPointList, Box<dyn std::error::Error>> {
+    let memory = radio.read_memory(&AccessPointList::regions()).await?;
+    Ok(AccessPointList::read(&memory)?)
+}
+
+/// Fill what `radio` holds of `part` with a value for each address.
+fn fill_part(radio: &UsbRadio<Computer>, part: MemoryPart, step: u32) -> TestResult {
+    let mut machine = radio.host().machine();
+    for region in part.regions() {
+        for address in region.start()..region.end() {
+            *machine
+                .memory
+                .get_mut(usize::try_from(address)?)
+                .ok_or("a byte of the memory")? = u8::try_from((address + step) % 251)?;
+        }
+    }
+    drop(machine);
     Ok(())
 }
 
 #[tokio::test]
-async fn access_points_that_cannot_be_read_do_not_hide_the_settings() -> TestResult {
+async fn a_backup_holds_and_names_the_parts_that_were_asked_for() -> TestResult {
+    let folder = Folder::new()?;
     let mut radio = fresh()?;
-    let (settings, networks) = radio.read_settings_and_access_points().await?;
-    assert_eq!(settings.differences(&factory()?), [], "the settings");
-    assert_eq!(networks.unreadable().count(), 7, "each slot is named");
-    assert_eq!(radio.host().machine().writes(), 0, "nothing was written");
+    let pages = |parts: &[MemoryPart]| -> usize {
+        let parts = parts.iter().map(|part| part.pages().len());
+        EVERYTHING + parts.sum::<usize>()
+    };
+    let picture = MemoryPart::StartupPicture(Profile::Pm2);
+    for (name, parts, layout) in [
+        ("standard.d750", vec![], D750Layout::Radio),
+        (
+            "lists.d750",
+            vec![
+                MemoryPart::AccessPoints,
+                MemoryPart::PairedDevices,
+                MemoryPart::PositionMemory,
+                MemoryPart::ReceivedLists,
+            ],
+            D750Layout::Radio,
+        ),
+        ("picture.d750", vec![picture], D750Layout::Program),
+    ] {
+        let steps_seen = watch(&mut radio);
+        let saved = radio.back_up_with(folder.file(name), &parts).await?;
+        assert_eq!(taken(&steps_seen), steps(pages(&parts), true, 0), "{name}");
+        assert_eq!(saved.parts(), parts, "{name}");
+        let file = D750File::from_bytes(&std::fs::read(folder.file(name))?)?;
+        assert_eq!(file.layout(), layout, "{name}");
+        assert_eq!(
+            file.header().parts(),
+            (!parts.is_empty()).then(|| parts.clone()),
+            "{name}"
+        );
+        let read = Configuration::from_d750(&file)?;
+        assert_eq!(read.parts(), parts, "{name}: every byte of them is 0xFF");
+        assert!(read.pages().eq(saved.pages()), "{name}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_part_but_the_received_lists_is_put_back() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = fresh()?;
+    let parts = [
+        MemoryPart::PairedDevices,
+        MemoryPart::PositionMemory,
+        MemoryPart::StartupPicture(Profile::PmOff),
+    ];
+    for part in parts {
+        fill_part(&radio, part, 0)?;
+    }
+    fill_part(&radio, MemoryPart::ReceivedLists, 0)?;
+    let _saved = radio
+        .back_up_with(folder.file("whole.d750"), &MemoryPart::ALL)
+        .await?;
+    let original = memory(&radio);
+    for part in parts {
+        fill_part(&radio, part, 1)?;
+    }
+    let changed = memory(&radio);
+
+    let refused = failed(
+        radio
+            .restore_with(
+                folder.file("a.d750"),
+                folder.file("whole.d750"),
+                &MemoryPart::ALL,
+            )
+            .await,
+    )?;
+    assert_eq!(
+        refused.to_string(),
+        "the received stations, messages and calls can be saved, but not restored; \
+         nothing was changed"
+    );
+
+    let report = radio
+        .restore(folder.file("b.d750"), folder.file("whole.d750"))
+        .await?;
+    assert!(!report.memory_changed(), "no part is asked for: {report}");
+    let report = radio
+        .restore_with(folder.file("c.d750"), folder.file("whole.d750"), &parts)
+        .await?;
+    assert!(report.memory_changed(), "{report}");
+    assert!(memory(&radio) == original, "every byte is back");
+
+    let report = radio
+        .restore_with(folder.file("d.d750"), folder.file("c.d750"), &parts)
+        .await?;
+    assert!(report.memory_changed(), "{report}");
+    assert!(memory(&radio) == changed, "the new backup holds the parts");
     Ok(())
 }
 
@@ -97,7 +194,7 @@ async fn a_setting_and_an_access_point_change_together_and_the_backup_takes_them
     let network = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "secret")?;
     let stored_network = network.clone();
     let report = radio
-        .change_memory_with_access_points(&backup, move |memory| {
+        .change_memory_with(&backup, NETWORKS, move |memory| {
             memory.change_settings([louder])?;
             let mut networks = AccessPointList::read(memory)?;
             let slot = networks.upsert(stored_network)?;
@@ -149,12 +246,13 @@ async fn a_setting_and_an_access_point_change_together_and_the_backup_takes_them
         "the old access points"
     );
 
-    let (settings, networks) = radio.read_settings_and_access_points().await?;
+    let settings = radio.read_settings().await?;
     assert_eq!(
         settings.get(Setting::BeepVolume),
         "Level 7",
         "it was stored"
     );
+    let networks = networks_of(&mut radio).await?;
     assert_eq!(networks.get(0), Some(&network), "the network was stored");
     assert_eq!(radio.host().machine().writes(), 2, "one write a page");
     Ok(())
@@ -169,7 +267,7 @@ async fn a_backup_with_access_points_takes_them_back() -> TestResult {
     let old = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "secret")?;
     let old_stored = old.clone();
     let _report = radio
-        .change_memory_with_access_points(folder.file("old.d750"), move |memory| {
+        .change_memory_with(folder.file("old.d750"), NETWORKS, move |memory| {
             let mut networks = AccessPointList::read(memory)?;
             let _slot = networks.upsert(old_stored)?;
             networks.store(memory)?;
@@ -181,18 +279,20 @@ async fn a_backup_with_access_points_takes_them_back() -> TestResult {
     let new = AccessPoint::new("Cafe", AccessPointSecurity::Open, "")?;
     let new_stored = new.clone();
     let _report = radio
-        .change_memory_with_access_points(&backup, move |memory| {
+        .change_memory_with(&backup, NETWORKS, move |memory| {
             let mut networks = AccessPointList::read(memory)?;
             networks.set(0, new_stored)?;
             networks.store(memory)?;
             Ok(())
         })
         .await?;
-    let (_, networks) = radio.read_settings_and_access_points().await?;
+    let networks = networks_of(&mut radio).await?;
     assert_eq!(networks.get(0), Some(&new), "the other network is stored");
 
     let steps_seen = watch(&mut radio);
-    let report = radio.restore(folder.file("between.d750"), &backup).await?;
+    let report = radio
+        .restore_with(folder.file("between.d750"), &backup, NETWORKS)
+        .await?;
     assert!(
         report.memory_changed(),
         "the network was restored: {report}"
@@ -202,7 +302,7 @@ async fn a_backup_with_access_points_takes_them_back() -> TestResult {
         steps(EVERYTHING + 4, true, 1),
         "the access point list was read and its page was written"
     );
-    let (_, networks) = radio.read_settings_and_access_points().await?;
+    let networks = networks_of(&mut radio).await?;
     assert_eq!(networks.get(0), Some(&old), "the old network is back");
     assert!(memory(&radio) == original, "every byte is back");
     Ok(())
@@ -215,7 +315,7 @@ async fn standard_exports_leave_stored_networks_alone() -> TestResult {
     empty_access_points(&radio);
     let network = AccessPoint::new("Cafe", AccessPointSecurity::Open, "")?;
     let _report = radio
-        .change_memory_with_access_points(folder.file("original.d750"), move |memory| {
+        .change_memory_with(folder.file("original.d750"), NETWORKS, move |memory| {
             let mut networks = AccessPointList::read(memory)?;
             networks.set(0, network)?;
             networks.store(memory)?;
@@ -233,6 +333,17 @@ async fn standard_exports_leave_stored_networks_alone() -> TestResult {
             let report = radio.restore(folder.file("before.d750"), &path).await?;
             assert!(!report.memory_changed(), "{layout:?} {fill:?}");
             assert_eq!(taken(&steps_seen), steps(EVERYTHING, false, 0));
+            let unused = folder.file("unused.d750");
+            let error = failed(radio.restore_with(unused, &path, NETWORKS).await)?;
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{} cannot be restored: the saved configuration does not hold \
+                     the Wi-Fi networks; nothing was changed",
+                    path.display()
+                ),
+                "{layout:?} {fill:?}"
+            );
             assert!(memory(&radio) == original, "the network survived");
         }
     }
@@ -240,28 +351,34 @@ async fn standard_exports_leave_stored_networks_alone() -> TestResult {
 }
 
 #[tokio::test]
-async fn missing_or_invalid_access_points_fail_before_open() -> TestResult {
+async fn missing_or_invalid_parts_fail_before_open() -> TestResult {
     let folder = Folder::new()?;
     let mut radio = fresh()?;
     let path = folder.file("standard.d750");
     let backup = folder.file("before.d750");
     let _standard = radio.back_up(&path).await?;
     let opens = radio.host().machine().opens;
-    let missing = failed(radio.restore_with_access_points(&backup, &path).await)?;
-    assert!(
-        matches!(
-            missing.failure(),
-            Failure::AccessPoints(AccessPointError::NotRead(_))
-        ),
-        "{missing}"
-    );
+    for part in MemoryPart::ALL
+        .into_iter()
+        .filter(|part| part.is_restorable())
+    {
+        let missing = failed(radio.restore_with(&backup, &path, &[part]).await)?;
+        let Failure::Contents { source, .. } = missing.failure() else {
+            return Err(missing.into());
+        };
+        assert_eq!(
+            source.downcast_ref(),
+            Some(&RestoreError::NotHeld { part }),
+            "{missing}"
+        );
+    }
 
     let (header, mut image) = D750File::from_bytes(&std::fs::read(&path)?)?.into_parts();
     *image
         .get_mut(ACCESS_POINT_LIST.start() as usize)
         .ok_or("missing list")? = 1;
     std::fs::write(&path, D750File::new(header, image)?.to_bytes())?;
-    let invalid = failed(radio.restore(&backup, &path).await)?;
+    let invalid = failed(radio.restore_with(&backup, &path, NETWORKS).await)?;
     assert!(
         !invalid.to_string().contains("FF, FF"),
         "no SSID bytes in the message"
@@ -270,10 +387,13 @@ async fn missing_or_invalid_access_points_fail_before_open() -> TestResult {
         !format!("{invalid:?}").contains("FF, FF"),
         "no SSID bytes in debug output"
     );
+    let Failure::Contents { source, .. } = invalid.failure() else {
+        return Err(invalid.into());
+    };
     assert!(
         matches!(
-            invalid.failure(),
-            Failure::AccessPoints(AccessPointError::Entry { slot: 0, .. })
+            source.downcast_ref(),
+            Some(AccessPointError::Entry { slot: 0, .. })
         ),
         "{invalid}"
     );
@@ -291,7 +411,7 @@ async fn a_backup_with_an_empty_access_point_list_clears_the_networks() -> TestR
     let original = memory(&radio);
     let louder = Setting::BeepVolume.to("Level 7")?;
     let _report = radio
-        .change_memory_with_access_points(&backup, move |memory| {
+        .change_memory_with(&backup, NETWORKS, move |memory| {
             memory.change_settings([louder])?;
             Ok(())
         })
@@ -300,19 +420,19 @@ async fn a_backup_with_an_empty_access_point_list_clears_the_networks() -> TestR
     let new = AccessPoint::new("Cafe", AccessPointSecurity::Open, "")?;
     let new_stored = new.clone();
     let _report = radio
-        .change_memory_with_access_points(folder.file("added.d750"), move |memory| {
+        .change_memory_with(folder.file("added.d750"), NETWORKS, move |memory| {
             let mut networks = AccessPointList::read(memory)?;
             let _slot = networks.upsert(new_stored)?;
             networks.store(memory)?;
             Ok(())
         })
         .await?;
-    let (_, networks) = radio.read_settings_and_access_points().await?;
+    let networks = networks_of(&mut radio).await?;
     assert_eq!(networks.get(0), Some(&new), "the network is stored");
 
     let steps_seen = watch(&mut radio);
     let report = radio
-        .restore_with_access_points(folder.file("between.d750"), &backup)
+        .restore_with(folder.file("between.d750"), &backup, NETWORKS)
         .await?;
     assert!(
         report.memory_changed(),
@@ -323,7 +443,7 @@ async fn a_backup_with_an_empty_access_point_list_clears_the_networks() -> TestR
         steps(EVERYTHING + 4, true, 2),
         "the setting and the access point page were written"
     );
-    let (_, networks) = radio.read_settings_and_access_points().await?;
+    let networks = networks_of(&mut radio).await?;
     assert!(networks.is_empty(), "the list is empty");
     assert!(memory(&radio) == original, "every byte is back");
     Ok(())
@@ -336,7 +456,7 @@ async fn a_change_with_access_points_that_changes_nothing_writes_nothing() -> Te
     empty_access_points(&radio);
     let steps_seen = watch(&mut radio);
     let report = radio
-        .change_memory_with_access_points(folder.file("before.d750"), |memory| {
+        .change_memory_with(folder.file("before.d750"), NETWORKS, |memory| {
             let networks = AccessPointList::read(memory)?;
             networks.store(memory)?;
             Ok("looked at them")
@@ -690,7 +810,7 @@ async fn a_taken_name_for_the_backup_is_refused_first() -> TestResult {
     let change = |_: &mut Configuration| -> ChangeResult<()> { Err("it was called".into()) };
     let error = failed(radio.change_memory(&backup, change).await)?;
     assert!(matches!(error.failure(), Failure::Backup(_)), "{error}");
-    assert_eq!(radio.host().machine().opens, 0, "the radio is left alone");
+    assert_eq!(opens_and_closes(&radio), (0, 0), "the radio is left alone");
     assert_eq!(std::fs::read_to_string(&backup)?, "mine", "so is the file");
     Ok(())
 }
@@ -700,20 +820,17 @@ async fn a_function_that_panics_leaves_the_radio_in_order() -> TestResult {
     let folder = Folder::new()?;
     let backup = folder.file("before.d750");
     let mut radio = fresh()?;
-    let machine = Arc::clone(&radio.host().machine);
+    let mut computer = radio.host().clone();
     let panics = |_: &mut Configuration| -> ChangeResult<()> { resume_unwind(Box::new("a bug")) };
     let call = tokio::spawn(async move { radio.change_memory(backup, panics).await.is_ok() });
     let panic = call.await.err().ok_or("the call has to panic too")?;
     let panic = panic.into_panic();
     assert_eq!(panic.downcast_ref(), Some(&"a bug"), "with the same value");
 
-    let computer = Computer {
-        machine,
-        ports: vec![port("/dev/cu.usbmodem101", false)],
-        elapsed: std::time::Duration::ZERO,
-    };
     assert_eq!(computer.machine().writes(), 0, "nothing was written");
     assert_eq!(folder.files()?, 0, "nothing was worth a backup");
+    // The radio starts again.
+    computer.wait(MAIN_UNIT_IS_BACK).await;
     let gain = found(computer)?.read_setting(Setting::VoxGain).await?;
     assert_eq!(gain, "4", "the radio has left programming mode");
     Ok(())
@@ -724,9 +841,10 @@ async fn a_part_of_the_memory_is_read_by_itself() -> TestResult {
     let mut radio = fresh()?;
     empty_channels(&radio);
     let steps_seen = watch(&mut radio);
-    // A radio of unknown firmware with DV Gateway Mode on can be read too.
-    radio.host().machine().firmware = "1.03";
-    radio.host().machine().gateway = 2;
+    // A radio with a firmware that cannot be written, and in a mode that a session
+    // leaves alone, can be read too.
+    radio.host().machine().firmware = "1.00";
+    radio.host().machine().set_gateway(2);
     let memory = radio.read_memory(&Channels::regions()).await?;
     assert_eq!(taken(&steps_seen), steps(CHANNELS, false, 0), "no more");
     assert_eq!(
@@ -735,7 +853,7 @@ async fn a_part_of_the_memory_is_read_by_itself() -> TestResult {
         "all empty"
     );
     assert!(!memory.is_standard(), "the rest was not read");
-    assert_eq!(memory.identity().firmware.to_string(), "1.03", "who it is");
+    assert_eq!(memory.identity().firmware.to_string(), "1.00", "who it is");
 
     // Two bytes of one page and one of the next.
     let bytes = [

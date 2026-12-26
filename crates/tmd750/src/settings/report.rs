@@ -52,8 +52,8 @@ impl ChangeReport {
     /// [`Value::is_recognized`](super::Value::is_recognized) is false, is left
     /// out: only a backup holds it.
     #[must_use]
-    pub fn undo(&self) -> &[Change] {
-        &self.undo
+    pub fn undo(&self) -> Vec<Change> {
+        self.undo.clone()
     }
 
     /// The file that holds the radio's settings and memory from before.

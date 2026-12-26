@@ -28,7 +28,7 @@
 //! | transmit | [`Radio::transmit_for`], [`Radio::transmit_until`], [`Radio::send_aprs_beacon`] |
 //! | get the position, packets, waypoints and D-STAR data | [`Radio::read_position`], [`Radio::next_output`] |
 //! | send a command that has no method | [`Radio::send_cat_line`] |
-//! | read and write the memory | [`programming`], or [`session`] for all steps in one call |
+//! | read and write the memory | [`programming`] |
 //! | save the settings, channels and lists | [`backup`] |
 //! | know when the radio answers again after programming mode | [`readiness`] |
 //! | use the radio as a D-STAR modem for a reflector | [`terminal`] |
@@ -49,7 +49,7 @@ use std::time::Duration;
 use crate::error::{CommandName, Error, McpError, ProtocolError, TimeoutOperation};
 use crate::pc_output::PcOutput;
 use crate::protocol::cat::{Command, Response};
-use crate::transport::SerialTransport;
+use crate::transport::RadioPort;
 use crate::types::{
     Band, DvGatewayMode, FirmwareIdentity, OperatingMode, RadioModel, RadioType, SelectableMode,
 };
@@ -83,7 +83,7 @@ pub mod programming;
 pub mod readiness;
 mod receive;
 mod reset;
-pub mod session;
+pub(crate) mod session;
 pub mod terminal;
 pub mod text_field_update;
 mod transmit;
@@ -376,7 +376,7 @@ impl fmt::Display for Identity {
 /// to keep reading, with commands or with [`Self::next_output`], because the
 /// operating system holds only so much until then.
 #[derive(Debug)]
-pub struct Radio<T: Transport = SerialTransport> {
+pub struct Radio<T: Transport = RadioPort> {
     transport: T,
     /// What [`Self::set_timeout`] has set.
     timeout: Option<Duration>,

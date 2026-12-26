@@ -7,6 +7,7 @@ use kenwood_schema::{CodecSpec, FieldCodec};
 use super::fixture::{filled, identity, standard, whole};
 use super::*;
 use crate::file::{D750Header, D750Layout};
+use crate::memory::rx_history::RxHistory;
 use crate::protocol::mcp::regions::{
     ACCESS_POINT_LIST, APRS_MESSAGES, APRS_STATIONS, PAIRED_DEVICE_LIST, POSITION_MEMORY,
     startup_picture, writable_regions,

@@ -5,14 +5,9 @@ use crate::error::{Error, ProtocolError};
 use crate::radio::Radio;
 use crate::radio::kiss::KissSession;
 use crate::radio::readiness::ControlHost;
-use crate::transport::reenumeration::deduplicate_aliases;
-use crate::transport::{SerialCandidate, UsbRole};
-use crate::types::{Band, SerialInformation};
+use crate::types::Band;
 
-impl<H: ControlHost> UsbRadio<H>
-where
-    H::Connection: 'static,
-{
+impl<H: ControlHost> UsbRadio<H> {
     /// Send and receive packets on `data_band`: open the port that has them, and
     /// put the radio into KISS mode.
     ///
@@ -56,25 +51,16 @@ where
         data_band: Band,
     ) -> Result<KissSession<H::Connection>, UsbRadioError> {
         let radio = self.connect().await?;
-        let (mut radio, error) = match radio.enter_kiss(data_band).await {
+        let (radio, error) = match radio.enter_kiss(data_band).await {
             Ok(session) => return Ok(session),
             Err(failed) => failed.into_parts(),
         };
-        let other = match error {
-            Error::KissOnOtherPort => self.other_port(&mut radio).await,
-            _ => None,
-        };
-        let Some((port, serial)) = other else {
-            return Err(self.kiss_failed(radio, error).await);
-        };
-
-        let closed = self.host.close(radio.into_transport()).await;
-        closed.map_err(Failure::Close)?;
-        let mut radio = self.connect_to(&port).await?;
-        let found = radio.get_serial_information().await;
-        if !found.is_ok_and(|found| found == serial) {
+        if !matches!(error, Error::KissOnOtherPort) {
             return Err(self.kiss_failed(radio, error).await);
         }
+        let Some(radio) = self.reopen_at_other_port(radio).await? else {
+            return Err(Failure::Radio(error).into());
+        };
         match radio.enter_kiss(data_band).await {
             Ok(session) => Ok(session),
             Err(failed) => {
@@ -86,7 +72,7 @@ where
 
     /// Close the connection after KISS mode did not begin.
     async fn kiss_failed(&mut self, radio: Radio<H::Connection>, error: Error) -> UsbRadioError {
-        let _closed = self.host.close(radio.into_transport()).await;
+        let _closed = self.close(radio.into_transport()).await;
         let written = match error {
             Error::KissOnOtherPort
             | Error::KissNeedsFm { .. }
@@ -95,26 +81,5 @@ where
             _ => Written::Partly,
         };
         UsbRadioError::new(Failure::Radio(error), written)
-    }
-
-    /// The port that can be the other one of `radio`, and the serial number that
-    /// shows whether it is.
-    async fn other_port(
-        &mut self,
-        radio: &mut Radio<H::Connection>,
-    ) -> Option<(SerialCandidate, SerialInformation)> {
-        let other = match self.endpoint.usb_role() {
-            Some(UsbRole::MainUnit) => UsbRole::OperationPanel,
-            _ => UsbRole::MainUnit,
-        };
-        let ports = deduplicate_aliases(self.host.enumerate().ok()?);
-        let mut found = ports
-            .into_iter()
-            .filter(|port| port.usb_role() == Some(other));
-        let port = found.next()?;
-        if found.next().is_some() {
-            return None;
-        }
-        Some((port, radio.get_serial_information().await.ok()?))
     }
 }

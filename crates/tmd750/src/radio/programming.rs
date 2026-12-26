@@ -20,7 +20,7 @@
 //!
 //! | To | Use |
 //! |---|---|
-//! | do all of it in one call, from opening the port to the first answer afterwards | [`session`](super::session) |
+//! | do all of it in one call, from opening the port to the first answer afterwards | [`UsbRadio`](crate::UsbRadio) |
 //! | save the settings, channels and lists | [`backup`](super::backup) |
 //! | read pages | [`McpSession::read_page`], [`McpSession::read_regions`] |
 //! | write pages | [`McpSession::compare_exchange_pages`] |

@@ -28,8 +28,9 @@
 //!
 //! # After a programming session
 //!
-//! On firmware 1.02 the radio answers commands again 10 to 13 seconds after the
-//! end of the session.
+//! On firmware 1.02 and 1.03 the radio answers commands again 10 to 13 seconds
+//! after the end of the session, and 13 to 16 seconds after one that changed DV
+//! Gateway Mode (Menu 650).
 //!
 //! - The main unit's USB port goes away and is back at about that time.
 //! - The panel's USB port can be back within a few seconds. It then gives no
@@ -37,7 +38,7 @@
 //!   after the first answer. A programming session on a connection from before
 //!   that fails with the error `ENXIO` of the operating system.
 //!
-//! The times and attempts of this module are chosen for this.
+//! The times of this module are chosen for this.
 
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -48,10 +49,8 @@ use kenwood_transport::{Transport, TransportError};
 
 use super::{Identity, Radio};
 use crate::error::Error;
-use crate::transport::reenumeration::{
-    Reenumeration, ReenumerationRejection, are_aliases, select_pinned,
-};
-use crate::transport::{SerialCandidate, SerialTransport, UsbRole, discover_serial, open_serial};
+use crate::transport::reenumeration::{Reenumeration, select_pinned};
+use crate::transport::{RadioPort, SerialCandidate, UsbRole, discover_serial};
 use crate::types::DvGatewayMode;
 
 #[cfg(test)]
@@ -64,15 +63,8 @@ pub const ENUMERATION_INTERVAL: Duration = Duration::from_millis(250);
 /// How long [`verify_readiness`] tries after [`SETTLE`].
 pub const READINESS_BUDGET: Duration = Duration::from_secs(60);
 /// How long [`verify_readiness`] waits between closing the port and opening it
-/// again.
+/// again. An attempt without an answer takes 3.5 seconds with this wait.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(2);
-/// How many times [`verify_readiness`] opens the port at most.
-///
-/// An attempt without an answer takes 3.5 seconds with the wait after it. On
-/// firmware 1.02 the panel's USB port has answered at the third or fourth
-/// attempt after a programming session, and the main unit's at the first after
-/// it came back.
-pub const MAXIMUM_OPEN_ATTEMPTS: usize = 6;
 /// How long sending a command may take, and then its reply.
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// How long closing a connection may take.
@@ -103,8 +95,15 @@ pub enum ControlStage {
     Commands,
     /// A programming session, with the wait for a steady port before it.
     Programming,
-    /// Waiting until the radio answers after that session.
+    /// Keeping the radio's other USB port open during that session. Nothing is sent
+    /// on it. Both connections are open at the same time, and this one is closed
+    /// last.
+    OtherPort,
+    /// Waiting until the radio answers after that session, or after another restart.
     ReadinessAfterProgramming,
+    /// The modem of Terminal Mode at the radio's other USB port, for
+    /// [`UsbRadio::start_terminal`](crate::UsbRadio::start_terminal).
+    Modem,
     /// Reading the identity and DV Gateway Mode before Reflector Terminal is
     /// entered.
     Preflight,
@@ -125,7 +124,7 @@ pub enum ControlStage {
 #[non_exhaustive]
 pub enum CloseFailure {
     /// Closing took too long. The connection was dropped.
-    #[error("connection close exceeded its {budget:?} budget")]
+    #[error("the connection did not close within {budget:?}")]
     Timeout {
         /// How long it was allowed to take.
         budget: Duration,
@@ -135,34 +134,41 @@ pub enum CloseFailure {
     Transport(#[from] TransportError),
     /// The connection is closed, but the host could not finish its own work on it,
     /// such as writing a file.
-    #[error("host release failed: {0}")]
+    #[error("the connection is closed, but the host did not finish its work on it: {0}")]
     Host(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Finds, opens and closes the port for commands, and keeps the time.
 ///
-/// The functions of this module, of [`session`](super::session) and of
+/// [`UsbRadio`](crate::UsbRadio), the functions of this module and those of
 /// [`terminal`](super::terminal) send the commands. A host gives them the port.
-/// Each connection from [`Self::open`] comes back through [`Self::close`].
+///
+/// Each connection from [`Self::open`] comes back through [`Self::close`], with two
+/// exceptions. A call such as [`UsbRadio::connect`](crate::UsbRadio::connect) gives
+/// it to its caller. A call that is dropped leaves it to its session, which closes
+/// it without the host.
 ///
 /// [`SystemControlHost`] uses the ports of this computer. Write your own to
 /// record what goes over a port, or for tests.
 pub trait ControlHost {
     /// The connection. It is not opened again after it has ended; a new one is.
-    type Connection: Transport;
+    ///
+    /// It borrows nothing, because a programming session runs on a task of its own.
+    type Connection: Transport + 'static;
 
-    /// List the serial ports without opening one.
+    /// List the serial ports, each once, without opening one.
     ///
     /// # Errors
     ///
-    /// Return why they could not be listed. The wait for the port ends then.
+    /// Return why they could not be listed. A wait for the port ends then.
     fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError>;
 
     /// Open the port `endpoint` at `baud`. Send nothing.
     ///
     /// # Errors
     ///
-    /// Return why it could not be opened. It is not tried again.
+    /// Return why it could not be opened. While the radio starts again, it is
+    /// tried again.
     fn open(
         &mut self,
         endpoint: &SerialCandidate,
@@ -240,7 +246,7 @@ impl Default for SystemControlHost {
 }
 
 impl ControlHost for SystemControlHost {
-    type Connection = SerialTransport;
+    type Connection = RadioPort;
 
     fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError> {
         discover_serial()
@@ -251,7 +257,7 @@ impl ControlHost for SystemControlHost {
         endpoint: &SerialCandidate,
         baud: NonZeroU32,
     ) -> Result<Self::Connection, TransportError> {
-        open_serial(&endpoint.path, baud)
+        RadioPort::open(&endpoint.path, baud)
     }
 
     fn now(&self) -> Duration {
@@ -273,8 +279,7 @@ pub struct Expectation<'a> {
 pub struct Enumeration {
     /// The time since the wait began, for [`verify_readiness`] without [`SETTLE`].
     pub elapsed: Duration,
-    /// The ports of a TM-D750, and the port that is waited for, under all their
-    /// names.
+    /// The ports of a TM-D750, and the port that is waited for.
     pub candidates: Vec<SerialCandidate>,
 }
 
@@ -319,25 +324,29 @@ impl ConnectionAttempt {
 #[non_exhaustive]
 pub enum ReadinessError {
     /// The ports could not be listed.
-    #[error("serial enumeration failed: {0}")]
+    #[error("the ports of the computer were not listed: {0}")]
     Enumeration(#[source] TransportError),
     /// The port did not come back.
-    #[error("the pinned endpoint did not return within {budget:?}")]
+    #[error("the port did not come back within {budget:?}")]
     EndpointAbsent {
         /// How long it was waited for.
         budget: Duration,
     },
-    /// The port has changed, or it is not clear which one it is.
-    #[error(transparent)]
-    Reenumeration(#[from] ReenumerationRejection),
+    /// The port did not come back under its old name, and several ports have its
+    /// USB ids.
+    #[error("the port did not come back, and it can be any of {}", paths.join(", "))]
+    Ambiguous {
+        /// The paths of these ports.
+        paths: Vec<String>,
+    },
     /// The port could not be opened.
-    #[error("open failed: {0}")]
+    #[error("the port was not opened: {0}")]
     Open(#[source] TransportError),
     /// A command was not answered, or not as it should be.
     #[error(transparent)]
     Cat(#[from] Error),
     /// Another radio answered, or its firmware is another one.
-    #[error("fresh identity {actual} differs from the required {expected}")]
+    #[error("{actual} answered, not {expected}")]
     IdentityMismatch {
         /// The radio that was expected.
         expected: Identity,
@@ -345,7 +354,7 @@ pub enum ReadinessError {
         actual: Identity,
     },
     /// DV Gateway Mode is not what was expected.
-    #[error("fresh Gateway state is {actual}; required {required}")]
+    #[error("DV Gateway Mode is {actual}, not {required}")]
     GatewayMismatch {
         /// What was expected.
         required: DvGatewayMode,
@@ -354,13 +363,13 @@ pub enum ReadinessError {
     },
     /// The port was not closed properly. [`ConnectionAttempt::close`] has the
     /// reason.
-    #[error("the connection was not confirmed closed")]
+    #[error("the port was not closed properly")]
     Close,
     /// Too little time was left for another attempt.
-    #[error("the readiness budget cannot cover another identity attempt and close")]
+    #[error("no time was left to ask the radio")]
     BudgetExhausted,
     /// The port did not stay for as long as it has to.
-    #[error("the pinned endpoint was not enumerated continuously for {quiet:?} within {budget:?}")]
+    #[error("the port did not stay for {quiet:?} within {budget:?}")]
     Unsettled {
         /// How long it has to stay without a break.
         quiet: Duration,
@@ -388,15 +397,6 @@ impl ReadinessOutcome {
     }
 }
 
-/// Whether another attempt may follow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetryAdmission {
-    /// Yes: the radio sent nothing at all, and the port is closed.
-    SilentIdentityTimeout,
-    /// No.
-    Terminal,
-}
-
 /// One attempt of [`verify_readiness`].
 #[derive(Debug)]
 pub struct ReadinessAttempt {
@@ -406,8 +406,6 @@ pub struct ReadinessAttempt {
     pub connection: Option<ConnectionAttempt>,
     /// How it ended.
     pub outcome: ReadinessOutcome,
-    /// Whether another attempt could follow.
-    pub retry: RetryAdmission,
 }
 
 impl ReadinessAttempt {
@@ -416,7 +414,6 @@ impl ReadinessAttempt {
             enumerations: Vec::new(),
             connection: None,
             outcome: ReadinessOutcome::Cancelled,
-            retry: RetryAdmission::Terminal,
         }
     }
 
@@ -426,6 +423,36 @@ impl ReadinessAttempt {
         self.connection
             .as_ref()
             .is_none_or(ConnectionAttempt::released)
+    }
+
+    /// Whether another attempt can end differently.
+    ///
+    /// While the radio starts, its port can be there and not open, give no answer or
+    /// a part of one, and go away again. An answer that says which radio is there and
+    /// in which mode is final, and so is a failure of the host.
+    const fn can_be_repeated(&self) -> bool {
+        match &self.outcome {
+            ReadinessOutcome::Failed(error) => {
+                let host_failed = matches!(
+                    &self.connection,
+                    Some(ConnectionAttempt {
+                        close: Some(Err(CloseFailure::Host(_))),
+                        ..
+                    })
+                );
+                let is_final = matches!(
+                    error,
+                    ReadinessError::Enumeration(_)
+                        | ReadinessError::EndpointAbsent { .. }
+                        | ReadinessError::Ambiguous { .. }
+                        | ReadinessError::IdentityMismatch { .. }
+                        | ReadinessError::GatewayMismatch { .. }
+                        | ReadinessError::BudgetExhausted
+                );
+                !host_failed && !is_final
+            }
+            ReadinessOutcome::Matched | ReadinessOutcome::Cancelled => false,
+        }
     }
 }
 
@@ -439,10 +466,8 @@ pub enum ReadinessEnding {
     /// The last attempt failed, and trying again would not help. Its outcome has
     /// the reason.
     Failed,
-    /// The radio did not answer in [`MAXIMUM_OPEN_ATTEMPTS`] attempts.
-    AttemptCapExhausted,
-    /// The radio did not answer, and too little of [`READINESS_BUDGET`] is left for
-    /// another attempt.
+    /// No attempt was answered as expected, and too little of [`READINESS_BUDGET`]
+    /// is left for another one.
     BudgetExhausted,
 }
 
@@ -462,6 +487,26 @@ impl ReadinessReport {
     #[must_use]
     pub fn succeeded(&self) -> bool {
         self.ending == ReadinessEnding::Matched
+    }
+
+    /// The port at which the radio answered as expected. Its path can be another
+    /// one than before.
+    #[must_use]
+    pub fn endpoint(&self) -> Option<&SerialCandidate> {
+        if !self.succeeded() {
+            return None;
+        }
+        let connection = self.attempts.last()?.connection.as_ref()?;
+        Some(&connection.endpoint)
+    }
+
+    /// Why the last attempt failed.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&ReadinessError> {
+        match &self.attempts.last()?.outcome {
+            ReadinessOutcome::Failed(error) => Some(error),
+            ReadinessOutcome::Matched | ReadinessOutcome::Cancelled => None,
+        }
     }
 
     /// Whether every port that was opened is closed.
@@ -522,13 +567,15 @@ pub enum SettleOutcome {
     NotRequired,
     /// The caller stopped it.
     Cancelled,
-    /// The port did not stay, has changed, or the ports could not be listed.
+    /// The port did not stay, or the ports could not be listed.
     Failed(ReadinessError),
 }
 
 /// What [`await_settled`] has seen.
 #[derive(Debug)]
 pub struct SettleReport {
+    /// The port. When it has settled, its path can be another one than before.
+    pub endpoint: SerialCandidate,
     /// The ports, each time it looked.
     pub enumerations: Vec<Enumeration>,
     /// How it ended.
@@ -561,6 +608,7 @@ pub async fn await_settled<C: ControlHost>(
         await_continuous_enumeration(host, endpoint, cancelled).await
     } else {
         SettleReport {
+            endpoint: endpoint.clone(),
             enumerations: Vec::new(),
             outcome: SettleOutcome::NotRequired,
             elapsed: Duration::ZERO,
@@ -572,20 +620,23 @@ pub async fn await_settled<C: ControlHost>(
 /// [`SETTLE_QUIET`].
 ///
 /// It looks for the port every [`SETTLE_POLL_INTERVAL`] for at most
-/// [`SETTLE_BUDGET`], and opens nothing. When the port is away, the time begins
-/// anew. `cancelled` is read each time before it looks.
+/// [`SETTLE_BUDGET`], and opens nothing. When the port is away or comes back under
+/// another path, the time begins anew. `cancelled` is read each time before it
+/// looks.
 pub async fn await_continuous_enumeration<C: ControlHost>(
     host: &mut C,
     endpoint: &SerialCandidate,
     cancelled: &AtomicBool,
 ) -> SettleReport {
     let mut report = SettleReport {
+        endpoint: endpoint.clone(),
         enumerations: Vec::new(),
         outcome: SettleOutcome::Cancelled,
         elapsed: Duration::ZERO,
     };
     let started = host.now();
     let mut present_since = None;
+    let mut several = None;
     report.outcome = loop {
         if cancelled.load(Ordering::Relaxed) {
             break SettleOutcome::Cancelled;
@@ -593,10 +644,13 @@ pub async fn await_continuous_enumeration<C: ControlHost>(
         let now = host.now();
         let elapsed = now.saturating_sub(started);
         if elapsed >= SETTLE_BUDGET {
-            break SettleOutcome::Failed(ReadinessError::Unsettled {
+            let unsettled = ReadinessError::Unsettled {
                 quiet: SETTLE_QUIET,
                 budget: SETTLE_BUDGET,
-            });
+            };
+            break SettleOutcome::Failed(
+                several.map_or(unsettled, |paths| ReadinessError::Ambiguous { paths }),
+            );
         }
         let candidates = match host.enumerate() {
             Ok(candidates) => candidates,
@@ -606,15 +660,23 @@ pub async fn await_continuous_enumeration<C: ControlHost>(
             elapsed,
             candidates: relevant_candidates(endpoint, &candidates),
         });
+        several = None;
         match select_pinned(endpoint, &candidates) {
-            Reenumeration::Ready(_) => {
+            Reenumeration::Ready(port) => {
+                if port != report.endpoint {
+                    present_since = None;
+                    report.endpoint = port;
+                }
                 let since = *present_since.get_or_insert(now);
                 if now.saturating_sub(since) >= SETTLE_QUIET {
                     break SettleOutcome::Settled;
                 }
             }
             Reenumeration::Absent => present_since = None,
-            Reenumeration::Rejected(rejection) => break SettleOutcome::Failed(rejection.into()),
+            Reenumeration::Ambiguous { paths } => {
+                present_since = None;
+                several = Some(paths);
+            }
         }
         host.wait(SETTLE_POLL_INTERVAL).await;
     };
@@ -641,22 +703,16 @@ pub async fn observe_control<C: ControlHost>(
             outcome: ReadinessOutcome::Cancelled,
         };
     }
-    let observed = run_connection(
-        host,
-        endpoint,
-        baud,
-        Query {
-            expected,
-            gateway: true,
-            dispatch_deadline: None,
-        },
-        cancelled,
-    )
-    .await;
+    let query = Query {
+        expected,
+        gateway: true,
+        dispatch_deadline: None,
+    };
+    let (connection, outcome) = run_connection(host, endpoint, baud, query, cancelled).await;
     ObservationReport {
         endpoint: endpoint.clone(),
-        connection: Some(observed.connection),
-        outcome: observed.outcome,
+        connection: Some(connection),
+        outcome,
     }
 }
 
@@ -665,12 +721,15 @@ pub async fn observe_control<C: ControlHost>(
 /// Call this when the radio has acknowledged the end of the session and the
 /// connection is closed. It waits until the port `endpoint` is back, opens it
 /// and asks which radio it is. With a `gateway`, the radio also has to report
-/// that DV Gateway Mode.
+/// that DV Gateway Mode. [`ReadinessReport::endpoint`] is the port that
+/// answered, because its path can be another one than before.
 ///
-/// If the radio sends nothing at all, it closes the port and tries again, up to
-/// [`MAXIMUM_OPEN_ATTEMPTS`] times within [`READINESS_BUDGET`]. Every other
-/// failure ends it at once, such as a wrong answer or a port that cannot be
-/// opened. Set `cancelled` to stop it; the port is closed first.
+/// While the radio starts, the port can be there and not open, give no answer,
+/// or go away again. After every such failure it closes the port and tries again
+/// for up to [`READINESS_BUDGET`]. The answer of another radio or another DV
+/// Gateway Mode ends it at once, and so does a failure of the host to list the
+/// ports or to finish its work on a connection. Set `cancelled` to stop it; the
+/// port is closed first.
 ///
 /// It sends `ID`, `FV` and `TY`, and `GW` with a `gateway`, and changes
 /// nothing.
@@ -682,6 +741,41 @@ pub async fn verify_readiness<C: ControlHost>(
     gateway: Option<DvGatewayMode>,
     cancelled: &AtomicBool,
 ) -> ReadinessReport {
+    let answer = Answer {
+        first_wait: SETTLE,
+        budget: READINESS_BUDGET,
+        expected: Expectation {
+            identity: Some(expected),
+            gateway,
+        },
+    };
+    await_answer(host, endpoint, baud, answer, cancelled).await
+}
+
+/// The answer that [`await_answer`] waits for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Answer<'a> {
+    /// How long it waits before it looks for the port.
+    pub(crate) first_wait: Duration,
+    /// How long it tries after that.
+    pub(crate) budget: Duration,
+    /// What the radio has to report.
+    pub(crate) expected: Expectation<'a>,
+}
+
+/// [`verify_readiness`] with other times, for any radio when none is expected.
+pub(crate) async fn await_answer<C: ControlHost>(
+    host: &mut C,
+    endpoint: &SerialCandidate,
+    baud: NonZeroU32,
+    answer: Answer<'_>,
+    cancelled: &AtomicBool,
+) -> ReadinessReport {
+    let Answer {
+        first_wait,
+        budget,
+        expected,
+    } = answer;
     let mut report = ReadinessReport {
         attempts: Vec::new(),
         ending: ReadinessEnding::Cancelled,
@@ -690,63 +784,53 @@ pub async fn verify_readiness<C: ControlHost>(
     if cancelled.load(Ordering::Relaxed) {
         return report;
     }
-    host.wait(SETTLE).await;
+    if !first_wait.is_zero() {
+        host.wait(first_wait).await;
+    }
     let started = host.now();
-    let deadline = started.saturating_add(READINESS_BUDGET);
+    let deadline = started.saturating_add(budget);
     let query = Query {
-        expected: Expectation {
-            identity: Some(expected),
-            gateway,
-        },
-        gateway: gateway.is_some(),
+        expected,
+        gateway: expected.gateway.is_some(),
         dispatch_deadline: Some(deadline),
     };
     let allowance = query.allowance();
-    loop {
+    report.ending = loop {
         if cancelled.load(Ordering::Relaxed) {
-            report.ending = ReadinessEnding::Cancelled;
-            break;
+            break ReadinessEnding::Cancelled;
         }
         let mut attempt = ReadinessAttempt::pending();
+        let limits = (started, budget);
         if let Some(selected) =
-            await_endpoint(host, endpoint, &mut attempt, cancelled, started).await
+            await_endpoint(host, endpoint, &mut attempt, cancelled, limits).await
         {
             if can_dispatch(host.now(), deadline, allowance) {
-                let observed = run_connection(host, &selected, baud, query, cancelled).await;
-                if observed.silent_identity_timeout && observed.connection.released() {
-                    attempt.retry = RetryAdmission::SilentIdentityTimeout;
-                }
-                attempt.connection = Some(observed.connection);
-                attempt.outcome = observed.outcome;
+                let (connection, outcome) =
+                    run_connection(host, &selected, baud, query, cancelled).await;
+                attempt.connection = Some(connection);
+                attempt.outcome = outcome;
             } else {
                 attempt.outcome = ReadinessOutcome::Failed(ReadinessError::BudgetExhausted);
             }
         }
-        let retry = attempt.retry == RetryAdmission::SilentIdentityTimeout;
         let ending = match attempt.outcome {
             ReadinessOutcome::Matched => ReadinessEnding::Matched,
             ReadinessOutcome::Cancelled => ReadinessEnding::Cancelled,
             ReadinessOutcome::Failed(_) => ReadinessEnding::Failed,
         };
+        let can_be_repeated = attempt.can_be_repeated();
         report.attempts.push(attempt);
-        if !retry {
-            report.ending = ending;
-            break;
+        if !can_be_repeated {
+            break ending;
         }
         if cancelled.load(Ordering::Relaxed) {
-            report.ending = ReadinessEnding::Cancelled;
-            break;
-        }
-        if report.attempts.len() >= MAXIMUM_OPEN_ATTEMPTS {
-            report.ending = ReadinessEnding::AttemptCapExhausted;
-            break;
+            break ReadinessEnding::Cancelled;
         }
         if deadline.saturating_sub(host.now()) < RETRY_INTERVAL.saturating_add(allowance) {
-            report.ending = ReadinessEnding::BudgetExhausted;
-            break;
+            break ReadinessEnding::BudgetExhausted;
         }
         host.wait(RETRY_INTERVAL).await;
-    }
+    };
     report.elapsed = host.now().saturating_sub(started);
     report
 }
@@ -756,25 +840,27 @@ const fn can_dispatch(now: Duration, deadline: Duration, allowance: Duration) ->
     deadline.saturating_sub(now).as_nanos() >= allowance.as_nanos()
 }
 
-/// Wait until the port is back. `None` when it is not; `attempt` then has the
-/// reason.
+/// Wait until the port is back, from `started` for at most `budget`. `None` when
+/// it is not; `attempt` then has the reason.
 async fn await_endpoint<C: ControlHost>(
     host: &mut C,
     original: &SerialCandidate,
     attempt: &mut ReadinessAttempt,
     cancelled: &AtomicBool,
-    started: Duration,
+    (started, budget): (Duration, Duration),
 ) -> Option<SerialCandidate> {
+    let mut several = None;
     loop {
         if cancelled.load(Ordering::Relaxed) {
             attempt.outcome = ReadinessOutcome::Cancelled;
             return None;
         }
         let elapsed = host.now().saturating_sub(started);
-        if elapsed >= READINESS_BUDGET {
-            attempt.outcome = ReadinessOutcome::Failed(ReadinessError::EndpointAbsent {
-                budget: READINESS_BUDGET,
-            });
+        if elapsed >= budget {
+            let absent = ReadinessError::EndpointAbsent { budget };
+            attempt.outcome = ReadinessOutcome::Failed(
+                several.map_or(absent, |paths| ReadinessError::Ambiguous { paths }),
+            );
             return None;
         }
         let candidates = match host.enumerate() {
@@ -788,34 +874,24 @@ async fn await_endpoint<C: ControlHost>(
             elapsed,
             candidates: relevant_candidates(original, &candidates),
         });
-        match select_pinned(original, &candidates) {
+        several = match select_pinned(original, &candidates) {
             Reenumeration::Ready(selected) => return Some(selected),
-            Reenumeration::Absent => {
-                let remaining = READINESS_BUDGET.saturating_sub(host.now().saturating_sub(started));
-                host.wait(ENUMERATION_INTERVAL.min(remaining)).await;
-            }
-            Reenumeration::Rejected(rejection) => {
-                attempt.outcome = ReadinessOutcome::Failed(rejection.into());
-                return None;
-            }
-        }
+            Reenumeration::Absent => None,
+            Reenumeration::Ambiguous { paths } => Some(paths),
+        };
+        let remaining = budget.saturating_sub(host.now().saturating_sub(started));
+        host.wait(ENUMERATION_INTERVAL.min(remaining)).await;
     }
 }
 
-/// The ports of a TM-D750 and the port `original`, under all their names.
+/// The ports of a TM-D750 and the port with the path of `original`.
 fn relevant_candidates(
     original: &SerialCandidate,
     candidates: &[SerialCandidate],
 ) -> Vec<SerialCandidate> {
     candidates
         .iter()
-        .filter(|candidate| {
-            candidate.is_tmd750()
-                || are_aliases(candidate, original)
-                || candidates
-                    .iter()
-                    .any(|known| known.is_tmd750() && are_aliases(candidate, known))
-        })
+        .filter(|candidate| candidate.is_tmd750() || candidate.path == original.path)
         .cloned()
         .collect()
 }
@@ -841,14 +917,6 @@ impl Query<'_> {
     }
 }
 
-/// A connection that was used and closed.
-struct Observed {
-    connection: ConnectionAttempt,
-    outcome: ReadinessOutcome,
-    /// Whether `ID` was sent and not a single byte came back.
-    silent_identity_timeout: bool,
-}
-
 /// Open the port, ask, and close it.
 async fn run_connection<C: ControlHost>(
     host: &mut C,
@@ -856,38 +924,30 @@ async fn run_connection<C: ControlHost>(
     baud: NonZeroU32,
     query: Query<'_>,
     cancelled: &AtomicBool,
-) -> Observed {
+) -> (ConnectionAttempt, ReadinessOutcome) {
     let mut connection = ConnectionAttempt::unopened(endpoint);
     let transport = match host.open(endpoint, baud) {
         Ok(transport) => transport,
         Err(error) => {
-            return Observed {
-                connection,
-                outcome: ReadinessOutcome::Failed(ReadinessError::Open(error)),
-                silent_identity_timeout: false,
-            };
+            let outcome = ReadinessOutcome::Failed(ReadinessError::Open(error));
+            return (connection, outcome);
         }
     };
     connection.opened = true;
-    let mut radio = Radio::new(Counted::new(transport));
+    let mut radio = Radio::new(transport);
     radio.set_timeout(EXCHANGE_TIMEOUT);
-    let queried = if query
+    let outcome = if query
         .dispatch_deadline
         .is_some_and(|deadline| !can_dispatch(host.now(), deadline, query.allowance()))
     {
-        Queried {
-            outcome: ReadinessOutcome::Failed(ReadinessError::BudgetExhausted),
-            identity_timed_out: false,
-        }
+        ReadinessOutcome::Failed(ReadinessError::BudgetExhausted)
     } else {
         run_queries(&mut radio, query, cancelled, &mut connection).await
     };
-    let counted = radio.into_transport();
-    let silent = queried.identity_timed_out && counted.silent_first_exchange();
-    let close = host.close(counted.into_inner()).await;
+    let close = host.close(radio.into_transport()).await;
     let closed = close.is_ok();
     connection.close = Some(close);
-    let outcome = match queried.outcome {
+    let outcome = match outcome {
         ReadinessOutcome::Matched | ReadinessOutcome::Cancelled if !closed => {
             ReadinessOutcome::Failed(ReadinessError::Close)
         }
@@ -896,17 +956,7 @@ async fn run_connection<C: ControlHost>(
         }
         outcome => outcome,
     };
-    Observed {
-        connection,
-        outcome,
-        silent_identity_timeout: silent && closed,
-    }
-}
-
-/// What came of asking, before the port is closed.
-struct Queried {
-    outcome: ReadinessOutcome,
-    identity_timed_out: bool,
+    (connection, outcome)
 }
 
 /// Ask which radio it is, and for DV Gateway Mode if that is wanted.
@@ -915,38 +965,27 @@ async fn run_queries<T: Transport>(
     query: Query<'_>,
     cancelled: &AtomicBool,
     connection: &mut ConnectionAttempt,
-) -> Queried {
+) -> ReadinessOutcome {
     if cancelled.load(Ordering::Relaxed) {
-        return Queried {
-            outcome: ReadinessOutcome::Cancelled,
-            identity_timed_out: false,
-        };
+        return ReadinessOutcome::Cancelled;
     }
     let identity = match radio.identify().await {
         Ok(identity) => identity,
-        Err(error) => {
-            let identity_timed_out = matches!(error, Error::Timeout { .. });
-            return Queried {
-                outcome: ReadinessOutcome::Failed(ReadinessError::Cat(error)),
-                identity_timed_out,
-            };
-        }
+        Err(error) => return ReadinessOutcome::Failed(ReadinessError::Cat(error)),
     };
     connection.identity = Some(identity.clone());
-    let mut outcome = ReadinessOutcome::Matched;
     if let Some(expected) = query.expected.identity
         && *expected != identity
     {
-        outcome = ReadinessOutcome::Failed(ReadinessError::IdentityMismatch {
+        return ReadinessOutcome::Failed(ReadinessError::IdentityMismatch {
             expected: expected.clone(),
             actual: identity,
         });
-    } else if query.gateway {
-        outcome = read_gateway(radio, query.expected.gateway, cancelled, connection).await;
     }
-    Queried {
-        outcome,
-        identity_timed_out: false,
+    if query.gateway {
+        read_gateway(radio, query.expected.gateway, cancelled, connection).await
+    } else {
+        ReadinessOutcome::Matched
     }
 }
 
@@ -971,59 +1010,5 @@ async fn read_gateway<T: Transport>(
             }
         }
         Err(error) => ReadinessOutcome::Failed(ReadinessError::Cat(error)),
-    }
-}
-
-/// A connection that counts its writes and the bytes that it receives.
-#[derive(Debug)]
-struct Counted<T> {
-    inner: T,
-    writes_started: u64,
-    writes_completed: u64,
-    received_bytes: u64,
-}
-
-impl<T> Counted<T> {
-    const fn new(inner: T) -> Self {
-        Self {
-            inner,
-            writes_started: 0,
-            writes_completed: 0,
-            received_bytes: 0,
-        }
-    }
-
-    /// Whether one command was sent and not a single byte came back.
-    const fn silent_first_exchange(&self) -> bool {
-        self.writes_started == 1 && self.writes_completed == 1 && self.received_bytes == 0
-    }
-
-    fn into_inner(self) -> T {
-        self.inner
-    }
-}
-
-impl<T: Transport> Transport for Counted<T> {
-    async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
-        self.writes_started = self.writes_started.saturating_add(1);
-        self.inner.write(data).await?;
-        self.writes_completed = self.writes_completed.saturating_add(1);
-        Ok(())
-    }
-
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
-        let count = self.inner.read(buffer).await?;
-        self.received_bytes = self
-            .received_bytes
-            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
-        Ok(count)
-    }
-
-    async fn close(&mut self) -> Result<(), TransportError> {
-        self.inner.close().await
-    }
-
-    fn set_baud_rate(&mut self, baud: NonZeroU32) -> Result<(), TransportError> {
-        self.inner.set_baud_rate(baud)
     }
 }

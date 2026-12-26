@@ -7,18 +7,14 @@ use std::ops::Range;
 
 use kenwood_schema::{DecodedFieldValue, FieldValue};
 
-use super::access_point::AccessPointList;
 use super::aprs_messages::AprsMessages;
 use super::aprs_stations::AprsStations;
-use super::bluetooth::PairedDeviceList;
+use super::part::MemoryPart;
 use super::rx_history::RxHistory;
 use super::schema::FieldDescriptor;
-use super::startup_picture::StartupPicture;
 use crate::error::{SchemaError, ValidationError};
 use crate::file::D750File;
-use crate::protocol::mcp::regions::{
-    ACCESS_POINT_LIST, POSITION_MEMORY, menu_regions, pages_holding, writable_page_for,
-};
+use crate::protocol::mcp::regions::{menu_regions, pages_holding, writable_page_for};
 use crate::radio::Identity;
 use crate::radio::backup::McpBackupReport;
 use crate::radio::programming::PageReplacement;
@@ -116,8 +112,7 @@ impl Configuration {
         })
     }
 
-    /// Take the pages of a backup, with the position memory and the start-up
-    /// pictures if it holds them.
+    /// Take the pages of a backup, with the parts that it was asked for.
     ///
     /// # Errors
     ///
@@ -134,9 +129,7 @@ impl Configuration {
             report
                 .segments
                 .iter()
-                .chain(&report.position_memory)
-                .chain(&report.access_points)
-                .chain(&report.startup_pictures)
+                .chain(&report.parts)
                 .map(|segment| (segment.page, segment.data.clone())),
         )
     }
@@ -145,14 +138,14 @@ impl Configuration {
     ///
     /// The radio is the one that the header names ([`D750Header::identity`]).
     ///
-    /// A file does not say which of its bytes were read from a radio. What a
-    /// standard backup reads counts as read. The paired Bluetooth devices, the
-    /// access points, the position memory, the APRS stations, the APRS messages,
-    /// the history of received D-STAR calls and the start-up picture of a profile
-    /// count as read if the file reaches that far and holds more than one value
-    /// there, because whoever writes a file fills what was not read with a single
-    /// value. A list without a paired device or an empty list of access points can
-    /// look like that, too.
+    /// What a standard backup reads counts as read, and so does each
+    /// [`MemoryPart`] that the header names ([`D750Header::parts`]). When it
+    /// names none, as in a file of the radio or of the official program, a part
+    /// counts as read if the file reaches that far and holds more than one value
+    /// there: whoever writes a file fills what was not read with a single value.
+    /// A list without a paired device or an empty list of access points can look
+    /// like that, too. Of [`MemoryPart::ReceivedLists`] each list counts by itself
+    /// then.
     ///
     /// # Errors
     ///
@@ -160,38 +153,32 @@ impl Configuration {
     /// version or no type of a radio.
     ///
     /// [`D750Header::identity`]: crate::file::D750Header::identity
+    /// [`D750Header::parts`]: crate::file::D750Header::parts
     pub fn from_d750(file: &D750File) -> Result<Self, ConfigurationError> {
-        Self::read_d750(file, false)
-    }
-
-    /// Count a zeroed access point list as read only when the caller knows
-    /// the backup included that list. Zero is also a fill for unread pages.
-    pub(crate) fn read_d750(
-        file: &D750File,
-        include_empty_access_points: bool,
-    ) -> Result<Self, ConfigurationError> {
         let identity = file.header().identity();
+        let named = file.header().parts();
         let image = file.image_bytes();
         let stored = |region: Region| image.get(region.start() as usize..region.end() as usize);
         let mut regions = menu_regions();
-        if include_empty_access_points
-            && stored(ACCESS_POINT_LIST).is_some_and(|bytes| bytes.iter().all(|&byte| byte == 0))
-        {
-            regions.push(ACCESS_POINT_LIST);
-        }
-        let pictures = Profile::ALL.map(StartupPicture::regions);
-        let others = [
-            PairedDeviceList::regions(),
-            AccessPointList::regions(),
-            POSITION_MEMORY.to_vec(),
-            AprsStations::regions(),
-            AprsMessages::regions(),
-            RxHistory::regions(),
-        ];
-        for others in others.into_iter().chain(pictures) {
-            let bytes: Option<Vec<&[u8]>> = others.iter().map(|region| stored(*region)).collect();
-            if bytes.is_some_and(|bytes| holds_more_than_a_fill(&bytes)) {
-                regions.extend(others);
+        let is_named = named.is_some();
+        let parts: Vec<Vec<Region>> = named.map_or_else(
+            || {
+                let received = [
+                    AprsStations::regions(),
+                    AprsMessages::regions(),
+                    RxHistory::regions(),
+                ];
+                let others = MemoryPart::ALL
+                    .into_iter()
+                    .filter(|part| *part != MemoryPart::ReceivedLists);
+                others.map(MemoryPart::regions).chain(received).collect()
+            },
+            |named| named.into_iter().map(MemoryPart::regions).collect(),
+        );
+        for places in parts {
+            let bytes: Option<Vec<&[u8]>> = places.iter().map(|region| stored(*region)).collect();
+            if bytes.is_some_and(|bytes| is_named || holds_more_than_a_fill(&bytes)) {
+                regions.extend(places);
             }
         }
         let pages = pages_holding(&regions).into_iter().map(|page| {
@@ -253,6 +240,16 @@ impl Configuration {
     #[must_use]
     pub fn is_standard(&self) -> bool {
         menu_regions().into_iter().all(|region| self.covers(region))
+    }
+
+    /// The parts of which every byte was read, in the order of
+    /// [`MemoryPart::ALL`].
+    #[must_use]
+    pub fn parts(&self) -> Vec<MemoryPart> {
+        let parts = MemoryPart::ALL.into_iter();
+        parts
+            .filter(|part| self.require(&part.regions()).is_ok())
+            .collect()
     }
 
     /// The bytes of `region`.

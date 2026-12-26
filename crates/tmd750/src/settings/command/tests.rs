@@ -167,10 +167,11 @@ async fn every_value_goes_out_and_comes_back() -> TestResult {
         };
         assert_eq!(difference.setting(), setting);
         assert_eq!(*difference.after(), value, "{setting}");
-        let [undo] = report.undo() else {
+        let undo = report.undo();
+        let [back] = undo.as_slice() else {
             return Err(format!("{setting} has one undo").into());
         };
-        assert_eq!(undo.value(), difference.before(), "{setting}");
+        assert_eq!(back.value(), difference.before(), "{setting}");
         assert_eq!(report.backup_file(), None);
     }
     Ok(())
@@ -362,19 +363,53 @@ async fn a_failed_change_says_how_to_go_back() -> TestResult {
             ("VG 5", "VG 5"),
             ("VG", "VG 5"),
             ("VD 2", "N"),
+            ("VD 2", "N"),
         ],
     );
-    let failed = radio
-        .set_settings([Setting::VoxGain.to(5)?, Setting::VoxDelay.to("750 ms")?])
-        .await;
-    let Err(CommandError::Interrupted { undo, .. }) = failed else {
+    let changes = || {
+        let delay = Setting::VoxDelay.to("750 ms")?;
+        Ok::<_, crate::settings::InvalidValue>([Setting::VoxGain.to(5)?, delay])
+    };
+    let failed = radio.set_settings(changes()?).await;
+    let Err(CommandError::Interrupted {
+        undo, uncertain, ..
+    }) = failed
+    else {
         return Err(format!("{failed:?}").into());
     };
-    assert_eq!(
-        undo,
-        [Setting::VoxGain.to(4)?, Setting::VoxDelay.to("500 ms")?]
-    );
+    let back = [Setting::VoxGain.to(4)?, Setting::VoxDelay.to("500 ms")?];
+    assert_eq!(undo, back);
+    assert_eq!(uncertain, [], "the radio refused the second change");
     radio.into_transport().assert_complete();
+
+    let mut breaks = self::radio(
+        true,
+        &[
+            ("VG", "VG 4"),
+            ("VD", "VD 1"),
+            ("--", ""),
+            ("VG 5", "VG 5"),
+            ("VG", "VG 5"),
+            ("VD 2", "VD 7"),
+        ],
+    );
+    let failed = breaks.set_settings(changes()?).await;
+    let Err(CommandError::Interrupted {
+        undo, uncertain, ..
+    }) = failed
+    else {
+        return Err(format!("{failed:?}").into());
+    };
+    assert_eq!(undo, back);
+    let [delay] = uncertain.as_slice() else {
+        return Err(format!("one setting is in doubt: {uncertain:?}").into());
+    };
+    assert_eq!(
+        delay.to_string(),
+        "Menu 152 VOX Delay: 500 ms -> 750 ms",
+        "the first change was confirmed"
+    );
+    breaks.into_transport().assert_complete();
 
     let mut other = MockTransport::new();
     for (command, reply) in [

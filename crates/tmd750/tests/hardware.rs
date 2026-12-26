@@ -29,7 +29,7 @@ use std::error::Error as StdError;
 use std::sync::atomic::AtomicBool;
 
 use kenwood_tmd750::radio::readiness::{SystemControlHost, await_settled, verify_readiness};
-use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, discover_serial, open_serial};
+use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort, SerialCandidate, discover_serial};
 use kenwood_tmd750::types::{DstarSlot, MemoryChannelAddress};
 use kenwood_tmd750::{Band, Error, McpProbeOutcome, ProtocolError, Radio, RadioModel};
 use kenwood_transport::Transport;
@@ -156,7 +156,7 @@ async fn read_only_hardware_suite() -> TestResult {
     let settle = await_settled(&mut host, &endpoint, &cancelled).await;
     assert!(settle.settled(), "the endpoint did not settle: {settle:?}");
 
-    let mut radio = Radio::new(open_serial(&endpoint.path, DEFAULT_BAUD)?);
+    let mut radio = Radio::new(RadioPort::open(&endpoint.path, DEFAULT_BAUD)?);
     let identity = radio.identify().await?;
     assert_eq!(identity.model, RadioModel::TmD750);
     for reading in read_every_getter(&mut radio).await? {

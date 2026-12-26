@@ -1,7 +1,7 @@
 use super::*;
-use crate::memory::restore::RestorePlan;
+use crate::memory::restore::{OperatingModes, RestorePlan};
 use crate::memory::{ConfigurationError, NotRead};
-use crate::types::{Address, IMAGE_LENGTH_U32, Page};
+use crate::types::{Address, IMAGE_LENGTH_U32, Page, Profile};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -528,10 +528,104 @@ fn a_new_file_can_be_read_and_restores_nothing() -> TestResult {
             assert_eq!(bytes.len(), layout.file_size(), "{layout:?}");
             assert_eq!(D750File::from_bytes(&bytes)?, file, "{layout:?}");
             let read = Configuration::from_d750(&file)?;
-            let plan = RestorePlan::new(&memory, &read, &[])?;
+            let plan = RestorePlan::new(&memory, &read, &[], OperatingModes::Restore)?;
             assert_eq!(plan.replacements(), [], "{layout:?}: the radio holds it");
         }
     }
+    Ok(())
+}
+
+/// The comment in the header of `file`, with its fill.
+fn comment(file: &D750File) -> Option<&[u8]> {
+    file.header().as_bytes().get(64..128)
+}
+
+/// Black start-up pictures and an empty list of Wi-Fi networks, each of one
+/// value.
+fn memory_with_parts() -> Result<Configuration, Box<dyn std::error::Error>> {
+    let mut others = pictures();
+    let networks = MemoryPart::AccessPoints.pages().into_iter();
+    others.extend(networks.map(|page| (page.address().as_u32(), vec![0; page.len()])));
+    memory(&others)
+}
+
+#[test]
+fn a_file_names_the_parts_that_it_holds() -> TestResult {
+    let whole = memory_with_parts()?;
+    let networks = [MemoryPart::AccessPoints];
+    let pictures = Profile::ALL.map(MemoryPart::StartupPicture);
+    let both = [networks.as_slice(), &pictures].concat();
+    for (layout, note, parts) in [
+        (
+            D750Layout::Program,
+            "With networks, pictures 012345",
+            both.as_slice(),
+        ),
+        (D750Layout::Radio, "With networks", &networks),
+    ] {
+        for fill in [UnreadFill::Erased, UnreadFill::Zero] {
+            let file = D750File::from_configuration(&whole, layout, fill)?;
+            let mut expected = note.as_bytes().to_vec();
+            expected.resize(64, 0xFF);
+            assert_eq!(comment(&file), Some(expected.as_slice()), "{layout:?}");
+            assert_eq!(file.header().parts().as_deref(), Some(parts), "{layout:?}");
+            let read = Configuration::from_d750(&D750File::from_bytes(&file.to_bytes())?)?;
+            assert_eq!(read.parts(), parts, "{layout:?}: though it is all zero");
+        }
+    }
+    let standard = memory(&[])?;
+    let file = D750File::from_configuration(&standard, D750Layout::Radio, UnreadFill::Zero)?;
+    assert_eq!(comment(&file), Some([0xFF; 64].as_slice()), "no comment");
+    assert_eq!(file.header().parts(), None);
+    assert_eq!(Configuration::from_d750(&file)?.parts(), []);
+    Ok(())
+}
+
+#[test]
+fn a_file_with_a_note_names_what_is_stored_later() -> TestResult {
+    let whole = memory_with_parts()?;
+    let standard = memory(&[])?;
+    for (comment_before, comment_after) in [
+        (
+            b"With positions".as_slice(),
+            b"With networks, positions".as_slice(),
+        ),
+        (b"With love", b"With love"),
+        (b"", b""),
+    ] {
+        let mut bytes =
+            D750File::from_configuration(&standard, D750Layout::Radio, UnreadFill::Zero)?
+                .to_bytes();
+        for (place, byte) in bytes.iter_mut().skip(64).zip(comment_before) {
+            *place = *byte;
+        }
+        let mut file = D750File::from_bytes(&bytes)?;
+        whole.store(&mut file)?;
+        let mut expected = comment_after.to_vec();
+        expected.resize(64, 0xFF);
+        assert_eq!(comment(&file), Some(expected.as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_part_that_a_note_does_not_name_was_not_read() -> TestResult {
+    let whole = memory_with_parts()?;
+    let file = D750File::from_configuration(&whole, D750Layout::Radio, UnreadFill::Erased)?;
+    let mut bytes = file.to_bytes();
+    let [paired] = MemoryPart::PairedDevices.regions()[..] else {
+        return Err("the list is one region".into());
+    };
+    *bytes
+        .get_mut(D750Header::SIZE + paired.start() as usize)
+        .ok_or("a byte of the list")? = 1;
+    let read = Configuration::from_d750(&D750File::from_bytes(&bytes)?)?;
+    assert_eq!(read.parts(), [MemoryPart::AccessPoints], "the note decides");
+
+    // Another comment says nothing, and the bytes decide.
+    *bytes.get_mut(64).ok_or("the comment")? = b'w';
+    let read = Configuration::from_d750(&D750File::from_bytes(&bytes)?)?;
+    assert_eq!(read.parts(), [MemoryPart::PairedDevices]);
     Ok(())
 }
 

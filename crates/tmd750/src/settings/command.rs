@@ -10,7 +10,7 @@ use super::report::ChangeReport;
 use super::rules::NO_GPS_SENTENCE;
 use super::value::Value;
 use super::view::Difference;
-use crate::error::{Error, debug_is_message};
+use crate::error::{Error, ProtocolError, debug_is_message};
 use crate::radio::Radio;
 use crate::types::{
     AmHighCut, AprsCallsign, Band, BeaconMethod, DstarCallsignEntry, DstarCallsignText, DstarSlot,
@@ -157,7 +157,10 @@ pub enum CommandError {
     #[error("{source}; some of the settings may be changed")]
     Interrupted {
         /// The failure.
-        source: Error,
+        source: Box<Error>,
+        /// The settings of the command that failed. They hold their old or their new
+        /// value. Empty when the radio refused the command, which changes nothing.
+        uncertain: Vec<Difference>,
         /// The changes that put the old values back.
         undo: Vec<Change>,
     },
@@ -292,7 +295,19 @@ impl<T: Transport> Radio<T> {
         }
         for exchange in exchanges {
             if let Err(source) = self.write_command(exchange.command, &exchange.after).await {
-                return Err(CommandError::Interrupted { source, undo });
+                let is_refusal = matches!(
+                    source,
+                    Error::Protocol(
+                        ProtocolError::Rejected { .. } | ProtocolError::NotAvailable { .. }
+                    )
+                );
+                let settings = exchange.command.settings();
+                differences.retain(|change| !is_refusal && settings.contains(&change.setting()));
+                return Err(CommandError::Interrupted {
+                    source: Box::new(source),
+                    uncertain: differences,
+                    undo,
+                });
             }
         }
         Ok(ChangeReport::new(differences, undo, None))

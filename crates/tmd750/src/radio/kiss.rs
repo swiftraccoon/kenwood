@@ -93,7 +93,7 @@ use crate::error::{CommandName, Error, ProtocolError, TimeoutOperation};
 use crate::pc_output::PcOutput;
 use crate::protocol::cat::{Command, LINE_TERMINATOR};
 use crate::radio::Identity;
-use crate::transport::SerialTransport;
+use crate::transport::RadioPort;
 use crate::types::{Band, OperatingMode, SelectableTncMode, TncMode, TncState};
 
 /// How long the radio takes to hand the port over after it has answered the
@@ -160,7 +160,7 @@ const MODEM_REPLY_TIME: Duration = Duration::from_millis(300);
 ///
 /// [`UsbRadio::enter_kiss`]: crate::UsbRadio::enter_kiss
 #[derive(Debug)]
-pub struct KissSession<T: Transport + 'static = SerialTransport> {
+pub struct KissSession<T: Transport + 'static = RadioPort> {
     link: KissLink<T>,
     data_band: Band,
     tnc_before: TncState,
@@ -536,10 +536,10 @@ impl<T: Transport> Radio<T> {
     ///
     /// ```no_run
     /// use kenwood_tmd750::Radio;
-    /// use kenwood_tmd750::transport::{DEFAULT_BAUD, open_serial};
+    /// use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort};
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let port = open_serial("/dev/cu.usbmodem101", DEFAULT_BAUD)?;
+    /// let port = RadioPort::open("/dev/cu.usbmodem101", DEFAULT_BAUD)?;
     /// let mut radio = Radio::new(port);
     /// radio.end_kiss().await?;
     /// println!("{}", radio.identify().await?);

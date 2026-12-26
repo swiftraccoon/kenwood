@@ -45,8 +45,8 @@ impl Plan {
     /// too. An old value that the setting does not accept, for which
     /// [`Value::is_recognized`] is false, is left out: only a backup holds it.
     #[must_use]
-    pub fn undo(&self) -> &[Change] {
-        &self.undo
+    pub fn undo(&self) -> Vec<Change> {
+        self.undo.clone()
     }
 
     /// The settings as they are after the changes.

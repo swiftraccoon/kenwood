@@ -17,8 +17,9 @@
 //! | read and write lists on the memory card | [`memory::card`], [`file::parse_dv_host`], [`file::write_dv_host`] |
 //! | make a start-up picture from a BMP file | [`StartupPicture::from_bmp`] |
 //! | put only some of the memory back | [`memory::restore::RestorePlan`] |
+//! | reset the radio over a connection of your own | [`Radio::reset`] |
 //! | run a programming session of your own | [`Radio::enter_mcp`] and [`radio::programming`] |
-//! | use the radio as a D-STAR modem for a reflector | [`radio::terminal`] |
+//! | use the radio as a D-STAR modem over a connection of your own | [`radio::terminal`] |
 
 // The extractor and proptest are dev-dependencies of the integration tests;
 // the library's own unit-test target sees them too and must name them.
@@ -38,14 +39,14 @@ pub use file::{
 };
 pub use memory::{
     AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, Channels, ChannelsError,
-    Configuration, PairedDevice, PairedDeviceError, PairedDeviceList, PatchPlanner, PatchSet,
-    StartupPicture, StartupPictureError, TerminalGatewayRoute,
+    Configuration, MemoryPart, PairedDevice, PairedDeviceError, PairedDeviceList, PatchPlanner,
+    PatchSet, StartupPicture, StartupPictureError, TerminalGatewayRoute,
 };
 pub use pc_output::PcOutput;
 pub use protocol::cat::{Command, Response};
 pub use protocol::line::{CatLine, CatMnemonic};
 pub use protocol::mcp::regions;
-pub use radio::backup::{BackupExtra, McpBackupOutcome, McpBackupReport, McpBackupStage};
+pub use radio::backup::{McpBackupOutcome, McpBackupReport, McpBackupStage};
 pub use radio::kiss::{KissModeError, KissSession};
 pub use radio::menu::{MenuAssignment, MenuUpdateError, MenuUpdatePlan, ScopedMenuField};
 pub use radio::probe::{McpProbeOutcome, McpProbeReport, McpProbeSegment, McpProbeStage};

@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use super::{Item, Status, StatusEvent};
 use crate::error::{Error, McpError};
 use crate::radio::Radio;
-use crate::transport::SerialTransport;
+use crate::transport::RadioPort;
 use crate::types::Band;
 
 /// The pause after each round of readings, unless [`LiveStatus::set_pause`] sets
@@ -60,7 +60,7 @@ const IN_TURN_PER_ROUND: usize = 2;
 ///
 /// To end it, drop it; the connection closes. [`Self::stop`] gives the connection
 /// back instead.
-pub struct LiveStatus<T: Transport = SerialTransport> {
+pub struct LiveStatus<T: Transport = RadioPort> {
     status: Status,
     /// The connection, unless a reading has it.
     radio: Option<Radio<T>>,
