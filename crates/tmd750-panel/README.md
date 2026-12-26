@@ -5,7 +5,8 @@ Kenwood TM-D750.
 
 The crate is offline: it reads and writes text and bytes that the caller has.
 It opens no port and no file and starts no program. The facts are those of
-firmware 1.02; what is not verified is marked in the documentation of the item.
+firmware 1.02 unless a different version is named. Items mark unverified
+behavior.
 
 To control a radio over USB or Bluetooth use
 [`kenwood-tmd750`](https://github.com/swiftraccoon/kenwood/tree/main/crates/tmd750).
@@ -37,6 +38,7 @@ assert_eq!(start.to_string(), "/sbin/stm32_usbotg_msc_config.sh start");
 | `gpio` | The GPIO lines of the processor |
 | `head` | The command server `ex5240-head` on the serial ports, and a client |
 | `imgutil` | The program that copies boot snapshots |
+| `profile` | The login profile script that starts `ex5240-Head_main` |
 | `services` | The services with their programs, units and files |
 | `snapshot` | The script that makes boot snapshots, and the state of its driver |
 | `usb_gadget` | The USB functions and the scripts that switch them |
@@ -45,3 +47,53 @@ assert_eq!(start.to_string(), "/sbin/stm32_usbotg_msc_config.sh start");
 
 Text has `Display` and `FromStr`, binary data `from_bytes` and `to_bytes`. An
 error has no password.
+
+## Check a reflector list
+
+The reflector cache on a panel running 1.03 contained a letter between the
+reflector name and the address. The following example reads that form and
+keeps both entries. Check the HTTP status and transfer length before passing
+a download to `replace`. A malformed or empty file leaves the old list intact.
+
+```rust
+use tmd750_panel::dstar_hosts::{ReflectorCache, ReflectorName};
+
+let mut cache = ReflectorCache::from_bytes(b"XLX001 A 192.0.2.1\nXLX001 B 192.0.2.2\n")?;
+assert!(cache.replace(b"<html>Unavailable</html>").is_err());
+assert_eq!(cache.lookup(&ReflectorName::new("XLX001")?).count(), 2);
+# Ok::<(), tmd750_panel::Error>(())
+```
+
+## Guard the panel profile
+
+`/etc/profile` sources `/etc/profile.d/ex5240-head.sh` for every login shell.
+The script starts `ex5240-Head_main`, so an interactive SSH login starts a
+second panel program unless the script checks for a running one.
+
+```rust
+use tmd750_panel::profile::guard_head_launch;
+
+let script = "/usr/bin/ex5240-Head_main -diSTM0 &\n";
+let guarded = guard_head_launch(script)?;
+assert!(guarded.contains("[e]x5240-Head_main"));
+# Ok::<(), tmd750_panel::Error>(())
+```
+
+## `QuickBoot`
+
+The panel boots with Ubiquitous `QuickBoot`. The `ubiquitous-snapshot` package
+`1.0-r0.10` owns `/home/root/falcon.ko`, `/home/root/snap.sh` and
+`/home/root/snap_platform`. The kernel also contains a built-in Falcon block
+and storage driver (`drivers/falcon/block.c` and `storage_common.c`), and the
+kernel package's boot file list names the A/B device trees
+`stm32mp151a-ex5240-mx-falcon-a.dtb` and `stm32mp151a-ex5240-mx-falcon-b.dtb`.
+
+`falcon.ko` is a newBSD snapshot driver built for kernel 6.1.158 with the
+`jk-ex5240-0s` platform target. It is not in `/lib/modules`; `snap.sh` loads it
+on demand with `insmod`, creates `/dev/falcon`, and controls it through
+`/proc/falcon`. `imgutil` uses `/dev/falcon` for snapshot image operations, and
+`ex5240-Head_main` runs `bash /home/root/snap.sh`. The `ubiquitous-biosfiles`
+package lists `/boot/bios.bin` and `/boot/s-bios.bin`; the firmware 1.02 root
+filesystem has an empty `/boot`.
+
+`QuickBoot` resume preserves `boot_id` and uptime; it is not a cold boot.

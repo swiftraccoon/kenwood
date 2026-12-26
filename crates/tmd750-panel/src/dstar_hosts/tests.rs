@@ -181,6 +181,45 @@ fn a_repeater_needs_a_callsign_and_correct_values() {
 }
 
 #[test]
+fn a_bad_download_keeps_the_previous_reflectors() -> TestResult {
+    let text = "XLX123 A 192.0.2.1\nXLX123 B xlx.example\nREF001 ref.example\n";
+    let mut cache = ReflectorCache::from_bytes(text.as_bytes())?;
+    let name = ReflectorName::new("XLX123")?;
+    let modules: Vec<_> = cache
+        .lookup(&name)
+        .map(|entry| entry.module.as_ref().map(ModuleLetter::as_str))
+        .collect();
+    assert_eq!(modules, [Some("A"), Some("B")], "both matches in order");
+    assert!(
+        text.lines()
+            .next()
+            .ok_or("first line")?
+            .parse::<Host>()
+            .is_err(),
+        "two-field format stays strict"
+    );
+    for body in [
+        b"# no entries\r\n".as_slice(),
+        b"<!DOCTYPE html>\n",
+        b"403 Forbidden",
+        b"XLX123 A 192.0.2.9\nXLX123 AB invalid\n",
+        b"XLX123 A \xff",
+        b"XLX123 a host",
+        b"XLX123 A bad..host",
+    ] {
+        assert!(cache.replace(body).is_err(), "bad response {body:?}");
+        assert_eq!(write_lines(cache.entries()), text, "previous list intact");
+    }
+    cache.replace(b"\xef\xbb\xbf# new\r\nXLX123,C,192.0.2.9\r\n")?;
+    assert_eq!(
+        write_lines(cache.entries()),
+        "XLX123 C 192.0.2.9\n",
+        "replacement"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_cache_has_a_number() -> TestResult {
     assert_eq!(
         cache_path(CacheKind::Reflector, CacheSlot::new(0)?),

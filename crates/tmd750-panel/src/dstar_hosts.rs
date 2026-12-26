@@ -2,8 +2,8 @@
 //!
 //! A [`HostFile`] has a [`Host`] in every line, [`REPEATER_HOSTS`] a
 //! [`RepeaterHost`]. [`read_lines`] and [`write_lines`] work with both.
-//! [`cache_path`] names the files of the caches, which can have a
-//! [`CacheRecord`].
+//! [`cache_path`] names the numbered caches. For reflector text with a
+//! module letter use [`ReflectorCache`]. [`CacheRecord`] is a binary record.
 //!
 //! ```
 //! use tmd750_panel::dstar_hosts::{Host, HostFile, read_lines, write_lines};
@@ -317,11 +317,131 @@ ranged_number! {
 
 /// The path of the file of a cache, such as `/etc/Reflector_Host_Cache_0.txt`.
 ///
-/// Whether the file has a [`CacheRecord`] or the lines of a [`HostFile`] is
-/// unverified.
+/// On a panel running 1.03, reflector slot 0 held text with three fields
+/// per line and repeater slot 0 held two. Their origin and the contents of
+/// the other slots are unverified.
 #[must_use]
 pub fn cache_path(kind: CacheKind, slot: CacheSlot) -> String {
     format!("/etc/{kind}_Host_Cache_{slot}.txt")
+}
+
+checked_text! {
+    /// A single uppercase ASCII letter between a reflector and its address.
+    pub struct ModuleLetter:
+        "module letter",
+        "one letter from A to Z",
+        |text| matches!(text.as_bytes(), [b'A'..=b'Z']);
+}
+
+checked_text! {
+    /// A reflector name with three uppercase letters and three digits.
+    pub struct ReflectorName:
+        "reflector",
+        "three uppercase ASCII letters and three digits",
+        |text| matches!(text.as_bytes(), [b'A'..=b'Z', b'A'..=b'Z', b'A'..=b'Z', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9']);
+}
+
+/// One reflector, an optional module letter and its address.
+///
+/// [`FromStr`] accepts spaces, tabs and commas as in [`Host`]. It returns
+/// [`Error::InvalidValue`] for a bad field or field count. [`fmt::Display`]
+/// separates the fields with spaces. The meaning of the letter to the
+/// panel and its selection among repeated names are unverified.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReflectorEntry {
+    /// The reflector, for example `XLX001`.
+    pub name: ReflectorName,
+    /// The middle field, if present.
+    pub module: Option<ModuleLetter>,
+    /// The last field.
+    pub address: HostAddress,
+}
+
+impl FromStr for ReflectorEntry {
+    type Err = Error;
+
+    fn from_str(line: &str) -> Result<Self, Error> {
+        let fields: Vec<_> = line
+            .split([' ', '\t', ','])
+            .filter(|field| !field.is_empty())
+            .collect();
+        let (name, module, address) = match fields[..] {
+            [name, address] => (name, None, address),
+            [name, letter, address] => (name, Some(letter.parse()?), address),
+            _ => {
+                return Err(invalid(
+                    "reflector entry",
+                    line,
+                    "a reflector, optional letter and address",
+                ));
+            }
+        };
+        Ok(Self {
+            name: name.parse()?,
+            module,
+            address: address.parse()?,
+        })
+    }
+}
+
+impl fmt::Display for ReflectorEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} ", self.name)?;
+        if let Some(module) = &self.module {
+            write!(formatter, "{module} ")?;
+        }
+        self.address.fmt(formatter)
+    }
+}
+
+/// A nonempty list of reflector entries in file order.
+///
+/// Use [`Self::replace`] only after a successful transfer. The caller checks
+/// the transport status and supplies the complete body. A syntactically valid
+/// prefix alone cannot reveal a truncated download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectorCache(Vec<ReflectorEntry>);
+
+impl ReflectorCache {
+    /// Read the text with [`read_lines`], retaining repeated names.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`read_lines`] or [`Error::Missing`] when
+    /// the file has no entries.
+    pub fn from_bytes(file: &[u8]) -> Result<Self, Error> {
+        let entries = read_lines(file)?;
+        if entries.is_empty() {
+            return Err(Error::Missing {
+                field: "reflector entry",
+            });
+        }
+        Ok(Self(entries))
+    }
+
+    /// Replace all entries together. On failure the old list stays intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::from_bytes`].
+    pub fn replace(&mut self, file: &[u8]) -> Result<(), Error> {
+        *self = Self::from_bytes(file)?;
+        Ok(())
+    }
+
+    /// All entries in file order, suitable for [`write_lines`].
+    #[must_use]
+    pub fn entries(&self) -> &[ReflectorEntry] {
+        &self.0
+    }
+
+    /// All occurrences of this exact name, across modules, in file order.
+    pub fn lookup<'a>(
+        &'a self,
+        name: &'a ReflectorName,
+    ) -> impl Iterator<Item = &'a ReflectorEntry> {
+        self.0.iter().filter(move |entry| &entry.name == name)
+    }
 }
 
 /// A text in a [`CacheRecord`]: printable ASCII that is shorter than the
