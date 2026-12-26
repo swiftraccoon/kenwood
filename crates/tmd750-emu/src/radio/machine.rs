@@ -314,10 +314,29 @@ impl Machine {
         self.devices_mut().set_supply(present);
     }
 
+    /// Let the flash take this long to erase a sector.
+    pub(super) fn set_erase_counts(&mut self, counts: u64) {
+        self.devices_mut().set_erase_counts(counts);
+    }
+
+    /// How many sectors of the flash the unit has erased.
+    pub(super) fn erased_sectors(&self) -> u32 {
+        self.devices().erased_sectors()
+    }
+
     /// Send a message to the unit.
     pub(super) fn send(&mut self, message: &Message) {
+        self.send_with_loss(message, None);
+    }
+
+    /// Send a message to the unit, of which the byte at `lost` gets lost on the
+    /// line.
+    pub(super) fn send_with_loss(&mut self, message: &Message, lost: Option<usize>) {
         self.sequence = self.sequence.wrapping_add(1);
-        let bytes = message.to_bytes(self.sequence);
+        let mut bytes = message.to_bytes(self.sequence);
+        if let Some(at) = lost.filter(|at| *at < bytes.len()) {
+            let _lost = bytes.remove(at);
+        }
         self.devices_mut().receive_from_panel(bytes);
     }
 

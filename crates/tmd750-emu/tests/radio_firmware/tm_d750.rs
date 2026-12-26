@@ -1,5 +1,5 @@
-//! [`UsbRadio`], which has one call for each task, resets, and a status that
-//! is followed.
+//! [`TmD750`], which has one call for each task, resets, and a status that is
+//! followed.
 
 use std::time::Duration;
 
@@ -7,23 +7,23 @@ use kenwood_tmd750::memory::aprs_messages::AprsMessages;
 use kenwood_tmd750::memory::aprs_stations::AprsStations;
 use kenwood_tmd750::memory::rx_history::RxHistory;
 use kenwood_tmd750::memory::{
-    AccessPoint, AccessPointList, AccessPointSecurity, ChannelEdit, ChannelNameEdit,
-    ChannelNameText, MemoryGroup, PairedDeviceList,
+    AccessPoint, AccessPointList, AccessPointSecurity, ChannelEdit, MemoryGroup, PairedDeviceList,
 };
 use kenwood_tmd750::settings::Settings;
 use kenwood_tmd750::types::{
     Band, CatMemoryChannelRecord, ChannelTone, ChannelTransmit, DstarCallsignEntry,
     DstarCallsignText, DstarSlot, Frequency, MemoryChannelAddress, OffsetFrequency, PowerLevel,
-    ResetKind, ShiftDirection, SquelchLevel, ToneCode, ToneMode, VolumeLevel,
+    ResetKind, ShiftDirection, SquelchLevel, StoredChannel, ToneCode, ToneMode, VolumeLevel,
 };
 use kenwood_tmd750::{
-    BackupExtra, Channels, Configuration, LiveStatus, Profile, Setting, StartupPicture, StatusEvent,
+    Channels, Configuration, LiveStatus, MemoryPart, Profile, Setting, StartupPicture, StatusEvent,
 };
 use tmd750_emu::radio::{Connection, Port};
 
 use crate::channels::plain;
 use crate::support::{
-    Failure, TestResult, connect, differences, read_memory, switch_off_and_on, switch_on, usb_radio,
+    Failure, TestResult, connect, differences, find_radio, read_memory, switch_off_and_on,
+    switch_on,
 };
 
 #[tokio::test(start_paused = true)]
@@ -33,7 +33,7 @@ async fn changes_are_undone_and_a_backup_is_restored() -> TestResult {
     let file = |name: &str| files.path().join(name);
     let emulated = switch_on()?;
     let memory = read_memory(&emulated).await?;
-    let mut radio = usb_radio(&emulated).await?;
+    let mut radio = find_radio(&emulated).await?;
     let settings = radio.read_settings().await?;
     let changes = [
         Setting::PowerOnMessage.to("W1AW")?,
@@ -50,8 +50,9 @@ async fn changes_are_undone_and_a_backup_is_restored() -> TestResult {
     let beep = radio.read_setting(Setting::Beep).await?;
     assert!(beep.is_off(), "the beep is {beep}");
 
-    let undo = report.undo().to_vec();
-    let _report = radio.change_settings(file("between.d750"), undo).await?;
+    let _report = radio
+        .change_settings(file("between.d750"), report.undo())
+        .await?;
     let undone = radio.read_settings().await?;
     assert_eq!(settings.differences(&undone), [], "undone");
 
@@ -77,16 +78,17 @@ async fn a_channel_and_a_setting_are_changed_in_one_call() -> TestResult {
     let file = |name: &str| files.path().join(name);
     let emulated = switch_on()?;
     let before = read_memory(&emulated).await?;
-    let mut radio = usb_radio(&emulated).await?;
+    let mut radio = find_radio(&emulated).await?;
 
     let address = MemoryChannelAddress::regular(CHANNEL)?;
     let mut record = CatMemoryChannelRecord::from_channel(plain(146_940_000)?, true);
     let tone = ToneCode::from_decihertz(885).ok_or("88.5 Hz")?;
     let edit = ChannelEdit {
-        source: Some(record.clone()),
+        source: Some(StoredChannel::from_cat_record(&record)?),
         transmit: Some(ChannelTransmit::Minus(OffsetFrequency::new(600_000)?)),
         tone: Some(ChannelTone::Ctcss(tone)),
-        name: Some(ChannelNameEdit::Set(ChannelNameText::new("Club")?)),
+        scan_lockout: Some(true),
+        name: Some("Club".parse()?),
         group: Some(MemoryGroup::new(17)?),
         ..ChannelEdit::default()
     };
@@ -109,7 +111,7 @@ async fn a_channel_and_a_setting_are_changed_in_one_call() -> TestResult {
 
     drop(radio);
     let emulated = switch_off_and_on(emulated)?;
-    let mut radio = usb_radio(&emulated).await?;
+    let mut radio = find_radio(&emulated).await?;
     let mut control = radio.connect().await?;
     assert_eq!(
         control.get_memory_channel(address).await?,
@@ -137,14 +139,15 @@ async fn a_channel_and_a_setting_are_changed_in_one_call() -> TestResult {
 
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
-async fn an_opt_in_backup_reads_the_last_saved_network_after_restart() -> TestResult {
+async fn a_backup_with_the_networks_reads_the_last_one_after_a_restart() -> TestResult {
     let files = tempfile::tempdir()?;
+    let networks = [MemoryPart::AccessPoints];
     let emulated = switch_on()?;
-    let mut radio = usb_radio(&emulated).await?;
+    let mut radio = find_radio(&emulated).await?;
     let network = AccessPoint::new("Example", AccessPointSecurity::Wpa2Psk, "test only")?;
     let saved = network.clone();
     let _report = radio
-        .change_memory_with_access_points(files.path().join("before.d750"), move |memory| {
+        .change_memory_with(files.path().join("before.d750"), &networks, move |memory| {
             let mut list = AccessPointList::read(memory)?;
             list.set(6, saved)?;
             list.store(memory)?;
@@ -155,14 +158,14 @@ async fn an_opt_in_backup_reads_the_last_saved_network_after_restart() -> TestRe
     let emulated = switch_off_and_on(emulated)?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
     let report = radio
-        .backup_mcp_with_extras_until_exit(&[BackupExtra::AccessPoints], || false, |_| {})
+        .backup_mcp_with_parts_until_exit(&networks, || false, |_| async {})
         .await;
     assert!(
         report.has_complete_configuration(),
         "standard pages and exit"
     );
     assert!(
-        report.has_complete(BackupExtra::AccessPoints),
+        report.has_complete(MemoryPart::AccessPoints),
         "all Wi-Fi pages"
     );
     let list = AccessPointList::read(&Configuration::from_backup(&report)?)?;
@@ -176,7 +179,7 @@ async fn an_opt_in_backup_reads_the_last_saved_network_after_restart() -> TestRe
 #[ignore = "requires a TM-D750 deck image"]
 async fn the_lists_that_a_backup_leaves_out_are_read() -> TestResult {
     let emulated = switch_on()?;
-    let mut radio = usb_radio(&emulated).await?;
+    let mut radio = find_radio(&emulated).await?;
     let regions = [
         PairedDeviceList::regions(),
         AccessPointList::regions(),
@@ -217,7 +220,7 @@ async fn every_profile_keeps_its_start_up_picture() -> TestResult {
     let file = |name: &str| files.path().join(name);
     let (first, second) = (picture(0)?, picture(1_000_000)?);
     let emulated = switch_on()?;
-    let mut radio = usb_radio(&emulated).await?;
+    let mut radio = find_radio(&emulated).await?;
     let black = radio.read_startup_picture().await?;
     let report = radio
         .change_startup_picture(file("old.bmp"), &first)
@@ -231,7 +234,7 @@ async fn every_profile_keeps_its_start_up_picture() -> TestResult {
 
     drop(radio);
     let emulated = switch_off_and_on(emulated)?;
-    let mut radio = usb_radio(&emulated).await?;
+    let mut radio = find_radio(&emulated).await?;
     assert!(radio.read_startup_picture().await? == first, "PM Off");
     let stored = radio.read_startup_picture_in(Profile::Pm5).await?;
     assert!(stored == second, "PM5");
@@ -278,8 +281,8 @@ async fn reset(kind: ResetKind) -> Result<AfterReset, Failure> {
     let slot = DstarSlot::new(2)?;
     let emulated = switch_on()?;
     let new = read_memory(&emulated).await?;
-    let mut usb = usb_radio(&emulated).await?;
-    let _report = usb
+    let mut tm_d750 = find_radio(&emulated).await?;
+    let _report = tm_d750
         .change_settings(
             files.path().join("new.d750"),
             [
@@ -288,7 +291,7 @@ async fn reset(kind: ResetKind) -> Result<AfterReset, Failure> {
             ],
         )
         .await?;
-    let mut radio = usb.connect().await?;
+    let mut radio = tm_d750.connect().await?;
     radio.set_frequency(Band::A, Frequency::new(TUNED)?).await?;
     let record = radio.get_channel_record(Band::A).await?;
     let record = CatMemoryChannelRecord::from_channel(record, false);
@@ -305,9 +308,9 @@ async fn reset(kind: ResetKind) -> Result<AfterReset, Failure> {
     radio.reset(kind).await?;
     drop(radio);
 
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let settings = usb.read_settings().await?;
-    let mut radio = usb.connect().await?;
+    // It waits until the radio has started again.
+    let settings = tm_d750.read_settings().await?;
+    let mut radio = tm_d750.connect().await?;
     let frequency = radio.get_frequency(Band::A).await?;
     let callsign = radio.get_dstar_callsign(slot).await?;
     let callsign = callsign.callsign().to_owned();

@@ -37,6 +37,14 @@
 //! test with a paused clock, a session takes only the time of the computation
 //! and goes the same way every time.
 //!
+//! # Faults
+//!
+//! This radio loses no byte and stores everything at once, unless it is told
+//! otherwise. [`add_fault`](EmulatedRadio::add_fault) loses, damages or delays a
+//! message between a computer and the main unit, and
+//! [`set_erase_time`](EmulatedRadio::set_erase_time) makes the flash memory take
+//! its time. Both show what a program does then.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -61,6 +69,7 @@ use kenwood_tmd750::types::{Band, SquelchLevel, VolumeLevel};
 use tokio::time::Instant;
 
 pub use connection::Connection;
+pub use faults::{Direction, Fault};
 pub use host::EmulatedHost;
 pub use panel::Key;
 pub use storage::Storage;
@@ -76,6 +85,7 @@ mod clock;
 mod connection;
 mod devices;
 mod dma;
+mod faults;
 mod flash;
 mod host;
 mod interrupts;
@@ -437,8 +447,70 @@ impl EmulatedRadio {
         })
     }
 
+    /// Let something go wrong with a message between a computer and the main unit.
+    ///
+    /// A fault waits for a message that it fits. Faults of the same
+    /// [`Direction`] happen one after the other: the second counts the messages
+    /// after the one that the first has happened to. They wait on when the radio
+    /// starts again.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn add_fault(&self, fault: Fault) -> Result<()> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.add_fault(fault);
+            Ok(())
+        })
+    }
+
+    /// How many faults have not happened yet.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn waiting_faults(&self) -> Result<usize> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.waiting_faults())
+        })
+    }
+
+    /// Let the flash memory take this long to erase a block of 128 KiB, which
+    /// takes no time at first.
+    ///
+    /// The main unit keeps its settings in the flash. It writes every change to a
+    /// new place, and when a block is full it moves what is still in use and
+    /// erases the block. The answer to a write in programming mode comes after
+    /// that. The main unit answers other requests meanwhile.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn set_erase_time(&self, time: Duration) -> Result<()> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.set_erase_counts(time::counts(time));
+            Ok(())
+        })
+    }
+
+    /// How many blocks of the flash memory the main unit has erased since it was
+    /// switched on.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn erased_blocks(&self) -> Result<u32> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.erased_sectors())
+        })
+    }
+
     /// A computer with this radio at its USB port, for
-    /// `kenwood_tmd750::UsbRadio::find_with`.
+    /// `kenwood_tmd750::TmD750::find_with`.
     #[must_use]
     pub fn host(&self) -> EmulatedHost {
         EmulatedHost::new(self.clone())

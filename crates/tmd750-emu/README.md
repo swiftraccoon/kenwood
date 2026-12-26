@@ -25,7 +25,7 @@ with that image. Then it turns the setting Beep off and keeps what the radio has
 stored:
 
 ```rust,no_run
-use kenwood_tmd750::{Setting, UsbRadio};
+use kenwood_tmd750::{Setting, TmD750};
 use tmd750_emu::radio::{EmulatedRadio, Port};
 use tmd750_fw::release::{FirmwareFile, Part};
 
@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The ports appear when the radio has started.
     drop(emulated.connect(Port::PanelUsb).await?);
 
-    let mut radio = UsbRadio::find_with(emulated.host())?;
+    let mut radio = TmD750::find_with(emulated.host())?;
     let report = radio
         .change_settings("before.d750", [Setting::Beep.to("Off")?])
         .await?;
@@ -77,6 +77,9 @@ radio does with its other parts.
   `kenwood-tmd750` that talks to a radio can use the connection.
 - `receive_packet` and `receive_gps_sentence` give the radio something to
   receive, and `take_sent_packets` returns the packets that it has sent.
+- `add_fault` loses, damages or delays a message between a computer and the
+  main unit, and `set_erase_time` slows the flash memory down, to try what a
+  program does then.
 - Time follows the clock of Tokio. In a test with a paused clock, a session
   takes only its computing time and goes the same way every time.
 

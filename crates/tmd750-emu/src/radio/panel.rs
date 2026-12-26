@@ -584,15 +584,29 @@ impl Panel {
             Port::Bluetooth => part::BLUETOOTH,
         };
         bytes.chunks(PORT_BYTES).map(move |chunk| {
-            let length = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
-            let data = [&length.to_le_bytes()[..], &[0; 2], chunk].concat();
-            Message::new(source, unit_part::PORTS, to_unit::FROM_COMPUTER, &data)
+            Message::new(
+                source,
+                unit_part::PORTS,
+                to_unit::FROM_COMPUTER,
+                &port_data(chunk),
+            )
         })
+    }
+
+    /// Whether a message from the unit carries bytes for a computer.
+    pub(super) const fn is_for_computer(message: &Message) -> bool {
+        matches!(message.kind, from_unit::TO_USB | from_unit::TO_BLUETOOTH)
     }
 }
 
-/// The bytes for a computer in a port message.
-fn port_bytes(data: &[u8]) -> &[u8] {
+/// The data of a port message that carries these bytes.
+pub(super) fn port_data(bytes: &[u8]) -> Vec<u8> {
+    let length = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+    [&length.to_le_bytes()[..], &[0; 2], bytes].concat()
+}
+
+/// The bytes that a port message with this data carries.
+pub(super) fn port_bytes(data: &[u8]) -> &[u8] {
     let Some(([l0, l1, _, _], bytes)) = data.split_first_chunk::<PORT_HEADER_BYTES>() else {
         return &[];
     };

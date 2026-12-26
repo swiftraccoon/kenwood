@@ -2,14 +2,19 @@
 
 use std::time::Duration;
 
+use kenwood_tmd750::memory::MenuFieldId;
+use kenwood_tmd750::protocol::mcp::{ACK, FILL};
 use kenwood_tmd750::types::{
     Address, Band, Frequency, PowerLevel, SelectableMode, SquelchLevel, TuningMode, VolumeLevel,
 };
-use kenwood_tmd750::{PageReplacement, Radio, regions};
+use kenwood_tmd750::{DvGatewayMode, McpProbeOutcome, PageReplacement, Profile, Radio, regions};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::Port;
 
-use crate::support::{TestResult, connect, read_memory, received, switch_off_and_on, switch_on};
+use crate::support::{
+    PORTS_VANISH, TestResult, connect, differences, read_memory, received, switch_off_and_on,
+    switch_on, write, write_memory,
+};
 
 /// Longer than the radio waits for a request in programming mode.
 const TOO_LONG: Duration = Duration::from_millis(1_100);
@@ -44,29 +49,80 @@ async fn the_radio_starts_again_after_a_session() -> TestResult {
     Ok(())
 }
 
+/// A part of a page whose new bytes are all equal is sent as one byte.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
-async fn a_page_is_filled_and_put_back() -> TestResult {
+async fn parts_of_a_page_are_filled_and_put_back() -> TestResult {
     let emulated = switch_on()?;
     let before = read_memory(&emulated).await?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
     let page = regions::writable_page_for(Address::new(0x1_2000)?).ok_or("no such page")?;
     let first = session.read_page(page).await?;
-    for fill in [0x55, 0x00, 0xFF] {
-        session.fill_page(page, fill).await?;
-        let filled = session.read_page(page).await?;
-        assert_eq!(filled, vec![fill; page.len()], "filled with {fill:02x}");
+    let mut held = first.clone();
+    for (front, back) in [(0x55, 0xAA), (0x00, ACK), (0xFF, 0x00)] {
+        let filled = [[front; 128], [back; 128]].concat();
+        let change = PageReplacement::new(page, &held, &filled)?;
+        let requests = change.requests();
+        assert_eq!(requests.len(), 2, "a request for each part");
+        for request in requests {
+            assert_eq!(request.first(), Some(&FILL), "{request:02x?}");
+        }
+        let _report = write(&mut session, &[change]).await?;
+        assert_eq!(session.read_page(page).await?, filled, "both parts");
+        held = filled;
     }
-    let replacement = PageReplacement::new(page, &vec![0xFF; page.len()], &first)?;
-    let _report = session
-        .compare_exchange_pages(&[replacement], |_page| Ok(()), |_progress| {})
-        .await?;
+    let back = PageReplacement::new(page, &held, &first)?;
+    let _report = write(&mut session, &[back]).await?;
     session.exit().await?;
     drop(radio);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(PORTS_VANISH).await;
     let after = read_memory(&emulated).await?;
     assert!(before == after, "the memory is as it was");
+    Ok(())
+}
+
+/// Programming mode does not depend on DV Gateway Mode, as long as the port
+/// takes commands.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn the_gateway_is_turned_on_and_off_in_programming_mode() -> TestResult {
+    const MODE: MenuFieldId = MenuFieldId::DV_DV_GATEWAY_MODE_DV_GATEWAY;
+    const PORT: MenuFieldId = MenuFieldId::RADIO_DV_GATEWAY_INTERFACE;
+
+    let emulated = switch_on()?;
+    let off = read_memory(&emulated).await?;
+    for (mode, stored) in [(DvGatewayMode::Direct, 1), (DvGatewayMode::Terminal, 2)] {
+        let mut on = off.clone();
+        // This test uses USB, and the gateway gets Bluetooth.
+        for (field, value) in [(MODE, stored), (PORT, 2)] {
+            let place = field.field().descriptor.region(Some(Profile::PmOff))?;
+            on.bytes_mut(place)?.copy_from_slice(&[value]);
+        }
+        let found = write_memory(&emulated, &off.replacements(&on)?).await?;
+        assert_eq!(differences(&on, &found)?, Vec::<String>::new(), "{mode}");
+
+        let mut radio = connect(&emulated, Port::PanelUsb).await?;
+        assert_eq!(radio.get_dv_gateway_mode().await?, mode, "Menu 650");
+        let report = radio.probe_mcp(|| false).await;
+        assert!(
+            matches!(report.outcome, McpProbeOutcome::AwaitingCatVerification),
+            "{:?}",
+            report.outcome
+        );
+        drop(radio);
+        tokio::time::sleep(PORTS_VANISH).await;
+        let mut radio = connect(&emulated, Port::PanelUsb).await?;
+        let report = radio.backup_mcp_until_exit(|| false, |_| async {}).await;
+        assert!(report.has_complete_configuration(), "{:?}", report.outcome);
+        drop(radio);
+        tokio::time::sleep(PORTS_VANISH).await;
+
+        let found = write_memory(&emulated, &on.replacements(&off)?).await?;
+        assert_eq!(differences(&off, &found)?, Vec::<String>::new(), "back");
+        let mut radio = connect(&emulated, Port::PanelUsb).await?;
+        assert_eq!(radio.get_dv_gateway_mode().await?, DvGatewayMode::Off);
+    }
     Ok(())
 }
 

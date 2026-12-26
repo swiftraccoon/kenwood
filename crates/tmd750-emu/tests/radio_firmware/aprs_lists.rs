@@ -4,7 +4,6 @@
 use std::time::Duration;
 
 use ax25_codec::Ax25Packet;
-use kenwood_tmd750::Configuration;
 use kenwood_tmd750::memory::aprs_messages::{
     APRS_MESSAGE_CAPACITY, APRS_MESSAGE_RECORD_SIZE, AprsMessage, AprsMessages, MessageState,
 };
@@ -15,9 +14,10 @@ use kenwood_tmd750::memory::mic_e::{MicEFamily, MicETypeCode, MicETypeCodeTables
 use kenwood_tmd750::types::{
     AprsCallsign, Band, ClockComponents, RealTimeClock, Region, SelectableTncMode,
 };
+use kenwood_tmd750::{Configuration, MemoryPart};
 use tmd750_emu::radio::{EmulatedRadio, Port};
 
-use crate::support::{Failure, Findings, TestResult, connect, switch_on};
+use crate::support::{Failure, Findings, TestResult, connect, find_radio, switch_on};
 
 /// From the end of a programming session until the ports have vanished.
 const PORTS_VANISH: Duration = Duration::from_secs(1);
@@ -83,7 +83,7 @@ fn transmitted(emulated: &EmulatedRadio) -> Result<Vec<String>, Failure> {
 async fn read(emulated: &EmulatedRadio, regions: &[Region]) -> Result<Configuration, Failure> {
     let mut radio = connect(emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
-    let memory = session.read_regions(regions, |_progress| {}).await?;
+    let memory = session.read_regions(regions, |_progress| async {}).await?;
     session.exit().await?;
     drop(radio);
     tokio::time::sleep(PORTS_VANISH).await;
@@ -108,7 +108,7 @@ async fn write(
     let mut radio = connect(emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
     let _report = session
-        .compare_exchange_pages(&pages, |_page| Ok(()), |_progress| {})
+        .compare_exchange_pages(&pages, |_page| async { Ok(()) }, |_progress| async {})
         .await?;
     session.exit().await?;
     drop(radio);
@@ -558,19 +558,23 @@ fn written_message() -> Result<[u8; APRS_MESSAGE_RECORD_SIZE], Failure> {
     Ok(record)
 }
 
+/// What became of each message, the newest first.
+fn states(messages: &AprsMessages) -> Vec<MessageState> {
+    messages.iter().map(AprsMessage::state).collect()
+}
+
+/// The radio has sent a message again that nobody acknowledges.
+const BETWEEN_TRANSMISSIONS: Duration = Duration::from_secs(70);
+
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_stored_message_is_sent_only_when_the_radio_had_it() -> TestResult {
-    const BETWEEN_TRANSMISSIONS: Duration = Duration::from_secs(70);
     let emulated = listening_radio().await?;
     let empty = read_lists(&emulated).await?;
     let mut written = empty.clone();
     put(&mut written, MESSAGE_ORDER, &[0])?;
     put(&mut written, MESSAGE_RECORDS, &written_message()?)?;
     let messages = AprsMessages::read(&written)?;
-    let states = |messages: &AprsMessages| -> Vec<MessageState> {
-        messages.iter().map(AprsMessage::state).collect()
-    };
     assert_eq!(states(&messages), [MessageState::Sending { left: 5 }]);
 
     // The library puts the message into the radio, which does not send it.
@@ -593,6 +597,66 @@ async fn a_stored_message_is_sent_only_when_the_radio_had_it() -> TestResult {
     hear(&emulated, ["W1AW>APRS::N0CALL-7 :ack7"]).await?;
     let found = AprsMessages::read(&read_lists(&emulated).await?)?;
     assert_eq!(states(&found), [MessageState::Acknowledged]);
+    Ok(())
+}
+
+/// A message that was being sent when the backup was made comes back with the
+/// other ones, but is not sent again. The radio goes on with its lists.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_restore_brings_the_lists_back_and_sends_nothing() -> TestResult {
+    let parts = [MemoryPart::ReceivedLists];
+    let files = tempfile::tempdir()?;
+    let file = |name: &str| files.path().join(name);
+    let emulated = listening_radio().await?;
+    hear(&emulated, ["ONE>APRS:>", "TWO>APRS::N0CALL-7 :first"]).await?;
+    let before = read_lists(&emulated).await?;
+    let mut written = before.clone();
+    put(&mut written, MESSAGE_ORDER, &[1, 0])?;
+    put(&mut written, MESSAGE_RECORDS + 128, &written_message()?)?;
+    write(&emulated, &before, &written).await?;
+
+    let mut radio = find_radio(&emulated).await?;
+    let saved = radio.back_up_with(file("saved"), &parts).await?;
+    let found = states(&AprsMessages::read(&saved)?);
+    assert!(
+        matches!(
+            found[..],
+            [MessageState::Sending { .. }, MessageState::Unread]
+        ),
+        "{found:?}"
+    );
+    let _report = radio
+        .change_memory_with(file("held"), &parts, |memory| {
+            AprsStations::default().store(memory)?;
+            AprsMessages::default().store(memory)?;
+            Ok(())
+        })
+        .await?;
+    let _sent = transmitted(&emulated)?;
+    let _report = radio
+        .restore_with(file("emptied"), file("saved"), &parts)
+        .await?;
+    listen(&emulated).await?;
+    tokio::time::sleep(BETWEEN_TRANSMISSIONS).await;
+    assert_eq!(transmitted(&emulated)?, [""; 0], "nothing is sent");
+
+    let restored = read_lists(&emulated).await?;
+    let stations = AprsStations::read(&restored)?;
+    assert_eq!(stations, AprsStations::read(&saved)?, "the stations");
+    listen(&emulated).await?;
+    hear(&emulated, ["TWO>APRS::N0CALL-7 :second"]).await?;
+    let messages = AprsMessages::read(&read_lists(&emulated).await?)?;
+    let texts: Vec<String> = messages.iter().map(AprsMessage::text).collect();
+    assert_eq!(texts, ["second", "hello", "first"]);
+    assert_eq!(
+        states(&messages),
+        [
+            MessageState::Unread,
+            MessageState::NotAcknowledged,
+            MessageState::Unread
+        ]
+    );
     Ok(())
 }
 

@@ -10,6 +10,7 @@ use kenwood_tmd750::transport::{KENWOOD_VID, SerialCandidate, TMD750_PANEL_PID};
 use kenwood_transport::TransportError;
 
 use super::{Connection, EmulatedRadio, Port};
+use crate::error::EmuError;
 
 /// Name of the operation panel's USB port.
 const PANEL_USB_PATH: &str = "tmd750-emu/panel-usb";
@@ -17,7 +18,7 @@ const PANEL_USB_PATH: &str = "tmd750-emu/panel-usb";
 /// A computer with an [`EmulatedRadio`] at its USB port.
 ///
 /// This is a [`ControlHost`], so
-/// `kenwood_tmd750::UsbRadio::find_with` finds the radio with it. The port is
+/// `kenwood_tmd750::TmD750::find_with` finds the radio with it. The port is
 /// listed while the radio runs and has finished its start.
 #[derive(Debug, Clone)]
 pub struct EmulatedHost {
@@ -28,6 +29,15 @@ impl EmulatedHost {
     pub(super) const fn new(radio: EmulatedRadio) -> Self {
         Self { radio }
     }
+}
+
+/// `error` as the operating system reports it.
+fn refused(error: EmuError) -> io::Error {
+    let kind = match error {
+        EmuError::PortInUse { .. } => io::ErrorKind::ResourceBusy,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error)
 }
 
 impl ControlHost for EmulatedHost {
@@ -53,15 +63,16 @@ impl ControlHost for EmulatedHost {
     /// Open the panel's USB port. The radio takes any speed.
     ///
     /// # Errors
-    /// Returns [`TransportError::Open`] when there is no such port, when it is
-    /// open already, or when the radio has stopped.
+    /// Returns [`TransportError::Open`] when there is no such port
+    /// ([`io::ErrorKind::NotFound`]), when it is open already
+    /// ([`io::ErrorKind::ResourceBusy`]), or when the radio has stopped.
     fn open(
         &mut self,
         endpoint: &SerialCandidate,
         _baud: NonZeroU32,
     ) -> Result<Connection, TransportError> {
         let opened = if endpoint.path == PANEL_USB_PATH {
-            self.radio.open(Port::PanelUsb).map_err(io::Error::other)
+            self.radio.open(Port::PanelUsb).map_err(refused)
         } else {
             Ok(None)
         };

@@ -153,6 +153,71 @@ async fn what_a_radio_keeps_can_be_used_again() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
+async fn messages_go_wrong_on_their_way() -> TestResult {
+    const DELAY: Duration = Duration::from_millis(700);
+    let radio = EmulatedRadio::power_on(&image())?;
+    let mut connection = radio.connect(Port::PanelUsb).await?;
+    for fault in [
+        Fault::lost(Direction::ToRadio),
+        Fault::byte_lost(Direction::ToRadio, 0),
+        Fault::byte_changed(Direction::ToRadio, 0, b'!'),
+        // The first byte of the computer behind those of the panel.
+        Fault::line_byte_lost(20),
+        Fault::lost(Direction::ToComputer),
+    ] {
+        radio.add_fault(fault.clone())?;
+        let answer = ask(&mut connection).await;
+        assert!(
+            matches!(&answer, Err(TransportError::Read(error))
+                if error.kind() == io::ErrorKind::TimedOut),
+            "{fault:?}: {answer:?}"
+        );
+        assert_eq!(radio.waiting_faults()?, 0, "{fault:?}: it has happened");
+        let _answer = ask(&mut connection).await?;
+    }
+    for direction in [Direction::ToRadio, Direction::ToComputer] {
+        radio.add_fault(Fault::late(direction, DELAY))?;
+        let asked = Instant::now();
+        let _answer = ask(&mut connection).await?;
+        let took = asked.elapsed();
+        assert!(
+            (DELAY..DELAY + Duration::from_millis(10)).contains(&took),
+            "{direction:?}: {took:?}"
+        );
+    }
+    // An answer that is late when the radio starts again never arrives. A fault
+    // that has not happened waits on.
+    radio.add_fault(Fault::late(Direction::ToComputer, DELAY))?;
+    connection.write(b"?\r?E").await?;
+    radio.add_fault(Fault::lost(Direction::ToRadio).starting_with(b"?\r"))?;
+    tokio::time::sleep(DELAY).await;
+    assert!(is_disconnected(&ask(&mut connection).await), "no answer");
+    assert_eq!(radio.waiting_faults()?, 1, "the other one");
+    let mut connection = radio.connect(Port::PanelUsb).await?;
+    assert!(ask(&mut connection).await.is_err(), "it happens now");
+    assert_eq!(ask(&mut connection).await?[0], 1, "the next is answered");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_flash_can_take_its_time() -> TestResult {
+    let radio = EmulatedRadio::power_on(&image())?;
+    // The program erases a block when its supply goes, and does not wait before
+    // it stores the count of its starts.
+    for (time, stored, erased) in [(0, 1, 1), (1, 0, 2), (1, 0, 3)] {
+        radio.set_erase_time(Duration::from_millis(time))?;
+        let mut connection = radio.connect(Port::PanelUsb).await?;
+        connection.write(b"?E").await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut connection = radio.connect(Port::PanelUsb).await?;
+        let [starts, ..] = ask(&mut connection).await?;
+        assert_eq!(starts, stored, "with {time} ms");
+        assert_eq!(radio.erased_blocks()?, erased, "over the new start");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_program_that_fails_stops_the_radio() -> TestResult {
     // An instruction that is not defined.
     let program = release([0x1000, 0x100, 0x100], &[0xE7F0_00F0]);
@@ -184,9 +249,11 @@ async fn a_computer_finds_the_usb_port() -> TestResult {
     let baud = std::num::NonZeroU32::new(9_600).ok_or("zero")?;
     let mut connection = host.open(port, baud)?;
     assert_eq!(ask(&mut connection).await?[0], 0, "it answers");
+    let taken = host.open(port, baud);
     assert!(
-        matches!(host.open(port, baud), Err(TransportError::Open { .. })),
-        "the port is taken"
+        matches!(&taken, Err(TransportError::Open { source, .. })
+            if source.kind() == io::ErrorKind::ResourceBusy),
+        "{taken:?}"
     );
     host.close(connection).await?;
     let mut other = port.clone();

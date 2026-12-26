@@ -11,7 +11,7 @@ use nmea_codec::{NmeaError, RawSentence, Sentence, Waypoint};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
 use crate::support::{
-    Failure, Findings, TestResult, change_settings, connect, packet, switch_on, usb_radio,
+    Failure, Findings, TestResult, change_settings, connect, find_radio, packet, switch_on,
 };
 
 /// A radio that sends GPS data and the packets of band B to the panel's USB
@@ -66,8 +66,11 @@ async fn gps_receiver(emulated: &EmulatedRadio) -> Result<std::convert::Infallib
 #[ignore = "requires a TM-D750 deck image"]
 async fn the_position_is_read_with_one_call() -> TestResult {
     let emulated = switch_on()?;
-    let mut usb = usb_radio(&emulated).await?;
-    let wrong_port = usb.read_position().await.map_err(|error| error.to_string());
+    let mut tm_d750 = find_radio(&emulated).await?;
+    let wrong_port = tm_d750
+        .read_position()
+        .await
+        .map_err(|error| error.to_string());
     assert!(
         wrong_port
             .as_ref()

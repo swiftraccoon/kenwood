@@ -11,17 +11,17 @@ use kenwood_tmd750::memory::position::{
     PositionMemory, PositionNumber, PositionSymbol, StoredPosition,
 };
 use kenwood_tmd750::memory::repeater_list::{
-    REPEATER_RECORD_SIZE, RepeaterFrequency, RepeaterList, RepeaterListKind, RepeaterRecord,
-    RepeaterShift,
+    CountryIndex, GroupIndex, RegionIndex, RepeaterFrequency, RepeaterList, RepeaterListKind,
+    RepeaterOffset, RepeaterPlace, RepeaterRecord, RepeaterShift,
 };
 use kenwood_tmd750::memory::vfo::VfoMemory;
 use kenwood_tmd750::memory::voice_message::{
     VoiceMessageNumber, VoiceMessages, VoiceRepeat, VoiceRepeatInterval,
 };
-use kenwood_tmd750::memory::{CallChannel, ChannelNameText, MemoryGroup, StoredText};
+use kenwood_tmd750::memory::{CallChannel, MemoryGroup, StoredText};
 use kenwood_tmd750::types::{
-    Band, CatMemoryChannelRecord, ClockComponents, Frequency, MemoryChannelAddress, OperatingMode,
-    Place, Profile, RealTimeClock, Region, SelectableMode, ShiftDirection, StoredCallsign,
+    Band, CatMemoryChannelRecord, ClockComponents, DstarCallsign, Frequency, MemoryChannelAddress,
+    OperatingMode, Place, Profile, RealTimeClock, Region, SelectableMode, ShiftDirection,
     TransmitSetting, TuningMode,
 };
 use kenwood_tmd750::{Channels, Configuration, Error, ProtocolError};
@@ -35,7 +35,7 @@ use crate::support::{
 };
 
 /// Change the memory, and check that the radio stores it like this.
-async fn write<E: Into<Failure>>(
+pub(crate) async fn write<E: Into<Failure>>(
     emulated: &EmulatedRadio,
     before: &Configuration,
     change: impl FnOnce(&mut Configuration) -> Result<(), E>,
@@ -159,7 +159,7 @@ async fn change(
     let mut radio = connect(emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
     let _report = session
-        .compare_exchange_pages(&pages, |_page| Ok(()), |_progress| {})
+        .compare_exchange_pages(&pages, |_page| async { Ok(()) }, |_progress| async {})
         .await?;
     session.exit().await?;
     drop(radio);
@@ -239,8 +239,8 @@ async fn callsigns_and_codes_are_stored_as_written() -> TestResult {
     let memory = read_memory(&emulated).await?;
 
     let callsigns = CallsignList::from_entries(vec![
-        CallsignEntry::new(text("One")?, StoredCallsign::new("W1AW")?, text("first")?)?,
-        CallsignEntry::new(text("Two")?, StoredCallsign::new("K1ZZ")?, text("")?)?,
+        CallsignEntry::new(text("One")?, DstarCallsign::new("W1AW")?, text("first")?),
+        CallsignEntry::new(text("Two")?, DstarCallsign::new("K1ZZ")?, text("")?),
     ])?;
     let memory = write(&emulated, &memory, |memory| callsigns.store(memory)).await?;
     assert_eq!(CallsignList::read(&memory)?, callsigns, "callsigns");
@@ -309,10 +309,10 @@ async fn channels_with_names_and_groups_are_stored_and_recalled() -> TestResult 
         MemoryChannelAddress::regular(999)?,
     );
     let (local, far) = (MemoryGroup::new(0)?, MemoryGroup::new(29)?);
-    channels.set_name(first, &ChannelNameText::new("First")?);
-    channels.set_name(last, &ChannelNameText::new("Last")?);
-    channels.set_group_name(local, &ChannelNameText::new("Local")?);
-    channels.set_group_name(far, &ChannelNameText::new("Far")?);
+    channels.set_name(first, "First".parse()?);
+    channels.set_name(last, "Last".parse()?);
+    channels.set_group_name(local, "Local".parse()?);
+    channels.set_group_name(far, "Far".parse()?);
     channels.set_group(first, far)?;
     let memory = write(&emulated, &memory, |memory| channels.store(memory)).await?;
     assert_eq!(Channels::read(&memory)?, channels, "names and groups");
@@ -382,8 +382,8 @@ async fn the_stored_vfo_frequencies_are_those_after_a_start() -> TestResult {
     let profile = Profile::PmOff;
     let (on_a, on_b) = (Frequency::new(146_520_000)?, Frequency::new(446_000_000)?);
     let mut vfo = VfoMemory::read(&memory, profile)?;
-    let _range = vfo.tune_frequency(Band::A, on_a)?;
-    let _range = vfo.tune_frequency(Band::B, on_b)?;
+    let _tuned = vfo.tune_frequency(Band::A, on_a)?;
+    let _tuned = vfo.tune_frequency(Band::B, on_b)?;
     let _memory = write(&emulated, &memory, |memory| vfo.store(memory)).await?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
     assert_eq!(radio.get_frequency(Band::A).await?, on_a, "band A");
@@ -393,19 +393,24 @@ async fn the_stored_vfo_frequencies_are_those_after_a_start() -> TestResult {
 
 /// A repeater whose input is 0.6 or 5 MHz away.
 pub(crate) fn repeater(name: &str, callsign: &str, hz: u32) -> Result<RepeaterRecord, Failure> {
-    let empty = RepeaterRecord::from_bytes([0; REPEATER_RECORD_SIZE])?;
-    let mut record = empty.ok_or("the record says that it is unused")?;
     let (offset, shift) = if hz < 300_000_000 {
         (600_000, RepeaterShift::Minus)
     } else {
         (5_000_000, RepeaterShift::Plus)
     };
+    let mut record = RepeaterRecord::repeater(
+        DstarCallsign::new(callsign)?,
+        RepeaterFrequency::new(hz)?,
+        shift,
+        RepeaterOffset::new(offset)?,
+        RepeaterPlace {
+            region: RegionIndex::new(0)?,
+            country: CountryIndex::new(0)?,
+            group: GroupIndex::new(0)?,
+        },
+    )?;
     record.set_name(text(name)?);
-    record.set_callsign(StoredCallsign::new(callsign)?)?;
-    record.set_gateway(StoredCallsign::new("W1AW   G")?)?;
-    record.set_frequency(RepeaterFrequency::new(hz)?);
-    record.set_offset(RepeaterFrequency::new(offset)?);
-    record.set_shift(shift);
+    record.set_gateway(Some(DstarCallsign::with_module("W1AW", 'G')?));
     Ok(record)
 }
 

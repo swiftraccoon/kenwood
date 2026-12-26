@@ -6,7 +6,7 @@ use ax25_codec::Ax25Packet;
 use kenwood_tmd750::types::{
     Frequency, PacketDataRate, SelectableMode, SelectableTncMode, TncMode, TncState, TuningMode,
 };
-use kenwood_tmd750::{Band, Error, KissSession, ProtocolError, Radio, Setting, usb};
+use kenwood_tmd750::{Band, Error, KissSession, ProtocolError, Radio, Setting, tm_d750};
 use kenwood_transport::{Transport, TransportError};
 use kiss_link::{
     DataRate, Duplex, KissLink, KissLinkError, KissSettings, Persistence, Received, SlotTime,
@@ -17,8 +17,8 @@ use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
 use crate::engine::store_a_repeater;
 use crate::support::{
-    Failure, Findings, TestResult, change_settings, connect, packet, switch_off_and_on, switch_on,
-    usb_radio,
+    Failure, Findings, TestResult, change_settings, connect, find_radio, packet, switch_off_and_on,
+    switch_on,
 };
 
 /// A line that takes some milliseconds for a frame, so that a call can be
@@ -328,18 +328,18 @@ async fn kiss_mode_begins_and_ends_on_either_band() -> TestResult {
 #[ignore = "requires a TM-D750 deck image"]
 async fn the_menu_names_the_data_band_of_before() -> TestResult {
     let emulated = radio_with("USB (Panel)").await?;
-    let mut usb = usb_radio(&emulated).await?;
-    let menu = usb.read_setting(Setting::AprsDataBand).await?;
+    let mut tm_d750 = find_radio(&emulated).await?;
+    let menu = tm_d750.read_setting(Setting::AprsDataBand).await?;
     assert_eq!(menu, "A Band", "a new radio");
 
-    let kiss = usb.enter_kiss(Band::B).await?;
+    let kiss = tm_d750.enter_kiss(Band::B).await?;
     drop(kiss.exit().await?);
-    let menu = usb.read_setting(Setting::AprsDataBand).await?;
+    let menu = tm_d750.read_setting(Setting::AprsDataBand).await?;
     assert_eq!(menu, "A Band", "after a session on band B");
 
     // The program does not end KISS mode.
-    drop(usb.enter_kiss(Band::B).await?);
-    let menu = usb.read_setting(Setting::AprsDataBand).await?;
+    drop(tm_d750.enter_kiss(Band::B).await?);
+    let menu = tm_d750.read_setting(Setting::AprsDataBand).await?;
     assert_eq!(menu, "B Band", "after a program was stopped");
 
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
@@ -537,7 +537,7 @@ async fn kiss_mode_is_ended_while_another_port_has_the_commands() -> TestResult 
         }
         drop(connection);
         assert_eq!(other.get_squelch(Band::A).await?, level, "meanwhile");
-        radio = usb_radio(&emulated).await?.connect().await?;
+        radio = find_radio(&emulated).await?.connect().await?;
         let tnc = radio.get_tnc_mode().await?;
         assert_eq!(tnc.mode, TncMode::Off, "in a frame: {is_in_a_frame}");
         assert_eq!(other.get_squelch(Band::A).await?, level, "after that");
@@ -639,12 +639,15 @@ async fn a_message_is_acknowledged_in_aprs_mode() -> TestResult {
 async fn one_call_begins_kiss_mode_and_ends_one_that_was_left_on() -> TestResult {
     let files = tempfile::tempdir()?;
     let emulated = switch_on()?;
-    let mut radio = usb_radio(&emulated).await?;
+    let mut radio = find_radio(&emulated).await?;
     let Err(error) = radio.enter_kiss(Band::A).await else {
         return Err("a new radio has the packets at the main unit".into());
     };
     assert!(
-        matches!(error.failure(), usb::Failure::Radio(Error::KissOnOtherPort)),
+        matches!(
+            error.failure(),
+            tm_d750::Failure::Radio(Error::KissOnOtherPort)
+        ),
         "{error}"
     );
     let to_panel = Setting::KissInterface.to("USB (Panel)")?;

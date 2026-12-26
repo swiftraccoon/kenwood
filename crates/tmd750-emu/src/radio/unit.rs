@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use super::Port;
+use super::faults::{Direction, Fault, Passage};
 use super::machine::Machine;
 #[cfg(test)]
 use super::machine::WatchedWrites;
@@ -11,6 +12,7 @@ use super::panel::{Knob, Panel};
 use super::storage::{Program, Storage};
 use super::time::{COUNTS_PER_MILLISECOND, COUNTS_PER_SECOND};
 use crate::error::{EmuError, Result};
+use crate::link::Message;
 use crate::panel_update::PanelLine;
 
 /// From power-up until the main unit answers a computer.
@@ -25,9 +27,15 @@ pub(super) struct Unit {
     program: Program,
     machine: Machine,
     panel: Panel,
+    /// The way of a computer's messages between the panel and the main unit.
+    passage: Passage,
     /// The serial line to the program of the operation panel, when the panel
     /// stand-in does not answer the main unit itself.
     line: Option<Box<dyn PanelLine + Send>>,
+    /// How long the flash takes to erase a sector, in timer counts.
+    erase_counts: u64,
+    /// The sectors that were erased before the last start.
+    erased_sectors: u32,
     /// When the main unit was powered up last.
     started_at: u64,
     /// Why the radio no longer runs.
@@ -56,7 +64,10 @@ impl Unit {
             machine: Machine::power_up(program.code(), flash)?,
             program,
             panel: Panel::new(pictures),
+            passage: Passage::default(),
             line,
+            erase_counts: 0,
+            erased_sectors: 0,
             started_at: 0,
             stopped: None,
         })
@@ -109,19 +120,50 @@ impl Unit {
                 self.start_again()?;
                 continue;
             }
-            let stop = until.min(self.panel.next_event());
+            let stop = self.next_arrival(until).min(self.panel.next_event());
             self.machine.run(stop - self.started_at)?;
             while let Some(message) = self.machine.next_message() {
-                self.panel.take(&message, self.now());
+                self.take(message);
             }
             for message in self.panel.follow(self.now()) {
                 self.machine.send(&message);
             }
+            self.deliver();
             if port.is_some_and(|port| self.panel.has_received(port)) {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// When the next message of a computer arrives, or `until` if that is
+    /// earlier.
+    fn next_arrival(&self, until: u64) -> u64 {
+        self.passage
+            .next_arrival()
+            .map_or(until, |due| until.min(due))
+    }
+
+    /// Take a message from the main unit.
+    fn take(&mut self, message: Message) {
+        let now = self.now();
+        if Panel::is_for_computer(&message) {
+            self.passage.send(Direction::ToComputer, message, now);
+        } else {
+            self.panel.take(&message, now);
+        }
+    }
+
+    /// Hand over the messages of a computer that have arrived.
+    fn deliver(&mut self) {
+        let now = self.now();
+        while let Some(arrival) = self.passage.arrival(Direction::ToRadio, now) {
+            self.machine
+                .send_with_loss(&arrival.message, arrival.lost_byte);
+        }
+        while let Some(arrival) = self.passage.arrival(Direction::ToComputer, now) {
+            self.panel.take(&arrival.message, now);
+        }
     }
 
     /// Let the main unit and the program of the operation panel run together.
@@ -137,15 +179,17 @@ impl Unit {
                     self.machine.receive_from_panel(bytes);
                 }
             }
-            self.machine.run(until - self.started_at)?;
+            let stop = self.next_arrival(until);
+            self.machine.run(stop - self.started_at)?;
             let mut sent = false;
             while let Some((message, bytes)) = self.machine.next_message_and_bytes() {
-                self.panel.take(&message, self.now());
                 if let Some(line) = &mut self.line {
                     line.send(&bytes)?;
                     sent |= message.kind == 0x0010_0401;
                 }
+                self.take(message);
             }
+            self.deliver();
             if sent && let Some(line) = &mut self.line {
                 let deadline = Instant::now() + Duration::from_millis(10);
                 let bytes = line.receive(deadline)?;
@@ -162,9 +206,32 @@ impl Unit {
 
     /// Send a computer's bytes to the main unit.
     pub(super) fn send(&mut self, port: Port, bytes: &[u8]) {
+        let now = self.now();
         for message in Panel::from_computer(port, bytes) {
-            self.machine.send(&message);
+            self.passage.send(Direction::ToRadio, message, now);
         }
+        self.deliver();
+    }
+
+    /// Let a fault happen to a message of a computer.
+    pub(super) fn add_fault(&mut self, fault: Fault) {
+        self.passage.add_fault(fault);
+    }
+
+    /// How many faults have not happened yet.
+    pub(super) fn waiting_faults(&self) -> usize {
+        self.passage.waiting_faults()
+    }
+
+    /// Let the flash take this long to erase a sector.
+    pub(super) fn set_erase_counts(&mut self, counts: u64) {
+        self.erase_counts = counts;
+        self.machine.set_erase_counts(counts);
+    }
+
+    /// How many sectors of the flash were erased since the radio was switched on.
+    pub(super) fn erased_sectors(&self) -> u32 {
+        self.erased_sectors + self.machine.erased_sectors()
     }
 
     /// Turn a knob of band A (0) or band B (1) to a level.
@@ -188,7 +255,7 @@ impl Unit {
 
     /// Send a message from the panel to the main unit.
     #[cfg(test)]
-    pub(super) fn send_message(&mut self, message: &crate::link::Message) {
+    pub(super) fn send_message(&mut self, message: &Message) {
         self.machine.send(message);
     }
 
@@ -257,7 +324,10 @@ impl Unit {
         self.run_alone(SWITCHING_COUNTS)?;
         let flash = self.cut_supply()?;
         self.started_at = self.now();
+        self.erased_sectors = self.erased_sectors();
         self.machine = Machine::power_up(self.program.code(), flash)?;
+        self.machine.set_erase_counts(self.erase_counts);
+        self.passage.lose_messages();
         self.panel.count_start();
         Ok(())
     }

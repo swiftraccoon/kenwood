@@ -13,12 +13,12 @@ use kenwood_tmd750::radio::readiness::ControlHost;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::{
     Address, Band, BandControl, BandDisplay, BeaconMethod, CatChannelRecord,
-    CatMemoryChannelRecord, Frequency, MemoryChannelAddress, OperatingMode, PowerLevel, Profile,
-    SelectableMode, ShiftDirection, SquelchLevel, StepCount, StepDirection, StepSize, TuningMode,
-    VolumeLevel,
+    CatMemoryChannelRecord, CurrentMemorySelector, Frequency, MemoryChannelAddress, OperatingMode,
+    PowerLevel, Profile, SelectableMode, ShiftDirection, SquelchLevel, StepCount, StepDirection,
+    StepSize, Tuning, TuningMode, VolumeLevel,
 };
 use kenwood_tmd750::{
-    CatLine, Error, McpError, ProtocolError, Radio, Response, StatusEvent, UsbRadio, regions, usb,
+    CatLine, Error, McpError, ProtocolError, Radio, Response, StatusEvent, TmD750, regions, tm_d750,
 };
 use kenwood_transport::{Transport, TransportError};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Key, Port};
@@ -27,7 +27,7 @@ use tokio::time::Instant;
 use crate::channels::plain;
 use crate::lists::repeater;
 use crate::support::{
-    Failure, Findings, TestResult, connect, read_memory, received, switch_on, usb_radio,
+    Failure, Findings, TestResult, connect, find_radio, read_memory, received, switch_on,
     write_memory,
 };
 
@@ -164,9 +164,9 @@ async fn what_a_stopped_program_has_left_disturbs_nobody() -> TestResult {
             tokio::time::sleep(Duration::from_secs(1)).await;
 
             let what = format!("{} after {last}", left.escape_ascii());
-            let mut usb = UsbRadio::find_with(emulated.host())?;
+            let mut tm_d750 = TmD750::find_with(emulated.host())?;
             let started = Instant::now();
-            let connected = findings.value(&what, usb.connect().await);
+            let connected = findings.value(&what, tm_d750.connect().await);
             findings.holds(
                 started.elapsed() < Duration::from_secs(2),
                 format!("{what}: {:?} to connect", started.elapsed()),
@@ -196,8 +196,8 @@ async fn the_settings_are_read_after_a_stopped_program() -> TestResult {
     stopped.write(b"FQ 0").await?;
     drop(stopped);
     tokio::time::sleep(Duration::from_secs(90)).await;
-    let mut usb = usb_radio(&emulated).await?;
-    let _settings = usb.read_settings().await?;
+    let mut tm_d750 = find_radio(&emulated).await?;
+    let _settings = tm_d750.read_settings().await?;
     Ok(())
 }
 
@@ -362,11 +362,32 @@ async fn start_scan(emulated: &EmulatedRadio) -> TestResult {
     Ok(())
 }
 
-/// Whether band A goes from one frequency to the next.
+/// Whether band A goes from one frequency to the next, or to the CALL channel and
+/// back.
 async fn scans(radio: &mut Radio<Connection>) -> Result<bool, Error> {
     let before = radio.get_frequency(Band::A).await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    Ok(radio.get_frequency(Band::A).await? != before)
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        if radio.get_frequency(Band::A).await? != before {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Hold a key until band A scans, and go on after this time. Returns whether it
+/// scans.
+async fn scan_with(
+    emulated: &EmulatedRadio,
+    radio: &mut Radio<Connection>,
+    key: Key,
+    wait: Duration,
+) -> Result<bool, Failure> {
+    emulated.hold_key(key, Duration::from_millis(1_500)).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let is_scanning = scans(radio).await?;
+    tokio::time::sleep(wait).await;
+    Ok(is_scanning)
 }
 
 /// Change something of band A or of the whole radio.
@@ -416,6 +437,55 @@ async fn a_change_ends_a_scan() -> TestResult {
     let before = radio.get_frequency(Band::A).await?;
     let after = step_up(&mut radio).await?;
     assert_eq!(after.as_hz(), before.as_hz() + 12_500, "one step");
+    findings.conclude()
+}
+
+/// A scan of frequencies, of channels or of a CALL channel ends when the band is
+/// tuned or goes to a channel, whenever this comes between two hops. A step only
+/// ends the scan.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_band_is_tuned_during_every_scan() -> TestResult {
+    let emulated = switch_on()?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    radio.set_band_control(ON_BAND_A).await?;
+    for (number, hz) in [(20, 145_000_000), (21, 145_100_000), (22, 145_200_000)] {
+        let tuning = Tuning::new(Frequency::new(hz)?, SelectableMode::Fm);
+        let address = MemoryChannelAddress::regular(number)?;
+        let _kept = radio.write_memory_channel(address, tuning).await?;
+    }
+    let simplex = Tuning::new(Frequency::new(146_400_000)?, SelectableMode::Fm);
+    let channel = MemoryChannelAddress::regular(21)?;
+    let mut findings = Findings::default();
+    for key in [Key::Vfo, Key::Memory, Key::Call] {
+        for ms in [0, 11, 22, 33, 44] {
+            let wait = Duration::from_millis(ms);
+            let what = format!("a frequency {ms} ms into the scan of {key:?}");
+            let is_scanning = scan_with(&emulated, &mut radio, key, wait).await;
+            findings.equal(&what, is_scanning, &true);
+            let tuned = radio.tune(Band::A, &simplex).await;
+            let tuned = tuned.map(|record| record.receive_frequency);
+            findings.equal(&what, tuned, &simplex.frequency);
+            findings.equal(&what, scans(&mut radio).await, &false);
+
+            let what = format!("a channel {ms} ms into the scan of {key:?}");
+            let is_scanning = scan_with(&emulated, &mut radio, key, wait).await;
+            findings.equal(&what, is_scanning, &true);
+            let _done = findings.value(&what, radio.recall_channel(Band::A, channel).await);
+            let present = radio.get_current_channel(Band::A).await;
+            let expected = Some(CurrentMemorySelector::Address(channel));
+            findings.equal(&what, present, &expected);
+            findings.equal(&what, scans(&mut radio).await, &false);
+
+            let what = format!("a step {ms} ms into the scan of {key:?}");
+            let is_scanning = scan_with(&emulated, &mut radio, key, wait).await;
+            findings.equal(&what, is_scanning, &true);
+            let refused = step_up(&mut radio).await;
+            findings.holds(is_refused(&refused), format!("{what}: {refused:?}"));
+            let _done = findings.value(&what, step_up(&mut radio).await);
+            findings.equal(&what, scans(&mut radio).await, &false);
+        }
+    }
     findings.conclude()
 }
 
@@ -641,7 +711,7 @@ async fn terminal_mode() -> Result<EmulatedRadio, Failure> {
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
     let before = session
-        .read_regions(&regions::menu_regions(), |_progress| {})
+        .read_regions(&regions::menu_regions(), |_progress| async {})
         .await?;
     let mut after = before.clone();
     for (id, choice) in [
@@ -658,7 +728,7 @@ async fn terminal_mode() -> Result<EmulatedRadio, Failure> {
     }
     let pages = before.replacements(&after)?;
     let _report = session
-        .compare_exchange_pages(&pages, |_page| Ok(()), |_progress| {})
+        .compare_exchange_pages(&pages, |_page| async { Ok(()) }, |_progress| async {})
         .await?;
     session.exit().await?;
     drop(radio);
@@ -672,13 +742,16 @@ async fn terminal_mode() -> Result<EmulatedRadio, Failure> {
 #[ignore = "requires a TM-D750 deck image"]
 async fn the_port_of_a_modem_is_named() -> TestResult {
     let emulated = terminal_mode().await?;
-    let mut usb = usb_radio(&emulated).await?;
+    let mut tm_d750 = find_radio(&emulated).await?;
     for attempt in 1..=2 {
-        let Err(error) = usb.connect().await else {
+        let Err(error) = tm_d750.connect().await else {
             return Err("the port takes commands".into());
         };
         assert!(
-            matches!(error.failure(), usb::Failure::Radio(Error::ModemOnThisPort)),
+            matches!(
+                error.failure(),
+                tm_d750::Failure::Radio(Error::ModemOnThisPort)
+            ),
             "attempt {attempt}: {error}"
         );
         let mut modem = emulated.connect(Port::PanelUsb).await?;
@@ -735,7 +808,7 @@ async fn a_silent_port_is_explained_and_disturbs_no_session() -> TestResult {
     let connection = emulated.connect(Port::PanelUsb).await?;
     let candidates = emulated.host().enumerate()?;
     let candidate = candidates.into_iter().next().ok_or("no port")?;
-    let mut usb = UsbRadio::find_with(OpenPort {
+    let mut tm_d750 = TmD750::find_with(OpenPort {
         candidate,
         connection: Some(connection),
     })?;
@@ -751,14 +824,14 @@ async fn a_silent_port_is_explained_and_disturbs_no_session() -> TestResult {
         }
         Ok::<_, Failure>(Instant::now())
     };
-    let connecting = async { (usb.connect().await, Instant::now()) };
+    let connecting = async { (tm_d750.connect().await, Instant::now()) };
     let (read_until, (connected, connected_at)) = tokio::join!(reading, connecting);
     assert!(connected_at < read_until?, "it ended during the session");
     let Err(error) = connected else {
         return Err("the port takes commands".into());
     };
     assert!(
-        matches!(error.failure(), usb::Failure::Radio(Error::Silent)),
+        matches!(error.failure(), tm_d750::Failure::Radio(Error::Silent)),
         "{error}"
     );
     session.exit().await?;

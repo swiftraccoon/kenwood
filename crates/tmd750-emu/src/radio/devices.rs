@@ -173,6 +173,16 @@ impl Devices {
         self.flash.take_contents()
     }
 
+    /// Let the flash take this long to erase a sector.
+    pub(super) const fn set_erase_counts(&mut self, counts: u64) {
+        self.flash.set_erase_counts(counts);
+    }
+
+    /// How many sectors of the flash the unit has erased.
+    pub(super) const fn erased_sectors(&self) -> u32 {
+        self.flash.erased_sectors()
+    }
+
     /// Whether the processor has an interrupt to serve.
     pub(super) fn interrupted(&self) -> bool {
         self.interrupts.irq().is_some()
@@ -452,13 +462,13 @@ impl Devices {
     /// Read from the flash.
     pub(super) fn read_flash(&mut self, address: usize, size: usize) -> u32 {
         self.clock.use_chip();
-        self.flash.read(address, size)
+        self.flash.read(self.clock.now(), address, size)
     }
 
     /// Write a half word of a command to the flash.
     pub(super) fn write_flash(&mut self, address: usize, value: u16) {
         self.clock.use_chip();
-        self.flash.write(address, value);
+        self.flash.write(self.clock.now(), address, value);
     }
 }
 

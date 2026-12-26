@@ -1,21 +1,19 @@
 //! Tuning, steps and recalled channels, from every state that a band can be in.
 
-use kenwood_tmd750::memory::StoredText;
-use kenwood_tmd750::memory::repeater_list::{
-    REPEATER_RECORD_SIZE, RepeaterFrequency, RepeaterList, RepeaterListKind, RepeaterRecord,
-};
+use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
 use kenwood_tmd750::memory::vfo::{VfoBand, VfoMemory};
 use kenwood_tmd750::protocol::line::CatLine;
 use kenwood_tmd750::types::{
     Band, BandControl, CatChannelRecord, ChannelTone, ChannelTransmit, CurrentMemorySelector,
     DcsCode, Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode, Profile,
-    SelectableMode, StepCount, StepDirection, StepSize, Stepped, StoredCallsign, ToneCode, Tuning,
-    TuningMode, WeatherChannel,
+    SelectableMode, StepCount, StepDirection, StepSize, Stepped, ToneCode, Tuning, TuningMode,
+    WeatherChannel,
 };
 use kenwood_tmd750::{Error, ProtocolError, Radio, Response, Setting};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
 use crate::channels::{ON_EVERY_STEP, plain};
+use crate::lists::repeater;
 use crate::support::{
     Failure, Findings, TestResult, change_settings, connect, new_radio, read_memory, switch_on,
     write_memory,
@@ -31,13 +29,8 @@ fn fm(hz: u32) -> Result<Tuning, Failure> {
 async fn with_repeaters(frequencies: &[u32]) -> Result<EmulatedRadio, Failure> {
     let mut records = Vec::new();
     for (index, hz) in frequencies.iter().enumerate() {
-        let empty = RepeaterRecord::from_bytes([0; REPEATER_RECORD_SIZE])?;
-        let mut record = empty.ok_or("the record says that it is unused")?;
-        record.set_name(StoredText::new(&format!("Repeater {index}"))?);
-        record.set_callsign(StoredCallsign::new(&format!("W{index}AW   C"))?)?;
-        record.set_gateway(StoredCallsign::new(&format!("W{index}AW   G"))?)?;
-        record.set_frequency(RepeaterFrequency::new(*hz)?);
-        records.push(record);
+        let (name, callsign) = (format!("Repeater {index}"), format!("W{index}AW   C"));
+        records.push(repeater(&name, &callsign, *hz)?);
     }
     let emulated = switch_on()?;
     let before = read_memory(&emulated).await?;
@@ -575,6 +568,32 @@ async fn the_raster_of_the_air_band_is_exact() -> TestResult {
     findings.conclude()
 }
 
+/// From the last 750 Hz below it the radio goes up to 524 MHz, where no band
+/// receives. The library reads the band there and tunes it away.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn band_b_can_be_at_524_mhz() -> TestResult {
+    let mut radio = new_radio().await?;
+    let mut findings = Findings::default();
+    for step in [StepSize::Hz6250, StepSize::Hz12500] {
+        for hz in [523_999_249, 523_999_250, 523_999_999] {
+            let _record = radio.tune(Band::B, &fm(520_000_000)?.step(step)).await?;
+            let entered = Frequency::new(hz)?;
+            let what = format!("{hz} Hz with {step}");
+            let adjusted = radio.set_frequency(Band::B, entered).await;
+            findings.holds(
+                matches!(adjusted, Err(Error::FrequencyAdjusted { .. })),
+                format!("{what}: {adjusted:?}"),
+            );
+            let tuned = radio.get_frequency(Band::B).await;
+            findings.equal(&what, tuned, &entered.rounded_to(step));
+        }
+        let away = fm(146_520_000)?;
+        check_tune(&mut radio, Band::B, away, "at 524 MHz", &mut findings).await;
+    }
+    findings.conclude()
+}
+
 /// What the library refuses by itself, the radio refuses too: frequencies that a
 /// band does not receive, and a step of 8.33 kHz above the air band. Every range
 /// ends at an even number of megahertz.
@@ -587,6 +606,7 @@ async fn a_band_receives_what_the_library_says() -> TestResult {
     for hz in (108_000_000..524_000_000).step_by(2_000_000) {
         records.extend([plain(hz)?, plain(hz + 1_995_000)?]);
     }
+    records.push(plain(Frequency::MAX_HZ)?);
     for hz in [135_975_000, 136_000_000] {
         records.push(CatChannelRecord {
             receive_step: StepSize::Hz8330,

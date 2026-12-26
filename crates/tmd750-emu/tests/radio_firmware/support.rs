@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use ax25_codec::Ax25Packet;
 use kenwood_tmd750::memory::ChangedPage;
+use kenwood_tmd750::radio::McpSession;
 use kenwood_tmd750::types::Region;
-use kenwood_tmd750::{Change, Configuration, PageReplacement, Radio, UsbRadio, regions};
+use kenwood_tmd750::{
+    Change, Configuration, McpCompareExchangeReport, PageReplacement, Radio, TmD750, regions,
+};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::{Connection, EmulatedHost, EmulatedRadio, Port};
 use tmd750_fw::release::{FirmwareFile, FirmwareVersion, Part};
@@ -73,10 +76,10 @@ pub(crate) fn packet(information: impl Into<Vec<u8>>) -> Result<Vec<u8>, Failure
 }
 
 /// The API with one call for each task, on a radio at a USB port.
-pub(crate) async fn usb_radio(emulated: &EmulatedRadio) -> Result<UsbRadio<EmulatedHost>, Failure> {
+pub(crate) async fn find_radio(emulated: &EmulatedRadio) -> Result<TmD750<EmulatedHost>, Failure> {
     // The port appears when the radio has started.
     drop(emulated.connect(Port::PanelUsb).await?);
-    Ok(UsbRadio::find_with(emulated.host())?)
+    Ok(TmD750::find_with(emulated.host())?)
 }
 
 /// Change settings of a radio, which starts again after that.
@@ -85,7 +88,7 @@ pub(crate) async fn change_settings(
     changes: impl IntoIterator<Item = Change>,
 ) -> TestResult {
     let files = tempfile::tempdir()?;
-    let mut radio = usb_radio(emulated).await?;
+    let mut radio = find_radio(emulated).await?;
     let _report = radio
         .change_settings(files.path().join("before.d750"), changes)
         .await?;
@@ -112,10 +115,10 @@ pub(crate) async fn new_radio() -> Result<Radio<Connection>, Failure> {
 }
 
 /// From the end of a programming session until the ports have vanished.
-const PORTS_VANISH: Duration = Duration::from_secs(1);
+pub(crate) const PORTS_VANISH: Duration = Duration::from_secs(1);
 
 /// What the library reads and writes, pictures left out.
-fn stored_regions() -> Vec<Region> {
+pub(crate) fn stored_regions() -> Vec<Region> {
     let standard = regions::menu_regions();
     standard
         .into_iter()
@@ -128,12 +131,23 @@ pub(crate) async fn read_memory(emulated: &EmulatedRadio) -> Result<Configuratio
     let mut radio = connect(emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
     let memory = session
-        .read_regions(&stored_regions(), |_progress| {})
+        .read_regions(&stored_regions(), |_progress| async {})
         .await?;
     session.exit().await?;
     drop(radio);
     tokio::time::sleep(PORTS_VANISH).await;
     Ok(memory)
+}
+
+/// Write pages in a session. A new radio has nothing that has to be saved
+/// before.
+pub(crate) async fn write<T: Transport>(
+    session: &mut McpSession<'_, T>,
+    pages: &[PageReplacement],
+) -> Result<McpCompareExchangeReport, kenwood_tmd750::Error> {
+    session
+        .compare_exchange_pages(pages, |_page| async { Ok(()) }, |_progress| async {})
+        .await
 }
 
 /// Write pages in a programming session of its own, and read the memory after
@@ -144,9 +158,7 @@ pub(crate) async fn write_memory(
 ) -> Result<Configuration, Failure> {
     let mut radio = connect(emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
-    let _report = session
-        .compare_exchange_pages(pages, |_page| Ok(()), |_progress| {})
-        .await?;
+    let _report = write(&mut session, pages).await?;
     session.exit().await?;
     drop(radio);
     tokio::time::sleep(PORTS_VANISH).await;
