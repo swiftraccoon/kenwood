@@ -73,14 +73,15 @@ fn backup(directory: &Path) -> Result<PathBuf, TestError> {
     crate::mcp::snapshot::tests::patched_backup(directory, &vfo_patches())
 }
 
-/// The image bytes that put PM Off in use and hold its VFO memory: band A's
-/// current record at 145.190 MHz FM, band B's at 223.020 MHz FM.
+/// The image bytes that put PM Off in use and hold its VFO memory: both bands in
+/// VFO mode, band A at 145.190 MHz FM and band B at 223.020 MHz FM.
 pub(crate) fn vfo_patches() -> BTreeMap<u32, u8> {
     let mut patches = BTreeMap::from([(10, 0), (0x4_F009, 0)]);
     put(&mut patches, 0x5_0100, &CURRENT_A);
     put(&mut patches, 0x5_0128, &CURRENT_B);
-    put(&mut patches, 0x5_0154, &[1]);
-    put(&mut patches, 0x5_0164, &[7]);
+    // The memory channel, the CALL flag, the tuning mode and the VFO band.
+    put(&mut patches, 0x5_0150, &[21, 0, 0, 0, 1]);
+    put(&mut patches, 0x5_0160, &[0, 0, 0, 0, 7]);
     for (index, (offset, hz)) in BANDS.into_iter().enumerate() {
         let record = match index {
             1 => CURRENT_A,
@@ -119,6 +120,7 @@ fn edit(backup: PathBuf, tune: Option<[&str; 2]>, limits: Option<[&str; 3]>) -> 
         backup,
         profile: None,
         tune: tune.map(|words| owned(&words)),
+        vfo_mode: false,
         limits: limits.map(|words| owned(&words)),
     }
 }
@@ -148,7 +150,52 @@ fn a_tune_inside_the_selected_vfo_band_plans_its_two_records() -> TestResult {
                 "vfo_band": "b200-300",
                 "before_hz": 223_020_000,
                 "after_hz": 223_040_000,
+                "before_tuning_mode": "vfo",
+                "after_tuning_mode": "vfo",
             }},
+        }))
+    );
+    assert_eq!(mode_notice(&prepared, Band::B), None, "it is in VFO mode");
+    Ok(())
+}
+
+/// Band A is on memory channel 021, a copy of which is its record in use.
+#[test]
+fn a_band_on_a_channel_stays_there_unless_vfo_mode_is_asked_for() -> TestResult {
+    let mut patches = vfo_patches();
+    put(&mut patches, 0x5_0100, &CURRENT_B);
+    put(&mut patches, 0x5_0153, &[1]);
+    let directory = tempfile::tempdir()?;
+    let report = crate::mcp::snapshot::tests::patched_backup(directory.path(), &patches)?;
+    let snapshot = Snapshot::load(&report)?;
+    let memory = VfoMemory::read(snapshot.configuration(), Profile::PmOff)?;
+    assert_eq!(
+        band_line(&memory, Band::A),
+        "PM Off band A: Memory 021, 223.020000 MHz FM. \
+         VFO: 145.190000 MHz FM, VFO band A 144 MHz."
+    );
+
+    let mut request = edit(report, Some(["a", "145.200"]), None);
+    let prepared = request.prepare(&snapshot)?;
+    assert_eq!(pages(&prepared), [0x5_0200], "only the VFO band");
+    let notice = mode_notice(&prepared, Band::A).ok_or("a notice")?;
+    assert!(notice.contains("Memory mode"), "{notice}");
+    request.vfo_mode = true;
+    let prepared = request.prepare(&snapshot)?;
+    assert_eq!(pages(&prepared), [0x5_0100, 0x5_0200], "the mode, too");
+    let notice = mode_notice(&prepared, Band::A).ok_or("a notice")?;
+    assert!(notice.contains("from Memory to VFO mode"), "{notice}");
+    assert_eq!(
+        description(&prepared)
+            .get("vfo")
+            .and_then(|vfo| vfo.pointer("/change/tune")),
+        Some(&json!({
+            "band": "a",
+            "vfo_band": "a144",
+            "before_hz": 145_190_000,
+            "after_hz": 145_200_000,
+            "before_tuning_mode": "memory",
+            "after_tuning_mode": "vfo",
         }))
     );
     Ok(())
@@ -203,10 +250,11 @@ fn the_listing_shows_auto_offset_and_each_band_b_step_range_once() -> TestResult
     );
     assert!(
         lines.contains(
-            &"Band B steps: 108-136 MHz 12.5 kHz, 136-144 MHz 5 kHz, 144-148 MHz 5 kHz, \
-              148-174 MHz 5 kHz, 174-216 MHz 50 kHz, 216-220 MHz 12.5 kHz, \
-              220-225 MHz 20 kHz, 225-410 MHz 12.5 kHz, 410-420 MHz 12.5 kHz, \
-              420-450 MHz 25 kHz, 450-470 MHz 12.5 kHz, 470-524 MHz 50 kHz."
+            &"Band B steps and modes: 108-136 MHz 12.5 kHz AM, 136-144 MHz 5 kHz FM, \
+              144-148 MHz 5 kHz FM, 148-174 MHz 5 kHz FM, 174-216 MHz 50 kHz FM, \
+              216-220 MHz 12.5 kHz FM, 220-225 MHz 20 kHz FM, 225-410 MHz 12.5 kHz FM, \
+              410-420 MHz 12.5 kHz FM, 420-450 MHz 25 kHz FM, 450-470 MHz 12.5 kHz FM, \
+              470-524 MHz 50 kHz FM."
                 .to_owned()
         ),
         "{lines:?}"
@@ -220,13 +268,13 @@ fn a_tune_takes_the_step_and_shift_the_radio_takes() -> TestResult {
     let report = backup(directory.path())?;
     let snapshot = Snapshot::load(&report)?;
     let segment = edit(report.clone(), Some(["b", "300.000"]), None).prepare(&snapshot)?;
-    let record = segment.after.current(Band::B);
+    let record = segment.after.vfo(Band::B);
     assert_eq!(
         [record.receive_step, record.transmit_step],
         [StepSize::Hz12500, StepSize::Hz20000]
     );
     let repeater = edit(report, Some(["a", "147.000"]), None).prepare(&snapshot)?;
-    assert_eq!(repeater.after.current(Band::A).shift, ShiftDirection::Plus);
+    assert_eq!(repeater.after.vfo(Band::A).shift, ShiftDirection::Plus);
     Ok(())
 }
 
@@ -325,6 +373,7 @@ fn set_requires_apply_and_an_explicit_port() -> TestResult {
         crate::mcp::parse(&arguments(&["--apply", "--limits", "a144", "136", "173"])).is_err(),
         "--tune conflicts with --limits"
     );
+    let _tune = crate::mcp::parse(&arguments(&["--apply", "--vfo-mode"]))?;
     let request = crate::mcp::parse(&arguments(&["--apply"]))?;
     let refused = request.validate_endpoint_selection(false);
     assert!(

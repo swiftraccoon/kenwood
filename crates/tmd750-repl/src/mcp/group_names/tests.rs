@@ -66,8 +66,8 @@ fn an_edit_names_its_groups_and_plans_their_pages() -> TestResult {
     let directory = tempfile::tempdir()?;
     let report = backup(directory.path())?;
     let snapshot = Snapshot::load(&report)?;
-    let prepared =
-        selection(report, &[("3", "Repeaters"), ("20", "Simplex 2m")]).prepare(&snapshot)?;
+    let pairs = [("3", "Relais Zürich"), ("4", ""), ("wx", "Wetter")];
+    let prepared = selection(report, &pairs).prepare(&snapshot)?;
     let pages: Vec<u32> = prepared
         .replacements
         .iter()
@@ -77,9 +77,11 @@ fn an_edit_names_its_groups_and_plans_their_pages() -> TestResult {
     assert_eq!(
         description(&prepared).get("group_names"),
         Some(&json!([
-            {"group": 3, "before": "GRP-3", "after": "Repeaters"},
-            {"group": 20, "before": "GRP-20", "after": "Simplex 2m"},
-        ]))
+            {"group": 3, "before": "GRP-3", "after": "Relais Zürich"},
+            {"group": 4, "before": "GRP-4", "after": "GRP-4"},
+            {"group": "wx", "before": "Weather", "after": "Wetter"},
+        ])),
+        "without a name, group 4 has the one of a new radio"
     );
     Ok(())
 }
@@ -91,14 +93,24 @@ fn an_edit_needs_valid_groups_and_names() -> TestResult {
     let snapshot = Snapshot::load(&report)?;
     let cases = [
         (selection(report.clone(), &[]), "give at least one"),
-        (selection(report.clone(), &[("x", "A")]), "not 0 to 29"),
-        (selection(report.clone(), &[("30", "A")]), "memory group"),
+        (
+            selection(report.clone(), &[("x", "A")]),
+            "not 0 to 29 or wx",
+        ),
+        (
+            selection(report.clone(), &[("30", "A")]),
+            "not 0 to 29 or wx",
+        ),
         (
             selection(report.clone(), &[("1", "Seventeen bytes!!")]),
-            "printable ASCII",
+            "at most 16 bytes",
         ),
         (
             selection(report.clone(), &[("4", "A"), ("4", "B")]),
+            "named more than once",
+        ),
+        (
+            selection(report.clone(), &[("wx", "A"), ("wx", "B")]),
             "named more than once",
         ),
     ];

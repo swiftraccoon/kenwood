@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use kenwood_tmd750::protocol::mcp::{ACK, Header};
+use kenwood_tmd750::protocol::mcp::{ACK, Header, NAK};
 use kenwood_tmd750::{Address, Page};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
@@ -51,7 +51,7 @@ fn failed_fixed_probe() -> crate::mcp::ProbeEvidence {
         identity: None,
         entry_reply: None,
         segments: Vec::new(),
-        exit: kenwood_tmd750::McpProbeExit::NotEntered,
+        exit: kenwood_tmd750::SessionExit::NotEntered,
         outcome: kenwood_tmd750::McpProbeOutcome::Failed {
             stage: kenwood_tmd750::McpProbeStage::Identity,
             error: TransportError::Read(io::Error::other("probe detail")).into(),
@@ -63,13 +63,10 @@ fn failed_fixed_probe() -> crate::mcp::ProbeEvidence {
 fn failed_backup() -> BackupEvidence {
     (&kenwood_tmd750::McpBackupReport {
         identity: None,
-        gateway_mode: None,
         entry_reply: None,
         segments: Vec::new(),
-        position_memory: Vec::new(),
-        access_points: Vec::new(),
-        startup_pictures: Vec::new(),
-        exit: kenwood_tmd750::McpProbeExit::NotEntered,
+        parts: Vec::new(),
+        exit: kenwood_tmd750::SessionExit::NotEntered,
         outcome: kenwood_tmd750::McpBackupOutcome::Failed {
             stage: kenwood_tmd750::McpBackupStage::Identity,
             error: TransportError::Read(io::Error::other("backup detail")).into(),
@@ -93,7 +90,6 @@ fn failure_presentation_covers_cat_fixed_and_backup_without_changing_evidence() 
             Operation::FixedMcp,
             Observation::FixedMcp {
                 probe: Some(failed_fixed_probe()),
-                gateway_before: None,
                 close_error: Some(failure("close detail")),
                 transcript: failed_transcript(),
             },
@@ -103,7 +99,6 @@ fn failure_presentation_covers_cat_fixed_and_backup_without_changing_evidence() 
             Operation::ConfigurationBackup,
             Observation::ConfigurationBackup {
                 backup: Some(failed_backup()),
-                gateway_before: None,
                 close_error: Some(failure("close detail")),
                 transcript: failed_transcript(),
             },
@@ -345,9 +340,30 @@ fn identity(firmware: &[u8]) -> MockTransport {
     script
 }
 
-fn fixed(exit_reply: &[u8]) -> AppResult<MockTransport> {
+/// What the radio does when programming mode is ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Taken,
+    /// It goes on waiting for a request, however often the end is sent.
+    NotTaken,
+}
+
+impl Exit {
+    fn script(self, script: &mut MockTransport) {
+        match self {
+            Self::Taken => script.expect(b"E", &[ACK]),
+            Self::NotTaken => {
+                for _ in 0..3 {
+                    script.expect_hang(b"E");
+                    script.expect(&[ACK], &[NAK]);
+                }
+            }
+        }
+    }
+}
+
+fn fixed(exit: Exit) -> AppResult<MockTransport> {
     let mut script = identity(b"FV 1.02\r");
-    script.expect(b"GW\r", b"GW 0\r");
     script.expect(b"0M PROGRAM\r", b"0M\r");
     for page in [
         Page::new(Address::new(8)?, 40)?,
@@ -355,7 +371,7 @@ fn fixed(exit_reply: &[u8]) -> AppResult<MockTransport> {
     ] {
         page_read(&mut script, page);
     }
-    script.expect(b"E", exit_reply);
+    exit.script(&mut script);
     Ok(script)
 }
 
@@ -374,17 +390,17 @@ fn configuration_pages() -> Vec<Page> {
 }
 
 fn configuration_entry() -> MockTransport {
-    let mut script = fresh_gateway(b"GW 0\r");
+    let mut script = identity(b"FV 1.02\r");
     script.expect(b"0M PROGRAM\r", b"0M\r");
     script
 }
 
-fn configuration(exit_reply: &[u8]) -> MockTransport {
+fn configuration(exit: Exit) -> MockTransport {
     let mut script = configuration_entry();
     for page in configuration_pages() {
         page_read(&mut script, page);
     }
-    script.expect(b"E", exit_reply);
+    exit.script(&mut script);
     script
 }
 
@@ -403,7 +419,7 @@ fn held_identity(hold: Duration) -> MockTransport {
     script
 }
 
-/// [`held_identity`] followed by the rest of the fresh Gateway Off check.
+/// [`held_identity`] followed by the rest of the fresh check.
 fn held_fresh_gateway(hold: Duration) -> MockTransport {
     let mut script = held_identity(hold);
     script.expect(b"FV\r", b"FV 1.02\r");
@@ -550,7 +566,7 @@ async fn status_has_exact_read_only_schedule_and_retires_its_owner() -> TestResu
 async fn fixed_probe_retains_owner_during_settle_before_fresh_gateway_check() -> TestResult {
     let (mut result, events) = execute(
         [
-            Fixture::new(fixed(&[ACK])?),
+            Fixture::new(fixed(Exit::Taken)?),
             Fixture::new(fresh_gateway(b"GW 0\r")),
         ],
         Operation::FixedMcp,
@@ -564,7 +580,6 @@ async fn fixed_probe_retains_owner_during_settle_before_fresh_gateway_check() ->
             b"ID\r".as_slice(),
             b"FV\r",
             b"TY\r",
-            b"GW\r",
             b"0M PROGRAM\r",
             &[b'R', 0, 0, 8, 40],
             &[ACK],
@@ -604,7 +619,7 @@ async fn fresh_check_waits_for_a_reply_held_until_twenty_seconds_after_exit() ->
     // exit, past a deadline counted from the send alone.
     let (result, events) = execute_with_faults(
         [
-            Fixture::new(fixed(&[ACK])?),
+            Fixture::new(fixed(Exit::Taken)?),
             Fixture::new(held_fresh_gateway(Duration::from_secs(15))),
         ],
         Operation::FixedMcp,
@@ -628,7 +643,7 @@ async fn fresh_check_gives_up_at_the_exit_reply_bound() -> TestResult {
     // 30 s bound; a reply held 26 s is past it.
     let (result, events) = execute_with_faults(
         [
-            Fixture::new(fixed(&[ACK])?),
+            Fixture::new(fixed(Exit::Taken)?),
             Fixture::new(held_identity(Duration::from_secs(26))),
         ],
         Operation::FixedMcp,
@@ -650,9 +665,10 @@ async fn fresh_check_gives_up_at_the_exit_reply_bound() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn failed_exit_never_opens_a_fresh_connection() -> TestResult {
-    let (result, events) = execute([Fixture::new(fixed(&[0x15])?)], Operation::FixedMcp).await?;
+    let script = fixed(Exit::NotTaken)?;
+    let (result, events) = execute([Fixture::new(script)], Operation::FixedMcp).await?;
     assert!(!result.succeeded());
     assert_eq!(opens(&events), 1);
     assert!(result.fresh_cat.is_none());
@@ -662,7 +678,7 @@ async fn failed_exit_never_opens_a_fresh_connection() -> TestResult {
 
 #[tokio::test]
 async fn failed_original_close_blocks_fresh_traffic() -> TestResult {
-    let mut fixture = Fixture::new(fixed(&[ACK])?);
+    let mut fixture = Fixture::new(fixed(Exit::Taken)?);
     fixture.close_fails = true;
     let (result, events) = execute([fixture], Operation::FixedMcp).await?;
     assert!(!result.succeeded());
@@ -680,7 +696,7 @@ async fn failed_original_close_blocks_fresh_traffic() -> TestResult {
 
 #[tokio::test]
 async fn cancellation_during_original_close_blocks_fresh_traffic() -> TestResult {
-    let mut fixture = Fixture::new(fixed(&[ACK])?);
+    let mut fixture = Fixture::new(fixed(Exit::Taken)?);
     fixture.cancel_on_close = true;
     let (result, events) = execute([fixture], Operation::FixedMcp).await?;
     assert!(!result.succeeded());
@@ -710,7 +726,7 @@ async fn wrong_resolved_address_is_closed_without_cat() -> TestResult {
 async fn changed_fresh_identity_is_retained_as_failure_without_retry() -> TestResult {
     let (result, events) = execute(
         [
-            Fixture::new(fixed(&[ACK])?),
+            Fixture::new(fixed(Exit::Taken)?),
             Fixture::new(identity(b"FV 1.03\r")),
         ],
         Operation::FixedMcp,
@@ -735,7 +751,8 @@ async fn changed_fresh_identity_is_retained_as_failure_without_retry() -> TestRe
 
 #[tokio::test]
 async fn failed_fresh_open_is_not_retried_and_preserves_original_evidence() -> TestResult {
-    let (result, events) = execute([Fixture::new(fixed(&[ACK])?)], Operation::FixedMcp).await?;
+    let (result, events) =
+        execute([Fixture::new(fixed(Exit::Taken)?)], Operation::FixedMcp).await?;
     assert!(!result.succeeded());
     assert_eq!(opens(&events), 2);
     assert!(
@@ -749,38 +766,22 @@ async fn failed_fresh_open_is_not_retried_and_preserves_original_evidence() -> T
 }
 
 #[tokio::test]
-async fn active_gateway_blocks_native_programming_entry() -> TestResult {
-    let (result, events) = execute(
-        [Fixture::new(fresh_gateway(b"GW 2\r"))],
-        Operation::FixedMcp,
-    )
-    .await?;
-    assert!(!result.succeeded());
-    assert_eq!(opens(&events), 1);
-    assert_eq!(
-        writes(&events, 0),
-        [b"ID\r".as_slice(), b"FV\r", b"TY\r", b"GW\r"]
-    );
-    assert!(result.fresh_cat.is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn changed_fresh_gateway_is_failure_without_an_extra_connection() -> TestResult {
-    let (result, events) = execute(
-        [
-            Fixture::new(fixed(&[ACK])?),
-            Fixture::new(fresh_gateway(b"GW 2\r")),
-        ],
-        Operation::FixedMcp,
-    )
-    .await?;
-    assert!(!result.succeeded());
-    assert_eq!(opens(&events), 2);
-    let fresh = result.fresh_cat.ok_or("fresh CAT evidence absent")?;
-    assert_eq!(fresh.gateway, Some(2));
-    assert!(fresh.operation_error.is_some());
-    assert!(position(&events, &Seen::Close(1))? < position(&events, &Seen::Drop(1))?);
+async fn reading_works_in_every_gateway_mode() -> TestResult {
+    for (reply, mode) in [(b"GW 1\r", 1), (b"GW 2\r", 2)] {
+        let (result, events) = execute(
+            [
+                Fixture::new(fixed(Exit::Taken)?),
+                Fixture::new(fresh_gateway(reply)),
+            ],
+            Operation::FixedMcp,
+        )
+        .await?;
+        assert!(result.succeeded(), "{result:?}");
+        assert_eq!(opens(&events), 2);
+        let fresh = result.fresh_cat.ok_or("fresh CAT evidence absent")?;
+        assert_eq!(fresh.gateway, Some(mode));
+        assert!(position(&events, &Seen::Close(1))? < position(&events, &Seen::Drop(1))?);
+    }
     Ok(())
 }
 
@@ -826,7 +827,7 @@ async fn unsynchronized_open_intent_prevents_backend_access() -> TestResult {
 
 #[tokio::test]
 async fn recovery_pins_the_channel_from_the_original_successful_open() -> TestResult {
-    let mut original = Fixture::new(fixed(&[ACK])?);
+    let mut original = Fixture::new(fixed(Exit::Taken)?);
     original.channel = 19;
     let mut fresh = Fixture::new(fresh_gateway(b"GW 0\r"));
     fresh.channel = 19;
@@ -846,7 +847,7 @@ async fn eligible_open_retry_never_repeats_mcp_or_forgets_the_first_failure() ->
 
     let (result, events) = execute(
         [
-            Fixture::new(fixed(&[ACK])?),
+            Fixture::new(fixed(Exit::Taken)?),
             Fixture::failed(TransportError::BluetoothOpenWithCleanup {
                 stage: BluetoothOpenStage::RfcommDeadline,
                 cleanup: BluetoothCloseFailure::ChannelUnconfirmed,
@@ -858,7 +859,7 @@ async fn eligible_open_retry_never_repeats_mcp_or_forgets_the_first_failure() ->
     .await?;
     assert!(result.succeeded(), "{result:?}");
     assert_eq!(opens(&events), 3);
-    assert_eq!(writes(&events, 0).len(), 10);
+    assert_eq!(writes(&events, 0).len(), 9);
     assert_eq!(writes(&events, 1), Vec::<Vec<u8>>::new());
     assert_eq!(
         writes(&events, 2),
@@ -893,7 +894,7 @@ async fn eligible_open_retry_never_repeats_mcp_or_forgets_the_first_failure() ->
 async fn exhausted_open_retries_leave_the_completed_mcp_evidence_intact() -> TestResult {
     let (result, events) = execute(
         [
-            Fixture::new(fixed(&[ACK])?),
+            Fixture::new(fixed(Exit::Taken)?),
             Fixture::failed(TransportError::NotFound),
             Fixture::failed(TransportError::NotFound),
         ],
@@ -902,7 +903,7 @@ async fn exhausted_open_retries_leave_the_completed_mcp_evidence_intact() -> Tes
     .await?;
     assert!(!result.succeeded());
     assert_eq!(opens(&events), 3);
-    assert_eq!(writes(&events, 0).len(), 10);
+    assert_eq!(writes(&events, 0).len(), 9);
     assert!(result.fresh_cat.is_none());
     let history = result.fresh_opening.ok_or("missing failed attempts")?;
     assert_eq!(history.attempts.len(), 2);
@@ -925,7 +926,7 @@ async fn exhausted_open_retries_leave_the_completed_mcp_evidence_intact() -> Tes
 #[tokio::test]
 async fn cancellation_during_settle_still_retires_the_original_owner() -> TestResult {
     let (result, events) = execute_with_faults(
-        [Fixture::new(fixed(&[ACK])?)],
+        [Fixture::new(fixed(Exit::Taken)?)],
         Operation::FixedMcp,
         Faults {
             cancel_during_wait: true,
@@ -947,7 +948,7 @@ async fn cancellation_during_settle_still_retires_the_original_owner() -> TestRe
 #[tokio::test]
 async fn failed_settle_capture_still_retires_the_original_owner_without_reopening() -> TestResult {
     let (result, events) = execute_with_faults(
-        [Fixture::new(fixed(&[ACK])?)],
+        [Fixture::new(fixed(Exit::Taken)?)],
         Operation::FixedMcp,
         Faults {
             readonly_settle: true,
@@ -970,7 +971,7 @@ async fn failed_settle_capture_still_retires_the_original_owner_without_reopenin
 
 #[tokio::test]
 async fn configuration_backup_recovers_on_the_discovered_channel_and_loads_offline() -> TestResult {
-    let mut original = Fixture::new(configuration(&[ACK]));
+    let mut original = Fixture::new(configuration(Exit::Taken));
     original.channel = 19;
     let mut fresh = Fixture::new(fresh_gateway(b"GW 0\r"));
     fresh.channel = 19;
@@ -985,7 +986,7 @@ async fn configuration_backup_recovers_on_the_discovered_channel_and_loads_offli
     assert_eq!(pages.len(), 1138);
     assert_eq!(pages.iter().map(|page| page.len()).sum::<usize>(), 289_962);
     let original_writes = writes(&events, 0);
-    assert_eq!(original_writes.len(), 6 + pages.len() * 2);
+    assert_eq!(original_writes.len(), 5 + pages.len() * 2);
     assert_eq!(
         original_writes.last().map(Vec::as_slice),
         Some(b"E".as_slice())
@@ -1138,7 +1139,7 @@ async fn configuration_cancellation_after_a_page_ack_exits_once_without_reopenin
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn configuration_cannot_recover_after_failed_exit_close_or_settle_capture() -> TestResult {
     enum FailurePoint {
         Exit,
@@ -1152,9 +1153,9 @@ async fn configuration_cannot_recover_after_failed_exit_close_or_settle_capture(
         FailurePoint::SettleCapture,
     ] {
         let mut fixture = Fixture::new(configuration(if matches!(failure, FailurePoint::Exit) {
-            &[0x15]
+            Exit::NotTaken
         } else {
-            &[ACK]
+            Exit::Taken
         }));
         fixture.close_fails = matches!(failure, FailurePoint::OriginalClose);
         let (result, events) = execute_with_faults(
@@ -1187,8 +1188,8 @@ async fn configuration_preserves_failed_fresh_gateway_and_does_not_repeat_progra
 {
     let (result, events) = execute(
         [
-            Fixture::new(configuration(&[ACK])),
-            Fixture::new(fresh_gateway(b"GW 2\r")),
+            Fixture::new(configuration(Exit::Taken)),
+            Fixture::new(fresh_gateway(b"GW X\r")),
         ],
         Operation::ConfigurationBackup,
     )
@@ -1203,7 +1204,7 @@ async fn configuration_preserves_failed_fresh_gateway_and_does_not_repeat_progra
         1
     );
     let fresh = result.fresh_cat.ok_or("missing fresh CAT")?;
-    assert_eq!(fresh.gateway, Some(2));
+    assert_eq!(fresh.gateway, None);
     assert!(fresh.operation_error.is_some());
     assert!(fresh.close_error.is_none());
     Ok(())
@@ -1214,7 +1215,7 @@ async fn configuration_pages_cannot_override_a_failed_fresh_owner_retirement() -
     let mut fresh = Fixture::new(fresh_gateway(b"GW 0\r"));
     fresh.close_fails = true;
     let (result, events) = execute(
-        [Fixture::new(configuration(&[ACK])), fresh],
+        [Fixture::new(configuration(Exit::Taken)), fresh],
         Operation::ConfigurationBackup,
     )
     .await?;

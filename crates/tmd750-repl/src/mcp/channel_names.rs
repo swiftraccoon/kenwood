@@ -1,16 +1,18 @@
-//! `mcp channel-names`: the names of the memory channels, a table of its own in
-//! the memory of the radio.
+//! `mcp channel-names`: the names of the memory, CALL and weather channels, a
+//! table of its own in the memory of the radio.
 
+use std::fmt;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
-use kenwood_tmd750::memory::ChannelNameText;
+use kenwood_tmd750::memory::CallChannel;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::PhysicalChannel;
+use kenwood_tmd750::types::{ChannelName, MemoryChannelAddress, WeatherChannel};
 use kenwood_tmd750::{Channels, PageReplacement};
 use serde_json::{Map, Value, json};
 
+use super::call_channel;
 use super::page_apply::{self, PagePlan, PlanKind};
 use super::snapshot::Snapshot;
 use crate::cat::parse_address;
@@ -19,7 +21,7 @@ use crate::{AppResult, CommandError};
 #[cfg(test)]
 mod tests;
 
-/// Name memory channels.
+/// Name channels, the CALL and weather ones, too.
 ///
 /// Storing a channel at the prompt keeps its name, and clearing it erases the
 /// name. `mcp channels list` prints the names.
@@ -44,8 +46,9 @@ struct NamesSelection {
     /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Name a channel, 000 to 999, L00 to L49, U00 to U49 or Pri; repeatable. NAME
-    /// has at most 16 letters, digits, signs and spaces of ASCII.
+    /// Name a channel; repeatable. CHANNEL is 000 to 999, L00 to L49, U00 to U49 or
+    /// Pri, a weather channel wx1 to wx10, or a CALL channel: vhf-fm, vhf-dv, 220-fm,
+    /// 220-dv, uhf-fm or uhf-dv. NAME has at most 16 characters.
     #[arg(
         long = "set",
         num_args = 2,
@@ -73,9 +76,50 @@ pub(super) struct ApplyRequest {
     output: Option<PathBuf>,
 }
 
+/// A channel that has a name, printed as the command line and the journal spell
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NamedChannel {
+    Memory(MemoryChannelAddress),
+    Call(CallChannel),
+    Weather(WeatherChannel),
+}
+
+impl NamedChannel {
+    fn parse(text: &str) -> AppResult<Self> {
+        let call = CallChannel::ALL.into_iter().map(Self::Call);
+        let weather = WeatherChannel::all().map(Self::Weather);
+        if let Some(channel) = call
+            .chain(weather)
+            .find(|channel| channel.to_string() == text)
+        {
+            return Ok(channel);
+        }
+        Ok(Self::Memory(parse_address(text)?))
+    }
+
+    fn set_name(self, channels: &mut Channels, name: ChannelName) {
+        match self {
+            Self::Memory(address) => channels.set_name(address, name),
+            Self::Call(channel) => channels.set_call_channel_name(channel, name),
+            Self::Weather(channel) => channels.set_weather_channel_name(channel, name),
+        }
+    }
+}
+
+impl fmt::Display for NamedChannel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Memory(address) => address.fmt(formatter),
+            Self::Call(channel) => formatter.write_str(call_channel::label(*channel)),
+            Self::Weather(channel) => write!(formatter, "wx{}", channel.number()),
+        }
+    }
+}
+
 /// A change, worked out from a backup.
 struct Prepared {
-    entries: Vec<(String, Option<String>)>,
+    entries: Vec<(NamedChannel, ChannelName)>,
     replacements: Vec<PageReplacement>,
 }
 
@@ -84,25 +128,20 @@ impl NamesSelection {
     /// be, and for a channel that is given twice.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
         let mut channels = Channels::read(snapshot.configuration())?;
-        let mut entries: Vec<(String, Option<String>)> = Vec::new();
+        let mut entries: Vec<(NamedChannel, ChannelName)> = Vec::new();
         let (pairs, _) = self.set.as_chunks::<2>();
-        let set = pairs.iter().map(|[channel, name]| (channel, Some(name)));
-        let clear = self.clear.iter().map(|channel| (channel, None));
+        let set = pairs.iter().map(|[channel, name]| (channel, name.as_str()));
+        let clear = self.clear.iter().map(|channel| (channel, ""));
         for (channel, name) in set.chain(clear) {
-            let address = parse_address(channel)?;
-            let label = address.to_string();
-            if entries.iter().any(|(named, _)| *named == label) {
-                return Err(CommandError(format!(
-                    "physical channel {} is named more than once",
-                    PhysicalChannel::from(address).index()
-                ))
-                .into());
+            let channel = NamedChannel::parse(channel)?;
+            if entries.iter().any(|(named, _)| *named == channel) {
+                return Err(
+                    CommandError(format!("channel {channel} is named more than once")).into(),
+                );
             }
-            match name {
-                Some(name) => channels.set_name(address, &ChannelNameText::new(name)?),
-                None => channels.clear_name(address),
-            }
-            entries.push((label, name.cloned()));
+            let name = ChannelName::new(name)?;
+            channel.set_name(&mut channels, name);
+            entries.push((channel, name));
         }
         if entries.is_empty() {
             return Err(CommandError(
@@ -191,9 +230,10 @@ fn preview(names: &NamesSelection) -> AppResult<()> {
 
 fn print_plan(prepared: &Prepared) {
     for (channel, name) in &prepared.entries {
-        match name {
-            Some(name) => aprintln!("Channel {channel}: {name:?}."),
-            None => aprintln!("Channel {channel}: unnamed."),
+        if name.is_empty() {
+            aprintln!("Channel {channel}: unnamed.");
+        } else {
+            aprintln!("Channel {channel}: {:?}.", name.text());
         }
     }
     for replacement in &prepared.replacements {
@@ -204,16 +244,16 @@ fn print_plan(prepared: &Prepared) {
     }
 }
 
-/// The change in the journal: each channel with its new name.
+/// The change in the journal: each channel with its new name, or `null` for none.
 fn description(prepared: &Prepared) -> Map<String, Value> {
+    let entry = |(channel, name): &(NamedChannel, ChannelName)| {
+        let name = (!name.is_empty()).then(|| name.text());
+        json!({ "channel": channel.to_string(), "name": name })
+    };
     let mut description = Map::new();
     let _previous = description.insert(
         "channel_names".to_owned(),
-        prepared
-            .entries
-            .iter()
-            .map(|(channel, name)| json!({ "channel": channel, "name": name }))
-            .collect(),
+        prepared.entries.iter().map(entry).collect(),
     );
     description
 }

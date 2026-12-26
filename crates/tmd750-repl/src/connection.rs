@@ -3,12 +3,12 @@
 
 use std::num::NonZeroU32;
 
-use kenwood_tmd750::transport::SerialTransport;
+use kenwood_tmd750::transport::RadioPort;
 use kenwood_transport::{Transport, TransportError};
 
 /// An open connection over one of the two.
 pub(crate) enum Connection {
-    Serial(SerialTransport),
+    Serial(RadioPort),
     #[cfg(target_os = "macos")]
     NativeBluetooth(kenwood_transport::bluetooth::BluetoothTransport),
 }

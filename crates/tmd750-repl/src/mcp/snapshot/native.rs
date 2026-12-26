@@ -129,7 +129,9 @@ impl History {
 struct Observation {
     kind: OperationKind,
     backup: Backup,
-    gateway_before: u8,
+    /// DV Gateway Mode before the session, in the backups of earlier versions.
+    #[serde(rename = "gateway_before", default)]
+    _gateway_before: Option<u8>,
     #[serde(rename = "close_error")]
     _close_error: (),
     transcript: Transcript,
@@ -177,11 +179,11 @@ impl CatObservation {
         }
         if !matches!(self.scope, CatScope::Gateway)
             || self.identity.as_ref() != Some(identity)
-            || self.gateway != Some(0)
+            || self.gateway.is_none()
             || self.cancelled
         {
             return invalid(
-                "native backup is incomplete: the fresh CAT identity and Gateway Off reads must be complete, matching, and uncancelled",
+                "native backup is incomplete: the fresh CAT identity and Gateway reads must be complete, matching, and uncancelled",
             );
         }
         Ok(())
@@ -271,7 +273,6 @@ impl Document {
             || workflow.fresh_endpoint != workflow.original_endpoint
             || !matches!(original.kind, OperationKind::ConfigurationBackup)
             || !original.backup.completed()
-            || original.gateway_before != 0
             || identity.model != "TM-D750"
             || identity.firmware != "1.02"
             || identity.radio_type != "K,2,1"
@@ -291,7 +292,7 @@ impl Document {
             || workflow.settle_transcript.events >= workflow.fresh_opening.transcript.events
         {
             return invalid(
-                "native backup requires complete opening histories, exit, closes, captures, and matching exact-address CAT identity and Gateway Off reads",
+                "native backup requires complete opening histories, exit, closes, captures, and matching exact-address CAT identity and Gateway reads",
             );
         }
         original.backup.validate_pages()?;

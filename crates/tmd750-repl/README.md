@@ -104,7 +104,7 @@ tmd750-repl --bluetooth mcp backup --output bluetooth-backup-01
   `stm32mp1-ex5240`. When it finds several, it lists them and ends: name one
   with `--bluetooth-address`.
 - All commands of the prompt work. Of the `mcp` commands that reach the radio,
-  only `probe`, `backup`, `menu apply` and `text set` do. The others need USB.
+  only `probe`, `backup` and `menu apply` do. The others need USB.
 - To write over Bluetooth, make the backup over Bluetooth, too. To write over
   USB, make it over USB.
 - The first answer takes up to 5 seconds when the last connection ended a moment
@@ -235,13 +235,9 @@ Menu 500 APRS My Callsign: "N0CALL".
 - `mcp settings compare --before FILE --after FILE` prints what differs between
   two backups or `.d750` files.
 
-Two other commands change settings, too:
-
-| Command | When to take it |
-|---|---|
-| `mcp settings` | Normally |
-| `mcp menu` | For a program that works with the numbers in memory: `describe` prints JSON. Also writes over Bluetooth |
-| `mcp text set` | To write the name of PM1, the first DV Gateway callsign or the name of a channel, and see in a second session that it stays. Also writes over Bluetooth |
+`mcp menu` changes settings, too. It is for a program that works with the
+numbers in memory: `describe` prints JSON, and `apply` also writes over
+Bluetooth.
 
 ## Back up and restore
 
@@ -310,30 +306,30 @@ These rules hold for every `mcp` command with `apply` or `set`. It needs:
 - `--backup` with a new backup of this radio. Make another one after each
   change.
 - `--apply`, and `--port` with either USB port of the radio at 9600 baud. `mcp
-  menu apply` and `mcp text set` also work with `--bluetooth`.
+  menu apply` also works with `--bluetooth`.
 - macOS or Linux, radio type `K,2,1` and DV Gateway Mode Off. USB accepts
   firmware 1.02 and 1.03. Native Bluetooth writes require 1.02.
 
 `preview` in place of `apply` or `set` shows the change without a radio.
 
 The first lines of `mcp settings apply` describe the plan from the backup.
-The program counts a page as verified only after the radio acknowledges
-the write and returns the expected bytes. After restart the program checks
-identity and Gateway mode. Compare a fresh backup to check which settings
-persisted.
+The program counts a page as verified only after the radio has returned the
+expected bytes. After restart the program checks identity and Gateway mode.
+Compare a fresh backup to check which settings persisted.
 
 The radio stops receiving. The program compares every page that it will change
-with the backup and writes nothing when one differs. It writes each page and
-reads it back. The radio starts again, and the program waits until it answers,
-some 10 to 13 seconds. Ctrl-C ends a run before its first write; after that the
-run goes on to its end.
+with the backup and writes nothing when one holds something else. It skips a page
+that an interrupted run has written already, writes every other one and reads it
+back. The radio starts again, and the program waits until it answers, some 10 to
+13 seconds. Ctrl-C ends a run before its first write; after that the run goes on
+to its end.
 
 When a run fails, its last line tells what to do:
 
 | Last line | What to do |
 |---|---|
-| `may still be in programming mode` | Stop sending commands. Restore normal operation before checking the radio. This takes precedence over every other message. |
-| `possibly written`, `PossiblyChanged` | Do not repeat the write. Once the radio is ready, compare a fresh backup with the old one. Use `mcp settings compare` for settings or `mcp terminal compare` for standard pages. For saved networks use `mcp wifi list` on each private backup. |
+| `may still be in programming mode` | Send no more commands. Turn the radio off and on, before anything else in this table. |
+| `possibly written` | Once the radio is ready, give the same command with the same backup again. It skips the pages that are written already and finishes the change. |
 | `no longer matches the backup` | Make a new backup and repeat |
 | `incomplete; nothing was written` | Remove the cause that the lines above name, and repeat |
 
@@ -345,12 +341,12 @@ page as it was.
 | Command | What it lists and changes |
 |---|---|
 | `mcp channels` | Memory channels, also the priority channel; lists the CALL and weather channels, too |
-| `mcp channel-names` | Names of memory channels |
+| `mcp channel-names` | Names of memory, CALL and weather channels |
 | `mcp channel-groups` | The group of a memory channel |
-| `mcp group-names` | Names of the memory groups |
+| `mcp group-names` | Names of the memory groups and of the weather group |
 | `mcp call-channel` | Frequencies of the CALL channels |
-| `mcp vfo` | VFO frequencies and band limits, for each profile |
-| `mcp repeater` | D-STAR repeater and hotspot lists; voice codes of countries and groups |
+| `mcp vfo` | What each band uses, VFO frequencies and band limits, for each profile |
+| `mcp repeater` | D-STAR repeater and hotspot lists; names and voice codes of countries and groups |
 | `mcp callsign-list` | D-STAR callsign list |
 | `mcp position` | Stored positions, and the target point of each profile; needs a backup with `--position-memory` |
 | `mcp dtmf` | DTMF and EchoLink memories |
@@ -361,40 +357,52 @@ Most have `list`, which prints what a backup holds, `preview` and `apply` or
 
 ```sh
 tmd750-repl mcp channels list --backup backup-01/report.json
-# Copy channel 040 to 041, and what band A is tuned to in PM Off to 042:
+# Copy channel 040 to 041, and the VFO of band A in PM Off to 042:
 tmd750-repl mcp channels preview \
   --backup backup-01/report.json --store 041 040 --store 042 a
 # Start with the PM Off VFO of band A and program a repeater in one change.
 tmd750-repl mcp channels preview --backup backup-01/report.json \
   --store 041 a --frequency 146.940 --mode fm --offset=-0.600 \
   --tone 88.5 --name "Club repeater" --group 12 --lockout off
-# Edit a stored channel in place, keeping its name, group and routing.
+# A D-STAR repeater with its gateway, for calls to a reflector:
+tmd750-repl mcp channels preview --backup backup-01/report.json \
+  --store 043 a --frequency 145.110 --mode dv --offset=-0.600 \
+  --repeater "N0CALL C" --gateway "N0CALL G" --urcall CQCQCQ
+# Edit a stored channel in place, keeping its name, group and repeaters.
 tmd750-repl mcp channels preview --backup backup-01/report.json \
   --edit 040 --mode dv --split 446.100 --urcall CQCQCQ \
   --digital-squelch code --digital-code 7
-tmd750-repl mcp channel-names preview \
-  --backup backup-01/report.json --set 001 "Club repeater" --clear 040
+tmd750-repl mcp channel-names preview --backup backup-01/report.json \
+  --set 001 "Club repeater" --set vhf-fm "Calling" --clear 040
 tmd750-repl mcp channel-groups preview \
   --backup backup-01/report.json --set 001 12
 tmd750-repl mcp repeater preview \
   --backup backup-01/report.json --slot 1 --frequency 448.380
+# Add a hotspot to the list of Menu 230:
+tmd750-repl mcp repeater preview --backup backup-01/report.json \
+  --hotspots --add --callsign "N0CALL B" --gateway "N0CALL G" \
+  --frequency 433.6125 --name "At home"
 tmd750-repl mcp callsign-list preview --backup backup-01/report.json \
   --add "REF001 C" REF001CL "Link reflector 1 C"
-tmd750-repl mcp vfo preview --backup backup-01/report.json --tune b 223.040
+# Tune the VFO of band B, and take the band off its memory channel:
+tmd750-repl mcp vfo preview \
+  --backup backup-01/report.json --tune b 223.040 --vfo-mode
 # Store a position under the lowest free number, and lead to position 1 in PM1:
 tmd750-repl mcp position preview --backup backup-02/report.json \
   --add HOME 41.7147 -72.7272 --target pm1 1
 ```
 
-Use fields with one `--edit` or one `--store`. Frequencies and signed offsets
-are in MHz. Use `--offset 0` for simplex, `--tone off` for no analog signaling,
-`--ctcss 100.0` for CTCSS, `--dcs 023` for DCS or `--cross 88.5/D023` to
-send a tone and require DCS. Run `mcp channels preview --help` for every field.
+A `--store` copies the whole channel, its D-STAR repeaters too. Use fields with
+one `--edit` or one `--store`. Frequencies and signed offsets are in MHz. Use
+`--offset 0` for simplex, `--tone off` for no analog signaling, `--ctcss 100.0`
+for CTCSS, `--dcs 023` for DCS or `--cross 88.5/D023` to send a tone and require
+DCS. Run `mcp channels preview --help` for every field.
 
 To write the previewed change, use the same arguments with `mcp channels apply`,
 `--apply` and an explicit USB port. The radio must still match the backup on
 each destination page and each source channel or VFO page. Only changed pages
-are written. The prompt command `store` resets the group.
+are written. The prompt command `store` resets the group and stores a D-STAR
+channel without repeaters.
 
 ## Start-up picture
 
@@ -426,7 +434,8 @@ tmd750-repl mcp export d750 --layout radio \
   --backup backup-01/report.json --out radio.d750
 tmd750-repl mcp export repeater-list \
   --backup backup-01/report.json --out repeaters.tsv
-# The calls that the radio has received, from the file of Menu 800:
+# The D-STAR calls that the radio has received and sent, and the last
+# reflectors, from the file of Menu 800:
 tmd750-repl mcp dstar-history list --file from-the-card.d750
 # The received APRS stations, and the messages, from the same file:
 tmd750-repl mcp aprs-history list --file from-the-card.d750
@@ -437,7 +446,9 @@ tmd750-repl mcp aprs-history list --file from-the-card.d750
 - `mcp settings show`, `mcp settings compare` and `mcp restore` read `.d750`
   files, too.
 - A backup does not have every byte of a `.d750` file. `mcp export d750` prints
-  how many are missing and fills them.
+  how many are missing and fills them. Do not import such a file at the radio
+  (Menu 810): the fill would replace the paired Bluetooth devices and the Wi-Fi
+  networks, for example.
 - No export overwrites a file.
 
 ## D-STAR modem
@@ -527,6 +538,7 @@ of the library lists what was tried on a radio. These were not:
 - `dstar probe --manage-terminal` from end to end.
 - Loading a file of `mcp export d750` with the radio or the official program,
   and restoring a file that the official program saved.
-- A hotspot list with entries: the radio has written none to compare with. For a
-  list of 1,455 repeaters the exported file was the one that the radio writes,
-  byte for byte.
+- A hotspot list with entries: the radio has written none to compare with. Its
+  rows were compared with those of the firmware in an emulator. For a list of
+  1,455 repeaters the exported file was the one that the radio writes, byte for
+  byte.

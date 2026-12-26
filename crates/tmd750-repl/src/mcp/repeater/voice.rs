@@ -1,12 +1,15 @@
-//! `mcp repeater names` and `mcp repeater voice`: the countries and groups of
-//! the repeater list, each with a name and a voice code.
+//! `mcp repeater names` and `mcp repeater voice`: the world regions, countries and
+//! groups of the repeater list. Each has a name, a country or group also a voice
+//! code.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
 use kenwood_tmd750::PageReplacement;
-use kenwood_tmd750::memory::repeater_list::{CountryIndex, GroupIndex, RepeaterNames, VoiceCode};
+use kenwood_tmd750::memory::repeater_list::{
+    CountryIndex, GroupIndex, RegionIndex, RepeaterNames, VoiceCode,
+};
 use kenwood_tmd750::transport::SerialCandidate;
 use serde_json::{Map, Value, json};
 
@@ -113,12 +116,12 @@ impl VoiceEdit {
         let mut names = RepeaterNames::read(snapshot.configuration())?;
         let (name, before) = match entry {
             Entry::Country(index) => {
-                let before = *names.country_voice(index);
+                let before = names.country_voice(index);
                 names.set_country_voice(index, after);
                 (names.country(index).to_string(), before)
             }
             Entry::Group(index) => {
-                let before = *names.group_voice(index);
+                let before = names.group_voice(index);
                 names.set_group_voice(index, after);
                 (names.group(index).to_string(), before)
             }
@@ -213,16 +216,23 @@ pub(super) fn print_names(request: &NamesRequest) -> AppResult<()> {
     Ok(())
 }
 
-/// A line for each country and group that has a name or a code.
+/// A line for each world region, country and group that has a name or a code.
 fn name_lines(names: &RepeaterNames) -> Vec<String> {
-    let show = |code: &VoiceCode| {
+    let show = |code: VoiceCode| {
         if code.is_empty() {
             "no voice code".to_owned()
         } else {
             format!("voice code {code}")
         }
     };
-    let mut lines = vec!["Countries:".to_owned()];
+    let mut lines = vec!["World regions:".to_owned()];
+    for index in (0..RegionIndex::COUNT).filter_map(|index| RegionIndex::new(index).ok()) {
+        let name = names.region(index);
+        if !name.is_empty() {
+            lines.push(format!("  {:>3} {name}", index.get()));
+        }
+    }
+    lines.push("Countries:".to_owned());
     for index in (0..CountryIndex::COUNT).filter_map(|index| CountryIndex::new(index).ok()) {
         let (name, code) = (names.country(index), names.country_voice(index));
         if !name.is_empty() || !code.is_empty() {

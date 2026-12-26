@@ -7,17 +7,17 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kenwood_tmd750::radio::terminal::{TerminalPlan, TerminalTarget};
-use kenwood_tmd750::transport::reenumeration::is_unambiguous;
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate};
-use kenwood_tmd750::{DvGatewayMode, Radio};
+use kenwood_tmd750::{DvGatewayMode, Page, PageReplacement, Radio, SessionExit};
 use kenwood_transport::Transport;
+use tokio::sync::Mutex;
 
-use crate::capture::{CaptureTransport, Event, Recorder};
+use crate::capture::{CaptureTransport, Event, Recorder, synchronize_in_background};
 use crate::mcp::reconnect::{Backend, verify_readiness};
 use crate::{AppResult, CommandError};
 
-use super::super::{Borrowed, Limits, select_endpoint};
-use super::evidence::{ConnectionResult, Exit, FailureStage, PhaseResult, Problem};
+use super::super::{Borrowed, Limits, is_only_port, select_endpoint};
+use super::evidence::{ConnectionResult, Exit, FailureStage, PageEvidence, PhaseResult, Problem};
 use super::{JournalEvent, Phase, record_journal};
 
 pub(super) struct Captures {
@@ -69,6 +69,37 @@ struct Context<'a> {
     limits: Limits,
 }
 
+/// What happens before a page is written: the transcript and then the record of
+/// the page reach the disk.
+struct Intents<'a> {
+    context: &'a Context<'a>,
+    raw: &'a File,
+    journal: &'a mut Recorder<File>,
+    /// Whether the journal has a page. A cancellation has no effect after that.
+    recorded: bool,
+    /// Why the transcript did not reach the disk.
+    problem: Option<Problem>,
+}
+
+impl Intents<'_> {
+    async fn save(&mut self, page: &PageReplacement) -> io::Result<()> {
+        if let Err(error) = synchronize_in_background(self.raw.try_clone()?).await {
+            self.problem = Some(Problem::new(FailureStage::Capture, &error));
+            return Err(error);
+        }
+        if !self.recorded {
+            check_cancellation(self.context.cancelled)?;
+        }
+        self.journal.record(JournalEvent::BeforeWrite {
+            phase: self.context.phase,
+            page: page.into(),
+        });
+        self.journal.synchronize_in_background().await?;
+        self.recorded = true;
+        Ok(())
+    }
+}
+
 /// Check the identity and the DV Gateway mode, then exchange the pages.
 ///
 /// A cancelled phase ends before its first write. After that record is in the
@@ -102,47 +133,30 @@ async fn operate(
     };
     check_cancellation(context.cancelled)?;
     result.exit = Exit::Uncertain;
-    let mut session = radio.enter_mcp().await?;
+    let mut session = radio.enter_mcp().await.inspect_err(|error| {
+        if SessionExit::after_failed_entry(error) == SessionExit::NotEntered {
+            result.exit = Exit::NotEntered;
+        }
+    })?;
+    let intents = Mutex::new(Intents {
+        context,
+        raw,
+        journal,
+        recorded: false,
+        problem: None,
+    });
+    let before_write = |page: &PageReplacement| {
+        let (intents, page) = (&intents, page.clone());
+        async move { intents.lock().await.save(&page).await }
+    };
     let outcome = session
-        .compare_exchange_terminal(
-            plan,
-            |page| {
-                if !result.intent_recorded {
-                    check_cancellation(context.cancelled)?;
-                }
-                if let Err(error) = raw.sync_all() {
-                    result
-                        .problems
-                        .push(Problem::new(FailureStage::Capture, &error));
-                    return Err(error);
-                }
-                record_journal(
-                    journal,
-                    JournalEvent::BeforeWrite {
-                        phase: context.phase,
-                        page: page.into(),
-                    },
-                )?;
-                result.intent_recorded = true;
-                Ok(())
-            },
-            |_progress| {},
-        )
+        .compare_exchange_terminal(plan, before_write, |_progress| async {})
         .await;
-    result.possible = session
-        .journal()
-        .possibly_written
-        .iter()
-        .copied()
-        .map(Into::into)
-        .collect();
-    result.verified = session
-        .journal()
-        .verified
-        .iter()
-        .copied()
-        .map(Into::into)
-        .collect();
+    let intents = intents.into_inner();
+    result.intent_recorded = intents.recorded;
+    result.problems.extend(intents.problem);
+    result.possible = evidence(&session.journal().possibly_written);
+    result.verified = evidence(&session.journal().verified);
     if session.is_ready() {
         match session.exit().await {
             Ok(()) => result.exit = Exit::Acknowledged,
@@ -151,12 +165,13 @@ async fn operate(
                 .push(Problem::new(FailureStage::Exit, &error)),
         }
     }
-    result.compared = outcome?
-        .compared_pages
-        .into_iter()
-        .map(Into::into)
-        .collect();
+    let report = outcome?;
+    result.compared = evidence(&[report.compared_pages, report.already_written_pages].concat());
     Ok(())
+}
+
+fn evidence(pages: &[Page]) -> Vec<PageEvidence> {
+    pages.iter().copied().map(PageEvidence::from).collect()
 }
 
 /// Open the port, run `operate` on it and close it once.
@@ -222,7 +237,7 @@ fn prepare_open<B: Backend>(
     check_cancellation(context.cancelled)?;
     let candidates = backend.enumerate()?;
     let selected = select_endpoint(&context.endpoint.path, candidates.clone())?;
-    if selected != *context.endpoint || !is_unambiguous(&selected, &candidates) {
+    if selected != *context.endpoint || !is_only_port(&selected, &candidates) {
         return Err(CommandError(
             "control endpoint metadata changed or became ambiguous".to_owned(),
         )

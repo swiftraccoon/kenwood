@@ -131,7 +131,8 @@ struct ReadinessBackend {
     started: Instant,
     enumeration_cost: Duration,
     open_cost: Duration,
-    open_error: Option<io::ErrorKind>,
+    /// Why the next opens fail.
+    open_errors: VecDeque<io::ErrorKind>,
     waits: usize,
     cancel_on_wait: Option<(usize, Arc<AtomicBool>)>,
 }
@@ -161,7 +162,7 @@ impl ReadinessBackend {
             started: Instant::now(),
             enumeration_cost: Duration::ZERO,
             open_cost: Duration::ZERO,
-            open_error: None,
+            open_errors: VecDeque::new(),
             waits: 0,
             cancel_on_wait: None,
         }
@@ -235,13 +236,13 @@ impl Backend for ReadinessBackend {
             .record(Observation::Open(self.opens))
             .and_then(|()| self.shared.advance(self.open_cost))
             .map_err(TransportError::Disconnected)?;
-        self.opens += 1;
-        if let Some(kind) = self.open_error {
+        if let Some(kind) = self.open_errors.pop_front() {
             return Err(TransportError::Open {
                 path: selected.path.clone(),
                 source: io::Error::new(kind, "open failed"),
             });
         }
+        self.opens += 1;
         self.connections
             .pop_front()
             .ok_or_else(|| TransportError::Open {
@@ -408,8 +409,8 @@ async fn silent_id_then_matching_identity_retries_only_after_release_and_reselec
             .first()
             .and_then(|attempt| attempt.get("retry_admission"))
             .and_then(Value::as_str),
-        Some("silent_identity_timeout"),
-        "retry admission explicitly records the narrowly qualified timeout"
+        Some("not_ready"),
+        "the report says that another attempt followed"
     );
     assert_eq!(
         attempts
@@ -422,9 +423,9 @@ async fn silent_id_then_matching_identity_retries_only_after_release_and_reselec
     Ok(())
 }
 
-#[tokio::test]
-async fn repeated_silence_stops_at_six_opens() -> TestResult {
-    let mut backend = ReadinessBackend::new((0..7).map(|_| silent_script()));
+#[tokio::test(start_paused = true)]
+async fn repeated_silence_ends_with_the_budget() -> TestResult {
+    let mut backend = ReadinessBackend::new((0..40).map(|_| silent_script()));
     let report = run(&mut backend, &AtomicBool::new(false)).await?;
     assert!(!report.succeeded(), "silence cannot qualify identity");
     assert!(
@@ -435,26 +436,24 @@ async fn repeated_silence_stops_at_six_opens() -> TestResult {
                 ..
             }
         ),
-        "the final outcome names exhausted readiness policy, not a rewritten CAT attempt"
+        "the final outcome names the exhausted budget, not the last CAT attempt"
     );
-    backend.assert_wire(&[
-        &[b"ID\r"],
-        &[b"ID\r"],
-        &[b"ID\r"],
-        &[b"ID\r"],
-        &[b"ID\r"],
-        &[b"ID\r"],
-    ])?;
+    let attempts = attempts(&report)?;
     assert_eq!(
-        attempts(&report)?.len(),
-        6,
-        "all bounded attempts remain visible"
+        attempts.len(),
+        backend.opens,
+        "every attempt is in the report"
     );
+    // The host's clock moves by two seconds from one attempt to the next.
+    assert!((20..=25).contains(&attempts.len()), "{}", attempts.len());
+    assert!(u64::try_from(attempts.len())? <= MAXIMUM_OPEN_ATTEMPTS);
+    let identity_only: &[&[u8]] = &[b"ID\r"];
+    backend.assert_wire(&vec![identity_only; attempts.len()])?;
     Ok(())
 }
 
-#[tokio::test]
-async fn partial_id_and_later_identity_timeouts_never_retry() -> TestResult {
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_or_strange_answer_is_asked_for_again() -> TestResult {
     let mut partial = MockTransport::new();
     partial.expect_partial_then_hang(b"ID\r", b"ID TM-");
     let mut firmware = MockTransport::new();
@@ -464,45 +463,31 @@ async fn partial_id_and_later_identity_timeouts_never_retry() -> TestResult {
     radio_type.expect(b"ID\r", b"ID TM-D750\r");
     radio_type.expect(b"FV\r", b"FV 1.02\r");
     radio_type.expect_hang(b"TY\r");
-    let cases: [(MockTransport, &[&[u8]]); 3] = [
+    let mut ended = MockTransport::new();
+    ended.expect_eof(b"ID\r");
+    let mut cases: Vec<(MockTransport, &[&[u8]])> = vec![
         (partial, &[b"ID\r"]),
         (firmware, &[b"ID\r", b"FV\r"]),
         (radio_type, &[b"ID\r", b"FV\r", b"TY\r"]),
+        (ended, &[b"ID\r"]),
     ];
+    // Only a refused `ID` is sent once more, on the same connection.
+    let strange: [(&[u8], &[&[u8]]); 3] = [
+        (b"ID unknown\r", &[b"ID\r"]),
+        (b"?\r", &[b"ID\r", b"ID\r"]),
+        (b"\r", &[b"ID\r"]),
+    ];
+    for (response, commands) in strange {
+        let mut script = MockTransport::new();
+        script.expect(b"ID\r", response);
+        cases.push((script, commands));
+    }
     for (script, commands) in cases {
         let mut backend = ReadinessBackend::new([script, ready_script()]);
         let report = run(&mut backend, &AtomicBool::new(false)).await?;
-        assert!(!report.succeeded(), "incomplete identity is terminal");
-        backend.assert_wire(&[commands])?;
+        assert!(report.succeeded(), "{report:?}");
+        backend.assert_wire(&[commands, &[b"ID\r", b"FV\r", b"TY\r"]])?;
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn wrong_or_malformed_identity_and_eof_never_retry() -> TestResult {
-    // Only a refused `ID` is sent once more, on the same connection.
-    for (response, commands) in [
-        (b"ID TH-D75\r".as_slice(), 1),
-        (b"ID unknown\r", 1),
-        (b"\r", 1),
-        (b"?\r", 2),
-    ] {
-        let mut script = MockTransport::new();
-        script.expect(b"ID\r", response);
-        let mut backend = ReadinessBackend::new([script, ready_script()]);
-        let report = run(&mut backend, &AtomicBool::new(false)).await?;
-        assert!(
-            !report.succeeded(),
-            "invalid identity is terminal: {response:?}"
-        );
-        backend.assert_wire(&[&vec![b"ID\r".as_slice(); commands]])?;
-    }
-    let mut script = MockTransport::new();
-    script.expect_eof(b"ID\r");
-    let mut backend = ReadinessBackend::new([script, ready_script()]);
-    let report = run(&mut backend, &AtomicBool::new(false)).await?;
-    assert!(!report.succeeded(), "EOF is not a readiness timeout");
-    backend.assert_wire(&[&[b"ID\r"]])?;
     Ok(())
 }
 
@@ -528,8 +513,8 @@ async fn complete_but_different_firmware_never_retries() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn transport_and_cleanup_failures_never_retry() -> TestResult {
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_breaks_is_opened_again() -> TestResult {
     for fault in [
         Fault::Read,
         Fault::Write,
@@ -541,31 +526,35 @@ async fn transport_and_cleanup_failures_never_retry() -> TestResult {
         let mut backend = ReadinessBackend::new([silent_script(), ready_script()]);
         backend.first()?.fault = fault;
         let report = run(&mut backend, &AtomicBool::new(false)).await?;
-        assert!(!report.succeeded(), "{fault:?} must remain terminal");
-        backend.assert_wire(&[&[b"ID\r"]])?;
+        assert!(report.succeeded(), "{fault:?}: {report:?}");
+        backend.assert_wire(&[&[b"ID\r"], &[b"ID\r", b"FV\r", b"TY\r"]])?;
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn open_failure_is_terminal_without_protocol_traffic() -> TestResult {
+async fn a_port_that_does_not_open_yet_is_tried_again() -> TestResult {
     let mut backend = ReadinessBackend::new([ready_script()]);
-    backend.open_error = Some(io::ErrorKind::PermissionDenied);
+    backend.open_errors =
+        VecDeque::from([io::ErrorKind::PermissionDenied, io::ErrorKind::ResourceBusy]);
     let report = run(&mut backend, &AtomicBool::new(false)).await?;
-    assert!(!report.succeeded(), "open failure is terminal");
-    assert_eq!(backend.opens, 1, "never retry a failed open");
-    let observed = backend
-        .shared
-        .observations
-        .lock()
-        .map_err(|_| "observation log poisoned")?;
-    assert!(
-        !observed
-            .iter()
-            .any(|event| matches!(event, Observation::Write(..) | Observation::Close(_))),
-        "a failed open produces neither CAT nor a fabricated close"
-    );
-    drop(observed);
+    assert!(report.succeeded(), "{report:?}");
+    backend.assert_wire(&[&[b"ID\r", b"FV\r", b"TY\r"]])?;
+    let attempts = attempts(&report)?;
+    assert_eq!(attempts.len(), 3);
+    for attempt in attempts.iter().take(2) {
+        for (pointer, expected) in [
+            ("/connection/open/status", "failed"),
+            ("/outcome/stage", "open"),
+            ("/retry_admission", "not_ready"),
+        ] {
+            assert_eq!(
+                attempt.pointer(pointer).and_then(Value::as_str),
+                Some(expected),
+                "{pointer}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -631,15 +620,21 @@ async fn cancellation_during_retry_wait_prevents_another_open() -> TestResult {
 }
 
 #[tokio::test]
-async fn changed_endpoint_metadata_after_silence_prevents_reopen() -> TestResult {
+async fn another_port_with_the_old_path_is_never_opened() -> TestResult {
     let mut changed = endpoint();
     changed.pid = Some(TMD750_MAIN_PID);
     let mut backend = ReadinessBackend::new([silent_script(), ready_script()]);
     backend.snapshots = VecDeque::from([vec![endpoint()], vec![changed]]);
     let report = run(&mut backend, &AtomicBool::new(false)).await?;
     assert!(
-        !report.succeeded(),
-        "endpoint metadata changes are terminal"
+        matches!(
+            report.outcome,
+            VerificationOutcome::Failed {
+                stage: VerificationStage::Enumeration,
+                ..
+            }
+        ),
+        "{report:?}"
     );
     backend.assert_wire(&[&[b"ID\r"]])?;
     Ok(())

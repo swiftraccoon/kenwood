@@ -105,7 +105,9 @@ fn comparisons(plan: &TerminalPlan) -> MockTransport {
 fn complete(plan: &TerminalPlan) -> MockTransport {
     let mut mock = comparisons(plan);
     for page in plan.replacements().iter().filter(|page| !page.is_noop()) {
-        mock.expect(frame(page.page(), page.replacement()), &[ACK]);
+        for request in page.requests() {
+            mock.expect(request, &[ACK]);
+        }
         read(&mut mock, page.page(), page.replacement());
     }
     mock.expect(b"E", &[ACK]);
@@ -210,8 +212,8 @@ impl Connection {
         let replacement = expected_plan
             .replacements()
             .iter()
-            .find(|page| frame(page.page(), page.replacement()) == bytes)
-            .ok_or("dispatch differs from exact planned page image")?;
+            .find(|page| page.requests().iter().any(|request| request == bytes))
+            .ok_or("the request writes no part of a planned page")?;
         assert_eq!(
             intended.get("page"),
             Some(&page_value(replacement)),
@@ -495,7 +497,7 @@ async fn cancellation_before_intent_never_opens_and_after_intent_restores() -> T
     after.assert_retired(6, 2)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn missing_write_ack_keeps_debt_and_never_sends_exit_or_reopens() -> TestResult {
     let plan = plan(0)?;
     let mut script = comparisons(&plan);
@@ -504,7 +506,13 @@ async fn missing_write_ack_keeps_debt_and_never_sends_exit_or_reopens() -> TestR
         .iter()
         .find(|page| !page.is_noop())
         .ok_or("changed page missing")?;
-    script.expect_hang(frame(page.page(), page.replacement()));
+    for request in page.requests().into_iter().take(1) {
+        script.expect_hang(request);
+    }
+    // The radio is asked for a sign of life every 300 ms, for ten seconds.
+    for _ in 0..33 {
+        script.expect_hang(&[ACK]);
+    }
     let mut harness = Harness::new()?;
     harness.add(false, script, Fault::None);
     let result = harness.run(&plan).await?;

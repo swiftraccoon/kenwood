@@ -376,6 +376,16 @@ impl Recorder<File> {
         self.synchronize_with(File::sync_all)
     }
 
+    /// [`Self::synchronize`] while the radio is in programming mode; see
+    /// [`synchronize_in_background`].
+    pub(super) async fn synchronize_in_background(&mut self) -> io::Result<()> {
+        let result = match self.writer.try_clone() {
+            Ok(file) => synchronize_in_background(file).await,
+            Err(error) => Err(error),
+        };
+        self.synchronize_with(|_file| result)
+    }
+
     fn synchronize_with(
         &mut self,
         synchronize: impl FnOnce(&File) -> io::Result<()>,
@@ -385,6 +395,14 @@ impl Recorder<File> {
         }
         self.ensure_complete()
     }
+}
+
+/// `sync_all` on a thread of its own.
+///
+/// The radio gives up programming mode after a second without a request, and a
+/// disk can take longer. The session is kept alive while this is awaited.
+pub(super) async fn synchronize_in_background(file: File) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || file.sync_all()).await?
 }
 
 /// One transcript's file, event count, completeness and first failure.
@@ -1358,14 +1376,33 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn transcript_synchronization_cannot_clear_a_prior_failure() -> TestResult {
+    #[tokio::test]
+    async fn transcript_synchronization_in_the_background_keeps_the_record() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let mut recorder = Recorder::create(
+            root.path(),
+            "trial-session.jsonl",
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        recorder.record(Event::CloseCompleted);
+        recorder.synchronize_in_background().await?;
+        recorder.record(Event::CloseCompleted);
+        assert_eq!(recorder.summary().events, 2);
+        assert!(recorder.summary().complete);
+        let lines = fs::read_to_string(root.path().join("trial-session.jsonl"))?;
+        assert_eq!(lines.lines().count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transcript_synchronization_cannot_clear_a_prior_failure() -> TestResult {
         let root = tempfile::tempdir()?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut recorder =
             Recorder::create(root.path(), "trial-session.jsonl", Arc::clone(&cancelled))?;
         let _retained = recorder.fail(io::Error::other("original capture failure"));
         assert!(recorder.synchronize().is_err());
+        assert!(recorder.synchronize_in_background().await.is_err());
         assert!(cancelled.load(Ordering::Relaxed));
         let summary = recorder.summary();
         assert!(!summary.complete);

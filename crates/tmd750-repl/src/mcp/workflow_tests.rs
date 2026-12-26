@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
 use kenwood_tmd750::transport::{DEFAULT_BAUD, KENWOOD_VID, TMD750_MAIN_PID, TMD750_PANEL_PID};
-use kenwood_tmd750::{Address, BackupExtra, McpBackupReport, Page, Region};
+use kenwood_tmd750::{Address, McpBackupReport, MemoryPart, Page, Profile, Region};
 use kenwood_transport::{MockTransport, TransportError};
 use reconnect::{VerificationOutcome, VerificationStage};
 
@@ -364,6 +364,13 @@ impl Harness {
             .ok_or_else(|| format!("scripted connection {id} missing").into())
     }
 
+    /// Add a connection for the next open after those that are there.
+    fn add_connection(&mut self, script: MockTransport) {
+        let id = self.backend.connections.len();
+        let connection = ObservedConnection::new(id, script, Arc::clone(&self.log));
+        self.backend.connections.push_back(Ok(connection));
+    }
+
     async fn run(&mut self) -> Result<WorkflowResult, Box<dyn StdError + Send + Sync>> {
         self.run_on(&endpoint()).await
     }
@@ -391,14 +398,14 @@ fn backup_script() -> MockTransport {
     backup_script_with(&[])
 }
 
-/// The script of a backup that reads the pages of `extras` too.
-fn backup_script_with(extras: &[BackupExtra]) -> MockTransport {
+/// The script of a backup that reads the pages of `parts` too.
+fn backup_script_with(parts: &[MemoryPart]) -> MockTransport {
     let mut mock = MockTransport::new();
     identity(&mut mock, b"FV 1.02\r");
     mock.expect(b"0M PROGRAM\r", b"0M\r");
     let standard = kenwood_tmd750::protocol::mcp::regions::menu_regions();
     let standard = standard.into_iter().flat_map(Region::pages);
-    for page in standard.chain(extras.iter().flat_map(|extra| extra.pages())) {
+    for page in standard.chain(parts.iter().flat_map(|part| part.pages())) {
         read(&mut mock, page);
     }
     mock.expect(b"E", &[ACK]);
@@ -493,7 +500,7 @@ async fn backup_partial_page_failure_retains_prior_page_without_exit_or_reconnec
     let result = harness.run_backup().await?;
     let backup = result.backup.as_ref().ok_or("backup evidence missing")?;
     assert_eq!(backup.segments.len(), 1);
-    assert_eq!(backup.exit, McpProbeExit::RecoveryRequired);
+    assert_eq!(backup.exit, SessionExit::RecoveryRequired);
     let observed = observations(&harness.log)?;
     assert_no_fresh_open(&observed);
     assert!(
@@ -668,25 +675,27 @@ fn scope(flags: &[&str]) -> Result<backup::Scope, Box<dyn StdError + Send + Sync
 
 #[tokio::test]
 async fn a_backup_reads_and_reports_what_its_flags_ask_for() -> TestResult {
-    let (positions, pictures) = (BackupExtra::PositionMemory, BackupExtra::StartupPictures);
-    for (flags, extras, label) in [
+    let positions = [MemoryPart::PositionMemory];
+    let pictures = Profile::ALL.map(MemoryPart::StartupPicture);
+    let both = [positions.as_slice(), &pictures].concat();
+    for (flags, parts, label) in [
         (
             &["--position-memory"][..],
-            &[positions][..],
+            positions.as_slice(),
             "standard_configuration_and_position_memory_without_startup_screen",
         ),
         (
             &["--startup-pictures"],
-            &[pictures],
+            &pictures,
             "standard_configuration_and_startup_pictures",
         ),
         (
             &["--startup-pictures", "--position-memory"],
-            &[positions, pictures],
+            &both,
             "standard_configuration_position_memory_and_startup_pictures",
         ),
     ] {
-        let script = backup_script_with(extras);
+        let script = backup_script_with(parts);
         let mut harness = Harness::new(script, fresh_script(b"FV 1.02\r"))?;
         let result = harness.run_backup_on(&endpoint(), scope(flags)?).await?;
         assert!(result.succeeded(), "{flags:?}");
@@ -712,14 +721,14 @@ async fn a_backup_reads_and_reports_what_its_flags_ask_for() -> TestResult {
             )
         );
         let snapshot = snapshot::Snapshot::load(&path)?;
-        for (extra, key) in [
-            (positions, "/backup/position_memory"),
-            (BackupExtra::AccessPoints, "/backup/access_points"),
-            (pictures, "/backup/startup_pictures"),
-        ] {
-            let asked_for = extras.contains(&extra);
+        let places = pictures.map(|picture| (picture, "/backup/startup_pictures"));
+        for (part, key) in places.into_iter().chain([
+            (MemoryPart::PositionMemory, "/backup/position_memory"),
+            (MemoryPart::AccessPoints, "/backup/access_points"),
+        ]) {
+            let asked_for = parts.contains(&part);
             assert_eq!(document.pointer(key).is_some(), asked_for, "{key}");
-            for page in extra.pages() {
+            for page in part.pages() {
                 let covered = snapshot.configuration().covers(page.region());
                 assert_eq!(covered, asked_for, "{page:?}");
             }
@@ -730,7 +739,7 @@ async fn a_backup_reads_and_reports_what_its_flags_ask_for() -> TestResult {
 
 #[tokio::test]
 async fn wifi_backup_uses_a_separate_report_with_all_four_pages() -> TestResult {
-    let script = backup_script_with(&[BackupExtra::AccessPoints]);
+    let script = backup_script_with(&[MemoryPart::AccessPoints]);
     let mut harness = Harness::new(script, fresh_script(b"FV 1.02\r"))?;
     let result = harness
         .run_backup_on(&endpoint(), scope(&["--access-points"])?)
@@ -777,22 +786,16 @@ async fn a_backup_without_the_pages_its_flags_ask_for_has_not_succeeded() -> Tes
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn backup_silent_id_exhaustion_retains_complete_reads_without_reentering_mcp() -> TestResult {
-    let mut first = MockTransport::new();
-    first.expect_hang(b"ID\r");
-    let mut harness = Harness::new(backup_script(), first)?;
-    for id in 2..=6 {
-        let mut silent = MockTransport::new();
-        silent.expect_hang(b"ID\r");
-        harness
-            .backend
-            .connections
-            .push_back(Ok(ObservedConnection::new(
-                id,
-                silent,
-                Arc::clone(&harness.log),
-            )));
+    let silent = || {
+        let mut script = MockTransport::new();
+        script.expect_hang(b"ID\r");
+        script
+    };
+    let mut harness = Harness::new(backup_script(), silent())?;
+    for _ in 0..40 {
+        harness.add_connection(silent());
     }
     let result = harness.run_backup().await?;
     assert!(!result.succeeded());
@@ -809,9 +812,10 @@ async fn backup_silent_id_exhaustion_retains_complete_reads_without_reentering_m
             ..
         }
     ));
-    assert_eq!(harness.backend.opens, 7, "one MCP and six CAT handles");
+    let opens = harness.backend.opens;
+    assert!((20..=26).contains(&opens), "{opens}");
     let observed = observations(&harness.log)?;
-    for id in 1..=6 {
+    for id in 1..opens {
         assert_eq!(writes(&observed, id), vec![b"ID\r".to_vec()]);
         assert!(
             position(&observed, &Observation::Close(id))?
@@ -869,7 +873,7 @@ async fn success_retires_original_before_one_fresh_identity_and_close() -> TestR
         probe.outcome,
         McpProbeOutcome::AwaitingCatVerification
     ));
-    assert_eq!(probe.exit, McpProbeExit::Acknowledged);
+    assert_eq!(probe.exit, SessionExit::Acknowledged);
     assert!(
         result.post_exit.succeeded(),
         "a separate fresh identity proof is required"
@@ -971,13 +975,18 @@ async fn original_open_failure_has_no_active_retry() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+/// The radio answers with another page and then nothing more.
+#[tokio::test(start_paused = true)]
 async fn malformed_second_fragment_preserves_first_and_never_exits_or_reconnects() -> TestResult {
     let mut original = MockTransport::new();
     identity(&mut original, b"FV 1.02\r");
     original.expect(b"0M PROGRAM\r", b"0M\r");
     read(&mut original, Page::new(Address::new(8)?, 40)?);
-    original.expect(&[b'R', 5, 0, 1, 255], &[b'W', 5, 0, 2, 255]);
+    original.expect_partial_then_hang(&[b'R', 5, 0, 1, 255], &[b'W', 5, 0, 2, 255]);
+    let signs_of_life = [0, 239, 0].map(|zeros| [vec![0; zeros], vec![ACK]].concat());
+    for sign in &signs_of_life {
+        original.expect_hang(sign);
+    }
     let mut harness = Harness::new(original, fresh_script(b"FV 1.02\r"))?;
     let result = harness.run().await?;
     let probe = result
@@ -991,7 +1000,7 @@ async fn malformed_second_fragment_preserves_first_and_never_exits_or_reconnects
             ..
         }
     ));
-    assert_eq!(probe.exit, McpProbeExit::RecoveryRequired);
+    assert_eq!(probe.exit, SessionExit::RecoveryRequired);
     assert_eq!(probe.segments.len(), 1);
     assert_eq!(
         probe
@@ -1013,6 +1022,7 @@ async fn malformed_second_fragment_preserves_first_and_never_exits_or_reconnects
         expected_original_writes()
             .into_iter()
             .take(7)
+            .chain(signs_of_life)
             .collect::<Vec<_>>()
     );
     assert_no_fresh_open(&observed);
@@ -1037,7 +1047,7 @@ async fn cancellation_during_original_read_finishes_page_and_exit_without_reconn
         .as_ref()
         .ok_or("original probe evidence missing")?;
     assert!(matches!(probe.outcome, McpProbeOutcome::Cancelled));
-    assert_eq!(probe.exit, McpProbeExit::Acknowledged);
+    assert_eq!(probe.exit, SessionExit::Acknowledged);
     assert_eq!(probe.segments.len(), 1);
     assert!(matches!(
         result.post_exit.outcome,
@@ -1071,7 +1081,7 @@ async fn cancellation_during_original_close_prevents_fresh_open_and_success() ->
         matches!(probe.outcome, McpProbeOutcome::AwaitingCatVerification),
         "late cancellation must preserve the completed read and exit observations"
     );
-    assert_eq!(probe.exit, McpProbeExit::Acknowledged);
+    assert_eq!(probe.exit, SessionExit::Acknowledged);
     assert!(
         matches!(
             result.post_exit.outcome,
@@ -1127,7 +1137,7 @@ async fn cancellation_during_settle_never_opens_fresh_connection() -> TestResult
 }
 
 #[tokio::test]
-async fn fresh_open_failure_is_not_retried() -> TestResult {
+async fn a_port_that_never_opens_again_ends_the_check_with_its_budget() -> TestResult {
     let mut harness = Harness::new(original_script()?, fresh_script(b"FV 1.02\r"))?;
     *harness
         .backend
@@ -1138,14 +1148,16 @@ async fn fresh_open_failure_is_not_retried() -> TestResult {
         source: io::Error::other("fresh open failed"),
     });
     let result = harness.run().await?;
-    assert!(matches!(
-        result.post_exit.outcome,
-        VerificationOutcome::Failed {
-            stage: VerificationStage::Open,
-            ..
-        }
-    ));
-    assert_eq!(harness.backend.opens, 2);
+    let VerificationOutcome::Failed { stage, error } = &result.post_exit.outcome else {
+        return Err(format!("{:?}", result.post_exit).into());
+    };
+    assert!(matches!(stage, VerificationStage::Readiness), "{stage:?}");
+    // The backend has no connection for the later attempts.
+    assert!(
+        error.to_string().contains("unexpected extra open attempt"),
+        "{error}"
+    );
+    assert!(harness.backend.opens > 2, "{}", harness.backend.opens);
     assert_eq!(
         writes(&observations(&harness.log)?, 1),
         Vec::<Vec<u8>>::new()
@@ -1155,24 +1167,21 @@ async fn fresh_open_failure_is_not_retried() -> TestResult {
 }
 
 #[tokio::test]
-async fn fresh_identity_failure_closes_without_retry() -> TestResult {
+async fn a_strange_identity_reply_is_followed_by_another_connection() -> TestResult {
     let mut fresh = MockTransport::new();
     fresh.expect(b"ID\r", b"ID OTHER\r");
     let mut harness = Harness::new(original_script()?, fresh)?;
+    harness.add_connection(fresh_script(b"FV 1.02\r"));
     let result = harness.run().await?;
-    assert!(matches!(
-        result.post_exit.outcome,
-        VerificationOutcome::Failed {
-            stage: VerificationStage::Identity,
-            ..
-        }
-    ));
-    assert_eq!(harness.backend.opens, 2);
+    assert_eq!(harness.backend.opens, 3);
     let observed = observations(&harness.log)?;
     assert_eq!(writes(&observed, 1), vec![b"ID\r".to_vec()]);
-    assert!(observed.contains(&Observation::Close(1)));
-    assert!(observed.contains(&Observation::Dropped(1)));
-    assert!(!succeeded(result));
+    assert!(
+        position(&observed, &Observation::Dropped(1))?
+            < position(&observed, &Observation::Write(2, b"ID\r".to_vec()))?
+    );
+    assert_eq!(writes(&observed, 2), expected_identity_writes());
+    assert!(succeeded(result));
     Ok(())
 }
 
@@ -1228,31 +1237,30 @@ async fn cancellation_during_fresh_identity_finishes_tuple_and_closes() -> TestR
 }
 
 #[tokio::test]
-async fn fresh_close_failure_prevents_success_even_after_identity_match() -> TestResult {
+async fn an_identity_whose_port_was_not_closed_is_read_again() -> TestResult {
     let mut harness = Harness::new(original_script()?, fresh_script(b"FV 1.02\r"))?;
     harness.connection(1)?.close_failure = Some(io::ErrorKind::BrokenPipe);
+    harness.add_connection(fresh_script(b"FV 1.02\r"));
     let result = harness.run().await?;
-    assert!(matches!(
-        result.post_exit.outcome,
-        VerificationOutcome::Failed {
-            stage: VerificationStage::Close,
-            ..
-        }
-    ));
     let observed = observations(&harness.log)?;
-    assert_eq!(writes(&observed, 1), expected_identity_writes());
-    assert_eq!(harness.backend.opens, 2);
-    assert!(observed.contains(&Observation::Dropped(1)));
-    assert!(!succeeded(result));
+    assert_eq!(harness.backend.opens, 3);
+    for id in [1, 2] {
+        assert_eq!(writes(&observed, id), expected_identity_writes());
+        assert!(observed.contains(&Observation::Dropped(id)));
+    }
+    assert!(succeeded(result));
     Ok(())
 }
 
 #[tokio::test]
 async fn ambiguous_metadata_never_opens_a_fresh_connection() -> TestResult {
     let mut harness = Harness::new(original_script()?, fresh_script(b"FV 1.02\r"))?;
-    let mut other = endpoint();
-    other.path = "/dev/cu.other-radio".to_owned();
-    harness.backend.last_snapshot.push(other);
+    harness.backend.last_snapshot = ["/dev/cu.first-radio", "/dev/cu.second-radio"]
+        .map(|path| SerialCandidate {
+            path: path.to_owned(),
+            ..endpoint()
+        })
+        .to_vec();
     let result = harness.run().await?;
     assert!(matches!(
         result.post_exit.outcome,

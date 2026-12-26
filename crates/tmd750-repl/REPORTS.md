@@ -28,12 +28,10 @@ Unix only the user who ran the program can open the directory and its files.
 | `post-exit-transcript.jsonl` | The same for the check that the radio answers after programming mode |
 | `NAME-journal.jsonl` | The pages of a change, before and after. A page goes to the radio only when its line is on the disk |
 
-Three commands write more transcripts:
+Two commands write more transcripts:
 
 | Command | File | Part of the run |
 |---|---|---|
-| `mcp text set` | `verify-transcript.jsonl` | The second session, which reads the page again |
-| | `verify-post-exit-transcript.jsonl` | The check after it |
 | `mcp reentry-probe` | `session-2-transcript.jsonl` | The second session |
 | | `session-2-post-exit-transcript.jsonl` | The check after it |
 | | `serial-registry.jsonl` | The output of `ioreg` during the whole run |
@@ -110,23 +108,20 @@ can look the same. Transcripts have no spaces after colons and commas.
 | (no field) | `mcp probe` | 3 | |
 | `settings_update` | `mcp settings apply` | 1 | `settings-journal.jsonl` |
 | `configuration_restore` | `mcp restore apply` | 1 | `restore-journal.jsonl` |
-| `memory_channels_update` | `mcp channels apply` | 2 | `memory-channels-journal.jsonl` |
-| `channel_names_update` | `mcp channel-names apply` | 1 | `channel-names-journal.jsonl` |
+| `memory_channels_update` | `mcp channels apply` | 3 | `memory-channels-journal.jsonl` |
+| `channel_names_update` | `mcp channel-names apply` | 2 | `channel-names-journal.jsonl` |
 | `channel_groups_update` | `mcp channel-groups apply` | 1 | `channel-groups-journal.jsonl` |
-| `group_names_update` | `mcp group-names apply` | 1 | `group-names-journal.jsonl` |
+| `group_names_update` | `mcp group-names apply` | 2 | `group-names-journal.jsonl` |
 | `call_channel_update` | `mcp call-channel set` | 1 | `call-channel-journal.jsonl` |
-| `vfo_update` | `mcp vfo set` | 1 | `vfo-journal.jsonl` |
-| `repeater_update` | `mcp repeater set`, `mcp repeater voice set` | 1 | `repeater-journal.jsonl` |
+| `vfo_update` | `mcp vfo set` | 2 | `vfo-journal.jsonl` |
+| `repeater_update` | `mcp repeater set`, `mcp repeater voice set` | 2 | `repeater-journal.jsonl` |
 | `callsign_list_update` | `mcp callsign-list apply` | 1 | `callsign-list-journal.jsonl` |
 | `position_memory_update` | `mcp position apply` | 2 | `position-memory-journal.jsonl` |
 | `dtmf_memory_update` | `mcp dtmf apply` | 1 | `dtmf-journal.jsonl` |
 | `mic_e_update` | `mcp mic-e apply` | 1 | `mic-e-journal.jsonl` |
 | `startup_picture_update` | `mcp startup-picture apply` | 1 | `startup-picture-journal.jsonl` |
 | `menu_update` | `mcp menu apply` | 3; over Bluetooth 2 | `menu-journal.jsonl` |
-| `pm1_name_update` | `mcp text set … pm-name-1` | 13; over Bluetooth 16 | `update-journal.jsonl` |
-| `my1_callsign_update` | `mcp text set … dv-gateway-my-callsign-1` | 14; over Bluetooth 16 | `update-journal.jsonl` |
-| `channel_name_update` | `mcp text set … channel-name` | 15; over Bluetooth 16 | `update-journal.jsonl` |
-| `gateway_off_reentry_probe` | `mcp reentry-probe` | 2 | `session-journal.jsonl` |
+| `gateway_off_reentry_probe` | `mcp reentry-probe` | 3 | `session-journal.jsonl` |
 | `dstar_probe` | `dstar probe` | 1 | |
 | `managed_terminal_diagnostic` | `dstar probe --manage-terminal` | 1 | `terminal-journal.jsonl` |
 
@@ -152,7 +147,6 @@ could not listen for Ctrl-C.
 |---|---|---|
 | `scope` | | What was read |
 | `backup` | `workflow.original.backup` | The pages, as below |
-| | `workflow.original.gateway_before` | DV Gateway Mode before the session |
 | `post_exit_verification` | `workflow.fresh_opening`, `workflow.fresh_cat` | The check after the session |
 | `open_error`, `close_error` | `workflow.original_opening`, `workflow.original.close_error` | Errors of the connection |
 
@@ -180,15 +174,16 @@ including unchanged passwords, in `expected` and `replacement`.
 
 ### A change
 
-The reports of all commands with a journal in the first table, apart from
-`mcp text set` and the last three:
+The reports of all commands with a journal in the first table, apart from the
+last three:
 
 | Field | Content |
 |---|---|
 | `source_backup` | The path given with `--backup` |
 | `workflow.identity`, `workflow.gateway_mode` | The radio, as it answered before the session |
 | `workflow.compared_pages` | The pages that were compared with the backup; empty when a step of the session failed |
-| `workflow.possible_pages` | The pages that may have been written. When it is empty, the radio is unchanged |
+| `workflow.already_written_pages` | Those of them that an earlier run, which was interrupted, had written already |
+| `workflow.possible_pages` | The pages that may have been written. When it is empty, this run has changed nothing |
 | `workflow.verified_pages` | The pages that were read back as they were sent |
 | `workflow.exit` | How programming mode ended |
 | `workflow.open_error` | Why the connection could not be opened |
@@ -218,39 +213,20 @@ The journal has four kinds of lines:
 | `mcp settings apply` | `settings` | A list of `{"setting", "slot", "before", "after"}` with the values as the radio shows them |
 | `mcp menu apply` | `assignments` | A list of `{"field", "slot", "value"}` with the stored value |
 | `mcp restore apply` | `restore` | `source` (`backup` or `d750`), `from` (the path), `pages`, `changed_bytes`, and `kept`: the `field` and `slot` of each setting that stays |
-| `mcp channels apply` | `memory_channels` | A list of `{"channel", "before", "after", "record"}`. In version 2 the two summaries include tuning, signaling, D-STAR fields, name, group and scan lockout, or `empty`. The `record` holds the new `ME` fields, or `null` for a clear. |
-| `mcp channel-names apply` | `channel_names` | A list of `{"channel", "name"}`, `null` for a cleared name |
+| `mcp channels apply` | `memory_channels` | A list of `{"channel", "before", "after", "record"}`. The two summaries include tuning, signaling, D-STAR fields with the repeaters, name, group and scan lockout. An empty channel is `empty`, and `before` starts with `undecodable:` for one whose bytes have no meaning. The `record` holds the new `ME` fields, or `null` for a clear. |
+| `mcp channel-names apply` | `channel_names` | A list of `{"channel", "name"}`, `null` for a cleared name. The channel is spelled as on the command line: `000` to `999`, `L00` to `L49`, `U00` to `U49`, `Pri`, `vhf-fm` to `uhf-dv`, or `wx1` to `wx10` |
 | `mcp channel-groups apply` | `channel_groups` | A list of `{"channel", "before", "after"}` |
 | `mcp wifi apply` | `network_slot` | The edited network slot from 0 to 6 |
-| `mcp group-names apply` | `group_names` | A list of `{"group", "before", "after"}` |
+| `mcp group-names apply` | `group_names` | A list of `{"group", "before", "after"}`. The group is a number from 0 to 29, or `"wx"` for the weather channels |
 | `mcp call-channel set` | `call_channel` | `channel`, `before_hz`, `after_hz` |
-| `mcp vfo set` | `vfo` | `slot`, and `change` with either `tune` (`band`, `vfo_band`, `before_hz`, `after_hz`) or `limits` (`vfo_band`, `before_mhz`, `after_mhz`) |
-| `mcp repeater set` | `repeater` | `list`, `slot` (here the number in the list), and the record in `before` and `after` |
+| `mcp vfo set` | `vfo` | `slot`, and `change` with either `tune` or `limits` (`vfo_band`, `before_mhz`, `after_mhz`). `tune` has `band`, `vfo_band`, the frequencies of the VFO in `before_hz` and `after_hz`, and what the band uses in `before_tuning_mode` and `after_tuning_mode`: `vfo`, `memory`, `call` or `dr` |
+| `mcp repeater set` | `repeater` | `list`, `slot` (here the number in the list), and the record in `before` and `after`. In version 2 `before` is `null` for an added record and `after` for a removed one, `shift` is `off`, `minus` or `plus`, `mode` is `dv`, `fm` or `nfm`, `locked_out` is there, and `gateway`, `region`, `country` and `group` are `null` for none; the last three count from 0 |
 | `mcp repeater voice set` | `voice` | `table` (`country` or `group`), `index`, `name`, `before`, `after` |
 | `mcp callsign-list apply` | `callsign_list` | The whole list in `before` and `after` |
 | `mcp position apply` | `position_memory` | The whole list in `before` and `after`. In version 2 each position has its `number`, and `null` for what it does not have. `targets_before` and `targets_after` are the numbers of the target points of PM Off and PM1 to PM5, `null` for none |
 | `mcp dtmf apply` | `dtmf` | `memory`, `channel`, `before`, `after`; `null` for a channel that is empty or cannot be read |
 | `mcp mic-e apply` | `mic_e` | `family`, `position`, `before`, `after`; `null` for an entry that is empty or cannot be read |
 | `mcp startup-picture apply` | `startup_picture` | `slot`, `picture_pages`, `custom_startup_screen` with `before` and `after` |
-
-### `mcp text set`
-
-| Field | Content |
-|---|---|
-| `setting`, `channel` | The text; `channel` is there for `channel-name` only |
-| `expected_name`, `requested_name` | The text before and after |
-| `status` | `not_written`, `possibly_changed`, or `verified_across_sessions` when the second session read the new text |
-| `workflow.sessions` | One or two sessions, each with `core` (the session itself), `transcript`, errors, and the check in `post_exit` |
-| `workflow.finalization_error`, `journal_error` | Why the result could not be confirmed, or the journal not be written |
-
-In `core`, `write` is `not_attempted`, `possibly_dispatched` or `acknowledged`,
-and `outcome` names the `stage` of a failure.
-
-The lines of `update-journal.jsonl` have an `event` with `format_version` (3),
-`kind` and `evidence`. The kinds are `prepared`, `write_intent`,
-`session_evidence` and `finished`. `evidence.scope` of the first has the page in
-`original_page` and `desired_page`. In version 3 the prepared event's
-`evidence.qualification` names the text and the radio identity from the backup.
 
 ### The check after programming mode
 
@@ -336,8 +312,8 @@ were.
 
 ### `mcp reentry-probe`
 
-`workflow.sessions` has the two sessions, each with `probe`, `gateway_mode`,
-`transcript`, errors and `post_exit`. `observer` counts the runs of `ioreg` in
+`workflow.sessions` has the two sessions, each with `probe`, `transcript`,
+errors and `post_exit`. `observer` counts the runs of `ioreg` in
 `requested_samples` and `successful_samples`, and its `outcome` is `stopped`
 after a complete run.
 

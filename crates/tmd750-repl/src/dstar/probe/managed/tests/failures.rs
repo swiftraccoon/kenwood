@@ -29,11 +29,16 @@ async fn changed_control_identity_or_gateway_prevents_programming() -> TestResul
     Ok(())
 }
 
-#[tokio::test]
+/// The radio answers neither the request nor what finds out which mode it is in.
+#[tokio::test(start_paused = true)]
 async fn silent_programming_entry_is_uncertain_and_sends_no_escape_or_retry() -> TestResult {
     let plan = plan(0)?;
     let mut script = identity_script(Some(0));
     script.expect_hang(b"0M PROGRAM\r");
+    script.expect_hang(b"ID\r");
+    for zeros in [0, 239, 0] {
+        script.expect_hang([vec![0; zeros], vec![ACK]].concat());
+    }
     let mut harness = Harness::new()?;
     harness.add(false, script, Fault::None);
     let result = harness.run(&plan).await?;

@@ -47,7 +47,7 @@ fn fixture() -> AppResult<Value> {
             "original_endpoint":endpoint,
             "original_opening":history(&endpoint,"transcript.jsonl",2),
             "original":{"kind":"configuration_backup","backup":backup,
-                "gateway_before":0,"close_error":null,
+                "close_error":null,
                 "transcript":transcript("transcript.jsonl",8000)},
             "fresh_endpoint":endpoint,
             "fresh_opening":history(&endpoint,"post-exit-transcript.jsonl",4),
@@ -128,7 +128,7 @@ fn absent_fresh_identity_or_gateway_is_explained_and_never_inferred() -> TestRes
         assert!(
             error
                 .to_string()
-                .contains("fresh CAT identity and Gateway Off reads"),
+                .contains("fresh CAT identity and Gateway reads"),
             "unobserved {field} must identify the failed verification: {error}"
         );
     }
@@ -315,8 +315,25 @@ fn every_cleanup_capture_signal_and_interruption_requires_explicit_success() -> 
     Ok(())
 }
 
+/// Older versions read DV Gateway Mode before the session, too.
 #[test]
-fn identity_gateway_and_selected_endpoint_must_match_every_phase() -> TestResult {
+fn a_backup_is_read_whichever_gateway_mode_it_was_made_in() -> TestResult {
+    for mode in [0, 1, 2] {
+        let mut document = fixture()?;
+        replace(&mut document, "/workflow/fresh_cat/gateway", json!(mode))?;
+        let _snapshot = load(&document)?;
+        let _previous = document
+            .pointer_mut("/workflow/original")
+            .and_then(Value::as_object_mut)
+            .ok_or("original session missing")?
+            .insert("gateway_before".to_owned(), json!(mode));
+        let _snapshot = load(&document)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn identity_and_selected_endpoint_must_match_every_phase() -> TestResult {
     let source = fixture()?;
     for (path, value) in [
         ("/requested_address", json!("TM-D750")),
@@ -327,11 +344,9 @@ fn identity_gateway_and_selected_endpoint_must_match_every_phase() -> TestResult
         ),
         ("/workflow/original_endpoint/rfcomm_channel", json!(0)),
         ("/workflow/fresh_endpoint/rfcomm_channel", json!(12)),
-        ("/workflow/original/gateway_before", json!(2)),
         ("/workflow/original/backup/identity/model", json!("TH-D75")),
         ("/workflow/original/backup/identity/firmware", json!("1.03")),
         ("/workflow/fresh_cat/identity/radio_type", json!("E,2,1")),
-        ("/workflow/fresh_cat/gateway", json!(2)),
         ("/workflow/fresh_cat/cancelled", json!(true)),
         ("/workflow/fresh_cat/scope", json!("identity")),
         ("/workflow/fresh_cat/band_a", json!("FM")),

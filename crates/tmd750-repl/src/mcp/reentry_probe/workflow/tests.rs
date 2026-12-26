@@ -99,17 +99,22 @@ fn pages() -> Result<[Page; 2], TestError> {
     ])
 }
 
-fn fresh_script(gateway: u8) -> MockTransport {
+fn identity_script() -> MockTransport {
     let mut mock = MockTransport::new();
     mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"FV\r", b"FV 1.02\r");
     mock.expect(b"TY\r", b"TY K,2,1\r");
+    mock
+}
+
+fn fresh_script(gateway: u8) -> MockTransport {
+    let mut mock = identity_script();
     mock.expect(b"GW\r", format!("GW {gateway}\r").as_bytes());
     mock
 }
 
 fn original_script() -> Result<MockTransport, TestError> {
-    let mut mock = fresh_script(0);
+    let mut mock = identity_script();
     mock.expect(ENTER, b"0M\r");
     for (page, fill) in pages()?.into_iter().zip([0x11, 0x22]) {
         let mut response = Header::write_request(page).to_vec();
@@ -310,13 +315,6 @@ impl TestBackend {
         );
         assert_eq!(
             finished
-                .pointer("/event/evidence/gateway_mode")
-                .and_then(Value::as_u64),
-            Some(0),
-            "the first session must retain its pre-entry Gateway Off observation"
-        );
-        assert_eq!(
-            finished
                 .pointer("/event/evidence/post_exit/outcome/status")
                 .and_then(Value::as_str),
             Some("matched"),
@@ -327,7 +325,7 @@ impl TestBackend {
                 .pointer("/event/evidence/post_exit/attempts/0/connection/gateway_mode/raw")
                 .and_then(Value::as_u64),
             Some(0),
-            "retain the actual fresh Gateway Off reply rather than reusing the pre-entry value"
+            "retain the actual fresh Gateway Off reply"
         );
         for id in [0, 1] {
             let transcript = records(&self.directory.join(transcript_name(id)))?;
@@ -517,7 +515,6 @@ async fn two_fixed_pairs_record_each_open_and_finish_evidence_before_the_next_pa
                 b"ID\r".as_slice(),
                 b"FV\r",
                 b"TY\r",
-                b"GW\r",
                 ENTER,
                 &Header::read_request(global),
                 &[ACK],
@@ -561,7 +558,7 @@ async fn two_fixed_pairs_record_each_open_and_finish_evidence_before_the_next_pa
 async fn second_entry_enxio_preserves_first_pair_but_never_exits_reconnects_or_retries()
 -> TestResult {
     let mut harness = Harness::new()?;
-    let mut script = fresh_script(0);
+    let mut script = identity_script();
     script.expect(ENTER, b"");
     let connection = harness.connection(2)?;
     connection.mock = script;
@@ -598,7 +595,7 @@ async fn second_entry_enxio_preserves_first_pair_but_never_exits_reconnects_or_r
     let log = harness.events()?;
     assert_eq!(
         writes(&log, 2),
-        [b"ID\r".as_slice(), b"FV\r", b"TY\r", b"GW\r", ENTER],
+        [b"ID\r".as_slice(), b"FV\r", b"TY\r", ENTER],
         "uncertain entry permits no page, E, CAT, or retry"
     );
     let after_entry = log
@@ -615,21 +612,19 @@ async fn second_entry_enxio_preserves_first_pair_but_never_exits_reconnects_or_r
 }
 
 #[tokio::test]
-async fn original_or_fresh_close_failure_prevents_the_second_original_open() -> TestResult {
-    for id in [0, 1] {
-        let mut harness = Harness::new()?;
-        harness.connection(id)?.close_error = true;
-        let result = harness.run().await?;
-        assert!(!result.succeeded(), "a failed close cannot qualify a pair");
-        assert_eq!(harness.backend.opens, id + 1);
-        let log = harness.events()?;
-        assert_eq!(
-            log.last(),
-            Some(&Observation::Dropped(id)),
-            "failed close still releases ownership"
-        );
-        assert_eq!(result.sessions.len(), 1);
-    }
+async fn an_original_close_failure_prevents_the_second_original_open() -> TestResult {
+    let mut harness = Harness::new()?;
+    harness.connection(0)?.close_error = true;
+    let result = harness.run().await?;
+    assert!(!result.succeeded(), "a failed close cannot qualify a pair");
+    assert_eq!(harness.backend.opens, 1);
+    let log = harness.events()?;
+    assert_eq!(
+        log.last(),
+        Some(&Observation::Dropped(0)),
+        "failed close still releases ownership"
+    );
+    assert_eq!(result.sessions.len(), 1);
     Ok(())
 }
 

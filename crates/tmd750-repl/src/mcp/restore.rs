@@ -13,7 +13,7 @@ use cli_console::aprintln;
 use kenwood_tmd750::Profile;
 use kenwood_tmd750::file::{D750File, D750Layout};
 use kenwood_tmd750::memory::Configuration;
-use kenwood_tmd750::memory::restore::RestorePlan;
+use kenwood_tmd750::memory::restore::{OperatingModes, RestorePlan};
 use kenwood_tmd750::transport::SerialCandidate;
 use serde_json::{Map, Value, json};
 
@@ -36,7 +36,8 @@ const LISTED_PAGES: usize = 16;
 /// Some settings stay as they are, and are listed by name when they differ: the
 /// profile in use, the network, Bluetooth, USB and the interfaces, DV Gateway
 /// and Terminal Mode, Auto Power Off, and what can make the radio transmit by
-/// itself. The GPS position memory and the start-up pictures are not restored
+/// itself. The D-STAR data mode and the list of the recorded voice messages stay
+/// too. The GPS position memory and the start-up pictures are not restored
 /// either.
 #[derive(Debug, Parser)]
 pub(crate) struct RestoreRequest {
@@ -122,7 +123,13 @@ impl RestoreSelection {
             Source::Backup(path) => Snapshot::load(path)?.configuration().clone(),
             Source::File(path) => read_d750(path)?,
         };
-        Ok(RestorePlan::new(current.configuration(), &saved, &[])?)
+        let modes = OperatingModes::Keep;
+        Ok(RestorePlan::new(
+            current.configuration(),
+            &saved,
+            &[],
+            modes,
+        )?)
     }
 }
 

@@ -9,7 +9,6 @@ use std::io::Read;
 use std::path::Path;
 
 use kenwood_tmd750::protocol::mcp::regions;
-use kenwood_tmd750::radio::readiness::MAXIMUM_OPEN_ATTEMPTS;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::transport::reenumeration::{Reenumeration, select_pinned};
 use kenwood_tmd750::{
@@ -20,6 +19,7 @@ use kenwood_transport::bluetooth::{BluetoothAddress, RfcommChannel};
 use serde::Deserialize;
 
 use super::backup::{REPORT_FORMAT, WIFI_FORMAT, WIFI_OPERATION};
+use super::reconnect::MAXIMUM_OPEN_ATTEMPTS;
 use super::{IdentityEvidence, SegmentEvidence};
 use crate::{AppResult, CommandError};
 
@@ -62,8 +62,19 @@ impl std::fmt::Display for DecodeStage {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-enum SuccessfulOperation {
+enum Operation {
     Succeeded,
+    Failed { error: FailureEvidence },
+}
+
+impl Operation {
+    const fn succeeded(&self) -> bool {
+        matches!(self, Self::Succeeded)
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self, Self::Failed { error } if error.present())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,10 +124,11 @@ impl Endpoint {
 #[serde(deny_unknown_fields)]
 struct Attempt {
     endpoint: Endpoint,
-    open: SuccessfulOperation,
+    open: Operation,
     #[serde(deserialize_with = "required_nullable")]
     identity: Option<IdentityEvidence>,
-    close: SuccessfulOperation,
+    #[serde(deserialize_with = "required_nullable")]
+    close: Option<Operation>,
 }
 
 /// A field that can be null but must be there.
@@ -129,10 +141,9 @@ where
 }
 
 impl Attempt {
-    fn closed_on(&self, endpoint: &Endpoint) -> bool {
-        self.endpoint == *endpoint
-            && matches!(self.open, SuccessfulOperation::Succeeded)
-            && matches!(self.close, SuccessfulOperation::Succeeded)
+    /// Whether the port was opened and closed.
+    fn completed(&self) -> bool {
+        self.open.succeeded() && self.close.as_ref().is_some_and(Operation::succeeded)
     }
 }
 
@@ -143,24 +154,22 @@ struct Enumeration {
     candidates: Vec<Endpoint>,
 }
 
-/// Whether the recorded lists of ports fit: the port is missing in each but the
-/// last, and the times do not decrease.
-fn validate_enumerations(
+/// The port `original` in the last of the recorded lists, where its path can be
+/// another one than before.
+///
+/// `None` unless the lists fit: the port is missing in each but the last, and the
+/// times do not decrease.
+fn found_port(
     enumerations: &[Enumeration],
     original: &Endpoint,
     previous_elapsed: &mut u64,
-) -> bool {
-    let Some((last, preceding)) = enumerations.split_last() else {
-        return false;
-    };
+) -> Option<SerialCandidate> {
+    let last = enumerations.len().checked_sub(1)?;
     let original = original.candidate();
-    for (enumeration, must_be_ready) in preceding
-        .iter()
-        .map(|enumeration| (enumeration, false))
-        .chain(std::iter::once((last, true)))
-    {
+    let mut found = None;
+    for (index, enumeration) in enumerations.iter().enumerate() {
         if enumeration.elapsed_milliseconds < *previous_elapsed {
-            return false;
+            return None;
         }
         *previous_elapsed = enumeration.elapsed_milliseconds;
         let candidates: Vec<_> = enumeration
@@ -168,15 +177,13 @@ fn validate_enumerations(
             .iter()
             .map(Endpoint::candidate)
             .collect();
-        let decision = select_pinned(&original, &candidates);
-        if !matches!(
-            (must_be_ready, decision),
-            (true, Reenumeration::Ready(_)) | (false, Reenumeration::Absent)
-        ) {
-            return false;
+        match (index == last, select_pinned(&original, &candidates)) {
+            (true, Reenumeration::Ready(port)) => found = Some(port),
+            (false, Reenumeration::Absent | Reenumeration::Ambiguous { .. }) => {}
+            _ => return None,
         }
     }
-    true
+    found
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,14 +195,19 @@ enum IdentityAssurance {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RetryAdmission {
+    /// `ID` had no answer. Older reports have this word, because nothing else was
+    /// tried again then.
     SilentIdentityTimeout,
+    NotReady,
     Terminal,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RetryFailureStage {
+    Open,
     Identity,
+    Close,
 }
 
 #[derive(Debug, Deserialize)]
@@ -231,18 +243,36 @@ struct VerificationAttempt {
 }
 
 impl VerificationAttempt {
-    fn retry_admitted(&self) -> bool {
-        matches!(
-            &self.outcome,
-            AttemptOutcome::Failed { stage: RetryFailureStage::Identity, error }
-                if error.present()
-        ) && matches!(self.retry_admission, RetryAdmission::SilentIdentityTimeout)
-            && self.connection.identity.is_none()
+    /// Whether it failed because the radio was not ready, and its record fits.
+    fn was_not_ready(&self) -> bool {
+        let AttemptOutcome::Failed { stage, error } = &self.outcome else {
+            return false;
+        };
+        let connection = &self.connection;
+        let no_identity = connection.identity.is_none();
+        let fits = match (&self.retry_admission, stage) {
+            (RetryAdmission::SilentIdentityTimeout, RetryFailureStage::Identity) => {
+                connection.completed() && no_identity
+            }
+            (RetryAdmission::NotReady, RetryFailureStage::Open) => {
+                connection.open.failed() && connection.close.is_none() && no_identity
+            }
+            (RetryAdmission::NotReady, RetryFailureStage::Identity) => {
+                connection.open.succeeded() && connection.close.is_some() && no_identity
+            }
+            (RetryAdmission::NotReady, RetryFailureStage::Close) => {
+                connection.open.succeeded()
+                    && connection.close.as_ref().is_some_and(Operation::failed)
+            }
+            _ => false,
+        };
+        fits && error.present()
     }
 
     fn matched(&self, identity: &IdentityEvidence) -> bool {
         matches!(self.outcome, AttemptOutcome::Matched)
             && matches!(self.retry_admission, RetryAdmission::Terminal)
+            && self.connection.completed()
             && self.connection.identity.as_ref() == Some(identity)
     }
 }
@@ -257,7 +287,7 @@ struct Verification {
     retry_interval_milliseconds: u64,
     exchange_timeout_milliseconds: u64,
     attempt_allowance_milliseconds: u64,
-    maximum_open_attempts: usize,
+    maximum_open_attempts: u64,
     elapsed_milliseconds: u64,
     attempts: Vec<VerificationAttempt>,
     transcript: Transcript,
@@ -282,10 +312,11 @@ impl Verification {
             || self.attempt_allowance_milliseconds > self.readiness_budget_milliseconds
             || self.maximum_open_attempts == 0
             || self.maximum_open_attempts > MAXIMUM_OPEN_ATTEMPTS
-            || self.attempts.len() > self.maximum_open_attempts
+            || u64::try_from(self.attempts.len())
+                .is_ok_and(|attempts| attempts > self.maximum_open_attempts)
             || !self.transcript.succeeded()
             || !matches!(self.outcome, MatchedOutcome::Matched)
-            || !preceding.iter().all(VerificationAttempt::retry_admitted)
+            || !preceding.iter().all(VerificationAttempt::was_not_ready)
             || !last.matched(identity)
         {
             return false;
@@ -302,8 +333,8 @@ impl Verification {
                             .is_some_and(|first| first.elapsed_milliseconds >= earliest)
                     });
             interval_observed
-                && attempt.connection.closed_on(endpoint)
-                && validate_enumerations(&attempt.enumerations, endpoint, &mut elapsed)
+                && found_port(&attempt.enumerations, endpoint, &mut elapsed)
+                    .is_some_and(|port| port == attempt.connection.endpoint.candidate())
                 && elapsed
                     .checked_add(self.attempt_allowance_milliseconds)
                     .is_some_and(|reserved| reserved <= self.readiness_budget_milliseconds)
@@ -1188,6 +1219,88 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// [`retry_fixture`] with `changes` to its first attempt, which has the word
+    /// `not_ready`.
+    fn not_ready_fixture(changes: &[(&str, serde_json::Value)]) -> AppResult<serde_json::Value> {
+        let mut document = retry_fixture()?;
+        let word = ("/retry_admission", serde_json::json!("not_ready"));
+        for (pointer, value) in std::iter::once(&word).chain(changes) {
+            let pointer = format!("/post_exit_verification/attempts/0{pointer}");
+            replace(&mut document, &pointer, value.clone())?;
+        }
+        Ok(document)
+    }
+
+    #[test]
+    fn a_radio_that_was_not_ready_is_asked_again() -> TestResult {
+        let failed = serde_json::json!({
+            "status":"failed","error":{"message":"the port is busy","causes":[]}
+        });
+        let not_opened = [
+            ("/connection/open", failed.clone()),
+            ("/connection/close", serde_json::Value::Null),
+            ("/outcome/stage", serde_json::json!("open")),
+        ];
+        let not_closed = [
+            ("/connection/close", failed.clone()),
+            ("/outcome/stage", serde_json::json!("close")),
+        ];
+        let neither = [("/connection/close", failed.clone())];
+        for changes in [&not_opened[..], &not_closed, &neither, &[]] {
+            let _snapshot = from_json(&not_ready_fixture(changes)?)?;
+        }
+
+        let empty = serde_json::json!({"status":"failed","error":{"message":"","causes":[]}});
+        for changes in [
+            // The open failed, or the close, and the outcome says something else.
+            &not_opened[..2],
+            &[("/connection/open", failed)],
+            &[("/outcome/stage", serde_json::json!("open"))],
+            &[("/outcome/stage", serde_json::json!("close"))],
+            // Nothing says why the port was not closed.
+            &[
+                ("/connection/close", empty),
+                ("/outcome/stage", serde_json::json!("close")),
+            ],
+            // Another radio answered.
+            &[("/outcome/stage", serde_json::json!("identity_mismatch"))],
+        ] {
+            let document = not_ready_fixture(changes)?;
+            assert!(from_json(&document).is_err(), "{changes:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_port_can_come_back_under_another_path() -> TestResult {
+        let mut document = fixture();
+        let endpoint = document.get("endpoint").ok_or("endpoint missing")?.clone();
+        // The other port of the radio comes back first and takes the old path.
+        let mut other = endpoint.clone();
+        replace(&mut other, "/usb_product_id", serde_json::json!(0x9032))?;
+        let mut moved = endpoint;
+        replace(&mut moved, "/path", serde_json::json!("/dev/cu.moved"))?;
+        replace(
+            &mut document,
+            "/post_exit_verification/attempts/0/enumerations",
+            serde_json::json!([
+                {"elapsed_milliseconds":0,"candidates":[other]},
+                {"elapsed_milliseconds":250,"candidates":[other,moved]}
+            ]),
+        )?;
+        assert!(
+            from_json(&document).is_err(),
+            "the port with the old path is another one now"
+        );
+        replace(
+            &mut document,
+            "/post_exit_verification/attempts/0/connection/endpoint",
+            moved,
+        )?;
+        let _snapshot = from_json(&document)?;
+        Ok(())
+    }
+
     #[test]
     fn final_attempt_must_match_identity_and_forbid_further_retry() -> TestResult {
         for (pointer, value) in [
@@ -1263,34 +1376,22 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn recorded_enumerations_cannot_ignore_conflicts_or_move_backwards() -> TestResult {
-        for corruption in 0..4 {
+    fn recorded_enumerations_cannot_ignore_the_port_or_move_backwards() -> TestResult {
+        for corruption in 0..3 {
             let mut document = retry_fixture()?;
-            let endpoint = document.get("endpoint").ok_or("endpoint missing")?.clone();
             let enumerations = document
                 .pointer_mut("/post_exit_verification/attempts/0/enumerations")
                 .and_then(serde_json::Value::as_array_mut)
                 .ok_or("enumerations missing")?;
             match corruption {
                 0 => {
-                    // The port has another product number.
-                    let mut changed = endpoint;
-                    replace(&mut changed, "/usb_product_id", serde_json::json!(0x9032))?;
-                    enumerations.insert(
-                        0,
-                        serde_json::json!({
-                            "elapsed_milliseconds":0,"candidates":[changed]
-                        }),
-                    );
-                }
-                1 => {
                     // The port is back in a list that is not the last.
                     enumerations.insert(
                         0,
                         enumerations.first().ok_or("enumeration missing")?.clone(),
                     );
                 }
-                2 => {
+                1 => {
                     enumerations.insert(
                         0,
                         serde_json::json!({
@@ -1335,7 +1436,7 @@ pub(super) mod tests {
         )?;
         assert!(
             from_json(&document).is_ok(),
-            "one dial-in/callout service does not create a second radio"
+            "older reports list both macOS names of a port"
         );
         Ok(())
     }

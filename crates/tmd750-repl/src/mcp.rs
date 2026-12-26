@@ -3,9 +3,8 @@
 //!
 //! In programming mode (MCP) the radio reads and writes its memory in pages and
 //! does nothing else. A command reads a [`backup`], works out new pages from it
-//! without a radio, and hands them to [`page_apply`]; `mcp text set` has a way
-//! of its own, [`text_set`]. After every session the program opens the radio
-//! again and checks that it answers ([`reconnect`]).
+//! without a radio, and hands them to [`page_apply`]. After every session the
+//! program opens the radio again and checks that it answers ([`reconnect`]).
 
 use std::fs::File;
 use std::future::Future;
@@ -19,7 +18,7 @@ use clap::{Parser, Subcommand};
 use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::{
-    Identity, McpProbeExit, McpProbeOutcome, McpProbeReport, McpProbeSegment, McpProbeStage,
+    Identity, McpProbeOutcome, McpProbeReport, McpProbeSegment, McpProbeStage, SessionExit,
 };
 use kenwood_transport::Transport;
 use serde::{Deserialize, Serialize};
@@ -62,7 +61,6 @@ pub(crate) mod snapshot;
 mod startup_picture;
 mod terminal;
 mod text;
-mod text_set;
 mod vfo;
 mod wifi;
 #[cfg(test)]
@@ -79,9 +77,9 @@ mod workflow_tests;
     name = "mcp",
     color = clap::ColorChoice::Never,
     after_help = "Commands that reach the radio need --port PATH in front of mcp, as in \
-        tmd750-repl --port /dev/cu.usbmodem101 mcp backup. On macOS backup, probe, menu \
-        apply and text set also take --bluetooth there. The radio stops receiving for the \
-        session and starts again after it."
+        tmd750-repl --port /dev/cu.usbmodem101 mcp backup. On macOS backup, probe and menu \
+        apply also take --bluetooth there. The radio stops receiving for the session and \
+        starts again after it."
 )]
 struct McpCli {
     #[command(subcommand)]
@@ -97,9 +95,9 @@ The radio stops receiving for the session and starts again after it. Before the 
 write, every page is compared with the backup: if one has changed, nothing is written. \
 Every written page is read back. Nothing is undone after a failure.
 
-If programming mode may still be active, stop sending commands until normal \
-operation is restored. For a possibly written page, do not repeat the command. \
-Once the radio is ready, make a fresh backup and compare. After a success, too, \
+When the radio may still be in programming mode, turn it off and on before the next \
+command. When a page was possibly written, the same command with the same backup \
+finishes the change: it skips the pages that are written already. After a success, \
 make a new backup before the next change.";
 
 // The help of a command is the documentation of its request: a comment on the
@@ -137,7 +135,6 @@ impl McpCommand {
     /// the program opens the same port again after the session.
     pub(crate) fn validate_endpoint_selection(&self, explicit_port: bool) -> AppResult<()> {
         match self {
-            Self::Text(request) => request.validate_endpoint_selection(explicit_port),
             Self::Settings(request) => request.validate_endpoint_selection(explicit_port),
             Self::Menu(request) => request.validate_endpoint_selection(explicit_port),
             Self::Repeater(request) => request.validate_endpoint_selection(explicit_port),
@@ -154,7 +151,8 @@ impl McpCommand {
             Self::Restore(request) => request.validate_endpoint_selection(explicit_port),
             Self::Channels(request) => request.validate_endpoint_selection(explicit_port),
             Self::Wifi(request) => request.validate_endpoint_selection(explicit_port),
-            Self::Terminal(_)
+            Self::Text(_)
+            | Self::Terminal(_)
             | Self::Export(_)
             | Self::DstarHistory(_)
             | Self::AprsHistory(_) => Ok(()),
@@ -176,7 +174,7 @@ impl McpCommand {
 /// Run a command that needs no radio; `None` for the others.
 pub(crate) fn run_offline(request: &McpCommand) -> Option<AppResult<()>> {
     match request {
-        McpCommand::Text(request) => text::run_offline(request),
+        McpCommand::Text(request) => Some(text::run(request)),
         McpCommand::Settings(request) => settings::run_offline(request),
         McpCommand::Menu(request) => menu::run_offline(request),
         McpCommand::Repeater(request) => repeater::run_offline(request),
@@ -326,13 +324,13 @@ enum ExitDisposition {
     Acknowledged,
 }
 
-impl From<McpProbeExit> for ExitDisposition {
-    fn from(exit: McpProbeExit) -> Self {
+impl From<SessionExit> for ExitDisposition {
+    fn from(exit: SessionExit) -> Self {
         match exit {
-            McpProbeExit::NotEntered => Self::NotEntered,
-            McpProbeExit::RecoveryRequired => Self::RecoveryRequired,
-            McpProbeExit::NotAcknowledged => Self::NotAcknowledged,
-            McpProbeExit::Acknowledged => Self::Acknowledged,
+            SessionExit::NotEntered => Self::NotEntered,
+            SessionExit::RecoveryRequired => Self::RecoveryRequired,
+            SessionExit::NotAcknowledged => Self::NotAcknowledged,
+            SessionExit::Acknowledged => Self::Acknowledged,
         }
     }
 }
@@ -341,7 +339,6 @@ impl From<McpProbeExit> for ExitDisposition {
 #[serde(rename_all = "snake_case")]
 enum Stage {
     Identity,
-    Gateway,
     Entry,
     GlobalRead,
     SlotRead,
@@ -352,7 +349,6 @@ impl From<McpProbeStage> for Stage {
     fn from(stage: McpProbeStage) -> Self {
         match stage {
             McpProbeStage::Identity => Self::Identity,
-            McpProbeStage::Gateway => Self::Gateway,
             McpProbeStage::Entry => Self::Entry,
             McpProbeStage::GlobalRead => Self::GlobalRead,
             McpProbeStage::ProfileRead => Self::SlotRead,
@@ -398,41 +394,34 @@ enum ProbeError {
     Report { source: io::Error },
 }
 
-/// A write over native Bluetooth, worked out before a radio is looked for. It
-/// goes to the radio of its backup only.
-pub(crate) struct NativeWrite<'a>(NativeWriteKind<'a>);
-
-enum NativeWriteKind<'a> {
-    Text(&'a text_set::SetRequest, text_set::NativePrepared),
-    Menu(
-        &'a menu::ApplyRequest,
-        kenwood_tmd750::MenuUpdatePlan,
-        kenwood_transport::bluetooth::BluetoothAddress,
-    ),
+/// `mcp menu apply` over native Bluetooth, worked out before a radio is looked
+/// for. It goes to the radio of its backup only.
+pub(crate) struct NativeWrite<'a> {
+    request: &'a menu::ApplyRequest,
+    plan: kenwood_tmd750::MenuUpdatePlan,
+    address: kenwood_transport::bluetooth::BluetoothAddress,
 }
 
 impl McpCommand {
-    /// Work out `mcp text set` or `mcp menu apply` from a backup that was made over
-    /// native Bluetooth. Every other command fails.
+    /// Work out `mcp menu apply` from a backup that was made over native
+    /// Bluetooth. Every other command fails.
     pub(crate) fn prepare_native_write(&self) -> AppResult<NativeWrite<'_>> {
         if !cfg!(target_os = "macos") {
             return Err(Box::new(crate::CommandError(
                 "native Bluetooth is currently available only on macOS".to_owned(),
             )));
         }
-        match self {
-            Self::Text(request) => {
-                let (request, prepared) = request.prepare_native()?;
-                Ok(NativeWrite(NativeWriteKind::Text(request, prepared)))
-            }
-            Self::Menu(request) => {
-                let (request, plan, address) = request.prepare_native()?;
-                Ok(NativeWrite(NativeWriteKind::Menu(request, plan, address)))
-            }
-            _ => Err(Box::new(crate::CommandError(
-                "native Bluetooth writes are mcp text set and mcp menu apply".to_owned(),
-            ))),
-        }
+        let Self::Menu(request) = self else {
+            return Err(Box::new(crate::CommandError(
+                "the only mcp write over native Bluetooth is mcp menu apply".to_owned(),
+            )));
+        };
+        let (request, plan, address) = request.prepare_native()?;
+        Ok(NativeWrite {
+            request,
+            plan,
+            address,
+        })
     }
 }
 
@@ -442,14 +431,7 @@ pub(crate) async fn run_native_write(
     endpoint: &crate::native::Endpoint,
     write: NativeWrite<'_>,
 ) -> AppResult<()> {
-    match write.0 {
-        NativeWriteKind::Text(request, prepared) => {
-            text_set::run_native(endpoint, prepared, request).await
-        }
-        NativeWriteKind::Menu(request, plan, address) => {
-            menu_apply::run_native(endpoint, &plan, &address, request).await
-        }
-    }
+    menu_apply::run_native(endpoint, &write.plan, &write.address, write.request).await
 }
 
 /// Run a command over the USB port `endpoint`.
@@ -462,7 +444,7 @@ pub(crate) async fn run(
         McpCommand::Probe(request) => run_probe(endpoint, baud, request).await,
         McpCommand::ReentryProbe(request) => reentry_probe::run(endpoint, baud, request).await,
         McpCommand::Backup(request) => backup::run(endpoint, baud, request).await,
-        McpCommand::Text(request) => text::run_selected(endpoint, baud, request).await,
+        McpCommand::Text(request) => text::run(request),
         McpCommand::Settings(request) => settings::run_selected(endpoint, baud, request).await,
         McpCommand::Menu(request) => menu::run_selected(endpoint, baud, request).await,
         McpCommand::Repeater(request) => repeater::run_selected(endpoint, baud, request).await,
@@ -624,33 +606,30 @@ async fn run_workflow(
             identity: None,
             entry_reply: None,
             segments: Vec::new(),
-            exit: McpProbeExit::NotEntered,
+            exit: SessionExit::NotEntered,
             outcome: McpProbeOutcome::Cancelled,
         });
         result.post_exit =
             ReadinessVerification::skipped(SkipReason::Cancelled, post_exit.summary());
         return result;
     }
-    if let Err(error) =
-        reconnect::settle_before_entry(backend, endpoint, &mut original, cancelled).await
-    {
-        result.open_error = Some(Failure::from_error(&error));
-        result.transcript = original.summary();
-        return result;
-    }
-    let transport = match backend.open(endpoint, baud) {
+    let settled =
+        match reconnect::settle_before_entry(backend, endpoint, &mut original, cancelled).await {
+            Ok(settled) => settled,
+            Err(error) => {
+                result.open_error = Some(Failure::from_error(&error));
+                result.transcript = original.summary();
+                return result;
+            }
+        };
+    let transport = match backend.open(&settled, baud) {
         Ok(transport) => transport,
         Err(error) => {
             result.open_error = Some(Failure::from_error(&error));
             return result;
         }
     };
-    let observed = fixed::observe(
-        CaptureTransport::required(transport, original),
-        fixed::Admission::FixedIdentity,
-        cancelled,
-    )
-    .await;
+    let observed = fixed::observe(CaptureTransport::required(transport, original), cancelled).await;
     result.close_error = observed.close_error;
     result.transcript = observed.transcript;
     let Some(probe) = observed.probe else {
@@ -688,7 +667,7 @@ fn verification_eligibility<'a>(
         return Err(SkipReason::OriginalCaptureIncomplete);
     }
     if !matches!(probe.outcome, McpProbeOutcome::AwaitingCatVerification)
-        || probe.exit != McpProbeExit::Acknowledged
+        || probe.exit != SessionExit::Acknowledged
         || probe.segments.len() != 2
         || !probe.segments.iter().zip([(8, 40), (327_681, 255)]).all(
             |(segment, (address, length))| {
@@ -780,12 +759,23 @@ fn print_probe_result(report: &McpProbeReport) {
     }
     if matches!(
         report.exit,
-        McpProbeExit::RecoveryRequired | McpProbeExit::NotAcknowledged
+        SessionExit::RecoveryRequired | SessionExit::NotAcknowledged
     ) {
-        aeprintln!(
-            "MCP framing is uncertain. Stop using this connection. No recovery commands or automatic retry will be sent."
-        );
+        aeprintln!("{POWER_CYCLE}");
     }
+}
+
+/// The advice after a session of which the radio did not take the end.
+const POWER_CYCLE: &str =
+    "The radio may still be in programming mode. Turn it off and on before the next command.";
+
+/// Print a line on a thread of its own.
+///
+/// The radio gives up programming mode after a second without a request, and a
+/// terminal can hold up its output for longer. The session is kept alive while
+/// this is awaited.
+pub(crate) async fn print_in_background(line: String) {
+    let _printed = tokio::task::spawn_blocking(move || aprintln!("{line}")).await;
 }
 
 #[cfg(test)]
@@ -936,7 +926,7 @@ mod tests {
                 page: Page::new(Address::new(8)?, 40)?,
                 data: vec![0x42; 40],
             }],
-            exit: McpProbeExit::RecoveryRequired,
+            exit: SessionExit::RecoveryRequired,
             outcome: McpProbeOutcome::Failed {
                 stage: McpProbeStage::ProfileRead,
                 error: kenwood_transport::TransportError::Read(io::Error::other(

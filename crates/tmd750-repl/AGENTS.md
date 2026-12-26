@@ -50,9 +50,8 @@
 ## What may reach the radio
 
 - Every `apply` and `set` reaches the radio only with `--apply` and `--port`.
-  For `mcp menu apply` and `mcp text set` alone, `--bluetooth` or
-  `--bluetooth-address` can replace `--port`, with a native backup of that
-  radio.
+  For `mcp menu apply` alone, `--bluetooth` or `--bluetooth-address` can replace
+  `--port`, with a native backup of that radio.
 - `dstar probe` and `mcp reentry-probe` require `--port` and
   `--approve-live-test`.
 - `dstar start` refuses `ConfigurationProfile::KenwoodTerminal` before it looks
@@ -60,34 +59,36 @@
   configuration to a Kenwood modem whose configuration is not verified.
 - Do not add a command that reaches the radio outside these conditions.
 - Native Bluetooth takes `mcp probe`, `mcp backup` without `--position-memory`
-  and `--startup-pictures`, `mcp text set` and `mcp menu apply`. The program
-  refuses every other command before it starts the helper.
+  and `--startup-pictures`, and `mcp menu apply`. The program refuses every
+  other command before it starts the helper.
 - A write over native Bluetooth checks its options, its backup and its value
   before it looks for a radio, and refuses one whose address is not that of the
   backup.
 - A new write of the library is tried on a radio with a command of this program,
-  such as `mcp text set`, never with a driver of its own, so that every run
+  such as `mcp channels apply`, never with a driver of its own, so that every run
   leaves a journal, transcripts and a report.
 - No test may open a port or a Bluetooth connection.
 
 ## Writes
 
 - A write reaches the radio only through `mcp::link::WriteLink` (`UsbLink` or
-  `NativeLink`): open, reply times, check before programming mode, hold after
-  the exit, check afterwards. Never branch on the connection inside a workflow.
-- Every `apply` and `set` but `mcp text set` hands a `PagePlan` to
-  `mcp::page_apply`. A new one adds a `PlanKind` with its words, never a
-  workflow of its own.
+  `NativeLink`): open, reply times, hold after the exit, check afterwards. Never
+  branch on the connection inside a workflow.
+- Every `apply` and `set` hands a `PagePlan` to `mcp::page_apply`. A new one adds
+  a `PlanKind` with its words, never a workflow of its own.
 - `mcp settings apply` hands over `Plan::guarded_replacements`, never
   `replacements`. The equal pages in it stop the run when something that the
   plan relied on has changed since the backup.
-- A new field of `mcp text set` adds a `SetTarget`, an `UpdateKind` and a
-  `PreparedUpdate`. `target::Update` is implemented once for every
-  `TextFieldUpdate`, never per field.
+- The journal and the progress of a session are callbacks that return futures.
+  What can block in them, such as a sync of a file or a print, runs through
+  `capture::synchronize_in_background` or `mcp::print_in_background`: the radio
+  gives up programming mode after a second without a request, and the library
+  keeps the session alive only while it awaits the callback.
 - Before programming mode, `reconnect::settle_before_entry` or `UsbLink` waits
   until the port of the operation panel has been there for `SETTLE_QUIET`. That
   port goes away once more after it first answers `ID`, and a command at that
-  moment fails with `ENXIO`.
+  moment fails with `ENXIO`. Both open the port that the wait returns, because
+  Linux can give it another path.
 - After programming mode over USB, the radio is checked with
   `reconnect::verify_readiness` or `verify_readiness_gateway_off`, never with a
   single `ID`: the port of the panel is back within seconds and answers `ID`
@@ -96,8 +97,8 @@
   which only writes each list of ports, wait and open to the transcript. Never
   add a loop, a retry or a time limit here.
 - Limits and times that come from the radio are imported from the library, never
-  copied: the constants of `radio::readiness`, and `select_pinned`,
-  `is_unambiguous` and `deduplicate_aliases` of `transport::reenumeration`.
+  copied: the constants of `radio::readiness`, and `select_pinned` of
+  `transport::reenumeration`.
 - A new native connection gets its `Radio` from `Radio::new_bluetooth`, or in
   the shared fixed read the time `BLUETOOTH_FIRST_REPLY_TIMEOUT`: the first
   reply may take ten seconds, every later one five.

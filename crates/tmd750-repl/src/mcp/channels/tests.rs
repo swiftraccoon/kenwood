@@ -141,6 +141,36 @@ fn the_listing_shows_stored_call_and_weather_channels() -> TestResult {
 }
 
 #[test]
+fn the_listing_shows_the_repeaters_of_a_dstar_channel() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let mut patches = stored_patches()?;
+    let [_, digital, ..] = CALL_HEADS;
+    put(&mut patches, record_address(5), &call_record(digital));
+    // The route, RPT1 and RPT2 of channel 005, and RPT1 of the VHF DV channel.
+    put(&mut patches, record_address(5) + 14, &[0x08]);
+    put(&mut patches, record_address(5) + 23, b"N0CALL BN0CALL G");
+    put(&mut patches, record_address(1133) + 23, b"N0CALL C");
+    let report = crate::mcp::snapshot::tests::patched_backup(directory.path(), &patches)?;
+    let snapshot = Snapshot::load(&report)?;
+    let listing = lines(&Channels::read(snapshot.configuration())?);
+    assert_eq!(
+        listing.first().map(String::as_str),
+        Some(
+            "005: 144.000000 MHz DV, group 0, RPT1 \"N0CALL B\", RPT2 \"N0CALL G\", \
+             route inter-zone"
+        )
+    );
+    assert_eq!(
+        listing.get(3).map(String::as_str),
+        Some(
+            "CALL VHF DV: 144.000000 MHz DV \"Call VHF (DV)\", RPT1 \"N0CALL C\", \
+             RPT2 \"DIRECT\", route repeater"
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn a_channel_that_does_not_decode_is_listed_with_the_reason() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut patches = stored_patches()?;

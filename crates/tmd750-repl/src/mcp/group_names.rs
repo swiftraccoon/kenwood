@@ -1,11 +1,14 @@
-//! `mcp group-names`: the names of the 30 groups of memory channels.
+//! `mcp group-names`: the names of the 30 groups of memory channels and of the
+//! group of the weather channels.
 
+use std::fmt;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
-use kenwood_tmd750::memory::{ChannelNameText, MemoryGroup};
+use kenwood_tmd750::memory::MemoryGroup;
 use kenwood_tmd750::transport::SerialCandidate;
+use kenwood_tmd750::types::ChannelName;
 use kenwood_tmd750::{Channels, PageReplacement};
 use serde_json::{Map, Value, json};
 
@@ -16,10 +19,10 @@ use crate::{AppResult, CommandError};
 #[cfg(test)]
 mod tests;
 
-/// List and change the names of the memory groups.
+/// List and change the names of the memory groups and of the weather group.
 ///
-/// A radio with the factory names has GRP-0 to GRP-29. `mcp channel-groups`
-/// puts a channel into a group.
+/// A radio with the factory names has GRP-0 to GRP-29 and Weather.
+/// `mcp channel-groups` puts a channel into a group.
 #[derive(Debug, Parser)]
 pub(crate) struct GroupNamesRequest {
     #[command(subcommand)]
@@ -50,8 +53,8 @@ struct NamesSelection {
     /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Name a group, 0 to 29; repeatable. NAME has 1 to 16 letters, digits, signs
-    /// and spaces of ASCII.
+    /// Name a group, 0 to 29 or wx for the weather channels; repeatable. NAME has at
+    /// most 16 characters. "" gives the group its factory name.
     #[arg(
         long = "set",
         num_args = 2,
@@ -76,10 +79,61 @@ pub(super) struct ApplyRequest {
     output: Option<PathBuf>,
 }
 
+/// A group of memory channels, or that of the weather channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Memory(MemoryGroup),
+    Weather,
+}
+
+impl Group {
+    /// The group in the journal: its number, or `wx`.
+    fn label(self) -> Value {
+        match self {
+            Self::Memory(group) => json!(group.index()),
+            Self::Weather => json!("wx"),
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, CommandError> {
+        if text == "wx" {
+            return Ok(Self::Weather);
+        }
+        text.parse()
+            .ok()
+            .and_then(|index| MemoryGroup::new(index).ok())
+            .map(Self::Memory)
+            .ok_or_else(|| CommandError(format!("group {text:?} is not 0 to 29 or wx")))
+    }
+
+    fn name(self, channels: &Channels) -> ChannelName {
+        match self {
+            Self::Memory(group) => channels.group_name(group),
+            Self::Weather => channels.weather_group_name(),
+        }
+    }
+
+    fn set_name(self, channels: &mut Channels, name: ChannelName) {
+        match self {
+            Self::Memory(group) => channels.set_group_name(group, name),
+            Self::Weather => channels.set_weather_group_name(name),
+        }
+    }
+}
+
+impl fmt::Display for Group {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Memory(group) => write!(formatter, "Group {}", group.index()),
+            Self::Weather => formatter.write_str("Weather group"),
+        }
+    }
+}
+
 /// A group with its name before and after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Change {
-    group: MemoryGroup,
+    group: Group,
     before: String,
     after: String,
 }
@@ -97,21 +151,16 @@ impl NamesSelection {
         let mut channels = Channels::read(snapshot.configuration())?;
         let mut changes: Vec<Change> = Vec::new();
         for [group, name] in self.set.as_chunks::<2>().0 {
-            let group = group
-                .parse()
-                .map_err(|_| CommandError(format!("group {group:?} is not 0 to 29")))
-                .and_then(|index| {
-                    MemoryGroup::new(index).map_err(|error| CommandError(error.to_string()))
-                })?;
+            let group = Group::parse(group)?;
             if changes.iter().any(|change| change.group == group) {
                 return Err(CommandError(format!("{group} is named more than once")).into());
             }
-            let before = channels.group_name(group).text();
-            channels.set_group_name(group, &ChannelNameText::new(name)?);
+            let before = group.name(&channels).text();
+            group.set_name(&mut channels, name.parse()?);
             changes.push(Change {
                 group,
                 before,
-                after: name.clone(),
+                after: group.name(&channels).text(),
             });
         }
         if changes.is_empty() {
@@ -190,10 +239,10 @@ async fn run_apply(
 fn print_list(request: &ListRequest) -> AppResult<()> {
     let snapshot = Snapshot::load(&request.backup)?;
     let channels = Channels::read(snapshot.configuration())?;
-    for (group, name) in channels.group_names() {
-        aprintln!("Group {}: {:?}", group.index(), name.text());
+    let groups = MemoryGroup::all().map(Group::Memory);
+    for group in groups.chain([Group::Weather]) {
+        aprintln!("{group}: {:?}", group.name(&channels).text());
     }
-    aprintln!("Weather group: {:?}", channels.weather_group_name().text());
     Ok(())
 }
 
@@ -217,13 +266,13 @@ fn preview(names: &NamesSelection) -> AppResult<()> {
 }
 
 fn print_changes(prepared: &Prepared) {
-    for change in &prepared.changes {
-        aprintln!(
-            "Group {}: {:?} -> {:?}",
-            change.group.index(),
-            change.before,
-            change.after
-        );
+    for Change {
+        group,
+        before,
+        after,
+    } in &prepared.changes
+    {
+        aprintln!("{group}: {before:?} -> {after:?}");
     }
 }
 
@@ -234,7 +283,7 @@ fn description(prepared: &Prepared) -> Map<String, Value> {
         .iter()
         .map(|change| {
             json!({
-                "group": change.group.index(),
+                "group": change.group.label(),
                 "before": change.before,
                 "after": change.after,
             })

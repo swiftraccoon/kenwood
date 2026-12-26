@@ -32,6 +32,7 @@ fn selection(backup: PathBuf, store: &[(&str, &str)], clear: &[&str]) -> EditSel
     }
 }
 
+/// The pages that are written, in their order.
 fn pages(prepared: &Prepared) -> Vec<u32> {
     prepared
         .writes()
@@ -39,13 +40,16 @@ fn pages(prepared: &Prepared) -> Vec<u32> {
         .collect()
 }
 
+/// The pages that are only compared, by address.
 fn guards(prepared: &Prepared) -> Vec<u32> {
-    prepared
+    let mut addresses: Vec<u32> = prepared
         .replacements
         .iter()
         .filter(|page| page.is_noop())
         .map(|page| page.page().address().as_u32())
-        .collect()
+        .collect();
+    addresses.sort_unstable();
+    addresses
 }
 
 fn request(options: &[&str]) -> AppResult<EditSelection> {
@@ -90,10 +94,10 @@ fn a_vfo_repeater_edit_guards_the_source_and_writes_three_tables() -> TestResult
     .prepare(&snapshot)?;
     assert_eq!(
         guards(&prepared),
-        [0x5_0100],
+        [0x5_0100, 0x5_0200],
         "compare the VFO before writing"
     );
-    assert_eq!(pages(&prepared), [0x2000, 0x4600, 0x1_0200]);
+    assert_eq!(pages(&prepared), [0x4600, 0x1_0200, 0x2000]);
     let change = prepared.changes.first().ok_or("no edit")?;
     for part in [
         "146.940000 MHz FM",
@@ -131,8 +135,6 @@ fn editing_in_place_guards_unchanged_pages_and_previews_digital_fields() -> Test
         "code",
         "--digital-code",
         "7",
-        "--reverse",
-        "on",
     ])?
     .prepare(&snapshot)?;
     assert_eq!(pages(&prepared), [0x4000]);
@@ -144,10 +146,12 @@ fn editing_in_place_guards_unchanged_pages_and_previews_digital_fields() -> Test
         "W1AW",
         "code squelch",
         "code 07",
-        "reverse",
     ] {
         assert!(change.after.contains(part), "{part}: {}", change.after);
     }
+    let reversed = request(&["--edit", "005", "--reverse", "on"])?.prepare(&snapshot)?;
+    let change = reversed.changes.first().ok_or("no edit")?;
+    assert!(change.after.contains("reverse"), "{}", change.after);
     let same = request(&["--edit", "005", "--lockout", "off"])?.prepare(&snapshot)?;
     assert!(pages(&same).is_empty(), "a guard is never a write");
     let copy = request(&["--store", "990", "005", "--cross", "88.5/D023"])?.prepare(&snapshot)?;
@@ -158,6 +162,112 @@ fn editing_in_place_guards_unchanged_pages_and_previews_digital_fields() -> Test
         "{}",
         change.after
     );
+    Ok(())
+}
+
+#[test]
+fn a_dstar_channel_gets_its_repeaters_and_a_copy_keeps_them() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let snapshot = Snapshot::load(&backup(directory.path())?)?;
+    let after = |options: &[&str]| -> Result<String, TestError> {
+        let prepared = request(options)?.prepare(&snapshot)?;
+        let change = prepared.changes.first().ok_or("no edit")?;
+        Ok(change.after.clone())
+    };
+    for (options, expected) in [
+        (
+            &["--mode", "dv", "--repeater", "n0call b"][..],
+            "RPT1 \"N0CALL B\", RPT2 \"N0CALL B\", route repeater",
+        ),
+        (
+            &[
+                "--mode",
+                "dr",
+                "--repeater",
+                "W1AW B",
+                "--gateway",
+                "W1AW   G",
+            ],
+            "RPT1 \"W1AW   B\", RPT2 \"W1AW   G\", route inter-zone",
+        ),
+        (
+            &[
+                "--mode",
+                "dv",
+                "--repeater",
+                "W1AW B",
+                "--other-repeater",
+                "W1AW C",
+            ],
+            "RPT1 \"W1AW   B\", RPT2 \"W1AW   C\", route intra-zone",
+        ),
+    ] {
+        let text = after(&[&["--edit", "005"], options].concat())?;
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    let text = after(&["--edit", "005", "--mode", "dv", "--repeater", "direct"])?;
+    assert!(!text.contains("RPT1"), "no repeater: {text}");
+
+    // Channel 005 is locked out and uses a repeater.
+    let mut memory = snapshot.configuration().clone();
+    let mut channels = Channels::read(&memory)?;
+    let locked = request(&[
+        "--edit",
+        "005",
+        "--mode",
+        "dv",
+        "--repeater",
+        "W1AW B",
+        "--lockout",
+        "on",
+    ])?;
+    channels.edit(MemoryChannelAddress::regular(5)?, &locked.fields.edit()?)?;
+    channels.store(&mut memory)?;
+    let channels = Channels::read(&memory)?;
+    let (record, lockout) = read_source(&snapshot, &channels, "005", &mut Vec::new())?;
+    assert!(lockout, "the lockout of the source");
+    assert_eq!(record.rpt1.text(), "W1AW   B", "the repeater of the source");
+    Ok(())
+}
+
+#[test]
+fn a_channel_that_does_not_decode_can_be_replaced_and_cleared() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let mut patches = stored_patches()?;
+    patches.extend(vfo_patches());
+    // The frequency of channel 005.
+    patches.extend((0x40C8..0x40CC).map(|address| (address, 0xFF)));
+    let report = patched_backup(directory.path(), &patches)?;
+    let snapshot = Snapshot::load(&report)?;
+    for (store, clear) in [(&[("005", "a")][..], &[][..]), (&[][..], &["005"][..])] {
+        let prepared = selection(report.clone(), store, clear).prepare(&snapshot)?;
+        let change = prepared.changes.first().ok_or("no change")?;
+        assert!(
+            change.before.starts_with("undecodable: frequency"),
+            "{}",
+            change.before
+        );
+    }
+    let edit = request(&["--edit", "005", "--lockout", "on"])?.prepare(&snapshot);
+    assert!(edit.is_err(), "there is nothing to start from");
+    Ok(())
+}
+
+#[test]
+fn a_scan_limit_takes_no_lockout_over() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let mut patches = stored_patches()?;
+    patches.extend(vfo_patches());
+    // The flag of channel 005: its lockout.
+    let _previous = patches.insert(0x2015, 1);
+    let report = patched_backup(directory.path(), &patches)?;
+    let snapshot = Snapshot::load(&report)?;
+    let prepared = selection(report, &[("006", "005"), ("l00", "005")], &[]).prepare(&snapshot)?;
+    let [copy, limit] = prepared.changes.as_slice() else {
+        return Err("expected two stores".into());
+    };
+    assert!(copy.after.ends_with("lockout on"), "{}", copy.after);
+    assert!(limit.after.ends_with("lockout off"), "{}", limit.after);
     Ok(())
 }
 
@@ -178,6 +288,10 @@ fn reject_ambiguous_or_out_of_range_channel_fields() -> TestResult {
         &["--digital-code", "100"],
         &["--digital-squelch", "invalid"],
         &["--urcall", "123456789"],
+        &["--gateway", "W1AW G"],
+        &["--repeater", "123456789"],
+        &["--mode", "dual"],
+        &["--name", "Seventeen letters"],
         &["--lockout", "maybe"],
     ];
     for options in invalid {
@@ -194,9 +308,23 @@ fn reject_ambiguous_or_out_of_range_channel_fields() -> TestResult {
             "--store", "005", "a", "--store", "006", "b", "--ctcss", "88.5",
         ],
         &["--store", "pri", "a", "--group", "1"],
+        &["--store", "pri", "a", "--lockout", "on"],
+        &["--edit", "005", "--split", "446.1", "--reverse", "on"],
+        &["--edit", "005", "--mode", "dr"],
+        &[
+            "--edit",
+            "005",
+            "--repeater",
+            "direct",
+            "--gateway",
+            "W1AW G",
+        ],
     ] {
         assert!(request(options)?.prepare(&snapshot).is_err(), "{options:?}");
     }
+    let both = ["--gateway", "W1AW G", "--other-repeater", "W1AW C"];
+    let repeater = ["--edit", "005", "--repeater", "W1AW B"];
+    assert!(request(&[repeater, both].concat()).is_err(), "one RPT2");
     Ok(())
 }
 
@@ -206,7 +334,7 @@ fn a_store_from_a_band_writes_the_priority_flag_and_record() -> TestResult {
     let report = backup(directory.path())?;
     let snapshot = Snapshot::load(&report)?;
     let prepared = selection(report, &[("pri", "a")], &[]).prepare(&snapshot)?;
-    assert_eq!(pages(&prepared), [0x3100, 0xF700]);
+    assert_eq!(pages(&prepared), [0xF700, 0x3100]);
     let description = description(&prepared);
     let change = description
         .get("memory_channels")
@@ -231,7 +359,7 @@ fn a_store_copies_a_stored_channel_and_a_clear_empties_one() -> TestResult {
     let report = backup(directory.path())?;
     let snapshot = Snapshot::load(&report)?;
     let prepared = selection(report, &[("990", "005")], &["005"]).prepare(&snapshot)?;
-    assert_eq!(pages(&prepared), [0x2000, 0x2F00, 0x4000, 0xE500]);
+    assert_eq!(pages(&prepared), [0xE500, 0x2000, 0x2F00, 0x4000]);
     let [clear, copy] = prepared.changes.as_slice() else {
         return Err("expected a clear and a store".into());
     };

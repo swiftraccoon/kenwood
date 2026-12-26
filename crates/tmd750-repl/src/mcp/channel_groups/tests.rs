@@ -48,11 +48,11 @@ fn an_assignment_needs_a_stored_regular_channel_and_a_group() -> TestResult {
         (selection(report.clone(), &[("005", "30")]), "memory group"),
         (
             selection(report.clone(), &[("L00", "1")]),
-            "not a regular channel",
+            "L00 has a fixed group",
         ),
         (
             selection(report.clone(), &[("006", "1")]),
-            "holds no stored record",
+            "channel 006 is empty",
         ),
         (
             selection(report, &[("005", "1"), ("005", "2")]),

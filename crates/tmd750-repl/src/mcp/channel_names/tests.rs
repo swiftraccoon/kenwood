@@ -4,7 +4,6 @@
 use std::path::Path;
 
 use kenwood_tmd750::Region;
-use serde_json::Value;
 
 use super::*;
 use crate::mcp::snapshot::tests::{changed_backup, fixture};
@@ -33,12 +32,9 @@ fn names_plan_each_changed_page_once() -> TestResult {
     let directory = tempfile::tempdir()?;
     let report = backup(directory.path())?;
     let snapshot = Snapshot::load(&report)?;
-    let prepared = selection(
-        report,
-        &["995", "Batch 995", "996", "Batch 996", "l05", "Lower 5"],
-        &["000"],
-    )
-    .prepare(&snapshot)?;
+    let mut set = vec!["995", "Batch 995", "996", "Batch 996", "l05", "Lower 5"];
+    set.extend(["wx3", "Zürich", "uhf-dv", "Calling"]);
+    let prepared = selection(report, &set, &["000"]).prepare(&snapshot)?;
     let pages: Vec<u32> = prepared
         .replacements
         .iter()
@@ -46,24 +42,20 @@ fn names_plan_each_changed_page_once() -> TestResult {
         .collect();
     assert_eq!(
         pages,
-        [0x1_3E00, 0x1_3F00],
+        [0x1_3E00, 0x1_3F00, 0x1_4500, 0x1_4700],
         "995 and 996 share a page; channel 0 is already unnamed"
     );
     assert_eq!(
-        prepared.entries,
-        [
-            ("995".to_owned(), Some("Batch 995".to_owned())),
-            ("996".to_owned(), Some("Batch 996".to_owned())),
-            ("L05".to_owned(), Some("Lower 5".to_owned())),
-            ("000".to_owned(), None),
-        ]
-    );
-    let journal = description(&prepared);
-    assert_eq!(
-        journal
-            .get("channel_names")
-            .and_then(|names| names.pointer("/3/name")),
-        Some(&Value::Null)
+        description(&prepared).get("channel_names"),
+        Some(&json!([
+            {"channel": "995", "name": "Batch 995"},
+            {"channel": "996", "name": "Batch 996"},
+            {"channel": "L05", "name": "Lower 5"},
+            {"channel": "wx3", "name": "Zürich"},
+            {"channel": "uhf-dv", "name": "Calling"},
+            {"channel": "000", "name": null},
+        ])),
+        "the journal"
     );
     Ok(())
 }
@@ -76,8 +68,14 @@ fn a_plan_needs_channels_valid_names_and_no_repeats() -> TestResult {
     for (set, clear, expected) in [
         (&[][..], &[][..], "give at least one"),
         (&["1000", "Name"][..], &[][..], "1000"),
-        (&["995", "Seventeen bytes!!"][..], &[][..], "channel name"),
+        (&["wx11", "Name"][..], &[][..], "wx11"),
+        (
+            &["995", "Seventeen bytes!!"][..],
+            &[][..],
+            "at most 16 bytes",
+        ),
         (&["995", "One"][..], &["995"][..], "more than once"),
+        (&["wx1", "One"][..], &["wx1"][..], "more than once"),
     ] {
         let result = selection(report.clone(), set, clear).prepare(&snapshot);
         assert!(

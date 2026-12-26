@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use kenwood_tmd750::types::Region;
 use serde_json::Value;
 
 use super::*;
@@ -15,9 +16,9 @@ type TestResult = Result<(), TestError>;
 fn entry(name: &str, callsign: &str, memo: &str) -> Result<CallsignEntry, TestError> {
     Ok(CallsignEntry::new(
         StoredText::new(name)?,
-        StoredCallsign::new(callsign)?,
+        DstarCallsign::new(callsign)?,
         StoredText::new(memo)?,
-    )?)
+    ))
 }
 
 /// A backup whose callsign list holds `entries`.
@@ -37,7 +38,7 @@ fn edit(backup: PathBuf, remove: &[usize], add: &[&str]) -> EditRequest {
 }
 
 #[test]
-fn an_edit_removes_by_position_appends_and_stores_compact() -> TestResult {
+fn an_edit_removes_by_position_and_adds_at_the_end() -> TestResult {
     let directory = tempfile::tempdir()?;
     let stored = [
         entry("Alpha", "W1AW", "first")?,
@@ -52,18 +53,16 @@ fn an_edit_removes_by_position_appends_and_stores_compact() -> TestResult {
         &["Delta", "DL1ABC", "Jürgen", "REF001 C", "REF001CL", ""],
     )
     .prepare(&snapshot)?;
-    let names: Vec<String> = prepared
-        .after
-        .iter()
-        .map(|(_, entry)| entry.name().to_string())
-        .collect();
-    assert_eq!(names, ["Alpha", "Charlie", "Delta", "REF001 C"]);
-    let slots: Vec<u16> = prepared
-        .after
-        .iter()
-        .map(|(slot, _)| slot.index())
-        .collect();
-    assert_eq!(slots, [0, 1, 2, 3], "the edited list is compact");
+    assert_eq!(
+        lines(&prepared.after),
+        [
+            r#"  1. "Alpha" "W1AW" memo "first" (slot 0)."#,
+            r#"  2. "Charlie" "N0CALL" memo "third" (slot 2)."#,
+            r#"  3. "Delta" "DL1ABC" memo "Jürgen" (slot 1)."#,
+            r#"  4. "REF001 C" "REF001CL" memo "" (slot 3)."#,
+        ],
+        "an entry that stays keeps its slot"
+    );
     let pages: Vec<u32> = prepared
         .replacements
         .iter()
@@ -99,6 +98,7 @@ fn an_edit_needs_listed_positions_valid_entries_and_room() -> TestResult {
         (&[1, 1][..], &[][..], "more than once"),
         (&[][..], &["Seventeen bytes!!", "W1AW", ""][..], "16 bytes"),
         (&[][..], &["Name", "TOOLONGCALL", ""][..], "TOOLONGCALL"),
+        (&[1][..], &["Name", "K1ABC", ""][..], "slot 1 already"),
     ] {
         let result = edit(report.clone(), remove, add).prepare(&snapshot);
         assert!(
@@ -112,6 +112,27 @@ fn an_edit_needs_listed_positions_valid_entries_and_room() -> TestResult {
         unchanged.replacements.is_empty(),
         "re-adding the removed last entry stores the same list"
     );
+    Ok(())
+}
+
+#[test]
+fn a_damaged_entry_is_named_and_the_others_are_listed() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let report = changed_backup(directory.path(), fixture(), |memory| {
+        let entries = vec![entry("Alpha", "W1AW", "")?, entry("Bravo", "K1ABC", "")?];
+        CallsignList::from_entries(entries)?.store(memory)?;
+        let callsign = Region::new(0x2_5010, 0x2_5018)?;
+        memory.bytes_mut(callsign)?.copy_from_slice(b"w1aw\0\0\0\0");
+        Ok(())
+    })?;
+    let snapshot = Snapshot::load(&report)?;
+    let lines = lines(&CallsignList::read(snapshot.configuration())?);
+    let [bravo, damaged] = lines.as_slice() else {
+        return Err(format!("two lines, not {lines:?}").into());
+    };
+    assert_eq!(bravo, r#"  1. "Bravo" "K1ABC" memo "" (slot 1)."#);
+    let expected = "Damaged: callsign list slot 0: the callsign ";
+    assert!(damaged.starts_with(expected), "{damaged}");
     Ok(())
 }
 

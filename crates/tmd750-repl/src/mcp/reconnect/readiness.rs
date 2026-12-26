@@ -2,10 +2,11 @@
 //! its JSON.
 //!
 //! [`readiness::verify_readiness`] waits, finds the port again, opens it and
-//! reads the identity, and DV Gateway Mode where the caller wants it. The panel
-//! answers only some seconds after its port has come back, so an `ID` without
-//! any answer is asked again over a new connection. Every other failure ends
-//! the check.
+//! reads the identity, and DV Gateway Mode where the caller wants it. While the
+//! radio starts, its port may not open, may give no answer and may go away
+//! again, so it is tried again over a new connection until the time is over.
+//! The answer of another radio or another DV Gateway Mode ends the check, and
+//! so does a transcript that cannot be written.
 
 use super::host::RecordingHost;
 use super::{
@@ -16,22 +17,27 @@ use super::{
 };
 use kenwood_tmd750::radio::readiness::{
     self, ATTEMPT_ALLOWANCE, CloseFailure, EXCHANGE_TIMEOUT, GATEWAY_ATTEMPT_ALLOWANCE,
-    MAXIMUM_OPEN_ATTEMPTS, READINESS_BUDGET, RETRY_INTERVAL, ReadinessEnding, ReadinessError,
-    ReadinessOutcome, ReadinessReport,
+    READINESS_BUDGET, RETRY_INTERVAL, ReadinessEnding, ReadinessError, ReadinessOutcome,
+    ReadinessReport,
 };
 
-/// Whether another attempt may follow.
+/// More attempts than this never fit into [`READINESS_BUDGET`], because
+/// [`RETRY_INTERVAL`] is between two of them.
+pub(in crate::mcp) const MAXIMUM_OPEN_ATTEMPTS: u64 =
+    READINESS_BUDGET.as_secs() / RETRY_INTERVAL.as_secs();
+
+/// Whether another attempt followed.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RetryAdmission {
-    /// Yes: `ID` had no answer, the port is closed and the transcript complete.
-    SilentIdentityTimeout,
+    /// Yes: the radio was not ready.
+    NotReady,
     /// No.
     Terminal,
 }
 
 /// One attempt: the lists of ports, the connection, how it ended, and whether
-/// another may follow.
+/// another followed.
 #[derive(Debug, Serialize)]
 struct ReadinessAttempt {
     enumerations: Vec<Enumeration>,
@@ -43,7 +49,11 @@ struct ReadinessAttempt {
 impl ReadinessAttempt {
     /// Convert `attempt`. With `capture_refused` the failure is one of the
     /// transcript.
-    fn from_library(attempt: readiness::ReadinessAttempt, capture_refused: bool) -> Self {
+    fn from_library(
+        attempt: readiness::ReadinessAttempt,
+        capture_refused: bool,
+        retry_admission: RetryAdmission,
+    ) -> Self {
         let identity_read = attempt
             .connection
             .as_ref()
@@ -78,12 +88,7 @@ impl ReadinessAttempt {
                 .connection
                 .map(|connection| connection_evidence(connection, open_error)),
             outcome: verification_outcome(&attempt.outcome, identity_read, capture_refused),
-            retry_admission: match attempt.retry {
-                readiness::RetryAdmission::SilentIdentityTimeout => {
-                    RetryAdmission::SilentIdentityTimeout
-                }
-                readiness::RetryAdmission::Terminal => RetryAdmission::Terminal,
-            },
+            retry_admission,
         }
     }
 }
@@ -140,7 +145,7 @@ const fn failure_stage(error: &ReadinessError, identity_read: bool) -> Verificat
         ReadinessError::Enumeration(_)
         | ReadinessError::EndpointAbsent { .. }
         | ReadinessError::Unsettled { .. } => VerificationStage::Enumeration,
-        ReadinessError::Reenumeration(_) => VerificationStage::EndpointSelection,
+        ReadinessError::Ambiguous { .. } => VerificationStage::EndpointSelection,
         ReadinessError::Open(_) => VerificationStage::Open,
         ReadinessError::Cat(_) if identity_read => VerificationStage::Gateway,
         ReadinessError::Cat(_) => VerificationStage::Identity,
@@ -160,7 +165,7 @@ pub(crate) struct ReadinessVerification {
     retry_interval_milliseconds: u64,
     exchange_timeout_milliseconds: u64,
     attempt_allowance_milliseconds: u64,
-    maximum_open_attempts: usize,
+    maximum_open_attempts: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     required_gateway_mode: Option<GatewayEvidence>,
     elapsed_milliseconds: u64,
@@ -223,13 +228,22 @@ impl ReadinessVerification {
     /// transcript.
     fn absorb(&mut self, report: ReadinessReport, capture_refused: bool) {
         let last = report.attempts.len().saturating_sub(1);
+        let last_failure = report.last_error().map(|error| Failure::from_error(error));
         self.elapsed_milliseconds = milliseconds(report.elapsed);
         self.attempts = report
             .attempts
             .into_iter()
             .enumerate()
             .map(|(index, attempt)| {
-                ReadinessAttempt::from_library(attempt, capture_refused && index == last)
+                if index == last {
+                    ReadinessAttempt::from_library(
+                        attempt,
+                        capture_refused,
+                        RetryAdmission::Terminal,
+                    )
+                } else {
+                    ReadinessAttempt::from_library(attempt, false, RetryAdmission::NotReady)
+                }
             })
             .collect();
         match report.ending {
@@ -243,14 +257,21 @@ impl ReadinessVerification {
                         attempt.outcome.clone()
                     });
             }
-            ReadinessEnding::AttemptCapExhausted => self.fail(
-                VerificationStage::Readiness,
-                "CAT readiness open-attempt cap exhausted",
-            ),
-            ReadinessEnding::BudgetExhausted => self.fail(
-                VerificationStage::Readiness,
-                "CAT readiness budget exhausted before retry",
-            ),
+            ReadinessEnding::BudgetExhausted => {
+                let budget = READINESS_BUDGET.as_secs();
+                let mut causes = Vec::new();
+                if let Some(failure) = last_failure {
+                    causes.push(failure.message);
+                    causes.extend(failure.causes);
+                }
+                self.outcome = VerificationOutcome::Failed {
+                    stage: VerificationStage::Readiness,
+                    error: Failure {
+                        message: format!("the radio did not answer within {budget} s"),
+                        causes,
+                    },
+                };
+            }
         }
     }
 

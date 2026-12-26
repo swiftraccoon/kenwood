@@ -2,10 +2,9 @@
 //!
 //! | Step | USB | Native Bluetooth |
 //! | --- | --- | --- |
-//! | open | wait until the port of the panel, or of any later session, stays | the Serial Port service first, then always the channel that it gave |
-//! | before programming mode | nothing | DV Gateway Mode must be Off |
+//! | open | wait until the port of the panel stays | the Serial Port service first, then always the channel that it gave |
 //! | after the exit | nothing | hold the connection for [`POST_EXIT_SETTLE`] |
-//! | check of the radio | [`reconnect::verify_readiness`] | the identity and DV Gateway Mode Off over a new connection; the time for the first reply counts from the exit |
+//! | check of the radio | [`reconnect::verify_readiness_gateway_off`] | the identity and DV Gateway Mode Off over a new connection; the time for the first reply counts from the exit |
 
 use std::fs::File;
 use std::io;
@@ -50,15 +49,6 @@ pub(super) enum Opening<C> {
     },
 }
 
-/// What the check before programming mode found.
-#[derive(Debug, Default)]
-pub(super) struct Admission {
-    /// DV Gateway Mode, if it was read.
-    pub(super) gateway: Option<DvGatewayMode>,
-    /// Why the radio must not enter programming mode.
-    pub(super) error: Option<Failure>,
-}
-
 /// The radio's end of the connection, for the report.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -77,13 +67,10 @@ pub(super) trait WriteLink {
     /// An open connection.
     type Connection: kenwood_transport::Transport;
 
-    /// Open the connection for one programming session and record it in `recorder`.
-    ///
-    /// `later` says that the same write has already had a programming session.
+    /// Open the connection for the programming session and record it in `recorder`.
     async fn open_session(
         &mut self,
         recorder: Recorder<File>,
-        later: bool,
         cancelled: &AtomicBool,
     ) -> Opening<Self::Connection>;
 
@@ -96,12 +83,6 @@ pub(super) trait WriteLink {
         transport: CaptureTransport<Self::Connection, File>,
     ) -> Radio<CaptureTransport<Self::Connection, File>>;
 
-    /// Check the radio before programming mode.
-    async fn admit(
-        &mut self,
-        radio: &mut Radio<CaptureTransport<Self::Connection, File>>,
-    ) -> Admission;
-
     /// Hold the connection after the exit and record that in `post_exit`.
     async fn hold_after_exit(
         &mut self,
@@ -109,12 +90,11 @@ pub(super) trait WriteLink {
         cancelled: &AtomicBool,
     ) -> io::Result<()>;
 
-    /// Check over a new connection that the radio answers with `identity` and, with
-    /// `gateway_off`, that DV Gateway Mode is Off.
+    /// Check over a new connection that the radio answers with `identity`, and that
+    /// DV Gateway Mode is Off.
     async fn verify_post_exit(
         &mut self,
         identity: &Identity,
-        gateway_off: bool,
         post_exit: Recorder<File>,
         cancelled: &AtomicBool,
     ) -> PostExit;
@@ -157,29 +137,32 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
     async fn open_session(
         &mut self,
         mut recorder: Recorder<File>,
-        later: bool,
         cancelled: &AtomicBool,
     ) -> Opening<Self::Connection> {
-        if (later || self.endpoint.pid == Some(TMD750_PANEL_PID))
-            && let Err(error) = reconnect::await_settled_endpoint(
+        let mut endpoint = self.endpoint.clone();
+        if endpoint.pid == Some(TMD750_PANEL_PID) {
+            let settled = reconnect::await_settled_endpoint(
                 self.backend,
                 self.endpoint,
                 &mut recorder,
                 cancelled,
-            )
-            .await
-        {
-            let failure = Failure::from_error(&error);
-            recorder.record(Event::OpenFailed {
-                error: failure.clone(),
-            });
-            return Opening::Refused {
-                recorder,
-                refusal: Refusal::Open(failure),
-            };
+            );
+            match settled.await {
+                Ok(settled) => endpoint = settled,
+                Err(error) => {
+                    let failure = Failure::from_error(&error);
+                    recorder.record(Event::OpenFailed {
+                        error: failure.clone(),
+                    });
+                    return Opening::Refused {
+                        recorder,
+                        refusal: Refusal::Open(failure),
+                    };
+                }
+            }
         }
         recorder.record(Event::OpenRequested {
-            path: &self.endpoint.path,
+            path: &endpoint.path,
             baud: self.baud,
         });
         if let Err(error) = recorder.synchronize() {
@@ -194,7 +177,7 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
                 refusal: Refusal::Cancelled,
             };
         }
-        match self.backend.open(self.endpoint, self.baud) {
+        match self.backend.open(&endpoint, self.baud) {
             Ok(connection) => {
                 recorder.record(Event::OpenCompleted);
                 Opening::Opened(CaptureTransport::required(connection, recorder))
@@ -223,13 +206,6 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
         Radio::new(transport)
     }
 
-    fn admit(
-        &mut self,
-        _radio: &mut Radio<CaptureTransport<Self::Connection, File>>,
-    ) -> impl Future<Output = Admission> {
-        std::future::ready(Admission::default())
-    }
-
     fn hold_after_exit(
         &mut self,
         _post_exit: &mut Recorder<File>,
@@ -241,20 +217,18 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
     async fn verify_post_exit(
         &mut self,
         identity: &Identity,
-        gateway_off: bool,
         post_exit: Recorder<File>,
         cancelled: &AtomicBool,
     ) -> PostExit {
-        let (backend, endpoint, baud) = (&mut *self.backend, self.endpoint, self.baud);
-        PostExit::Readiness(Box::new(if gateway_off {
-            reconnect::verify_readiness_gateway_off(
-                backend, endpoint, baud, identity, post_exit, cancelled,
-            )
-            .await
-        } else {
-            reconnect::verify_readiness(backend, endpoint, baud, identity, post_exit, cancelled)
-                .await
-        }))
+        let verification = reconnect::verify_readiness_gateway_off(
+            self.backend,
+            self.endpoint,
+            self.baud,
+            identity,
+            post_exit,
+            cancelled,
+        );
+        PostExit::Readiness(Box::new(verification.await))
     }
 
     fn skipped(&self, reason: SkipReason, transcript: TranscriptSummary) -> PostExit {
@@ -312,7 +286,6 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
     async fn open_session(
         &mut self,
         recorder: Recorder<File>,
-        _later: bool,
         cancelled: &AtomicBool,
     ) -> Opening<Self::Connection> {
         let (history, opened) = opening::open_recorded(
@@ -345,28 +318,6 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
         Radio::new_bluetooth(transport)
     }
 
-    async fn admit(
-        &mut self,
-        radio: &mut Radio<CaptureTransport<Self::Connection, File>>,
-    ) -> Admission {
-        match radio.get_dv_gateway_mode().await {
-            Ok(DvGatewayMode::Off) => Admission {
-                gateway: Some(DvGatewayMode::Off),
-                error: None,
-            },
-            Ok(mode) => Admission {
-                gateway: Some(mode),
-                error: Some(Failure::from_error(&io::Error::other(format!(
-                    "native Bluetooth writes require Gateway Off; observed {mode}"
-                )))),
-            },
-            Err(error) => Admission {
-                gateway: None,
-                error: Some(Failure::from_error(&error)),
-            },
-        }
-    }
-
     async fn hold_after_exit(
         &mut self,
         post_exit: &mut Recorder<File>,
@@ -376,11 +327,9 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
         native::workflow::settle(self.backend, post_exit, cancelled).await
     }
 
-    /// DV Gateway Mode must be Off here whatever `gateway_off` is.
     async fn verify_post_exit(
         &mut self,
         identity: &Identity,
-        _gateway_off: bool,
         post_exit: Recorder<File>,
         cancelled: &AtomicBool,
     ) -> PostExit {
@@ -531,19 +480,6 @@ impl NativeVerification {
     /// Whether the radio answered and the transcript is complete.
     pub(super) const fn succeeded(&self) -> bool {
         self.transcript.complete && matches!(self.outcome, VerificationOutcome::Matched)
-    }
-
-    /// What a successful check read.
-    pub(super) fn gateway_off_evidence(&self) -> Option<(&Identity, DvGatewayMode)> {
-        if !self.succeeded() {
-            return None;
-        }
-        let observation = self.observation.as_ref()?;
-        let mode = DvGatewayMode::from(observation.gateway?);
-        if mode != DvGatewayMode::Off {
-            return None;
-        }
-        Some((&observation.identity.as_ref()?.0, mode))
     }
 }
 

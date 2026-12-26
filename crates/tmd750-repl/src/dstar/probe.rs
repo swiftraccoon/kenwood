@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use cli_console::aprintln;
-use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, SerialTransport, open_serial};
+use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort, SerialCandidate};
 use kenwood_tmd750::{Error as RadioError, Radio};
 use kenwood_transport::{Transport, TransportError};
 use mmdvm::probe::{ProbeError, probe_diagnostics_until};
@@ -188,6 +188,14 @@ pub(crate) fn select_endpoint(
     }
 }
 
+/// Whether `endpoint` is listed, and no other port has its USB ids.
+fn is_only_port(endpoint: &SerialCandidate, candidates: &[SerialCandidate]) -> bool {
+    let mut same_ids = candidates
+        .iter()
+        .filter(|port| port.vid == endpoint.vid && port.pid == endpoint.pid);
+    same_ids.next() == Some(endpoint) && same_ids.next().is_none()
+}
+
 /// Opens the port to probe.
 trait Backend {
     type Connection: Transport;
@@ -203,10 +211,10 @@ struct PublicationError(#[source] io::Error);
 struct SystemBackend;
 
 impl Backend for SystemBackend {
-    type Connection = SerialTransport;
+    type Connection = RadioPort;
 
-    fn open(&mut self, endpoint: &SerialCandidate) -> Result<SerialTransport, TransportError> {
-        open_serial(&endpoint.path, DEFAULT_BAUD)
+    fn open(&mut self, endpoint: &SerialCandidate) -> Result<RadioPort, TransportError> {
+        RadioPort::open(&endpoint.path, DEFAULT_BAUD)
     }
 }
 

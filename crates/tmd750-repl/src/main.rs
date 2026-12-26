@@ -19,8 +19,9 @@ use cli_console::logging::LogOptions;
 use cli_console::{
     Exit, Layout, Settings, Stream, UtcOffset, aeprintln, aprintln, configure, explain, finish,
 };
-use kenwood_tmd750::transport::reenumeration::deduplicate_aliases;
-use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, discover_serial, open_serial};
+use kenwood_tmd750::transport::{
+    DEFAULT_BAUD, RadioPort, SerialCandidate, discover_serial, named_port,
+};
 use kenwood_tmd750::{Band, DvGatewayMode, Identity, OperatingMode, Radio, SelectableMode};
 use kenwood_transport::Transport;
 use kenwood_transport::bluetooth::BluetoothAddress;
@@ -331,13 +332,13 @@ async fn run_native_mcp(cli: &Cli, command: &mcp::McpCommand) -> AppResult<()> {
             }
             (Operation::ConfigurationBackup, request.output())
         }
-        mcp::McpCommand::Text(_) | mcp::McpCommand::Menu(_) => {
+        mcp::McpCommand::Menu(_) => {
             let write = command.prepare_native_write()?;
             let endpoint = resolve_native(cli).await?;
             return mcp::run_native_write(&endpoint, write).await;
         }
         _ => return Err(Box::new(CommandError(
-            "native Bluetooth supports mcp probe, backup, text set and menu apply. The reentry probe, repeater set, channel-names apply, callsign-list apply, call-channel set, mic-e apply, vfo set, dtmf apply, group-names apply, channel-groups apply, channels apply, wifi apply, position apply, startup-picture apply, restore apply and settings apply require USB"
+            "native Bluetooth supports mcp probe, backup and menu apply. The reentry probe, repeater set, channel-names apply, callsign-list apply, call-channel set, mic-e apply, vfo set, dtmf apply, group-names apply, channel-groups apply, channels apply, wifi apply, position apply, startup-picture apply, restore apply and settings apply require USB"
                 .to_owned(),
         ))),
     };
@@ -413,8 +414,8 @@ fn select_connection(
     if cli.requests_bluetooth() {
         return Ok(ConnectionSelection::Bluetooth);
     }
-    let candidates =
-        deduplicate_aliases(discover()?.into_iter().filter(SerialCandidate::is_tmd750));
+    let mut candidates = discover()?;
+    candidates.retain(SerialCandidate::is_tmd750);
     if candidates.is_empty() {
         if cli.baud != DEFAULT_BAUD {
             return Err(CommandError(
@@ -431,21 +432,17 @@ fn select_connection(
 
 fn select_probe_endpoint(
     requested: Option<&str>,
-    candidates: Vec<SerialCandidate>,
+    mut candidates: Vec<SerialCandidate>,
 ) -> Result<SerialCandidate, CommandError> {
-    let known = candidates.into_iter().filter(SerialCandidate::is_tmd750);
+    candidates.retain(SerialCandidate::is_tmd750);
     if let Some(path) = requested {
-        return known
-            .into_iter()
-            .find(|candidate| candidate.path == path)
-            .ok_or_else(|| {
-                CommandError(format!(
-                    "{path} is not a USB port of a connected TM-D750, which mcp needs"
-                ))
-            });
+        return named_port(path, &candidates).cloned().ok_or_else(|| {
+            CommandError(format!(
+                "{path} is not a USB port of a connected TM-D750, which mcp needs"
+            ))
+        });
     }
-    let unique = deduplicate_aliases(known);
-    unique_candidate(&unique).cloned()
+    unique_candidate(&candidates).cloned()
 }
 
 fn unique_candidate(candidates: &[SerialCandidate]) -> Result<&SerialCandidate, CommandError> {
@@ -467,15 +464,10 @@ fn unique_candidate(candidates: &[SerialCandidate]) -> Result<&SerialCandidate, 
 }
 
 async fn probe_path(path: &str, baud: NonZeroU32) -> AppResult<(Radio<Connection>, Identity)> {
-    let transport = open_serial(path, baud)?;
-    let mut radio = Radio::new(Connection::Serial(transport));
-    let is_tmd750 = || {
-        discover_serial().is_ok_and(|ports| {
-            ports
-                .iter()
-                .any(|port| port.path == path && port.is_tmd750())
-        })
-    };
+    let is_tmd750 = discover_serial()
+        .is_ok_and(|ports| named_port(path, &ports).is_some_and(SerialCandidate::is_tmd750));
+    let port = RadioPort::open(path, baud)?;
+    let mut radio = Radio::new(Connection::Serial(port));
     match identify(&mut radio, is_tmd750).await {
         Ok(identity) => Ok((radio, identity)),
         Err(error) => {
@@ -493,20 +485,17 @@ async fn probe_path(path: &str, baud: NonZeroU32) -> AppResult<(Radio<Connection
 
 /// Ask which radio this is.
 ///
-/// A port does not answer while the radio is in KISS mode there. That can be left
-/// from a program that was stopped, so this ends it when `is_tmd750` confirms that
-/// the port belongs to such a radio.
+/// A program that was stopped can have left the port in KISS mode, where nothing
+/// answers. This ends it when the port belongs to a TM-D750.
 async fn identify(
     radio: &mut Radio<impl Transport>,
-    is_tmd750: impl FnOnce() -> bool,
+    is_tmd750: bool,
 ) -> Result<Identity, kenwood_tmd750::Error> {
-    let identified = radio.identify().await;
-    let is_silent = matches!(identified, Err(kenwood_tmd750::Error::Timeout { .. }));
-    if !is_silent || !is_tmd750() || radio.end_kiss().await.is_err() {
-        return identified;
+    if is_tmd750 {
+        radio.identify_or_end_kiss().await
+    } else {
+        radio.identify().await
     }
-    aprintln!("The radio did not answer, so KISS mode was ended at this port.");
-    radio.identify().await
 }
 
 async fn run_connected(radio: Radio<Connection>, one_shot: Option<Command>) -> AppResult<()> {
@@ -878,35 +867,27 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_radio_in_kiss_mode_answers_after_its_end() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.pend_when_empty();
-        mock.expect(b"ID\r", b"");
-        mock.expect(b"\xC0\xFF\xC0", b"");
-        mock.expect(b"TN\r", b"TN 0,0\r");
+        mock.expect_hang(b"ID\r");
+        mock.expect_hang(b"ID\r");
+        mock.expect_hang(b"\xC0\xFF\xC0");
         mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"FV\r", b"FV 1.02\r");
         mock.expect(b"TY\r", b"TY K,2,1\r");
         let mut radio = Radio::new(mock);
-        let identity = identify(&mut radio, || true).await?;
+        let identity = identify(&mut radio, true).await?;
         assert_eq!(identity.firmware.to_string(), "1.02", "it answers");
         radio.into_transport().assert_complete();
         Ok(())
     }
 
-    /// Something else at the port gets only the question, and so does a radio that
-    /// answers. It gets the question again after a refusal.
     #[tokio::test(start_paused = true)]
-    async fn only_a_silent_radio_gets_the_end_of_kiss_mode() {
-        for (answers, is_tmd750) in [([""].as_slice(), false), (&["?\r", "?\r"], true)] {
-            let mut mock = MockTransport::new();
-            mock.pend_when_empty();
-            for answer in answers {
-                mock.expect(b"ID\r", answer.as_bytes());
-            }
-            let mut radio = Radio::new(mock);
-            let identified = identify(&mut radio, || is_tmd750).await;
-            assert!(identified.is_err(), "{answers:?}: {identified:?}");
-            radio.into_transport().assert_complete();
-        }
+    async fn another_device_gets_nothing_but_the_question() {
+        let mut mock = MockTransport::new();
+        mock.expect_hang(b"ID\r");
+        let mut radio = Radio::new(mock);
+        let identified = identify(&mut radio, false).await;
+        assert!(identified.is_err(), "{identified:?}");
+        radio.into_transport().assert_complete();
     }
 
     struct CancelAfterReply {

@@ -12,7 +12,7 @@ use crate::mcp::snapshot::tests::{changed_backup, fixture};
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-/// A backup without names and voice codes except Japan (`JPN`), India (no
+/// A backup without names and voice codes except Asia, Japan (`JPN`), India (no
 /// code) and group 0, `JA1 : Kanto` (`JA1`).
 fn backup(directory: &Path) -> Result<PathBuf, TestError> {
     changed_backup(directory, fixture(), |memory| {
@@ -21,6 +21,7 @@ fn backup(directory: &Path) -> Result<PathBuf, TestError> {
         }
         let mut names = RepeaterNames::read(memory)?;
         let (japan, kanto) = (CountryIndex::new(0)?, GroupIndex::new(0)?);
+        names.set_region(RegionIndex::new(0)?, StoredText::new("Asia")?);
         names.set_country(japan, StoredText::new("Japan")?);
         names.set_country_voice(japan, VoiceCode::new("JPN")?);
         names.set_country(CountryIndex::new(1)?, StoredText::new("India")?);
@@ -49,6 +50,8 @@ fn the_listing_shows_each_named_or_coded_entry() -> TestResult {
     assert_eq!(
         name_lines(&names),
         [
+            "World regions:",
+            "    0 Asia",
             "Countries:",
             "    0 Japan: voice code JPN",
             "    1 India: no voice code",
@@ -110,10 +113,7 @@ fn an_edit_needs_one_entry_and_a_valid_code() -> TestResult {
             edit(report.clone(), Some(1), None, Some("ind")),
             "uppercase letters and digits",
         ),
-        (
-            edit(report, Some(150), None, Some("IND")),
-            "country index 150",
-        ),
+        (edit(report, Some(150), None, Some("IND")), "no country 150"),
     ];
     for (request, expected) in cases {
         let result = request.prepare(&snapshot);

@@ -14,8 +14,8 @@ use clap::Parser;
 use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::{
-    BackupExtra, Identity, McpBackupOutcome, McpBackupReport, McpBackupStage, McpProbeExit,
-    McpProbeSegment, Progress, Radio,
+    Identity, McpBackupOutcome, McpBackupReport, McpBackupStage, MemoryPart, Profile, Progress,
+    Radio, SessionExit,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -23,7 +23,8 @@ use time::format_description::well_known::Rfc3339;
 
 use super::reconnect::{self, Backend, ReadinessVerification, SkipReason, SystemBackend};
 use super::{
-    Endpoint, Failure, IdentityEvidence, SegmentEvidence, close_transport, finish_on_interrupt,
+    Endpoint, Failure, IdentityEvidence, POWER_CYCLE, SegmentEvidence, close_transport,
+    finish_on_interrupt, print_in_background,
 };
 use crate::capture::{
     Artifacts, CaptureKind, CaptureTransport, Recorder, TranscriptSummary, save_report,
@@ -46,8 +47,8 @@ pub(super) const WIFI_FORMAT: u8 = 1;
 /// `report.json`, is what the other `mcp` commands read. It can hold callsigns,
 /// messages and positions.
 ///
-/// Over Bluetooth, DV Gateway Mode (Menu 650) must be Off. Over USB, use the
-/// port that takes commands: the one that carries the D-STAR data takes none.
+/// It does not depend on DV Gateway Mode (Menu 650), but use a connection that
+/// takes commands: the one that carries the D-STAR data takes none.
 #[derive(Debug, Parser)]
 pub(crate) struct BackupRequest {
     /// New directory for the report and the transcripts [default: a new one below
@@ -99,16 +100,12 @@ impl Scope {
         startup_pictures: false,
     };
 
-    fn extras(self) -> Vec<BackupExtra> {
-        let position_memory = self.position_memory.then_some(BackupExtra::PositionMemory);
-        let startup_pictures = self
-            .startup_pictures
-            .then_some(BackupExtra::StartupPictures);
-        position_memory
-            .into_iter()
-            .chain(self.access_points.then_some(BackupExtra::AccessPoints))
-            .chain(startup_pictures)
-            .collect()
+    fn parts(self) -> Vec<MemoryPart> {
+        let mut parts = Vec::new();
+        parts.extend(self.access_points.then_some(MemoryPart::AccessPoints));
+        parts.extend(self.position_memory.then_some(MemoryPart::PositionMemory));
+        parts.extend(self.startup_pictures.then(pictures).into_iter().flatten());
+        parts
     }
 
     /// The `scope` of the report.
@@ -146,6 +143,11 @@ impl Scope {
             }
         }
     }
+}
+
+/// The start-up pictures of all profiles.
+fn pictures() -> [MemoryPart; 6] {
+    Profile::ALL.map(MemoryPart::StartupPicture)
 }
 
 /// What a session read, for the report over USB and over native Bluetooth.
@@ -199,7 +201,6 @@ enum BackupOutcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum BackupStage {
     Identity,
-    Gateway,
     Entry,
     Read { address: u32, length: usize },
     Exit,
@@ -209,7 +210,6 @@ impl From<McpBackupStage> for BackupStage {
     fn from(stage: McpBackupStage) -> Self {
         match stage {
             McpBackupStage::Identity => Self::Identity,
-            McpBackupStage::Gateway => Self::Gateway,
             McpBackupStage::Entry => Self::Entry,
             McpBackupStage::Read { page } => Self::Read {
                 address: page.address().as_u32(),
@@ -222,16 +222,18 @@ impl From<McpBackupStage> for BackupStage {
 
 impl From<&McpBackupReport> for BackupEvidence {
     fn from(report: &McpBackupReport) -> Self {
-        let extra = |segments: &[McpProbeSegment]| {
-            (!segments.is_empty()).then(|| segments.iter().map(SegmentEvidence::from).collect())
+        let read = |parts: &[MemoryPart]| {
+            let pages = parts.iter().flat_map(|part| report.pages_of(*part));
+            let pages: Vec<SegmentEvidence> = pages.map(SegmentEvidence::from).collect();
+            (!pages.is_empty()).then_some(pages)
         };
         Self {
             identity: report.identity.as_ref().map(IdentityEvidence::from),
             entry_reply: report.entry_reply.clone(),
             segments: report.segments.iter().map(SegmentEvidence::from).collect(),
-            position_memory: extra(&report.position_memory),
-            access_points: extra(&report.access_points),
-            startup_pictures: extra(&report.startup_pictures),
+            position_memory: read(&[MemoryPart::PositionMemory]),
+            access_points: read(&[MemoryPart::AccessPoints]),
+            startup_pictures: read(&pictures()),
             exit: report.exit.into(),
             complete_configuration: report.has_complete_configuration(),
             outcome: match &report.outcome {
@@ -384,9 +386,9 @@ impl WorkflowResult {
             && self.close_error.is_none()
             && self.transcript.complete
             && self.backup.as_ref().is_some_and(|backup| {
-                let extras = self.scope.extras();
+                let parts = self.scope.parts();
                 backup.has_complete_configuration()
-                    && extras.into_iter().all(|extra| backup.has_complete(extra))
+                    && parts.into_iter().all(|part| backup.has_complete(part))
             })
             && self.post_exit.succeeded()
     }
@@ -412,16 +414,19 @@ pub(super) async fn run_workflow(
     if cancelled.load(Ordering::Relaxed) {
         return result;
     }
-    if let Err(error) =
-        reconnect::settle_before_entry(backend, endpoint, &mut original, cancelled).await
+    let settled = match reconnect::settle_before_entry(backend, endpoint, &mut original, cancelled)
+        .await
     {
-        result.open_error = Some(Failure::from_error(&error));
-        result.transcript = original.summary();
-        result.post_exit =
-            ReadinessVerification::skipped(SkipReason::OriginalOpenFailed, post_exit.summary());
-        return result;
-    }
-    let transport = match backend.open(endpoint, baud) {
+        Ok(settled) => settled,
+        Err(error) => {
+            result.open_error = Some(Failure::from_error(&error));
+            result.transcript = original.summary();
+            result.post_exit =
+                ReadinessVerification::skipped(SkipReason::OriginalOpenFailed, post_exit.summary());
+            return result;
+        }
+    };
+    let transport = match backend.open(&settled, baud) {
         Ok(transport) => transport,
         Err(error) => {
             result.open_error = Some(Failure::from_error(&error));
@@ -433,7 +438,7 @@ pub(super) async fn run_workflow(
     let mut radio = Radio::new(CaptureTransport::new(transport, original));
     let should_cancel = || cancelled.load(Ordering::Relaxed);
     let backup = radio
-        .backup_mcp_with_extras_until_exit(&scope.extras(), should_cancel, print_progress)
+        .backup_mcp_with_parts_until_exit(&scope.parts(), should_cancel, print_progress)
         .await;
     let mut transport = radio.into_transport();
     result.close_error = close_transport(&mut transport).await;
@@ -455,9 +460,10 @@ pub(super) async fn run_workflow(
 }
 
 /// Print the first, every 64th and the last page count.
-fn print_progress(progress: Progress) {
-    if progress.done == 1 || progress.done.is_multiple_of(64) || progress.done == progress.total {
-        aprintln!("Configuration pages: {}/{}.", progress.done, progress.total);
+pub(crate) async fn print_progress(progress: Progress) {
+    let Progress { done, total } = progress;
+    if done == 1 || done.is_multiple_of(64) || done == total {
+        print_in_background(format!("Configuration pages: {done}/{total}.")).await;
     }
 }
 
@@ -492,13 +498,14 @@ fn print_result(result: &WorkflowResult) {
             backup.segments.len(),
             backup.exit
         );
-        for (name, segments) in [
-            ("position memory", &backup.position_memory),
-            ("Wi-Fi", &backup.access_points),
-            ("start-up picture", &backup.startup_pictures),
+        for (name, parts) in [
+            ("position memory", [MemoryPart::PositionMemory].as_slice()),
+            ("Wi-Fi", &[MemoryPart::AccessPoints]),
+            ("start-up picture", &pictures()),
         ] {
-            if !segments.is_empty() {
-                aprintln!("Captured {} acknowledged {name} pages.", segments.len());
+            let pages = parts.iter().flat_map(|part| backup.pages_of(*part)).count();
+            if pages != 0 {
+                aprintln!("Captured {pages} acknowledged {name} pages.");
             }
         }
         if let McpBackupOutcome::Failed { stage, error } = &backup.outcome {
@@ -506,11 +513,9 @@ fn print_result(result: &WorkflowResult) {
         }
         if matches!(
             backup.exit,
-            McpProbeExit::RecoveryRequired | McpProbeExit::NotAcknowledged
+            SessionExit::RecoveryRequired | SessionExit::NotAcknowledged
         ) {
-            aeprintln!(
-                "MCP framing is uncertain. Stop using this connection and retain the capture. No recovery commands or automatic retry were sent."
-            );
+            aeprintln!("{POWER_CYCLE}");
         }
     }
     if let Some(error) = &result.open_error {

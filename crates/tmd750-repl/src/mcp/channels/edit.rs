@@ -1,8 +1,8 @@
 //! `mcp channels preview` and `apply` edit, store and clear channels.
 //!
-//! A store starts with the CAT fields of the source. An in-place edit keeps
-//! the stored route and repeater callsigns. Both keep the destination group
-//! unless a new one is given.
+//! A store starts with the whole record of the source, its D-STAR repeaters
+//! too, and an edit with that of the channel. Both keep the name and the group
+//! of the channel unless a new one is given.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -12,7 +12,8 @@ use cli_console::aprintln;
 use kenwood_tmd750::memory::vfo::VfoMemory;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::{
-    Band, CatMemoryChannelRecord, MemoryChannelAddress, Page, PhysicalChannel, StoredChannelEntry,
+    Band, CatMemoryChannelRecord, MemoryChannelAddress, Page, PhysicalChannel, StoredChannel,
+    StoredChannelEntry,
 };
 use kenwood_tmd750::{Channels, PageReplacement, Profile};
 use serde_json::{Map, Value, json};
@@ -23,6 +24,7 @@ use crate::mcp::snapshot::Snapshot;
 use crate::{AppResult, CommandError};
 
 use self::fields::Fields;
+use super::{repeaters, undecodable};
 
 mod fields;
 #[cfg(test)]
@@ -42,9 +44,9 @@ pub(super) struct EditSelection {
     #[command(flatten)]
     fields: Fields,
     /// Store CHANNEL from SOURCE; repeatable. SOURCE is a stored channel, or a or b
-    /// for what the VFO of that band holds in the profile PM Off. The name and the
-    /// group of CHANNEL stay and the scan lockout comes from SOURCE (off for a
-    /// VFO) unless overridden.
+    /// for the VFO of that band in the profile PM Off. The name and the group of
+    /// CHANNEL stay and the scan lockout comes from SOURCE (off for a VFO) unless
+    /// overridden.
     #[arg(
         long = "store",
         num_args = 2,
@@ -124,11 +126,23 @@ impl EditSelection {
             let address = address?;
             guards.extend(Channels::entry_pages(address));
             if source.is_some() || self.edit.is_some() {
-                let mut edit = self.fields.edit();
-                edit.source = source
-                    .map(|source| source_record(snapshot, &before, source, &mut guards))
-                    .transpose()?;
+                let mut edit = self.fields.edit()?;
+                if let Some(source) = source {
+                    let (record, lockout) = read_source(snapshot, &before, source, &mut guards)?;
+                    edit.source = Some(record);
+                    // The other channels have no lockout to take over.
+                    if matches!(address, MemoryChannelAddress::Regular(_)) {
+                        edit.scan_lockout = edit.scan_lockout.or(Some(lockout));
+                    }
+                }
                 after.edit(address, &edit)?;
+                let entry = after.entry(address)?;
+                if edit.reverse == Some(true) && entry.record().is_some_and(StoredChannel::split) {
+                    return Err(CommandError(format!(
+                        "channel {address} transmits on a frequency of its own and has no reverse"
+                    ))
+                    .into());
+                }
             } else {
                 after.clear(address);
             }
@@ -144,7 +158,9 @@ impl EditSelection {
                 .transpose()?;
             let change = Change {
                 address,
-                before: summary(&before.entry(address)?),
+                before: before
+                    .entry(address)
+                    .map_or_else(|error| undecodable(&error), |entry| summary(&entry)),
                 after: summary(&entry),
                 record,
             };
@@ -187,9 +203,10 @@ fn summary(entry: &StoredChannelEntry) -> String {
         "off"
     };
     format!(
-        "{tuning}, TX step {}, URCALL {:?}, DV SQL {}, code {}, name {:?}, group {}, lockout {lockout}",
+        "{tuning}, TX step {}, URCALL {:?}{}, DV SQL {}, code {}, name {:?}, group {}, lockout {lockout}",
         record.transmit_step,
         record.ur_call.text(),
+        repeaters(record),
         record.digital_squelch,
         record.digital_code,
         entry.name().text(),
@@ -197,24 +214,23 @@ fn summary(entry: &StoredChannelEntry) -> String {
     )
 }
 
-/// The record that `source` holds: a stored channel, or the VFO of a band in PM
-/// Off.
-fn source_record(
+/// The record of `source` and whether a scan skips it: a stored channel, or the
+/// VFO of a band in PM Off.
+fn read_source(
     snapshot: &Snapshot,
     channels: &Channels,
     source: &str,
     guards: &mut Vec<Page>,
-) -> AppResult<CatMemoryChannelRecord> {
+) -> AppResult<(StoredChannel, bool)> {
     let band = match source {
         "a" | "A" => Some(Band::A),
         "b" | "B" => Some(Band::B),
         _ => None,
     };
     if let Some(band) = band {
-        guards.extend(VfoMemory::current_pages(Profile::PmOff, band));
+        guards.extend(VfoMemory::vfo_pages(Profile::PmOff, band));
         let memory = VfoMemory::read(snapshot.configuration(), Profile::PmOff)?;
-        let record = memory.current(band).cat_record()?;
-        return Ok(CatMemoryChannelRecord::from_channel(record, false));
+        return Ok((memory.vfo(band).clone(), false));
     }
     let address = parse_address(source)?;
     guards.extend(Channels::entry_pages(address));
@@ -222,10 +238,7 @@ fn source_record(
     let record = entry
         .record()
         .ok_or_else(|| CommandError(format!("source channel {address} is empty")))?;
-    Ok(CatMemoryChannelRecord::from_channel(
-        record.cat_record()?,
-        entry.flag().scan_lockout(),
-    ))
+    Ok((record.clone(), entry.flag().scan_lockout()))
 }
 
 pub(super) async fn run_apply(

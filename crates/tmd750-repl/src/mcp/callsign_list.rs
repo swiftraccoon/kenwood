@@ -1,8 +1,7 @@
 //! `mcp callsign-list`: the D-STAR callsign list.
 //!
 //! A change takes the list of the backup in the order that the radio shows,
-//! removes entries, adds others at the end, and stores the result from slot 0
-//! on without gaps.
+//! removes entries, and adds others at the end. The others keep their slots.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -11,9 +10,11 @@ use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
 use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::StoredText;
-use kenwood_tmd750::memory::callsign_list::{CALLSIGN_LIST_CAPACITY, CallsignEntry, CallsignList};
+use kenwood_tmd750::memory::callsign_list::{
+    CALLSIGN_LIST_CAPACITY, CallsignEntry, CallsignList, CallsignSlot,
+};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::StoredCallsign;
+use kenwood_tmd750::types::DstarCallsign;
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
@@ -25,9 +26,9 @@ mod tests;
 
 /// List the D-STAR callsign list, add and remove entries.
 ///
-/// The list holds up to 300 entries. In a name or memo, a letter such as ę
-/// takes the room of two. `mcp export callsign-list` writes the list as a file
-/// for the radio's microSD card.
+/// The list holds up to 300 entries, and each callsign once. In a name or memo, a
+/// letter such as ę takes the room of two. `mcp export callsign-list` writes the
+/// list as a file for the radio's microSD card.
 #[derive(Debug, Parser)]
 pub(crate) struct CallsignListRequest {
     #[command(subcommand)]
@@ -97,7 +98,8 @@ struct Prepared {
 
 impl EditRequest {
     /// Work out the change. Fails without one, for a number that the list does not
-    /// have or that is given twice, and for a text or a list that is too long.
+    /// have or that is given twice, for a callsign that the list has already, and
+    /// for a text or a list that is too long.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
         if self.remove.is_empty() && self.add.is_empty() {
             return Err(CommandError(
@@ -106,32 +108,31 @@ impl EditRequest {
             .into());
         }
         let before = CallsignList::read(snapshot.configuration())?;
+        let slots: Vec<CallsignSlot> = before.iter().map(|(slot, _)| slot).collect();
         let mut removed = BTreeSet::new();
+        let mut after = before.clone();
         for &position in &self.remove {
-            if !(1..=before.len()).contains(&position) {
+            let slot = position.checked_sub(1).and_then(|index| slots.get(index));
+            let Some(&slot) = slot else {
                 return Err(CommandError(format!(
                     "position {position} is not in the backup's list of {} entries",
-                    before.len()
+                    slots.len()
                 ))
                 .into());
-            }
+            };
             if !removed.insert(position) {
                 return Err(
                     CommandError(format!("position {position} is removed more than once")).into(),
                 );
             }
-        }
-        let mut after = before.clone();
-        // From the end, so that the positions before it stay as they are.
-        for position in removed.into_iter().rev() {
-            let _entry = after.remove(position - 1)?;
+            let _entry = after.remove(slot);
         }
         for [name, callsign, memo] in self.add.as_chunks::<3>().0 {
-            after.push(CallsignEntry::new(
+            let _slot = after.push(CallsignEntry::new(
                 StoredText::new(name)?,
-                StoredCallsign::new(callsign)?,
+                DstarCallsign::new(callsign)?,
                 StoredText::new(memo)?,
-            )?)?;
+            ))?;
         }
         Ok(Prepared {
             replacements: snapshot.replacements(|memory| after.store(memory))?,
@@ -227,15 +228,24 @@ fn print_entries(heading: &str, list: &CallsignList) {
         "{heading}: {} of {CALLSIGN_LIST_CAPACITY} entries.",
         list.len()
     );
-    for (position, (slot, entry)) in (1..).zip(list.iter()) {
-        aprintln!(
+    for line in lines(list) {
+        aprintln!("{line}");
+    }
+}
+
+/// A line for each entry, and one for each thing that is wrong with the list.
+fn lines(list: &CallsignList) -> Vec<String> {
+    let entries = (1..).zip(list).map(|(position, (slot, entry))| {
+        format!(
             "{position:>3}. {:?} {:?} memo {:?} (slot {}).",
             entry.name().to_string(),
-            entry.callsign().text(),
+            entry.callsign().as_str(),
             entry.memo().to_string(),
             slot.index()
-        );
-    }
+        )
+    });
+    let faults = list.unreadable().map(|fault| format!("Damaged: {fault}."));
+    entries.chain(faults).collect()
 }
 
 fn print_pages(prepared: &Prepared) {
@@ -255,7 +265,7 @@ fn description(prepared: &Prepared) -> Map<String, Value> {
                 json!({
                     "slot": slot.index(),
                     "name": entry.name().to_string(),
-                    "callsign": entry.callsign().text(),
+                    "callsign": entry.callsign().as_str(),
                     "memo": entry.memo().to_string(),
                 })
             })

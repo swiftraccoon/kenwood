@@ -1,12 +1,10 @@
-//! `mcp text`: texts of a backup, and the command `set`, which changes one text
-//! and checks it in a second session ([`super::text_set`]).
+//! `mcp text`: the texts of a backup, and what a new one would change.
 
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
 use kenwood_tmd750::memory::{Configuration, TextError, TextMetadata, TextPreview, TextSetting};
-use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::{Identity, Profile};
 use serde::Serialize;
 
@@ -15,12 +13,10 @@ use super::{IdentityEvidence, profile};
 use crate::capture::save_report;
 use crate::{AppResult, CommandError};
 
-/// Show texts, and set one with a second check in a new session.
+/// Show the texts of a backup, without a radio.
 ///
-/// Normally take `mcp settings` for a text, and `mcp channel-names` for the
-/// name of a channel. Use `set` here to know that the new text is still there
-/// after the radio has left programming mode and entered it again, or to write
-/// it over native Bluetooth.
+/// Take `mcp settings` to change a text in the radio, and `mcp channel-names`
+/// for the name of a channel.
 #[derive(Debug, Parser)]
 pub(crate) struct TextRequest {
     #[command(subcommand)]
@@ -33,66 +29,8 @@ enum TextCommand {
     List,
     /// Print a text of a backup.
     Show(Selection),
-    /// Show how a new text would change the backup, without a radio.
+    /// Show how a new text would change the backup.
     Preview(PreviewRequest),
-    /// Write a text and check it again in a second session.
-    ///
-    /// Sets the name of PM1, the first callsign of the DV Gateway in PM Off
-    /// (Menu 651), or the name of a memory channel.
-    #[command(after_help = super::text_set::HELP)]
-    Set(super::text_set::SetRequest),
-}
-
-impl TextRequest {
-    pub(super) fn validate_endpoint_selection(&self, explicit_port: bool) -> AppResult<()> {
-        if let TextCommand::Set(request) = &self.command {
-            request.validate_options()?;
-            if !explicit_port {
-                return Err(Box::new(CommandError(
-                    "mcp text set requires an explicit --port before mcp".to_owned(),
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Work out `set` from a backup that was made over native Bluetooth.
-    pub(super) fn prepare_native(
-        &self,
-    ) -> AppResult<(
-        &super::text_set::SetRequest,
-        super::text_set::NativePrepared,
-    )> {
-        match &self.command {
-            TextCommand::Set(request) => {
-                request.validate_options()?;
-                Ok((request, request.prepare_native()?))
-            }
-            _ => Err(Box::new(CommandError(
-                "only mcp text set writes text over native Bluetooth".to_owned(),
-            ))),
-        }
-    }
-}
-
-/// Run a command that needs no radio; `None` for `set`.
-pub(super) fn run_offline(request: &TextRequest) -> Option<AppResult<()>> {
-    match request.command {
-        TextCommand::Set(_) => None,
-        _ => Some(run(request)),
-    }
-}
-
-/// Run a command; only `set` uses the port.
-pub(super) async fn run_selected(
-    endpoint: &SerialCandidate,
-    baud: std::num::NonZeroU32,
-    request: &TextRequest,
-) -> AppResult<()> {
-    match &request.command {
-        TextCommand::Set(request) => super::text_set::run(endpoint, baud, request).await,
-        _ => run(request),
-    }
 }
 
 #[derive(Debug, Args)]
@@ -143,8 +81,8 @@ impl Selection {
     }
 }
 
-/// Run a command that needs no radio; `set` fails.
-fn run(request: &TextRequest) -> AppResult<()> {
+/// Run a command. None of them needs a radio.
+pub(super) fn run(request: &TextRequest) -> AppResult<()> {
     match &request.command {
         TextCommand::List => list(),
         TextCommand::Show(selection) => {
@@ -160,9 +98,6 @@ fn run(request: &TextRequest) -> AppResult<()> {
             Ok(())
         }
         TextCommand::Preview(request) => preview(request),
-        TextCommand::Set(_) => Err(Box::new(CommandError(
-            "mcp text set requires its dedicated live workflow".to_owned(),
-        ))),
     }
 }
 
@@ -178,9 +113,7 @@ fn list() -> AppResult<()> {
             metadata.max_bytes
         );
     }
-    aprintln!(
-        "PM1 name, PM Off MY1 and channel-name setters: mcp text set --help. Menu discovery, preview and updates: mcp menu --help."
-    );
+    aprintln!("To change a text in the radio: mcp settings --help.");
     Ok(())
 }
 

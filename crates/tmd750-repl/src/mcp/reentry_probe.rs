@@ -28,7 +28,7 @@ mod observer;
 mod tests;
 mod workflow;
 
-const SCOPE: &str = "exactly two fixed read-only MCP sessions; TM-D750 / 1.02 / K,2,1; main USB at 9600; fresh Gateway Off before entry and after each exit; reads 8..48 and 327681..327936 only; no settings writes, fill, RF, retry, or restoration";
+const SCOPE: &str = "exactly two fixed read-only MCP sessions; TM-D750 / 1.02 / K,2,1; main USB at 9600; fresh Gateway Off after each exit; reads 8..48 and 327681..327936 only; no settings writes, fill, RF, retry, or restoration";
 /// How long the ports are still recorded after a session that failed.
 const FAILURE_OBSERVATION: Duration = Duration::from_secs(20);
 
@@ -145,7 +145,7 @@ pub(super) async fn run(
     let started_at_utc = OffsetDateTime::now_utc().format(&Rfc3339)?;
     aprintln!("Read-only re-entry capture: {}.", directory.display());
     aprintln!(
-        "Two Gateway-Off MCP read sessions; no settings or RF commands. Initial passive observation is required before opening. Ctrl-C finishes synchronized exchanges; uncertain exchanges permit only close/drop."
+        "Two MCP read sessions; no settings or RF commands. Initial passive observation is required before opening. Ctrl-C ends a session after the exchange that is under way."
     );
     let ((workflow, observer), signal_error) = finish_on_interrupt(
         run_observed(endpoint, baud, reserved, &cancelled),
@@ -154,7 +154,7 @@ pub(super) async fn run(
     )
     .await;
     let report = Report {
-        format_version: 2,
+        format_version: 3,
         operation: "gateway_off_reentry_probe",
         software_version: env!("CARGO_PKG_VERSION"),
         started_at_utc,

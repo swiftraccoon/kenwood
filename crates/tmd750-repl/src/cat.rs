@@ -1881,7 +1881,7 @@ mod tests {
             "recall b wx11",
             "recall b wx 1",
             "freq 600",
-            "freq b 524",
+            "freq b 524.000001",
             "tune",
             "tune b",
             "tune 600",

@@ -2,9 +2,9 @@
 //! list of ports alone.
 
 use kenwood_tmd750::memory::TerminalGatewayRoute;
-use kenwood_tmd750::transport::reenumeration::is_unambiguous;
 use kenwood_tmd750::transport::{SerialCandidate, TMD750_MAIN_PID, TMD750_PANEL_PID};
 
+use super::super::{is_only_port, select_endpoint};
 use crate::CommandError;
 
 /// The two USB ports of the radio.
@@ -21,16 +21,16 @@ impl Endpoints {
     /// Take both ports from `candidates`.
     ///
     /// Returns `CommandError` unless one path is the main unit of a TM-D750 and the
-    /// other the operation panel, each is listed once, and the modem is the port
-    /// that `route` (Menu 986) selects. Bluetooth is refused.
+    /// other the operation panel, no other port has the USB ids of either, and the
+    /// modem is the port that `route` (Menu 986) selects. Bluetooth is refused.
     pub(super) fn admit(
         modem: &SerialCandidate,
         control_path: &str,
         route: TerminalGatewayRoute,
         candidates: &[SerialCandidate],
     ) -> Result<Self, CommandError> {
-        let control = super::super::select_endpoint(control_path, candidates.to_vec())?;
-        let selected = super::super::select_endpoint(&modem.path, candidates.to_vec())?;
+        let control = select_endpoint(control_path, candidates.to_vec())?;
+        let selected = select_endpoint(&modem.path, candidates.to_vec())?;
         let route_pid = match route {
             TerminalGatewayRoute::MainUnit => TMD750_MAIN_PID,
             TerminalGatewayRoute::ControlPanel => TMD750_PANEL_PID,
@@ -44,12 +44,11 @@ impl Endpoints {
             || selected.path == control.path
             || selected.pid == control.pid
             || selected.pid != Some(route_pid)
-            || [&selected, &control]
-                .iter()
-                .any(|endpoint| !is_unambiguous(endpoint, candidates))
+            || !is_only_port(&selected, candidates)
+            || !is_only_port(&control, candidates)
         {
             return Err(CommandError(
-                "managed diagnostics require two distinct, unambiguous USB connectors with the modem matching the captured gateway route; no alias or substitute is accepted".to_owned(),
+                "managed diagnostics require both USB ports of one TM-D750, with the modem at the port of the captured gateway route; no other port is taken instead".to_owned(),
             ));
         }
         Ok(Self {
@@ -96,17 +95,6 @@ mod tests {
             )
             .is_err()
         );
-        let alias = candidate("/dev/tty.main", TMD750_MAIN_PID);
-        assert!(
-            Endpoints::admit(
-                &panel,
-                &main.path,
-                route,
-                &[panel.clone(), main.clone(), alias.clone()]
-            )
-            .is_ok()
-        );
-        assert!(Endpoints::admit(&panel, &main.path, route, &[panel.clone(), alias]).is_err());
         let second_main = candidate("/dev/cu.second-main", TMD750_MAIN_PID);
         assert!(
             Endpoints::admit(
@@ -138,15 +126,10 @@ mod tests {
     }
 
     #[test]
-    fn either_usb_route_retains_exact_roles_with_both_alias_pairs() -> TestResult {
+    fn either_usb_port_can_be_the_modem() -> TestResult {
         let panel = candidate("/dev/cu.panel", TMD750_PANEL_PID);
         let main = candidate("/dev/cu.main", TMD750_MAIN_PID);
-        let candidates = [
-            panel.clone(),
-            candidate("/dev/tty.panel", TMD750_PANEL_PID),
-            main.clone(),
-            candidate("/dev/tty.main", TMD750_MAIN_PID),
-        ];
+        let candidates = [panel.clone(), main.clone()];
         for (modem, control, route) in [
             (&panel, &main, TerminalGatewayRoute::ControlPanel),
             (&main, &panel, TerminalGatewayRoute::MainUnit),
@@ -159,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_alias_metadata_and_repeated_exact_paths_are_rejected() {
+    fn repeated_paths_and_ports_with_the_same_usb_ids_are_rejected() {
         let panel = candidate("/dev/cu.panel", TMD750_PANEL_PID);
         let main = candidate("/dev/cu.main", TMD750_MAIN_PID);
         let mut changed_vendor = main.clone();
@@ -171,12 +154,12 @@ mod tests {
             vec![
                 panel.clone(),
                 main.clone(),
-                candidate("/dev/tty.main", TMD750_PANEL_PID),
+                candidate("/dev/cu.other", TMD750_PANEL_PID),
             ],
             vec![
                 panel.clone(),
                 main.clone(),
-                candidate("/dev/tty.panel", TMD750_MAIN_PID),
+                candidate("/dev/cu.other", TMD750_MAIN_PID),
             ],
         ];
         for snapshot in snapshots {
@@ -191,21 +174,6 @@ mod tests {
                 "conflicting enumeration admitted: {snapshot:?}"
             );
         }
-    }
-
-    #[test]
-    fn alias_names_cannot_supply_distinct_control_and_modem_roles() {
-        let modem = candidate("/dev/cu.same-service", TMD750_PANEL_PID);
-        let control = candidate("/dev/tty.same-service", TMD750_MAIN_PID);
-        assert!(
-            Endpoints::admit(
-                &modem,
-                &control.path,
-                TerminalGatewayRoute::ControlPanel,
-                &[modem.clone(), control.clone()],
-            )
-            .is_err()
-        );
     }
 
     #[test]

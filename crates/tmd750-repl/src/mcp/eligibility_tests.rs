@@ -26,7 +26,7 @@ fn probe() -> Result<McpProbeReport, Box<dyn StdError + Send + Sync>> {
                 data: vec![0x42; 255],
             },
         ],
-        exit: McpProbeExit::Acknowledged,
+        exit: SessionExit::Acknowledged,
         outcome: McpProbeOutcome::AwaitingCatVerification,
     })
 }
@@ -70,9 +70,9 @@ fn only_complete_detached_evidence_permits_verification() -> TestResult {
         ));
     }
     for exit in [
-        McpProbeExit::NotEntered,
-        McpProbeExit::NotAcknowledged,
-        McpProbeExit::RecoveryRequired,
+        SessionExit::NotEntered,
+        SessionExit::NotAcknowledged,
+        SessionExit::RecoveryRequired,
     ] {
         let mut incomplete = probe()?;
         incomplete.exit = exit;

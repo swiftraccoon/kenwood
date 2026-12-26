@@ -1,12 +1,11 @@
 //! `identity`, `gateway`, `status`, `mcp probe` and `mcp backup` over native
 //! Bluetooth, with a transcript and a report.
 //!
-//! The two `mcp` commands need DV Gateway Mode Off. After the radio has
-//! acknowledged the end of programming mode, the connection is held for
-//! [`POST_EXIT_SETTLE`] and closed. The same address and channel are opened
-//! again, and the identity and DV Gateway Mode Off are read once more. The
-//! radio takes up to `BLUETOOTH_EXIT_REPLY_BOUND` after the exit for the first
-//! reply.
+//! After the radio has acknowledged the end of programming mode, the two `mcp`
+//! commands hold the connection for [`POST_EXIT_SETTLE`] and close it. The same
+//! address and channel are opened again, and the radio must answer with the same
+//! identity and tell its DV Gateway Mode. It takes up to
+//! `BLUETOOTH_EXIT_REPLY_BOUND` after the exit for the first reply.
 
 use std::fs::File;
 use std::io;
@@ -78,13 +77,11 @@ enum Observation {
     },
     FixedMcp {
         probe: Option<crate::mcp::ProbeEvidence>,
-        gateway_before: Option<u8>,
         close_error: Option<Failure>,
         transcript: TranscriptSummary,
     },
     ConfigurationBackup {
         backup: Option<BackupEvidence>,
-        gateway_before: Option<u8>,
         close_error: Option<Failure>,
         transcript: TranscriptSummary,
     },
@@ -98,7 +95,6 @@ impl Observation {
                 probe,
                 close_error,
                 transcript,
-                ..
             } => {
                 append_failure(
                     lines,
@@ -112,7 +108,6 @@ impl Observation {
                 backup,
                 close_error,
                 transcript,
-                ..
             } => {
                 append_failure(
                     lines,
@@ -180,29 +175,24 @@ impl WorkflowResult {
             Some(Observation::Cat { evidence }) => evidence.succeeded(),
             Some(Observation::FixedMcp {
                 probe,
-                gateway_before,
                 close_error,
                 transcript,
             }) => {
                 probe
                     .as_ref()
                     .is_some_and(crate::mcp::ProbeEvidence::completed_with_acknowledged_exit)
-                    && *gateway_before == Some(DvGatewayMode::Off.into())
                     && close_error.is_none()
                     && transcript.complete
                     && self.recovered()
             }
             Some(Observation::ConfigurationBackup {
                 backup,
-                gateway_before,
                 close_error,
                 transcript,
-                ..
             }) => {
                 backup
                     .as_ref()
                     .is_some_and(BackupEvidence::has_complete_configuration)
-                    && *gateway_before == Some(DvGatewayMode::Off.into())
                     && close_error.is_none()
                     && transcript.complete
                     && self.recovered()
@@ -233,7 +223,6 @@ impl<T: Transport> PendingRead<T> {
                 (
                     Observation::FixedMcp {
                         probe: observed.probe.as_ref().map(Into::into),
-                        gateway_before: observed.gateway_mode.map(Into::into),
                         close_error: observed.close_error,
                         transcript: observed.transcript,
                     },
@@ -246,11 +235,6 @@ impl<T: Transport> PendingRead<T> {
                 (
                     Observation::ConfigurationBackup {
                         backup: observed.backup.as_ref().map(Into::into),
-                        gateway_before: observed
-                            .backup
-                            .as_ref()
-                            .and_then(|backup| backup.gateway_mode)
-                            .map(Into::into),
                         close_error: observed.close_error,
                         transcript: observed.transcript,
                     },
@@ -306,13 +290,8 @@ async fn run_workflow(
             return result;
         }
         Operation::FixedMcp => PendingRead::Fixed(
-            crate::mcp::fixed::read(
-                transport,
-                crate::mcp::fixed::Admission::GatewayOff,
-                Some(BLUETOOTH_FIRST_REPLY_TIMEOUT),
-                cancelled,
-            )
-            .await,
+            crate::mcp::fixed::read(transport, Some(BLUETOOTH_FIRST_REPLY_TIMEOUT), cancelled)
+                .await,
         ),
         Operation::ConfigurationBackup => {
             PendingRead::Configuration(backup::read(transport, cancelled).await)
@@ -349,7 +328,7 @@ async fn run_workflow(
                     cat::Request {
                         scope: CatScope::Gateway,
                         expected_identity: Some(&identity),
-                        expected_gateway: Some(DvGatewayMode::Off),
+                        expected_gateway: None,
                         first_reply_timeout: bluetooth_first_reply_timeout_after_exit(
                             read_finished.elapsed(),
                         ),

@@ -22,8 +22,9 @@ mod tests;
 
 /// Set the frequency of a CALL channel.
 ///
-/// Mode, step, shift and tones of the channel stay as they are.
-/// `mcp channels list` prints the CALL channels of a backup.
+/// Mode, step, shift and tones of the channel stay as they are, and so does its
+/// name, which `mcp channel-names` changes. `mcp channels list` prints the CALL
+/// channels of a backup.
 #[derive(Debug, Parser)]
 pub(crate) struct CallChannelRequest {
     #[command(subcommand)]
@@ -106,7 +107,7 @@ impl Channel {
 }
 
 /// The channel in the journal, spelled as on the command line.
-const fn label(channel: CallChannel) -> &'static str {
+pub(super) const fn label(channel: CallChannel) -> &'static str {
     match (channel.band(), channel.mode()) {
         (CallBand::Vhf, CallMode::Fm) => "vhf-fm",
         (CallBand::Vhf, CallMode::Dv) => "vhf-dv",

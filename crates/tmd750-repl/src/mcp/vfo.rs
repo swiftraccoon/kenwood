@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
 use kenwood_tmd750::memory::vfo::{StepSegment, VfoBand, VfoMemory};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::{Band, Frequency, StoredChannel};
+use kenwood_tmd750::types::{Band, Frequency, OperatingMode, StoredChannel, TuningMode};
 use kenwood_tmd750::{PageReplacement, Profile};
 use serde_json::{Map, Value, json};
 
@@ -34,7 +34,8 @@ pub(crate) struct VfoRequest {
 
 #[derive(Debug, Subcommand)]
 enum VfoCommand {
-    /// Print the frequencies, limits and steps in a backup.
+    /// Print what a backup holds: what each band uses, and the frequencies, limits
+    /// and steps of the VFO.
     List(ListRequest),
     /// Show the VFO before and after the change, without a radio.
     Preview(EditRequest),
@@ -63,11 +64,16 @@ struct EditRequest {
     /// Profile to change, pm-off or pm1 to pm5 [default: the one in use].
     #[arg(long, value_name = "PROFILE")]
     profile: Option<Profile>,
-    /// Tune band a or b, as if the frequency were entered at the radio: selects the
-    /// VFO band, rounds down to its step, and, when Auto Repeater Offset is on,
-    /// sets the shift of the TM-D750A.
+    /// Tune the VFO of band a or b, as if the frequency were entered at the radio:
+    /// selects the VFO band, rounds to its step, takes the step and the mode of the
+    /// frequency range on band b, and, when Auto Repeater Offset is on, sets the
+    /// shift of the TM-D750A.
     #[arg(long, num_args = 2, value_names = ["BAND", "MHZ"], conflicts_with = "limits")]
     tune: Option<Vec<String>>,
+    /// Also put the band in VFO mode. Without this, a band on a memory channel, a
+    /// CALL channel or a repeater stays there.
+    #[arg(long, requires = "tune")]
+    vfo_mode: bool,
     /// Set the limits of a VFO band in whole MHz; they must include the frequency
     /// that it holds. The VFO bands are a118, a144, a220, a430, b118, b144, b-vhf,
     /// b200-300, b430 and b-uhf.
@@ -112,6 +118,16 @@ const fn band_label(band: Band) -> &'static str {
     }
 }
 
+/// A tuning mode in the journal.
+const fn tuning_label(mode: TuningMode) -> &'static str {
+    match mode {
+        TuningMode::Vfo => "vfo",
+        TuningMode::Memory => "memory",
+        TuningMode::Call => "call",
+        TuningMode::DStarRepeater => "dr",
+    }
+}
+
 fn parse_band(text: &str) -> AppResult<Band> {
     match text {
         "a" | "A" => Ok(Band::A),
@@ -141,7 +157,7 @@ fn parse_mhz(text: &str) -> AppResult<u16> {
 /// What changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {
-    /// The frequency of a band, which is then in this VFO band.
+    /// The frequency of a band's VFO, which is then in this VFO band.
     Tune(Band, VfoBand),
     /// The limits of a VFO band.
     Limits(VfoBand),
@@ -165,7 +181,11 @@ impl EditRequest {
             (Some([band, mhz]), None) => {
                 let band = parse_band(band)?;
                 let frequency = Frequency::from_mhz_str(mhz)?;
-                Change::Tune(band, after.tune_frequency(band, frequency)?)
+                let tuned = after.tune_frequency(band, frequency)?;
+                if self.vfo_mode {
+                    after.switch_to_vfo(band);
+                }
+                Change::Tune(band, tuned.vfo_band)
             }
             (None, Some([name, lower, upper])) => {
                 let band = parse_vfo_band(name)?;
@@ -261,20 +281,29 @@ fn print_list(request: &ListRequest) -> AppResult<()> {
     Ok(())
 }
 
-/// What each band is tuned to, every VFO band, Auto Repeater Offset, and the
-/// steps of band B, which depend on the frequency range.
-fn list_lines(memory: &VfoMemory) -> Vec<String> {
-    let mut lines = Vec::new();
-    for band in [Band::A, Band::B] {
-        let current = memory.current(band);
-        lines.push(format!(
-            "{} band {band}: {} {}, VFO band {}.",
-            memory.profile(),
-            current.receive_frequency,
-            current.mode,
-            memory.selected(band)
-        ));
+/// What a band uses: its VFO, or its channel or repeater and then its VFO.
+fn band_line(memory: &VfoMemory, band: Band) -> String {
+    let show = |record: &StoredChannel| format!("{} {}", record.receive_frequency, record.mode);
+    let vfo = format!(
+        "{}, VFO band {}.",
+        show(memory.vfo(band)),
+        memory.selected(band)
+    );
+    let start = format!("{} band {band}:", memory.profile());
+    let used = show(memory.in_use(band));
+    match (memory.tuning_mode(band), memory.memory_channel(band)) {
+        (TuningMode::Vfo, _) => format!("{start} {vfo}"),
+        (TuningMode::Memory, Some(channel)) => {
+            format!("{start} Memory {channel}, {used}. VFO: {vfo}")
+        }
+        (mode, _) => format!("{start} {mode}, {used}. VFO: {vfo}"),
     }
+}
+
+/// What each band uses, every VFO band, Auto Repeater Offset, and the steps and
+/// modes of band B, which depend on the frequency range.
+fn list_lines(memory: &VfoMemory) -> Vec<String> {
+    let mut lines = vec![band_line(memory, Band::A), band_line(memory, Band::B)];
     for stored in memory.bands() {
         let limits = stored.limits();
         lines.push(format!(
@@ -305,9 +334,13 @@ fn list_lines(memory: &VfoMemory) -> Vec<String> {
         let step = memory
             .segment_step(segment)
             .map_or_else(|| "no step".to_owned(), |step| step.to_string());
-        steps.push(format!("{lower}-{end} MHz {step}"));
+        let mode = memory.segment_mode(segment).map_or_else(
+            || "no mode".to_owned(),
+            |mode| OperatingMode::from(mode).to_string(),
+        );
+        steps.push(format!("{lower}-{end} MHz {step} {mode}"));
     }
-    lines.push(format!("Band B steps: {}.", steps.join(", ")));
+    lines.push(format!("Band B steps and modes: {}.", steps.join(", ")));
     lines
 }
 
@@ -330,11 +363,16 @@ fn print_edit(prepared: &Prepared) {
         )
     };
     match prepared.change {
-        Change::Tune(band, vfo_band) => aprintln!(
-            "{profile} band {band}: {} -> {} in VFO band {vfo_band}.",
-            show(prepared.before.current(band)),
-            show(prepared.after.current(band))
-        ),
+        Change::Tune(band, vfo_band) => {
+            aprintln!(
+                "{profile} VFO of band {band}: {} -> {} in VFO band {vfo_band}.",
+                show(prepared.before.vfo(band)),
+                show(prepared.after.vfo(band))
+            );
+            if let Some(notice) = mode_notice(prepared, band) {
+                aprintln!("{notice}");
+            }
+        }
         Change::Limits(band) => {
             let [before, after] = [&prepared.before, &prepared.after].map(|memory| {
                 let limits = memory.band(band).limits();
@@ -351,6 +389,23 @@ fn print_edit(prepared: &Prepared) {
     }
 }
 
+/// What to know about the mode of a band whose VFO was tuned, unless it was in VFO
+/// mode before.
+fn mode_notice(prepared: &Prepared, band: Band) -> Option<String> {
+    let before = prepared.before.tuning_mode(band);
+    if before == TuningMode::Vfo {
+        return None;
+    }
+    Some(if prepared.after.tuning_mode(band) == TuningMode::Vfo {
+        format!("Band {band} changes from {before} to VFO mode.")
+    } else {
+        format!(
+            "Band {band} is in {before} mode and uses the new frequency in VFO mode only. \
+             --vfo-mode puts it there."
+        )
+    })
+}
+
 /// The change in the journal: the profile and the values before and after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let change = match prepared.change {
@@ -358,8 +413,10 @@ fn description(prepared: &Prepared) -> Map<String, Value> {
             "tune": {
                 "band": band_label(band),
                 "vfo_band": label(vfo_band),
-                "before_hz": prepared.before.current(band).receive_frequency.as_hz(),
-                "after_hz": prepared.after.current(band).receive_frequency.as_hz(),
+                "before_hz": prepared.before.vfo(band).receive_frequency.as_hz(),
+                "after_hz": prepared.after.vfo(band).receive_frequency.as_hz(),
+                "before_tuning_mode": tuning_label(prepared.before.tuning_mode(band)),
+                "after_tuning_mode": tuning_label(prepared.after.tuning_mode(band)),
             }
         }),
         Change::Limits(band) => {

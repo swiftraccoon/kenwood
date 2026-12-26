@@ -2,6 +2,7 @@
 //! record every write, close and drop.
 
 use super::*;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
@@ -68,7 +69,7 @@ impl Drop for FreshConnection {
 }
 
 struct FreshBackend {
-    connection: Option<FreshConnection>,
+    connections: VecDeque<FreshConnection>,
     observations: Arc<Observations>,
     snapshots: Vec<SerialCandidate>,
     on_open: Option<OpenHook>,
@@ -79,14 +80,20 @@ struct FreshBackend {
 
 impl FreshBackend {
     fn new(script: MockTransport) -> Self {
+        Self::with_connections([script])
+    }
+
+    /// A backend that opens a connection for each of `scripts`.
+    fn with_connections(scripts: impl IntoIterator<Item = MockTransport>) -> Self {
         let observations = Arc::new(Observations::default());
+        let connections = scripts.into_iter().map(|script| FreshConnection {
+            script,
+            observations: Arc::clone(&observations),
+            cancellation: None,
+            close_error: None,
+        });
         Self {
-            connection: Some(FreshConnection {
-                script,
-                observations: Arc::clone(&observations),
-                cancellation: None,
-                close_error: None,
-            }),
+            connections: connections.collect(),
             observations,
             snapshots: vec![endpoint()],
             on_open: None,
@@ -97,12 +104,18 @@ impl FreshBackend {
     }
 
     fn connection(&mut self) -> Result<&mut FreshConnection, io::Error> {
-        self.connection
-            .as_mut()
+        self.connections
+            .front_mut()
             .ok_or_else(|| io::Error::other("fresh connection already consumed"))
     }
 
+    /// Check the commands of the one connection, if there was one.
     fn assert_operations(&self, expected: &[&[u8]], opened: bool) -> TestResult {
+        self.assert_connections(expected, usize::from(opened))
+    }
+
+    /// Check the commands of all `count` connections, in order.
+    fn assert_connections(&self, expected: &[&[u8]], count: usize) -> TestResult {
         let writes = self
             .observations
             .writes
@@ -111,8 +124,7 @@ impl FreshBackend {
         let expected: Vec<Vec<u8>> = expected.iter().map(|bytes| bytes.to_vec()).collect();
         assert_eq!(*writes, expected, "exact fresh-handle command schedule");
         drop(writes);
-        let count = usize::from(opened);
-        assert_eq!(self.opens, count, "never retry a fresh open");
+        assert_eq!(self.opens, count, "opens");
         assert_eq!(self.observations.closes.load(Ordering::Relaxed), count);
         assert_eq!(self.observations.drops.load(Ordering::Relaxed), count);
         Ok(())
@@ -133,10 +145,12 @@ impl Backend for FreshBackend {
         if let Some(hook) = &mut self.on_open {
             hook();
         }
-        self.connection.take().ok_or_else(|| TransportError::Open {
-            path: selected.path.clone(),
-            source: io::Error::other("unexpected second open"),
-        })
+        self.connections
+            .pop_front()
+            .ok_or_else(|| TransportError::Open {
+                path: selected.path.clone(),
+                source: io::Error::other("unexpected additional open"),
+            })
     }
 
     fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError> {
@@ -320,27 +334,24 @@ async fn every_gateway_state_but_off_is_retained_and_never_accepted() -> TestRes
     Ok(())
 }
 
-#[tokio::test]
-async fn failed_gateway_replies_close_without_retry_or_off_evidence() -> TestResult {
-    for reply in [b"GW invalid\r".as_slice(), b"N\r", b"MD 0,0\r"] {
-        let mut backend = FreshBackend::new(gateway_script(reply));
+#[tokio::test(start_paused = true)]
+async fn a_gateway_query_without_a_right_answer_is_repeated_on_a_new_connection() -> TestResult {
+    let mut silent = identity_script(b"FV 1.02\r", b"TY K,2,1\r");
+    silent.expect_hang(b"GW\r");
+    let strange = [b"GW invalid\r".as_slice(), b"N\r", b"MD 0,0\r"].map(gateway_script);
+    for script in strange.into_iter().chain([silent]) {
+        let mut backend = FreshBackend::with_connections([script, gateway_script(b"GW 0\r")]);
         let report =
             verify_off(&mut backend, tempfile::tempfile()?, &AtomicBool::new(false)).await?;
-        assert_failed(&report, VerificationStage::Gateway)?;
+        assert!(report.gateway_off_evidence().is_some(), "{report:?}");
         assert!(connection(&report)?.get("gateway_mode").is_none());
-        backend.assert_operations(OFF_WRITES, true)?;
+        backend.assert_connections(&[OFF_WRITES, OFF_WRITES].concat(), 2)?;
+        let report = serde_json::to_value(&report)?;
+        assert_eq!(
+            report.pointer("/attempts/0/outcome/stage"),
+            Some(&json!("gateway"))
+        );
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn gateway_timeout_is_bounded_and_still_releases_the_one_handle() -> TestResult {
-    let mut script = identity_script(b"FV 1.02\r", b"TY K,2,1\r");
-    script.expect_hang(b"GW\r");
-    let mut backend = FreshBackend::new(script);
-    let report = verify_off(&mut backend, tempfile::tempfile()?, &AtomicBool::new(false)).await?;
-    assert_failed(&report, VerificationStage::Gateway)?;
-    backend.assert_operations(OFF_WRITES, true)?;
     Ok(())
 }
 
@@ -358,10 +369,11 @@ async fn identity_mismatch_or_failure_never_sends_the_gateway_query() -> TestRes
     }
     let mut script = MockTransport::new();
     script.expect(b"ID\r", b"ID OTHER\r");
-    let mut backend = FreshBackend::new(script);
+    let mut backend = FreshBackend::with_connections([script, gateway_script(b"GW 0\r")]);
     let report = verify_off(&mut backend, tempfile::tempfile()?, &AtomicBool::new(false)).await?;
-    assert_failed(&report, VerificationStage::Identity)?;
-    backend.assert_operations(&[b"ID\r"], true)?;
+    assert!(report.succeeded(), "{report:?}");
+    let first: &[&[u8]] = &[b"ID\r"];
+    backend.assert_connections(&[first, OFF_WRITES].concat(), 2)?;
     Ok(())
 }
 
@@ -408,20 +420,24 @@ async fn cancellation_before_or_during_cat_never_publishes_finalization_evidence
 #[tokio::test]
 async fn gateway_success_requires_close_and_a_later_close_error_preserves_gateway_failure()
 -> TestResult {
-    for (reply, expected) in [
-        (b"GW 0\r".as_slice(), VerificationStage::Close),
-        (b"GW 2\r", VerificationStage::GatewayMismatch),
-    ] {
-        let mut backend = FreshBackend::new(gateway_script(reply));
+    for (reply, succeeds) in [(b"GW 0\r".as_slice(), true), (b"GW 2\r", false)] {
+        let mut backend =
+            FreshBackend::with_connections([gateway_script(reply), gateway_script(b"GW 0\r")]);
         backend.connection()?.close_error = Some(io::ErrorKind::BrokenPipe);
         let report =
             verify_off(&mut backend, tempfile::tempfile()?, &AtomicBool::new(false)).await?;
-        assert_failed(&report, expected)?;
         assert_eq!(
             connection(&report)?.pointer("/close/status"),
             Some(&json!("failed"))
         );
-        backend.assert_operations(OFF_WRITES, true)?;
+        if succeeds {
+            // The first check does not count, because its port was not closed.
+            assert!(report.gateway_off_evidence().is_some(), "{report:?}");
+            backend.assert_connections(&[OFF_WRITES, OFF_WRITES].concat(), 2)?;
+        } else {
+            assert_failed(&report, VerificationStage::GatewayMismatch)?;
+            backend.assert_operations(OFF_WRITES, true)?;
+        }
     }
     Ok(())
 }
@@ -488,9 +504,12 @@ async fn required_off_sync_failure_refuses_evidence_without_replacing_a_gateway_
 #[tokio::test]
 async fn an_ambiguous_endpoint_cannot_produce_gateway_off_evidence() -> TestResult {
     let mut backend = FreshBackend::new(MockTransport::new());
-    let mut other = endpoint();
-    other.path = "/dev/cu.other-gateway-radio".to_owned();
-    backend.snapshots.push(other);
+    backend.snapshots = ["/dev/cu.first", "/dev/cu.second"]
+        .map(|path| SerialCandidate {
+            path: path.to_owned(),
+            ..endpoint()
+        })
+        .to_vec();
     let report = verify_off(&mut backend, tempfile::tempfile()?, &AtomicBool::new(false)).await?;
     assert_failed(&report, VerificationStage::EndpointSelection)?;
     backend.assert_operations(&[], false)?;

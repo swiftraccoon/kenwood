@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{DvGatewayMode, McpGatewayOffProbeReport, Radio};
+use kenwood_tmd750::{McpProbeReport, Radio};
 use kenwood_transport::Transport;
 use serde::Serialize;
 
@@ -26,7 +26,6 @@ pub(super) struct Captures {
 #[derive(Debug, Serialize)]
 pub(super) struct Session {
     probe: Option<ProbeEvidence>,
-    gateway_mode: Option<u8>,
     transcript: TranscriptSummary,
     open_error: Option<Failure>,
     close_error: Option<Failure>,
@@ -38,7 +37,6 @@ impl Session {
     fn pending(captures: &Captures) -> Self {
         Self {
             probe: None,
-            gateway_mode: None,
             transcript: captures.original.summary(),
             open_error: None,
             close_error: None,
@@ -71,8 +69,7 @@ impl Session {
                 probe.outcome,
                 super::super::Outcome::AwaitingCatVerification
             ) && matches!(probe.exit, super::super::ExitDisposition::Acknowledged)
-        }) && self.gateway_mode == Some(0)
-            && self.transcript.complete
+        }) && self.transcript.complete
             && self.open_error.is_none()
             && self.close_error.is_none()
             && self.synchronization_error.is_none()
@@ -160,7 +157,7 @@ pub(super) async fn run(
             break;
         }
         let number = result.sessions.len() + 1;
-        aprintln!("Read-only Gateway-Off session {number} of 2.");
+        aprintln!("Read-only session {number} of 2.");
         let session = run_session(backend, endpoint, baud, captures, cancelled).await;
         session.print(number);
         journal.record(JournalEvent::SessionFinished {
@@ -233,16 +230,13 @@ async fn run_session(
         result.post_exit = ReadinessVerification::skipped(reason, post_exit.summary());
         return result;
     }
-    let core = radio
-        .probe_mcp_gateway_off_until_exit(|| cancelled.load(Ordering::Relaxed))
-        .await;
+    let core = radio.probe_mcp(|| cancelled.load(Ordering::Relaxed)).await;
     result.close(radio.into_transport()).await;
     result.post_exit = verify(
         backend, endpoint, baud, &core, &result, post_exit, cancelled,
     )
     .await;
-    result.gateway_mode = core.gateway_mode.map(u8::from);
-    result.probe = Some(ProbeEvidence::from(&core.probe));
+    result.probe = Some(ProbeEvidence::from(&core));
     result
 }
 
@@ -250,18 +244,16 @@ async fn verify(
     backend: &mut impl Backend,
     endpoint: &SerialCandidate,
     baud: std::num::NonZeroU32,
-    core: &McpGatewayOffProbeReport,
+    core: &McpProbeReport,
     result: &Session,
     post_exit: Recorder<File>,
     cancelled: &AtomicBool,
 ) -> ReadinessVerification {
     let eligibility = if result.synchronization_error.is_some() {
         Err(SkipReason::OriginalCaptureIncomplete)
-    } else if core.gateway_mode != Some(DvGatewayMode::Off) {
-        Err(SkipReason::OriginalProbeIncomplete)
     } else {
         verification_eligibility(
-            &core.probe,
+            core,
             result.close_error.as_ref(),
             &result.transcript,
             cancelled,

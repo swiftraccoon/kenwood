@@ -6,6 +6,7 @@
 //! each enumeration, wait and open to the transcript, and [`readiness`] turns
 //! the library's report into JSON.
 
+pub(super) use readiness::MAXIMUM_OPEN_ATTEMPTS;
 pub(crate) use readiness::{ReadinessVerification, verify_readiness, verify_readiness_gateway_off};
 
 use std::fs::File;
@@ -17,8 +18,7 @@ use kenwood_tmd750::radio::readiness::{
     ReadinessError, SETTLE, SETTLE_BUDGET, SETTLE_QUIET, SettleOutcome,
     await_continuous_enumeration,
 };
-use kenwood_tmd750::transport::reenumeration::{ReenumerationRejection, macos_service_name};
-use kenwood_tmd750::transport::{SerialCandidate, SerialTransport, discover_serial, open_serial};
+use kenwood_tmd750::transport::{RadioPort, SerialCandidate, discover_serial};
 use kenwood_tmd750::{DvGatewayMode, Identity};
 use kenwood_transport::{Transport, TransportError};
 use serde::ser::SerializeStruct;
@@ -46,8 +46,8 @@ pub(super) enum SettleFailure {
     /// Within `SETTLE_BUDGET` the port was never there for `SETTLE_QUIET` without a
     /// gap.
     BudgetExhausted,
-    /// Another port has taken the place of the selected one, or several match it.
-    EndpointRejected(ReenumerationRejection),
+    /// The port is gone, and several others have its USB ids.
+    EndpointRejected(ReadinessError),
     /// The ports could not be listed.
     Enumeration(TransportError),
     /// The transcript could not be written.
@@ -79,10 +79,9 @@ impl std::fmt::Display for SettleFailure {
 impl std::error::Error for SettleFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::EndpointRejected(error) => Some(error),
+            Self::EndpointRejected(error) | Self::Readiness(error) => Some(error),
             Self::Enumeration(error) => Some(error),
             Self::Capture(error) => Some(error),
-            Self::Readiness(error) => Some(error),
             Self::Cancelled | Self::BudgetExhausted => None,
         }
     }
@@ -94,7 +93,7 @@ impl std::error::Error for SettleFailure {
 /// `Send`, as the library needs for its futures.
 pub(crate) trait Backend: Send {
     /// An open connection.
-    type Connection: Transport;
+    type Connection: Transport + 'static;
     /// Open the port `endpoint`.
     fn open(
         &mut self,
@@ -125,14 +124,14 @@ impl SystemBackend {
 }
 
 impl Backend for SystemBackend {
-    type Connection = SerialTransport;
+    type Connection = RadioPort;
 
     fn open(
         &mut self,
         endpoint: &SerialCandidate,
         baud: std::num::NonZeroU32,
     ) -> Result<Self::Connection, TransportError> {
-        open_serial(&endpoint.path, baud)
+        RadioPort::open(&endpoint.path, baud)
     }
 
     fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError> {
@@ -168,8 +167,6 @@ pub(super) enum SkipReason {
     OriginalCloseFailed,
     /// The transcript could not be written.
     OriginalCaptureIncomplete,
-    /// The check before programming mode failed; the radio did not enter it.
-    OriginalAdmissionFailed,
     /// The time for which the connection stayed open after the exit was not
     /// recorded.
     PostExitHoldFailed,
@@ -183,7 +180,7 @@ pub(super) enum SkipReason {
 pub(super) enum VerificationStage {
     /// The ports could not be listed, or the port did not come back in time.
     Enumeration,
-    /// Another port has taken the place of the selected one, or several match it.
+    /// The port is gone, and several others have its USB ids.
     EndpointSelection,
     /// The port could not be opened.
     Open,
@@ -199,7 +196,7 @@ pub(super) enum VerificationStage {
     Close,
     /// The transcript could not be written.
     Capture,
-    /// The time was over, or the last permitted open had no answer.
+    /// The time was over.
     Readiness,
 }
 
@@ -233,9 +230,6 @@ impl std::fmt::Display for VerificationOutcome {
                 SkipReason::OriginalUpdateJournalIncomplete => "update journal was incomplete",
                 SkipReason::OriginalCloseFailed => "original connection close failed",
                 SkipReason::OriginalCaptureIncomplete => "original capture was incomplete",
-                SkipReason::OriginalAdmissionFailed => {
-                    "original connection failed its check before programming entry"
-                }
                 SkipReason::PostExitHoldFailed => "post-exit hold failed to record",
                 SkipReason::Cancelled => "cancelled before verification",
             }),
@@ -344,15 +338,6 @@ impl PostExit {
         Self::Readiness(Box::new(ReadinessVerification::skipped(reason, transcript)))
     }
 
-    /// Set the outcome to `Skipped`.
-    pub(super) fn skip(&mut self, reason: SkipReason) {
-        let outcome = match self {
-            Self::Readiness(verification) => &mut verification.outcome,
-            Self::Native(verification) => &mut verification.outcome,
-        };
-        *outcome = VerificationOutcome::Skipped { reason };
-    }
-
     /// Whether the radio answered and the transcript is complete.
     pub(super) const fn succeeded(&self) -> bool {
         match self {
@@ -361,28 +346,11 @@ impl PostExit {
         }
     }
 
-    /// What was read, if the check asked for DV Gateway Mode and it is Off.
-    pub(super) fn gateway_off_evidence(&self) -> Option<(&Identity, DvGatewayMode)> {
-        match self {
-            Self::Readiness(verification) => verification.gateway_off_evidence(),
-            Self::Native(verification) => verification.gateway_off_evidence(),
-        }
-    }
-
     /// How the check ended.
     pub(super) const fn outcome(&self) -> &VerificationOutcome {
         match self {
             Self::Readiness(verification) => &verification.outcome,
             Self::Native(verification) => &verification.outcome,
-        }
-    }
-
-    /// Whether the transcript of the check is complete.
-    #[cfg(all(test, unix))]
-    pub(super) const fn transcript(&self) -> &TranscriptSummary {
-        match self {
-            Self::Readiness(verification) => &verification.transcript,
-            Self::Native(verification) => &verification.transcript,
         }
     }
 }
@@ -421,31 +389,20 @@ fn milliseconds(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn same_service(first: &SerialCandidate, second: &SerialCandidate) -> bool {
-    first.path == second.path
-        || macos_service_name(&first.path)
-            .zip(macos_service_name(&second.path))
-            .is_some_and(|(first, second)| first == second)
-}
-
+/// The ports of a TM-D750 and the port with the path of `original`.
 fn observed_candidates(
     original: &SerialCandidate,
     candidates: &[SerialCandidate],
 ) -> Vec<ObservedEndpoint> {
     candidates
         .iter()
-        .filter(|candidate| {
-            candidate.is_tmd750()
-                || same_service(candidate, original)
-                || candidates
-                    .iter()
-                    .any(|known| known.is_tmd750() && same_service(candidate, known))
-        })
+        .filter(|candidate| candidate.is_tmd750() || candidate.path == original.path)
         .map(ObservedEndpoint::from)
         .collect()
 }
 
-/// Before programming mode, wait until the port of the operation panel stays.
+/// Before programming mode, wait until the port of the operation panel stays,
+/// and return the port to open. Its path can be another one than before.
 ///
 /// About ten seconds after the last exit, when it already answers `ID`, that
 /// port goes away once more, and a command at that moment fails with `ENXIO`.
@@ -456,16 +413,16 @@ pub(super) async fn settle_before_entry(
     endpoint: &SerialCandidate,
     recorder: &mut Recorder<File>,
     cancelled: &AtomicBool,
-) -> Result<(), SettleFailure> {
+) -> Result<SerialCandidate, SettleFailure> {
     if endpoint.pid == Some(kenwood_tmd750::transport::TMD750_PANEL_PID) {
         await_settled_endpoint(backend, endpoint, recorder, cancelled).await
     } else {
-        Ok(())
+        Ok(endpoint.clone())
     }
 }
 
 /// Wait until the port `endpoint` has been there for `SETTLE_QUIET` without a
-/// gap.
+/// gap, and return it. Its path can be another one than before.
 ///
 /// This is [`await_continuous_enumeration`] of the library, with a record of
 /// every list of ports and every wait in `recorder`.
@@ -474,18 +431,19 @@ pub(super) async fn await_settled_endpoint(
     endpoint: &SerialCandidate,
     recorder: &mut Recorder<File>,
     cancelled: &AtomicBool,
-) -> Result<(), SettleFailure> {
-    let (outcome, capture_refused) = {
+) -> Result<SerialCandidate, SettleFailure> {
+    let (settled, outcome, capture_refused) = {
         let mut host = SettleHost::new(backend, endpoint, recorder);
         let report = await_continuous_enumeration(&mut host, endpoint, cancelled).await;
-        (report.outcome, host.capture_refused())
+        (report.endpoint, report.outcome, host.capture_refused())
     };
     match outcome {
         SettleOutcome::Settled | SettleOutcome::NotRequired => {
             recorder.record(LifecycleEvent::EndpointSettled {
                 quiet_milliseconds: milliseconds(SETTLE_QUIET),
             });
-            recorder.ensure_complete().map_err(SettleFailure::Capture)
+            recorder.ensure_complete().map_err(SettleFailure::Capture)?;
+            Ok(settled)
         }
         SettleOutcome::Cancelled => Err(SettleFailure::Cancelled),
         SettleOutcome::Failed(_) if capture_refused => Err(SettleFailure::Capture(
@@ -500,11 +458,11 @@ pub(super) async fn await_settled_endpoint(
         SettleOutcome::Failed(ReadinessError::Enumeration(error)) => {
             Err(SettleFailure::Enumeration(error))
         }
-        SettleOutcome::Failed(ReadinessError::Reenumeration(rejection)) => {
+        SettleOutcome::Failed(error @ ReadinessError::Ambiguous { .. }) => {
             recorder.record(LifecycleEvent::EndpointRejected {
-                error: Failure::from_error(&rejection),
+                error: Failure::from_error(&error),
             });
-            Err(SettleFailure::EndpointRejected(rejection))
+            Err(SettleFailure::EndpointRejected(error))
         }
         SettleOutcome::Failed(error) => Err(SettleFailure::Readiness(error)),
     }

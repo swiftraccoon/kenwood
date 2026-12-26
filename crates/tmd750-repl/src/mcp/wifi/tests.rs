@@ -9,7 +9,7 @@ fn fixture() -> AppResult<Value> {
     let mut report = patched_fixture(&BTreeMap::from([(10, 0)]))?;
     replace(&mut report, "/operation", json!("wifi_backup"))?;
     replace(&mut report, "/format_version", json!(1))?;
-    let pages: Vec<_> = BackupExtra::AccessPoints
+    let pages: Vec<_> = MemoryPart::AccessPoints
         .pages()
         .into_iter()
         .map(|page| {

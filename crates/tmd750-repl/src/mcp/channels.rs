@@ -1,14 +1,15 @@
 //! `mcp channels`: the memory channels. [`edit`] changes them.
 
 use std::error::Error as _;
-use std::fmt::Display;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
 use kenwood_tmd750::memory::CallChannel;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::{PhysicalChannel, WeatherChannel};
+use kenwood_tmd750::types::{
+    OperatingMode, PhysicalChannel, StoredCallsign, StoredChannel, WeatherChannel,
+};
 use kenwood_tmd750::{Channels, ChannelsError};
 
 use super::snapshot::Snapshot;
@@ -96,35 +97,55 @@ fn lines(channels: &Channels) -> Vec<String> {
             Ok(entry) if entry.record().is_none() => {}
             Ok(entry) => {
                 stored += 1;
-                if channel.index() < PhysicalChannel::FIRST_PROGRAM_SCAN {
-                    lines.push(format!("{entry}, group {}", entry.flag().group()));
+                let group = if channel.index() < PhysicalChannel::FIRST_PROGRAM_SCAN {
+                    format!(", group {}", entry.flag().group())
                 } else {
-                    lines.push(entry.to_string());
-                }
+                    String::new()
+                };
+                let repeaters = entry.record().map(repeaters).unwrap_or_default();
+                lines.push(format!("{entry}{group}{repeaters}"));
             }
-            Err(error) => lines.push(undecodable(channel, &error)),
+            Err(error) => lines.push(format!("{channel}: {}", undecodable(&error))),
         }
     }
     lines.push(format!("Stored memory channels: {stored}."));
     for (channel, entry) in CallChannel::ALL.into_iter().zip(channels.call_channels()) {
         lines.push(entry.map_or_else(
-            |error| undecodable(channel, &error),
-            |entry| entry.to_string(),
+            |error| format!("{channel}: {}", undecodable(&error)),
+            |entry| {
+                let repeaters = entry.record().map(repeaters).unwrap_or_default();
+                format!("{entry}{repeaters}")
+            },
         ));
     }
     for (channel, entry) in WeatherChannel::all().zip(channels.weather_channels()) {
         lines.push(entry.map_or_else(
-            |error| undecodable(channel, &error),
+            |error| format!("{channel}: {}", undecodable(&error)),
             |entry| entry.to_string(),
         ));
     }
     lines
 }
 
-/// The line of a channel whose bytes do not decode, with the reason.
-fn undecodable(channel: impl Display, error: &ChannelsError) -> String {
+/// The repeaters of a D-STAR channel, for the end of a list, or nothing for a
+/// channel that uses none.
+fn repeaters(record: &StoredChannel) -> String {
+    let direct = [record.rpt1, record.rpt2] == [StoredCallsign::DIRECT; 2];
+    if direct || !matches!(record.mode.mode(), OperatingMode::Dv | OperatingMode::Dr) {
+        return String::new();
+    }
+    format!(
+        ", RPT1 {:?}, RPT2 {:?}, route {}",
+        record.rpt1.text(),
+        record.rpt2.text(),
+        record.route
+    )
+}
+
+/// Why the bytes of a channel do not decode.
+fn undecodable(error: &ChannelsError) -> String {
     let reason = error
         .source()
         .map_or_else(|| error.to_string(), ToString::to_string);
-    format!("{channel}: undecodable: {reason}")
+    format!("undecodable: {reason}")
 }

@@ -1,18 +1,18 @@
-//! Writes pages to the radio: the way of every `mcp` command that writes, but
-//! for `mcp text set`.
+//! Writes pages to the radio: the way of every `mcp` command that writes.
 //!
 //! 1. The journal gets the new pages and the pages as they were in the backup.
 //! 2. The radio must have the identity of the backup and DV Gateway Mode Off.
 //! 3. In programming mode every page of the plan is compared with the backup.
-//!    If one differs, nothing is written.
+//!    If one has neither its old nor its new bytes, nothing is written.
 //! 4. Each page that changes is recorded in the journal, written and read back.
+//!    A page that has its new bytes already is skipped.
 //! 5. After programming mode, the radio must answer over a new connection with
 //!    the same identity and DV Gateway Mode Off.
 //!
 //! Ctrl-C ends a run before its first write; after that the run goes on to its
-//! end. A failure is not undone: the journal tells which pages may be new.
-//! Whether the values are still there after the radio was turned off is not
-//! checked.
+//! end. A failure is not undone: the journal tells which pages may be new, and
+//! the same command with the same backup finishes the change. Whether the values
+//! are still there after the radio was turned off is not checked.
 
 use std::fs::File;
 use std::io;
@@ -24,18 +24,24 @@ use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, TMD750_MAIN_PID, TMD750_PANEL_PID};
 use kenwood_tmd750::{
     DvGatewayMode, Error, Identity, McpError, MenuUpdateError, MenuUpdatePlan, Page,
-    PageReplacement, Progress, Radio,
+    PageReplacement, Progress, Radio, SessionExit,
 };
 use kenwood_transport::Transport;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tokio::sync::Mutex;
 
 use super::link::{Opening, Refusal, ReportEndpoint, UsbLink, WriteLink};
 use super::reconnect::{PostExit, SkipReason, SystemBackend};
-use super::{ExitDisposition, Failure, IdentityEvidence, close_transport, finish_on_interrupt};
-use crate::capture::{Artifacts, CaptureKind, Recorder, TranscriptSummary, save_report};
+use super::{
+    ExitDisposition, Failure, IdentityEvidence, close_transport, finish_on_interrupt,
+    print_in_background,
+};
+use crate::capture::{
+    Artifacts, CaptureKind, Recorder, TranscriptSummary, save_report, synchronize_in_background,
+};
 use crate::native::opening::History;
 use crate::{AppResult, CommandError};
 
@@ -237,17 +243,21 @@ impl PlanKind {
     /// The `format_version` of its report, over native Bluetooth or USB.
     const fn format_version(self, native: bool) -> u8 {
         match (self, native) {
-            (Self::Menu, true) | (Self::MemoryChannels | Self::PositionMemory, _) => 2,
-            (Self::Menu, false) => 3,
+            (Self::Menu, false) | (Self::MemoryChannels, _) => 3,
+            (Self::Menu, true)
+            | (
+                Self::ChannelNames
+                | Self::GroupNames
+                | Self::Vfo
+                | Self::PositionMemory
+                | Self::Repeater,
+                _,
+            ) => 2,
             (
-                Self::Repeater
-                | Self::ChannelNames
-                | Self::CallsignList
+                Self::CallsignList
                 | Self::CallChannel
                 | Self::MicE
-                | Self::Vfo
                 | Self::Dtmf
-                | Self::GroupNames
                 | Self::ChannelGroups
                 | Self::Wifi
                 | Self::Restore
@@ -328,6 +338,9 @@ pub(super) struct WorkflowResult {
     /// The pages that were compared, if the whole run succeeded. The transcript has
     /// them in any case.
     pub(super) compared_pages: Vec<PageEvidence>,
+    /// Those of them that had their new bytes already, because an earlier run that
+    /// was interrupted had written them.
+    pub(super) already_written_pages: Vec<PageEvidence>,
     /// The pages that may have been sent to the radio, read back or not.
     pub(super) possible_pages: Vec<PageEvidence>,
     /// The pages that were read back as they were sent.
@@ -359,6 +372,7 @@ impl WorkflowResult {
             gateway_mode: None,
             exit: ExitDisposition::NotEntered,
             compared_pages: Vec::new(),
+            already_written_pages: Vec::new(),
             possible_pages: Vec::new(),
             verified_pages: Vec::new(),
             outdated_backup: false,
@@ -412,21 +426,21 @@ impl WorkflowResult {
                 [one] => format!("Page {:#07X}", one.address),
                 many => format!("{} pages", many.len()),
             };
-            let recovery = if matches!(
+            let next = if matches!(
                 self.exit,
                 ExitDisposition::RecoveryRequired | ExitDisposition::NotAcknowledged
             ) {
-                " The radio may still be in programming mode. Stop sending commands until normal operation is restored."
+                "The radio may still be in programming mode: turn it off and on. Then the same command with the same backup finishes the change."
             } else {
-                ""
+                "The same command with the same backup finishes the change."
             };
             return format!(
-                "{noun} incomplete. {pages} possibly written.{recovery} Do not repeat the write. Inspect {captures}"
+                "{noun} incomplete. {pages} possibly written. {next} Inspect {captures}"
             );
         }
         match self.exit {
             ExitDisposition::RecoveryRequired | ExitDisposition::NotAcknowledged => format!(
-                "{noun} incomplete; nothing was written, but the radio may still be in programming mode. Do not retry until it is back in normal operation. Inspect {captures}"
+                "{noun} incomplete; nothing was written, but the radio may still be in programming mode: turn it off and on before the next command. Inspect {captures}"
             ),
             ExitDisposition::Acknowledged if self.outdated_backup => format!(
                 "{noun} stopped; the radio no longer matches the backup and nothing was written. Take a new backup and repeat the command. Captures are in {captures}"
@@ -522,6 +536,31 @@ struct RawSynchronization {
     fail_next: bool,
 }
 
+/// What happens before a page is written: the transcript and then the intent to
+/// write the page reach the disk.
+struct Intents<'a> {
+    kind: PlanKind,
+    journal: &'a mut Recorder<File>,
+    raw: &'a mut RawSynchronization,
+    cancelled: &'a AtomicBool,
+    /// Whether the journal has an intent. A cancellation has no effect after that.
+    recorded: bool,
+}
+
+impl Intents<'_> {
+    async fn save(&mut self, page: &PageReplacement) -> io::Result<()> {
+        self.raw.synchronize().await?;
+        if !self.recorded {
+            check_cancellation(self.kind, self.cancelled)?;
+        }
+        self.journal
+            .record(JournalEvent::BeforeWrite { page: page.into() });
+        self.journal.synchronize_in_background().await?;
+        self.recorded = true;
+        Ok(())
+    }
+}
+
 impl RawSynchronization {
     const fn new(file: File) -> Self {
         Self {
@@ -532,11 +571,14 @@ impl RawSynchronization {
         }
     }
 
-    fn synchronize(&mut self) -> io::Result<()> {
+    async fn synchronize(&mut self) -> io::Result<()> {
         if let Some(error) = &self.error {
             return Err(io::Error::other(error.to_string()));
         }
-        let result = self.synchronize_file();
+        let result = match self.handle() {
+            Ok(file) => synchronize_in_background(file).await,
+            Err(error) => Err(error),
+        };
         if let Err(error) = &result {
             self.error = Some(Failure::from_error(error));
         }
@@ -544,18 +586,18 @@ impl RawSynchronization {
     }
 
     #[cfg(test)]
-    fn synchronize_file(&mut self) -> io::Result<()> {
+    fn handle(&mut self) -> io::Result<File> {
         if std::mem::take(&mut self.fail_next) {
             return Err(io::Error::other(
                 "injected pre-write capture synchronization failure",
             ));
         }
-        self.file.sync_all()
+        self.file.try_clone()
     }
 
     #[cfg(not(test))]
-    fn synchronize_file(&self) -> io::Result<()> {
-        self.file.sync_all()
+    fn handle(&self) -> io::Result<File> {
+        self.file.try_clone()
     }
 }
 
@@ -609,21 +651,20 @@ async fn operate(
     }
     check_cancellation(kind, cancelled)?;
     result.exit = ExitDisposition::RecoveryRequired;
-    let mut session = radio.enter_mcp().await?;
-    let mut intent_recorded = false;
-    let before_write = |replacement: &PageReplacement| {
-        if !intent_recorded {
-            check_cancellation(kind, cancelled)?;
-        }
-        raw.synchronize()?;
-        record_journal(
-            journal,
-            JournalEvent::BeforeWrite {
-                page: replacement.into(),
-            },
-        )?;
-        intent_recorded = true;
-        Ok(())
+    let mut session = radio
+        .enter_mcp()
+        .await
+        .inspect_err(|error| result.exit = SessionExit::after_failed_entry(error).into())?;
+    let intents = Mutex::new(Intents {
+        kind,
+        journal,
+        raw,
+        cancelled,
+        recorded: false,
+    });
+    let before_write = |page: &PageReplacement| {
+        let (intents, page) = (&intents, page.clone());
+        async move { intents.lock().await.save(&page).await }
     };
     let outcome = match plan.menu {
         Some(menu) => {
@@ -637,20 +678,8 @@ async fn operate(
             .map_err(MenuUpdateError::from),
     };
     result.outdated_backup = outcome.as_ref().is_err_and(is_mismatch);
-    result.possible_pages = session
-        .journal()
-        .possibly_written
-        .iter()
-        .copied()
-        .map(PageEvidence::from)
-        .collect();
-    result.verified_pages = session
-        .journal()
-        .verified
-        .iter()
-        .copied()
-        .map(PageEvidence::from)
-        .collect();
+    result.possible_pages = evidence(&session.journal().possibly_written);
+    result.verified_pages = evidence(&session.journal().verified);
     if session.is_ready() {
         result.exit = ExitDisposition::NotAcknowledged;
         match session.exit().await {
@@ -658,22 +687,24 @@ async fn operate(
             Err(error) => result.cleanup_error = Some(Failure::from_error(&error)),
         }
     }
-    result.compared_pages = outcome?
-        .compared_pages
-        .into_iter()
-        .map(PageEvidence::from)
-        .collect();
+    let report = outcome?;
+    result.compared_pages =
+        evidence(&[report.compared_pages, report.already_written_pages.clone()].concat());
+    result.already_written_pages = evidence(&report.already_written_pages);
     Ok(())
+}
+
+fn evidence(pages: &[Page]) -> Vec<PageEvidence> {
+    pages.iter().copied().map(PageEvidence::from).collect()
 }
 
 /// Print how many pages are done, when there are more than 64. The counting
 /// starts after the comparison.
-fn print_progress(progress: Progress) {
+async fn print_progress(progress: Progress) {
     const STEP: usize = 64;
-    if progress.total > STEP
-        && (progress.done.is_multiple_of(STEP) || progress.done == progress.total)
-    {
-        aprintln!("Pages done: {}/{}.", progress.done, progress.total);
+    let Progress { done, total } = progress;
+    if total > STEP && (done.is_multiple_of(STEP) || done == total) {
+        print_in_background(format!("Pages done: {done}/{total}.")).await;
     }
 }
 
@@ -704,7 +735,7 @@ async fn original(
             return recorder;
         }
     };
-    let opened = link.open_session(recorder, false, cancelled).await;
+    let opened = link.open_session(recorder, cancelled).await;
     result.opening = link.take_opening_history();
     let mut transport = match opened {
         Opening::Opened(transport) => transport,
@@ -818,7 +849,7 @@ pub(super) async fn run_workflow(
         } else {
             &finish_required
         };
-        link.verify_post_exit(plan.identity, true, post_exit, cancellation)
+        link.verify_post_exit(plan.identity, post_exit, cancellation)
             .await
     };
     if let Err(error) = record_journal(journal, JournalEvent::Finished { evidence: &result }) {
@@ -952,8 +983,16 @@ pub(super) async fn run_prepared(
     let report_path = directory.join("report.json");
     save_report(&report_path, &report).map_err(|error| CommandError(format!("{} could not be finalized: {error}; retain {}. Writes may have occurred; do not retry or restore blindly", kind.report_noun(), directory.display())))?;
     aprintln!("{}: {}.", kind.report_label(), report_path.display());
-    if !report.workflow.compared_pages.is_empty() {
-        aprintln!("Pages compared: {}.", report.workflow.compared_pages.len());
+    for (what, pages) in [
+        ("Pages compared", &report.workflow.compared_pages),
+        (
+            "Pages already written before",
+            &report.workflow.already_written_pages,
+        ),
+    ] {
+        if !pages.is_empty() {
+            aprintln!("{what}: {}.", pages.len());
+        }
     }
     aprintln!(
         "Pages verified by immediate readback: {}.",

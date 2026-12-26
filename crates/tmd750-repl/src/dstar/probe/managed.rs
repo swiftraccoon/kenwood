@@ -26,7 +26,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cli_console::aprintln;
 use kenwood_tmd750::radio::terminal::{TerminalPlan, TerminalTarget};
-use kenwood_tmd750::transport::reenumeration::is_unambiguous;
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate};
 use kenwood_transport::TransportError;
 use serde::Serialize;
@@ -133,7 +132,7 @@ impl<B: Backend> super::Backend for ProbeBackend<'_, B> {
                     source: io::Error::other(error),
                 }
             })?;
-        if selected != *endpoint || !is_unambiguous(endpoint, &candidates) {
+        if selected != *endpoint || !super::is_only_port(endpoint, &candidates) {
             return Err(TransportError::Open {
                 path: endpoint.path.clone(),
                 source: io::Error::other("modem endpoint metadata changed or became ambiguous"),

@@ -1,8 +1,9 @@
 //! `mcp export`: files made from a backup.
 //!
-//! The library's `file::D750Export` makes the `.d750` files and says which
-//! bytes are not those of the backup: the first ones, which each layout sets,
-//! and those that the backup did not read, which get the fill.
+//! The library's `file::D750File` makes the `.d750` files. `D750Layout::unread`
+//! says which bytes the backup did not read, and
+//! `Configuration::missing_for_import` which of them an import at the radio would
+//! take.
 
 use std::fs::File;
 use std::io::Read;
@@ -13,9 +14,10 @@ use cli_console::aprintln;
 use durable_file::Access;
 use kenwood_tmd750::Profile;
 use kenwood_tmd750::file::{D750File, D750Layout, UnreadFill};
-use kenwood_tmd750::memory::Configuration;
 use kenwood_tmd750::memory::callsign_list::CallsignList;
+use kenwood_tmd750::memory::position::PositionMemory;
 use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind, RepeaterNames};
+use kenwood_tmd750::memory::{AccessPointList, Configuration, PairedDeviceList};
 use kenwood_tmd750::protocol::mcp::regions::STARTUP_BITMAP;
 use kenwood_tmd750::types::Region;
 
@@ -44,7 +46,9 @@ enum ExportCommand {
     /// Write a `.d750` file.
     ///
     /// The official program and the radio (Menu 800) make files of this kind. None
-    /// from this command has been opened with the program or read by a radio yet.
+    /// from this command has been opened with the program or imported by a radio
+    /// yet. Do not import one at the radio (Menu 810): a backup lacks lists that the
+    /// import replaces, among them the paired Bluetooth devices.
     D750(D750Request),
     /// Write the D-STAR repeater list as a card file (Menu 802).
     RepeaterList(ListRequest),
@@ -171,37 +175,20 @@ fn export_callsign_list(request: &ListRequest) -> AppResult<()> {
     save_list(&request.out, &bytes, list.len(), "callsign", 803)
 }
 
-/// The list of `kind` in the backup, with the names and voice codes of its
-/// places.
-fn repeater_list(
-    snapshot: &Snapshot,
-    kind: RepeaterListKind,
-) -> AppResult<(RepeaterList, RepeaterNames)> {
-    let memory = snapshot.configuration();
-    Ok((
-        RepeaterList::read(memory, kind)?,
-        RepeaterNames::read(memory)?,
-    ))
-}
-
 fn export_repeater_list(request: &ListRequest) -> AppResult<()> {
     let snapshot = Snapshot::load(&request.backup)?;
-    let (list, names) = repeater_list(&snapshot, RepeaterListKind::Repeater)?;
+    let memory = snapshot.configuration();
+    let list = RepeaterList::read(memory, RepeaterListKind::Repeater)?;
+    let names = RepeaterNames::read(memory)?;
     let bytes = list.to_repeater_list(&names)?.to_bytes()?;
     save_list(&request.out, &bytes, list.len(), "repeater", 802)
 }
 
 fn export_hotspot_list(request: &ListRequest) -> AppResult<()> {
     let snapshot = Snapshot::load(&request.backup)?;
-    let (list, names) = repeater_list(&snapshot, RepeaterListKind::Hotspot)?;
-    let bytes = list.to_hotspot_list(&names)?.to_bytes()?;
-    save_list(&request.out, &bytes, list.len(), "hotspot", 804)?;
-    if !list.is_empty() {
-        aprintln!(
-            "The radio has exported no populated hotspot list; the rows use the spellings of its repeater list export."
-        );
-    }
-    Ok(())
+    let list = RepeaterList::read(snapshot.configuration(), RepeaterListKind::Hotspot)?;
+    let bytes = list.to_hotspot_list()?.to_bytes()?;
+    save_list(&request.out, &bytes, list.len(), "hotspot", 804)
 }
 
 fn export_startup_picture(request: &PictureRequest) -> AppResult<()> {
@@ -277,15 +264,9 @@ fn export_d750(request: &D750Request) -> AppResult<()> {
     let file = D750File::from_configuration(&configuration, layout, request.fill.into())?;
     let bytes = file.to_bytes();
     durable_file::create_new(&request.out, &bytes, Access::Standard)?;
-    let (name, note) = match request.layout {
-        Layout::Program => (
-            "program",
-            "The official program seeds unread bytes from its current model instead; no exported file has been opened by it.",
-        ),
-        Layout::Radio => (
-            "radio",
-            "The radio's own export holds its stored values in unread bytes instead; loading an exported file on the radio is unverified.",
-        ),
+    let name = match request.layout {
+        Layout::Program => "program",
+        Layout::Radio => "radio",
     };
     let image = file.image_bytes();
     let captured = configuration.pages();
@@ -300,8 +281,32 @@ fn export_d750(request: &D750Request) -> AppResult<()> {
         captured.count()
     );
     print_uncaptured(&layout.unread(&configuration), request.fill);
-    aprintln!("{note}");
+    if let Some(warning) = import_warning(&configuration) {
+        aprintln!("{warning}");
+    }
     Ok(())
+}
+
+/// What an import of a file with these bytes would cost the radio, if anything.
+fn import_warning(configuration: &Configuration) -> Option<String> {
+    if configuration.missing_for_import().is_empty() {
+        return None;
+    }
+    let lists = [
+        ("the position memory", PositionMemory::regions()),
+        ("the paired Bluetooth devices", PairedDeviceList::regions()),
+        ("the Wi-Fi networks", AccessPointList::regions()),
+    ];
+    let missing = lists.iter().filter(|(_, regions)| {
+        let mut regions = regions.iter();
+        regions.any(|region| !configuration.covers(*region))
+    });
+    let mut missing: Vec<&str> = missing.map(|(list, _)| *list).collect();
+    missing.push("other bytes that the radio takes");
+    Some(format!(
+        "Do not import this file at the radio (Menu 810). It lacks: {}. The fill would replace what the radio holds there.",
+        missing.join(", ")
+    ))
 }
 
 fn print_uncaptured(regions: &[Region], fill: Fill) {

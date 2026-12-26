@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kenwood_tmd750::protocol::mcp::{ACK, Header};
+use kenwood_tmd750::protocol::mcp::{ACK, Header, NAK};
 use kenwood_tmd750::transport::{
     DEFAULT_BAUD, KENWOOD_VID, SerialCandidate, TMD750_MAIN_PID, TMD750_PANEL_PID,
 };
@@ -217,7 +217,7 @@ impl Proof {
             Some(&serde_json::json!(bytes)),
             "capture must retain exact dispatched bytes"
         );
-        if bytes.first() == Some(&b'W') {
+        if matches!(bytes.first(), Some(b'W' | b'Z')) {
             assert_eq!(
                 id, 0,
                 "the fresh CAT handle must never issue a memory write"
@@ -256,10 +256,12 @@ impl Proof {
             RecordedPage::from(replacement),
             "intent must retain the exact complete before and after images"
         );
-        assert_eq!(
-            bytes,
-            frame(replacement.page(), replacement.replacement()),
-            "one complete frame must match its recorded intent"
+        assert!(
+            replacement
+                .requests()
+                .iter()
+                .any(|request| request == bytes),
+            "each request must write a part of the page whose intent is recorded"
         );
         Ok(())
     }
@@ -480,6 +482,23 @@ fn compared_script(plan: &MenuUpdatePlan) -> MockTransport {
     mock
 }
 
+/// The parts of the page that change are written, and the page is read back.
+fn write(mock: &mut MockTransport, replacement: &PageReplacement) {
+    for request in replacement.requests() {
+        mock.expect(request, &[ACK]);
+    }
+    read(mock, replacement.page(), replacement.replacement());
+}
+
+/// The request that writes the first part of the page that changes.
+fn first_request(replacement: &PageReplacement) -> Result<Vec<u8>, TestError> {
+    replacement
+        .requests()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the page does not change".into())
+}
+
 fn complete_script(plan: &MenuUpdatePlan) -> MockTransport {
     let mut mock = compared_script(plan);
     for replacement in plan
@@ -487,8 +506,7 @@ fn complete_script(plan: &MenuUpdatePlan) -> MockTransport {
         .iter()
         .filter(|replacement| !replacement.is_noop())
     {
-        mock.expect(frame(replacement.page(), replacement.replacement()), &[ACK]);
-        read(&mut mock, replacement.page(), replacement.replacement());
+        write(&mut mock, replacement);
     }
     mock.expect(b"E", &[ACK]);
     mock
@@ -688,7 +706,7 @@ async fn no_op_compares_every_guard_but_writes_no_pages() -> TestResult {
     assert!(
         !writes(&events, 0)
             .iter()
-            .any(|bytes| bytes.first() == Some(&b'W')),
+            .any(|bytes| matches!(bytes.first(), Some(b'W' | b'Z'))),
         "equal pages must never be dispatched"
     );
     assert!(
@@ -740,7 +758,7 @@ async fn stale_later_before_image_prevents_every_write_and_fresh_open() -> TestR
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unconfirmed_exit_without_a_write_warns_against_a_retry() -> TestResult {
     for entered in [false, true] {
         let mut harness = Harness::new(false)?;
@@ -753,7 +771,11 @@ async fn an_unconfirmed_exit_without_a_write_warns_against_a_retry() -> TestResu
                 }
                 read(&mut script, replacement.page(), &actual);
             }
-            script.expect(b"E", b"?");
+            // The radio goes on waiting for a request, however often the end is sent.
+            for _ in 0..3 {
+                script.expect_hang(b"E");
+                script.expect(&[ACK], &[NAK]);
+            }
             script
         } else {
             let mut script = fresh_script(b"FV 1.02\r", b"GW 0\r");
@@ -775,7 +797,7 @@ async fn an_unconfirmed_exit_without_a_write_warns_against_a_retry() -> TestResu
         assert_eq!(
             result.closing(PlanKind::Menu, Path::new("run")),
             "menu update incomplete; nothing was written, but the radio may still be in \
-             programming mode. Do not retry until it is back in normal operation. Inspect run"
+             programming mode: turn it off and on before the next command. Inspect run"
         );
         assert_released(&harness.events()?, 1);
     }
@@ -823,7 +845,7 @@ async fn current_gateway_and_identity_refuse_programming_entry() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_missing_first_ack_names_the_page_and_stops_the_connection() -> TestResult {
     let mut harness = Harness::new(false)?;
     let first = harness
@@ -833,10 +855,13 @@ async fn a_missing_first_ack_names_the_page_and_stops_the_connection() -> TestRe
         .find(|page| !page.is_noop())
         .ok_or("first changed page missing")?;
     let address = first.page().address().as_u32();
-    let trigger = frame(first.page(), first.replacement());
+    let trigger = first_request(first)?;
     let mut script = compared_script(&harness.plan);
-    script.expect_reads(trigger.clone(), []);
-    script.pend_when_empty();
+    script.expect_hang(trigger.clone());
+    // The radio is asked for a sign of life every 300 ms, for ten seconds.
+    for _ in 0..33 {
+        script.expect_hang(&[ACK]);
+    }
     harness.connection(0)?.mock = script;
     let result = harness.run().await?;
     assert!(
@@ -849,14 +874,16 @@ async fn a_missing_first_ack_names_the_page_and_stops_the_connection() -> TestRe
         result.closing(PlanKind::Menu, Path::new("run")),
         format!(
             "menu update incomplete. Page {address:#07X} possibly written. The radio may still be in \
-            programming mode. Stop sending commands until normal operation is restored. \
-            Do not repeat the write. Inspect run"
+            programming mode: turn it off and on. Then the same command with the same backup \
+            finishes the change. Inspect run"
         ),
         "show both the address and the recovery instruction"
     );
     let events = harness.events()?;
     assert_eq!(
-        writes(&events, 0).last().copied(),
+        writes(&events, 0)
+            .into_iter()
+            .rfind(|bytes| *bytes != [ACK]),
         Some(trigger.as_slice()),
         "write was the last request"
     );
@@ -876,10 +903,9 @@ async fn uncertain_write_retains_previous_verification_and_does_not_exit_or_retr
         .collect::<Vec<_>>();
     let first = changed.first().ok_or("first changed page missing")?;
     let second = changed.get(1).ok_or("second changed page missing")?;
-    let trigger = frame(second.page(), second.replacement());
+    let trigger = first_request(second)?;
     let mut script = compared_script(&harness.plan);
-    script.expect(frame(first.page(), first.replacement()), &[ACK]);
-    read(&mut script, first.page(), first.replacement());
+    write(&mut script, first);
     script.expect(&trigger, b"");
     harness.connection(0)?.mock = script;
     harness.connection(0)?.error_after = Some(trigger);
@@ -905,12 +931,69 @@ async fn uncertain_write_retains_previous_verification_and_does_not_exit_or_retr
     assert_eq!(
         result.closing(PlanKind::Menu, Path::new("run")),
         "menu update incomplete. 2 pages possibly written. The radio may still be in \
-         programming mode. Stop sending commands until normal operation is restored. \
-         Do not repeat the write. Inspect run"
+         programming mode: turn it off and on. Then the same command with the same backup \
+         finishes the change. Inspect run"
     );
     assert_eq!(
         harness.backend.opens, 1,
         "uncertain protocol state must not trigger reconnection"
+    );
+    assert_released(&harness.events()?, 1);
+    Ok(())
+}
+
+/// An earlier run has written the first of the three pages, or all of them.
+#[tokio::test]
+async fn the_same_command_finishes_an_interrupted_change() -> TestResult {
+    for written in [1, 3] {
+        let mut harness = Harness::new(false)?;
+        let mut script = entry_script();
+        let mut missing = Vec::new();
+        let mut changed = 0;
+        for replacement in harness.plan.replacements() {
+            changed += usize::from(!replacement.is_noop());
+            if replacement.is_noop() || changed > written {
+                read(&mut script, replacement.page(), replacement.expected());
+                missing.extend((!replacement.is_noop()).then_some(replacement));
+            } else {
+                read(&mut script, replacement.page(), replacement.replacement());
+            }
+        }
+        for replacement in missing {
+            write(&mut script, replacement);
+        }
+        script.expect(b"E", &[ACK]);
+        harness.connection(0)?.mock = script;
+        let result = harness.run().await?;
+        assert!(result.succeeded(), "{result:?}");
+        assert_eq!(result.already_written_pages.len(), written);
+        assert_eq!(result.verified_pages.len(), 3 - written);
+        assert_eq!(
+            result.compared_pages.len(),
+            harness.plan.replacements().len()
+        );
+        assert_released(&harness.events()?, 2);
+    }
+    Ok(())
+}
+
+/// The radio answers `ID`, but does not take the request for programming mode.
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_is_ignored_leaves_the_radio_in_normal_operation() -> TestResult {
+    let mut harness = Harness::new(false)?;
+    let mut script = fresh_script(b"FV 1.02\r", b"GW 0\r");
+    script.expect_hang(b"0M PROGRAM\r");
+    script.expect(b"ID\r", b"ID TM-D750\r");
+    harness.connection(0)?.mock = script;
+    let result = harness.run().await?;
+    assert!(!result.succeeded(), "{result:?}");
+    assert!(
+        matches!(result.exit, ExitDisposition::NotEntered),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.closing(PlanKind::Menu, Path::new("run")),
+        "menu update incomplete; nothing was written. Inspect run"
     );
     assert_released(&harness.events()?, 1);
     Ok(())
@@ -967,10 +1050,7 @@ async fn cancellation_after_first_intent_finishes_the_approved_batch_and_cat() -
         .iter()
         .find(|page| !page.is_noop())
         .ok_or("changed page missing")?;
-    let cancellation = (
-        frame(first.page(), first.replacement()),
-        Arc::clone(&harness.cancelled),
-    );
+    let cancellation = (first_request(first)?, Arc::clone(&harness.cancelled));
     harness.connection(0)?.cancellation = Some(cancellation);
     let result = harness.run().await?;
     assert!(
@@ -1078,23 +1158,13 @@ async fn panel_endpoint_retries_a_silent_identity_then_requires_gateway_off() ->
         result.succeeded(),
         "the panel endpoint's bounded readiness check must succeed: {result:?}"
     );
-    assert!(
-        matches!(result.post_exit, PostExit::Readiness(_)),
-        "the panel endpoint must use the bounded readiness check"
-    );
-    let (identity, mode) = result
-        .post_exit
-        .gateway_off_evidence()
-        .ok_or("Gateway Off evidence missing")?;
+    let PostExit::Readiness(check) = &result.post_exit else {
+        return Err("the panel endpoint must use the bounded readiness check".into());
+    };
     assert_eq!(
-        identity,
-        harness.plan.identity(),
-        "evidence carries the fresh tuple"
-    );
-    assert_eq!(
-        mode,
-        kenwood_tmd750::DvGatewayMode::Off,
-        "evidence carries Gateway Off"
+        check.gateway_off_evidence(),
+        Some((harness.plan.identity(), kenwood_tmd750::DvGatewayMode::Off)),
+        "the check read the identity and Gateway Off"
     );
     assert_eq!(
         harness.backend.opens, 3,
@@ -1140,10 +1210,6 @@ async fn panel_endpoint_gateway_mismatch_is_terminal_after_a_matched_tuple() -> 
         ),
         "the readiness check retains the Gateway stage: {:?}",
         result.post_exit.outcome()
-    );
-    assert!(
-        result.post_exit.gateway_off_evidence().is_none(),
-        "a mismatch yields no evidence"
     );
     assert_eq!(
         harness.backend.opens, 2,

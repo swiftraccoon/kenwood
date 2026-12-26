@@ -4,11 +4,11 @@
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cli_console::aprintln;
-use kenwood_tmd750::{DvGatewayMode, Identity, McpBackupReport, Radio};
+use kenwood_tmd750::{Identity, McpBackupReport, Radio};
 use kenwood_transport::Transport;
 
 use crate::capture::{CaptureTransport, Failure, TranscriptSummary};
+use crate::mcp::backup::print_progress;
 
 /// What was read, and how the close and the transcript went.
 pub(super) struct Observation {
@@ -27,14 +27,10 @@ impl Observation {
         }
         self.backup
             .as_ref()
-            .filter(|report| completed(report))?
+            .filter(|report| report.has_complete_configuration())?
             .identity
             .as_ref()
     }
-}
-
-fn completed(report: &McpBackupReport) -> bool {
-    report.has_complete_configuration() && report.gateway_mode == Some(DvGatewayMode::Off)
 }
 
 /// A read that is over, with its open connection. Nothing more can be sent.
@@ -49,7 +45,10 @@ impl<T: Transport> PendingClose<T> {
     pub(super) fn ready_to_settle(&mut self, cancelled: &AtomicBool) -> bool {
         self.transport.synchronize().is_ok()
             && !cancelled.load(Ordering::Relaxed)
-            && self.backup.as_ref().is_some_and(completed)
+            && self
+                .backup
+                .as_ref()
+                .is_some_and(McpBackupReport::has_complete_configuration)
     }
 
     /// Close the connection.
@@ -70,7 +69,7 @@ impl<T: Transport> PendingClose<T> {
     }
 }
 
-/// Read every page of the standard configuration, if DV Gateway Mode is Off.
+/// Read every page of the standard configuration.
 ///
 /// `backup` is `None` when the transcript cannot be written or `cancelled` is
 /// already set.
@@ -81,19 +80,10 @@ pub(super) async fn read<T: Transport>(
     let ready = transport.synchronize().is_ok() && !cancelled.load(Ordering::Relaxed);
     let mut radio = Radio::new_bluetooth(transport);
     let backup = if ready {
+        let should_cancel = || cancelled.load(Ordering::Relaxed);
         Some(
             radio
-                .backup_mcp_gateway_off_until_exit(
-                    || cancelled.load(Ordering::Relaxed),
-                    |progress| {
-                        if progress.done == 1
-                            || progress.done % 64 == 0
-                            || progress.done == progress.total
-                        {
-                            aprintln!("Configuration pages: {}/{}.", progress.done, progress.total);
-                        }
-                    },
-                )
+                .backup_mcp_until_exit(should_cancel, print_progress)
                 .await,
         )
     } else {

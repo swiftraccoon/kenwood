@@ -4,7 +4,7 @@
 //! change of one raises the `format_version` of its report.
 
 use kenwood_tmd750::RadioModel;
-use kenwood_tmd750::memory::repeater_list::RepeaterListKind;
+use kenwood_tmd750::memory::repeater_list::{RepeaterListKind, RepeaterMode, RepeaterShift};
 use kenwood_tmd750::memory::{
     TerminalGatewayMode, TerminalGatewayRoute, TerminalMode, TerminalUsbFunction, TerminalUsbRoute,
 };
@@ -59,6 +59,22 @@ pub(crate) const fn repeater_list(value: RepeaterListKind) -> &'static str {
     }
 }
 
+pub(crate) const fn repeater_shift(value: RepeaterShift) -> &'static str {
+    match value {
+        RepeaterShift::Off => "off",
+        RepeaterShift::Minus => "minus",
+        RepeaterShift::Plus => "plus",
+    }
+}
+
+pub(crate) const fn repeater_mode(value: RepeaterMode) -> &'static str {
+    match value {
+        RepeaterMode::Digital => "dv",
+        RepeaterMode::Fm => "fm",
+        RepeaterMode::FmNarrow => "nfm",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +111,11 @@ mod tests {
         assert_eq!(terminal_mode(TerminalMode::Repeater), "Repeater TERM Mode");
         assert_eq!(repeater_list(RepeaterListKind::Repeater), "repeater");
         assert_eq!(repeater_list(RepeaterListKind::Hotspot), "hotspot");
+        assert_eq!(repeater_shift(RepeaterShift::Off), "off");
+        assert_eq!(repeater_shift(RepeaterShift::Minus), "minus");
+        assert_eq!(repeater_shift(RepeaterShift::Plus), "plus");
+        assert_eq!(repeater_mode(RepeaterMode::Digital), "dv");
+        assert_eq!(repeater_mode(RepeaterMode::Fm), "fm");
+        assert_eq!(repeater_mode(RepeaterMode::FmNarrow), "nfm");
     }
 }

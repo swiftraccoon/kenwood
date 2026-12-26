@@ -1,10 +1,11 @@
 //! Channel fields shared by preview and apply.
 
 use clap::Args;
-use kenwood_tmd750::memory::{ChannelEdit, ChannelNameEdit, ChannelNameText, MemoryGroup};
+use kenwood_tmd750::memory::{ChannelEdit, MemoryGroup};
 use kenwood_tmd750::types::{
-    ChannelTone, ChannelTransmit, DcsCode, DigitalCode, DigitalSquelch, Frequency, OffsetFrequency,
-    SelectableMode, StepSize, ToneCode, UrCallsign,
+    ChannelName, ChannelRepeater, ChannelTone, ChannelTransmit, DcsCode, DigitalCode,
+    DigitalSquelch, Frequency, OffsetFrequency, OperatingMode, StepSize, StoredCallsign, ToneCode,
+    UrCallsign,
 };
 
 use crate::cat::{parse_step, parse_switch};
@@ -17,9 +18,9 @@ pub(super) struct Fields {
     /// Receive frequency in MHz, with up to six decimal places.
     #[arg(long, value_name = "MHZ", value_parser = Frequency::from_mhz_str)]
     frequency: Option<Frequency>,
-    /// FM, NFM, AM or DV.
+    /// FM, NFM, AM, DV or DR. DR needs a repeater.
     #[arg(long, value_parser = mode)]
-    mode: Option<SelectableMode>,
+    mode: Option<OperatingMode>,
     /// Signed offset in MHz, for example --offset=-0.600 or --offset=+5. Use 0 for simplex.
     #[arg(long, value_name = "MHZ", value_parser = offset, allow_negative_numbers = true, conflicts_with = "split")]
     offset: Option<ChannelTransmit>,
@@ -50,18 +51,30 @@ pub(super) struct Fields {
     /// D-STAR destination, up to eight characters.
     #[arg(long, value_name = "CALL", value_parser = UrCallsign::new)]
     urcall: Option<UrCallsign>,
+    /// D-STAR repeater with its module (RPT1), such as "N0CALL B", or direct for
+    /// none.
+    #[arg(long, value_name = "CALL|direct", value_parser = callsign)]
+    repeater: Option<StoredCallsign>,
+    /// Gateway of the repeater (RPT2), such as "N0CALL G", for a reflector or a
+    /// repeater elsewhere.
+    #[arg(long, value_name = "CALL", value_parser = callsign, requires = "repeater")]
+    gateway: Option<StoredCallsign>,
+    /// Another repeater of the same zone (RPT2), which sends what the first one
+    /// receives.
+    #[arg(long, value_name = "CALL", value_parser = callsign, requires = "repeater", conflicts_with = "gateway")]
+    other_repeater: Option<StoredCallsign>,
     /// D-STAR squelch (Menu 620).
     #[arg(long, value_name = "off|code|callsign", value_parser = squelch)]
     digital_squelch: Option<DigitalSquelch>,
     /// Code for D-STAR code squelch, 0 to 99 (Menu 621).
     #[arg(long, value_name = "CODE", value_parser = digital_code)]
     digital_code: Option<DigitalCode>,
-    /// Skip the channel during a scan.
+    /// Skip channel 000 to 999 during a scan.
     #[arg(long, value_name = "on|off", value_parser = parse_switch)]
     lockout: Option<bool>,
-    /// One to sixteen printable ASCII characters.
-    #[arg(long, value_parser = ChannelNameText::new, conflicts_with = "clear_name")]
-    name: Option<ChannelNameText>,
+    /// At most 16 characters.
+    #[arg(long, value_parser = ChannelName::new, conflicts_with = "clear_name")]
+    name: Option<ChannelName>,
     /// Remove the channel name.
     #[arg(long)]
     clear_name: bool,
@@ -71,8 +84,10 @@ pub(super) struct Fields {
 }
 
 impl Fields {
-    pub(super) fn edit(&self) -> ChannelEdit {
-        ChannelEdit {
+    /// The edit without a source. Fails for a gateway or another repeater next to
+    /// `--repeater direct`.
+    pub(super) fn edit(&self) -> Result<ChannelEdit, CommandError> {
+        Ok(ChannelEdit {
             source: None,
             frequency: self.frequency,
             mode: self.mode,
@@ -88,21 +103,52 @@ impl Fields {
                 .or_else(|| self.dcs.map(ChannelTone::Dcs))
                 .or(self.cross),
             ur_call: self.urcall.clone(),
+            repeater: self.repeaters()?,
             digital_squelch: self.digital_squelch,
             digital_code: self.digital_code,
             scan_lockout: self.lockout,
             name: self
                 .name
-                .clone()
-                .map(ChannelNameEdit::Set)
-                .or_else(|| self.clear_name.then_some(ChannelNameEdit::Clear)),
+                .or_else(|| self.clear_name.then_some(ChannelName::EMPTY)),
             group: self.group,
-        }
+        })
+    }
+
+    fn repeaters(&self) -> Result<Option<ChannelRepeater>, CommandError> {
+        let Some(repeater) = self.repeater else {
+            return Ok(None);
+        };
+        let direct = repeater == StoredCallsign::DIRECT;
+        Ok(Some(match (self.gateway, self.other_repeater) {
+            (None, None) if direct => ChannelRepeater::Direct,
+            _ if direct => {
+                return Err(CommandError(
+                    "--repeater direct takes no gateway and no other repeater".to_owned(),
+                ));
+            }
+            (Some(gateway), _) => ChannelRepeater::Gateway { repeater, gateway },
+            (None, Some(other)) => ChannelRepeater::IntraZone { repeater, other },
+            (None, None) => ChannelRepeater::Repeater(repeater),
+        }))
     }
 }
 
-fn mode(text: &str) -> Result<SelectableMode, CommandError> {
-    parse_selectable_mode(&text.to_ascii_lowercase())
+fn mode(text: &str) -> Result<OperatingMode, CommandError> {
+    match text.to_ascii_lowercase().as_str() {
+        "dr" => Ok(OperatingMode::Dr),
+        text => parse_selectable_mode(text).map(OperatingMode::from),
+    }
+}
+
+/// A D-STAR callsign with its module in the eighth place, or `DIRECT`. One space
+/// before the module is enough, so `N0CALL B` and `N0CALL  B` are the same.
+fn callsign(text: &str) -> Result<StoredCallsign, CommandError> {
+    let text = text.trim().to_ascii_uppercase();
+    let padded = match text.rsplit_once(' ') {
+        Some((call, module)) if module.len() == 1 => format!("{:<7}{module}", call.trim_end()),
+        _ => text,
+    };
+    StoredCallsign::new(&padded).map_err(|error| CommandError(error.to_string()))
 }
 
 fn offset(text: &str) -> Result<ChannelTransmit, CommandError> {

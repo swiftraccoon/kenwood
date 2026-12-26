@@ -9,7 +9,7 @@ use cli_console::aprintln;
 use kenwood_tmd750::memory::access_point::ACCESS_POINT_LIST_ENTRIES;
 use kenwood_tmd750::memory::{AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{BackupExtra, PageReplacement};
+use kenwood_tmd750::{MemoryPart, PageReplacement};
 use serde_json::{Map, Value};
 
 use super::page_apply::{self, PagePlan, PlanKind};
@@ -212,7 +212,7 @@ impl Edit {
         }
         let mut changed = memory.clone();
         after.store(&mut changed)?;
-        let pages = memory.guarded_replacements(&changed, BackupExtra::AccessPoints.pages())?;
+        let pages = memory.guarded_replacements(&changed, MemoryPart::AccessPoints.pages())?;
         Ok(Prepared {
             before,
             after,

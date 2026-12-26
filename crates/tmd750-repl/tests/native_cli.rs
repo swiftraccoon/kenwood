@@ -174,7 +174,7 @@ fn a_requested_log_is_announced_and_created_in_the_home_directory() -> TestResul
 }
 
 #[test]
-fn native_writes_refuse_before_helper_validation_or_capture() -> TestResult {
+fn a_native_write_refuses_before_helper_validation_or_capture() -> TestResult {
     // macOS reads the backup first; every other host refuses native
     // Bluetooth before reading it.
     let expected = if cfg!(target_os = "macos") {
@@ -182,50 +182,24 @@ fn native_writes_refuse_before_helper_validation_or_capture() -> TestResult {
     } else {
         "native Bluetooth is currently available only on macOS"
     };
-    for command in [
-        vec![
-            "mcp",
-            "menu",
-            "apply",
-            "--backup",
-            "/not/a/backup",
-            "--apply",
-            "--profile",
-            "PM Off",
-            "radio.Beep",
-            "true",
-        ],
-        vec![
-            "mcp",
-            "text",
-            "set",
-            "--backup",
-            "/not/a/backup",
-            "--expect",
-            "OLD",
-            "--apply",
-            "pm-name-1",
-            "NEW",
-        ],
-    ] {
-        let directory = tempfile::tempdir()?;
-        let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
-            .current_dir(directory.path())
-            .args([
-                "--bluetooth-address",
-                "01:23:45:67:89:AB",
-                "--bluetooth-helper",
-                "/not/a/native/helper",
-            ])
-            .args(&command)
-            .output()?;
-        assert!(!result.status.success(), "{command:?}: {result:?}");
-        let stderr = String::from_utf8(result.stderr)?;
-        assert!(stderr.contains(expected), "{stderr}");
-        assert!(!stderr.contains("native Bluetooth supports"), "{stderr}");
-        assert!(!stderr.contains("/not/a/native/helper"), "{stderr}");
-        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
-    }
+    let directory = tempfile::tempdir()?;
+    let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
+        .current_dir(directory.path())
+        .args([
+            "--bluetooth-address",
+            "01:23:45:67:89:AB",
+            "--bluetooth-helper",
+            "/not/a/native/helper",
+        ])
+        .args(["mcp", "menu", "apply", "--backup", "/not/a/backup"])
+        .args(["--apply", "--profile", "PM Off", "radio.Beep", "true"])
+        .output()?;
+    assert!(!result.status.success(), "{result:?}");
+    let stderr = String::from_utf8(result.stderr)?;
+    assert!(stderr.contains(expected), "{stderr}");
+    assert!(!stderr.contains("native Bluetooth supports"), "{stderr}");
+    assert!(!stderr.contains("/not/a/native/helper"), "{stderr}");
+    assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
     Ok(())
 }
 

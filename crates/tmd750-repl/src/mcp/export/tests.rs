@@ -13,8 +13,9 @@ use kenwood_tmd750::memory::repeater_list::{
     CountryIndex, GroupIndex, REPEATER_RECORD_SIZE, RegionIndex, RepeaterList, RepeaterNames,
     RepeaterRecord, VoiceCode,
 };
-use kenwood_tmd750::memory::restore::RestorePlan;
-use kenwood_tmd750::types::{IMAGE_LENGTH, StoredCallsign};
+use kenwood_tmd750::memory::restore::{OperatingModes, RestorePlan};
+use kenwood_tmd750::protocol::mcp::regions::card_import;
+use kenwood_tmd750::types::{DstarCallsign, IMAGE_LENGTH};
 
 use super::*;
 use crate::mcp::snapshot::tests::{changed_backup, fixture, patched_backup, write_new};
@@ -281,10 +282,11 @@ fn the_radio_layout_writes_the_radios_short_file() -> TestResult {
         &radio_header(),
         "the radio's header, with the firmware version at offset 8"
     );
+    let first = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFF];
     assert_eq!(
         image.get(..8),
-        Some([0xFF; 8].as_slice()),
-        "bytes 0 to 5 are 0xFF and the unread bytes 6 and 7 hold the erased fill"
+        Some(first.as_slice()),
+        "bytes 0 to 5 are 0xFF, and bytes 6 and 7 are those of a radio that starts as usual"
     );
     assert_eq!(image.get(8).copied(), Some(0x42), "fixture pages hold 0x42");
     assert_eq!(image.get(48).copied(), Some(0xFF), "the default fill");
@@ -306,14 +308,35 @@ fn the_radio_layout_writes_the_radios_short_file() -> TestResult {
     let zero = D750File::from_bytes(&std::fs::read(&zero)?)?;
     assert_eq!(
         zero.image_bytes().get(..8),
-        Some([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00].as_slice()),
-        "bytes 0 to 5 are 0xFF whatever the fill; bytes 6 and 7 are unread"
+        Some(first.as_slice()),
+        "the fill does not change the first bytes"
     );
     assert_eq!(
         zero.image_bytes().get(48).copied(),
         Some(0x00),
         "the zero fill"
     );
+    Ok(())
+}
+
+#[test]
+fn an_export_says_what_an_import_at_the_radio_would_erase() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let snapshot = Snapshot::load(&backup(directory.path())?)?;
+    let standard = snapshot.configuration();
+    let warning = import_warning(standard).ok_or("a standard backup lacks lists")?;
+    for list in [
+        "Menu 810",
+        "the position memory",
+        "the paired Bluetooth devices",
+        "the Wi-Fi networks",
+    ] {
+        assert!(warning.contains(list), "{warning}");
+    }
+    let pages = card_import().into_iter().flat_map(Region::pages);
+    let pages = pages.map(|page| (page, vec![0; page.len()]));
+    let whole = Configuration::from_pages(standard.identity().clone(), pages)?;
+    assert_eq!(import_warning(&whole), None, "nothing is missing");
     Ok(())
 }
 
@@ -351,8 +374,10 @@ fn both_layouts_round_trip_and_restore_nothing() -> TestResult {
             "the {layout} file parses back byte for byte"
         );
         let saved = crate::mcp::restore::read_d750(&out)?;
+        let current = snapshot.configuration();
+        let plan = RestorePlan::new(current, &saved, &[], OperatingModes::Restore)?;
         assert_eq!(
-            RestorePlan::new(snapshot.configuration(), &saved, &[])?.replacements(),
+            plan.replacements(),
             [],
             "restoring the {layout} file onto its own backup changes no page"
         );
@@ -519,9 +544,9 @@ fn callsign_list_export_writes_the_radios_file_and_never_overwrites() -> TestRes
     );
     let entry = CallsignEntry::new(
         StoredText::new("REF001 C")?,
-        StoredCallsign::new("REF001CL")?,
+        DstarCallsign::new("REF001CL")?,
         StoredText::new("Link reflector 1 C")?,
-    )?;
+    );
     let one = tempfile::tempdir()?;
     let backup = callsign_backup(one.path(), vec![entry])?;
     let out = directory.path().join("one.tsv");
@@ -579,26 +604,26 @@ fn hotspot_list_export_writes_the_radios_file() -> TestResult {
     let out = directory.path().join("one.tsv");
     run(&parse_list("hotspot-list", &backup, &out)?)?;
     let row = "JP1YLA A\tJP1YLA G\tOff\tAkihabara\tTokyo\t434.32\t+\t5\tDigital\tOff\tOff\t\
-               Approx.\t35\t41.97\tN\t139\t46.24\tE\t+09:00\tJPN\tJA1\t\r\n";
+               Approx.\t35\t41.97\tN\t139\t46.24\tE\t+09:00\t\t\t\r\n";
     assert_eq!(
         list_text(&out)?,
         format!("{header}{row}"),
-        "the row of the record, with the voice codes of its country and group"
+        "the row of the record; a hotspot has no voice codes"
     );
     Ok(())
 }
 
 #[test]
-fn a_hotspot_record_without_a_row_writes_no_file() -> TestResult {
+fn a_repeater_without_a_place_writes_no_file() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let mut unobserved = akihabara()?;
-    unobserved[74] = 1;
-    let kind = RepeaterListKind::Hotspot;
-    let backup = list_backup(directory.path(), kind, Some(unobserved))?;
+    let mut record = akihabara()?;
+    record[70..74].fill(0xFF);
+    let kind = RepeaterListKind::Repeater;
+    let backup = list_backup(directory.path(), kind, Some(record))?;
     let out = directory.path().join("refused.tsv");
-    let refused = run(&parse_list("hotspot-list", &backup, &out)?);
+    let refused = run(&parse_list("repeater-list", &backup, &out)?);
     assert!(
-        matches!(&refused, Err(error) if error.to_string().contains("record byte 74")),
+        matches!(&refused, Err(error) if error.to_string().contains("repeater slot 0")),
         "{:?}",
         refused.err().map(|error| error.to_string())
     );
