@@ -42,5 +42,5 @@ jobs:
       - name: Check every package with each of its feature sets
         run: cargo run --quiet -p workspace-policy -- ci
       - name: Compare disposable ext4 images
-        working-directory: tmd750-fw-cli
+        working-directory: crates/tmd750-fw-cli
         run: cargo test --test commands -- --ignored --exact compare_disposable_ext4_images

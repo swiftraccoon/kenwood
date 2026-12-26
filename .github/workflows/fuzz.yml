@@ -3,12 +3,12 @@ name: fuzz
 on:
   pull_request:
     paths:
-      - 'aprs/**'
-      - 'dstar-gateway-core/**'
-      - 'kenwood-card/**'
-      - 'nmea-codec/**'
-      - 'thd75/**'
-      - 'tmd750/**'
+      - 'crates/aprs/**'
+      - 'crates/dstar-gateway-core/**'
+      - 'crates/kenwood-card/**'
+      - 'crates/nmea-codec/**'
+      - 'crates/thd75/**'
+      - 'crates/tmd750/**'
       - '.github/workflows/fuzz.yml'
   workflow_dispatch:
 
@@ -65,9 +65,9 @@ jobs:
       # key rotates with it, but repeat pushes to the same PR reuse it.
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: ${{ matrix.crate }}/fuzz
+          workspaces: crates/${{ matrix.crate }}/fuzz
       - name: Run fuzz target
         env:
           FUZZ_TARGET: ${{ matrix.target }}
         run: cargo +nightly fuzz run "$FUZZ_TARGET" -- -max_total_time=60
-        working-directory: ${{ matrix.crate }}
+        working-directory: crates/${{ matrix.crate }}

@@ -1,6 +1,6 @@
 # CodeQL default-setup configuration for the kenwood workspace.
 #
-# The lodestar/ directory holds the native iOS / macOS Swift app
+# The apps/lodestar/ directory holds the native iOS / macOS Swift app
 # that talks to lodestar-core over UniFFI. Its Xcode project is
 # generated on demand via XcodeGen from project.yml; we don't
 # commit the .xcodeproj, .xcworkspace, or DerivedData/ directories,
@@ -18,4 +18,4 @@
 #   * we move to the advanced CodeQL setup with a per-language
 #     manual build step that runs `xcodegen generate` first.
 paths-ignore:
-  - "lodestar/**"
+  - "apps/lodestar/**"

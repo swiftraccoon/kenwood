@@ -127,7 +127,7 @@ fi
 # with everything and with their crate. The list can be empty, which Bash before
 # 4.4 reports as unset: hence the `+` in the loops over it and over others.
 FUZZ_MANIFESTS=()
-for manifest in */fuzz/Cargo.toml; do
+for manifest in crates/*/fuzz/Cargo.toml; do
     if [ -z "$PKG" ] || grep -qxF "name = \"$PKG\"" "${manifest%/fuzz/*}/Cargo.toml"; then
         FUZZ_MANIFESTS+=("$manifest")
     fi
@@ -264,21 +264,21 @@ fi
 # Bluetooth connection of kenwood-transport and the text recognition of
 # kenwood-thd75, both for macOS. azimuth-core and lodestar-core cannot forbid it
 # for the whole crate, because the code that UniFFI generates needs it, and Cargo
-# does not compile `thd75/probes/`. This check reads the sources of these three,
+# does not compile `crates/thd75/probes/`. This check reads the sources of these three,
 # and finds an exception from the lint in any crate.
 check_unsafe_audit() {
-    local allowlist='^(\./)?(kenwood-transport/src/bluetooth\.rs|thd75/src/screen/vision\.rs):[0-9]+:'
+    local allowlist='^(\./)?crates/(kenwood-transport/src/bluetooth\.rs|thd75/src/screen/vision\.rs):[0-9]+:'
     local suppressions keyword
     suppressions=$(grep -rnE \
         '(allow|expect)[[:space:]]*\([[:space:]]*unsafe_code|^[[:space:]]*unsafe_code[[:space:]]*,?[[:space:]]*$' \
-        ./*/src/ ./*/probes/ ./*/examples/ ./*/tests/ \
-        ./*/fuzz/fuzz_targets/ ./*/build.rs \
+        crates/*/src/ crates/*/probes/ crates/*/examples/ crates/*/tests/ \
+        crates/*/fuzz/fuzz_targets/ crates/*/build.rs \
         --include='*.rs' \
         2>/dev/null | \
         grep -vE "$allowlist" || true)
     keyword=$(grep -rnE \
         'unsafe[[:space:]]*(extern|fn|trait|impl|\{)|#\[[[:space:]]*unsafe[[:space:]]*\(' \
-        azimuth-core/src/ lodestar-core/src/ thd75/probes/ \
+        crates/azimuth-core/src/ crates/lodestar-core/src/ crates/thd75/probes/ \
         --include='*.rs' \
         2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|\*)' || true)
     if [ -n "$suppressions" ] || [ -n "$keyword" ]; then
@@ -309,13 +309,13 @@ run_named "unsafe audit (workspace-wide)" check_unsafe_audit
 # This gate requires a Git checkout to apply those exclusions reliably.
 #
 # Exempt, because their bytes are a contract rather than prose:
-#   thd75/data/mcp_d75_menu_schema.json    generated TH-D75 menu manifest
-#   tmd750/data/mcp_d750_menu_schema.json  generated TM-D750 menu manifest
-#   thd75/src/memory/menu_fields.rs        generated TH-D75 field registry
-#   tmd750/src/memory/menu_fields.rs       generated TM-D750 field registry
-#   mcp-d75-extract/tests/fixtures/        pinned decompilation fixtures
+#   crates/thd75/data/mcp_d75_menu_schema.json    generated TH-D75 menu manifest
+#   crates/tmd750/data/mcp_d750_menu_schema.json  generated TM-D750 menu manifest
+#   crates/thd75/src/memory/menu_fields.rs        generated TH-D75 field registry
+#   crates/tmd750/src/memory/menu_fields.rs       generated TM-D750 field registry
+#   crates/mcp-d75-extract/tests/fixtures/        pinned decompilation fixtures
 check_em_dashes() {
-    local exempt='^thd75/data/mcp_d75_menu_schema\.json$|^tmd750/data/mcp_d750_menu_schema\.json$|^thd75/src/memory/menu_fields\.rs$|^tmd750/src/memory/menu_fields\.rs$|^mcp-d75-extract/tests/fixtures/'
+    local exempt='^crates/(thd75/data/mcp_d75_menu_schema\.json$|tmd750/data/mcp_d750_menu_schema\.json$|(thd75|tmd750)/src/memory/menu_fields\.rs$|mcp-d75-extract/tests/fixtures/)'
     local em file file_list hits grep_status
     local files=()
     if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -634,7 +634,7 @@ start_bg static "shellcheck all tracked shell scripts" check_shell_scripts
 start_bg static "taplo fmt --check tracked and new project TOML" check_toml_format
 
 if [ "$BOOK_BUILD" -eq 1 ]; then
-    start_bg static "mdbook build dstar-gateway/book" mdbook build dstar-gateway/book
+    start_bg static "mdbook build crates/dstar-gateway/book" mdbook build crates/dstar-gateway/book
 fi
 
 # Build the pages of all libraries and programs: `doc FOLDER [ARGUMENT...]`. Pages
@@ -663,17 +663,17 @@ doc() {
 check_azimuth_generated_plists() {
     local tmp mismatch=0
     tmp=$(mktemp -d "$TMP_DIR/plists.XXXXXX")
-    cp azimuth/project.yml azimuth/Signing.xcconfig "$tmp/"
-    cp -R azimuth/Shared azimuth/iPad azimuth/iPadTests azimuth/macOS azimuth/Tests \
-        azimuth/Driver "$tmp/"
+    cp apps/azimuth/project.yml apps/azimuth/Signing.xcconfig "$tmp/"
+    cp -R apps/azimuth/Shared apps/azimuth/iPad apps/azimuth/iPadTests \
+        apps/azimuth/macOS apps/azimuth/Tests apps/azimuth/Driver "$tmp/"
     if ! xcodegen generate --quiet --only-plists \
         --spec "$tmp/project.yml" --project-root "$tmp" --project "$tmp"; then
         rm -rf "$tmp"
         return 1
     fi
     for plist in iPad/Info.plist macOS/Info.plist; do
-        if ! cmp -s "$tmp/$plist" "azimuth/$plist"; then
-            echo "ERROR: azimuth/$plist is stale; regenerate it with xcodegen"
+        if ! cmp -s "$tmp/$plist" "apps/azimuth/$plist"; then
+            echo "ERROR: apps/azimuth/$plist is stale. Regenerate it with xcodegen."
             mismatch=1
         fi
     done
@@ -684,17 +684,17 @@ check_azimuth_generated_plists() {
 check_lodestar_generated_plists() {
     local tmp mismatch=0
     tmp=$(mktemp -d "$TMP_DIR/plists.XXXXXX")
-    cp lodestar/project.yml lodestar/Signing.xcconfig "$tmp/"
-    cp -R lodestar/Shared lodestar/iPad lodestar/macOS lodestar/Tests \
-        lodestar/Driver lodestar/USBProbe "$tmp/"
+    cp apps/lodestar/project.yml apps/lodestar/Signing.xcconfig "$tmp/"
+    cp -R apps/lodestar/Shared apps/lodestar/iPad apps/lodestar/macOS \
+        apps/lodestar/Tests apps/lodestar/Driver apps/lodestar/USBProbe "$tmp/"
     if ! xcodegen generate --quiet --only-plists \
         --spec "$tmp/project.yml" --project-root "$tmp" --project "$tmp"; then
         rm -rf "$tmp"
         return 1
     fi
     for plist in iPad/Info.plist macOS/Info.plist USBProbe/Info.plist; do
-        if ! cmp -s "$tmp/$plist" "lodestar/$plist"; then
-            echo "ERROR: lodestar/$plist is stale; regenerate it with xcodegen"
+        if ! cmp -s "$tmp/$plist" "apps/lodestar/$plist"; then
+            echo "ERROR: apps/lodestar/$plist is stale. Regenerate it with xcodegen."
             mismatch=1
         fi
     done
@@ -705,18 +705,18 @@ check_lodestar_generated_plists() {
 build_and_test_azimuth() {
     check_azimuth_generated_plists || return 1
     env CARGO_BUILD_JOBS="$XCODE_JOBS" \
-        ./azimuth-core/scripts/build-xcframework.sh || return 1
-    (cd azimuth && xcodegen generate --quiet --use-cache \
-        --cache-path ../target/xcodegen-cache/azimuth) || return 1
+        ./crates/azimuth-core/scripts/build-xcframework.sh || return 1
+    (cd apps/azimuth && xcodegen generate --quiet --use-cache \
+        --cache-path ../../target/xcodegen-cache/azimuth) || return 1
     xcodebuild test \
-        -project azimuth/Azimuth.xcodeproj \
+        -project apps/azimuth/Azimuth.xcodeproj \
         -scheme AzimuthMac \
         -destination 'platform=macOS' \
         -derivedDataPath target/xcode-derived/azimuth \
         -jobs "$XCODE_JOBS" \
         COMPILER_INDEX_STORE_ENABLE=NO || return 1
     xcodebuild build \
-        -project azimuth/Azimuth.xcodeproj \
+        -project apps/azimuth/Azimuth.xcodeproj \
         -scheme AzimuthIPad \
         -destination 'generic/platform=iOS' \
         -derivedDataPath target/xcode-derived/azimuth \
@@ -731,18 +731,18 @@ build_and_test_azimuth() {
 build_and_test_lodestar() {
     check_lodestar_generated_plists || return 1
     env CARGO_BUILD_JOBS="$XCODE_JOBS" \
-        ./lodestar-core/scripts/build-xcframework.sh || return 1
-    (cd lodestar && xcodegen generate --quiet --use-cache \
-        --cache-path ../target/xcodegen-cache/lodestar) || return 1
+        ./crates/lodestar-core/scripts/build-xcframework.sh || return 1
+    (cd apps/lodestar && xcodegen generate --quiet --use-cache \
+        --cache-path ../../target/xcodegen-cache/lodestar) || return 1
     xcodebuild test \
-        -project lodestar/Lodestar.xcodeproj \
+        -project apps/lodestar/Lodestar.xcodeproj \
         -scheme LodestarMac \
         -destination 'platform=macOS' \
         -derivedDataPath target/xcode-derived/lodestar \
         -jobs "$XCODE_JOBS" \
         COMPILER_INDEX_STORE_ENABLE=NO || return 1
     xcodebuild build \
-        -project lodestar/Lodestar.xcodeproj \
+        -project apps/lodestar/Lodestar.xcodeproj \
         -scheme LodestarIPad \
         -destination 'generic/platform=iOS' \
         -derivedDataPath target/xcode-derived/lodestar \
@@ -753,7 +753,7 @@ build_and_test_lodestar() {
         CODE_SIGN_IDENTITY= \
         DEVELOPMENT_TEAM= || return 1
     xcodebuild build \
-        -project lodestar/Lodestar.xcodeproj \
+        -project apps/lodestar/Lodestar.xcodeproj \
         -scheme USBProbe \
         -destination 'generic/platform=iOS' \
         -derivedDataPath target/xcode-derived/lodestar \
@@ -810,7 +810,7 @@ join_group test
 
 # nextest runs the tests of all test programs side by side, `cargo test` one
 # program after the other. `--all-targets` includes the tests in examples. The
-# files in `thd75/probes/` are no Cargo targets, because many of them write to a
+# files in `crates/thd75/probes/` are no Cargo targets, because many write to a
 # radio: only the audit of unsafe code reads them.
 for features in ${FEATURE_SETS[@]+"${FEATURE_SETS[@]}"}; do
     read -r -a words <<<"$features"

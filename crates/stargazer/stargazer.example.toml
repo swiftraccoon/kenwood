@@ -1,0 +1,37 @@
+# Copy this file to stargazer.toml in the workspace root and edit the copy.
+# A setting that is not in this file is an error.
+
+# Your callsign. REF reflectors accept it only if it is registered for D-STAR:
+# https://regist.dstargateway.org
+callsign = "N0CALL"
+
+# The directory of the recordings. "recordings" if not set.
+recordings_dir = "recordings"
+
+# Whether each recording gets a WAV file. true if not set.
+write_wav = true
+
+# Of a longer transmission only the beginning is saved. A transmission stays in
+# memory until it ends, with 650 bytes for each second.
+max_capture_seconds = 3600
+
+# How many transmissions a module can have at the same time. With one more, the
+# open ones are saved, and the link is closed and made again.
+max_concurrent_captures = 4
+
+# The module, from A to E, with which your callsign appears on the reflector.
+# "D" if not set.
+local_module = "D"
+
+# A [[record]] table for each reflector.
+[[record]]
+# The name, which is also a part of the directory names: 1 to 7 characters.
+reflector = "REF030"
+# "dplus" for REF, "dextra" for XRF and XLX, "dcs" for DCS reflectors.
+protocol = "dplus"
+# The host name or the IP address.
+host = "ref030.dstargateway.org"
+# The UDP port. If not set, 20001 for dplus, 30001 for dextra, 30051 for dcs.
+port = 20001
+# The modules to record. Each has a link of its own.
+modules = ["C"]

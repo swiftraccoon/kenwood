@@ -38,102 +38,102 @@ cargo run -p thd75-tui               # TH-D75: full screen
 ```
 
 Type `help` at either command prompt or press `?` in the full-screen program.
-For a first Rust program, see the [TM-D750](tmd750/README.md) or
-[TH-D75](thd75/README.md) quick start. Browse the
+For a first Rust program, see the [TM-D750](crates/tmd750/README.md) or
+[TH-D75](crates/thd75/README.md) quick start. Browse the
 [API documentation for all crates](https://swiftraccoon.github.io/kenwood/).
 
 ## Radios
 
 | | TH-D75 | TM-D750 |
 | --- | --- | --- |
-| Control the radio from Rust | [`kenwood-thd75`](thd75/) | [`kenwood-tmd750`](tmd750/) |
-| Type commands or use a screen reader | [`thd75-repl`](thd75-repl/) | [`tmd750-repl`](tmd750-repl/) |
-| Use a full-screen terminal | [`thd75-tui`](thd75-tui/) | |
+| Control the radio from Rust | [`kenwood-thd75`](crates/thd75/) | [`kenwood-tmd750`](crates/tmd750/) |
+| Type commands or use a screen reader | [`thd75-repl`](crates/thd75-repl/) | [`tmd750-repl`](crates/tmd750-repl/) |
+| Use a full-screen terminal | [`thd75-tui`](crates/thd75-tui/) | |
 | Firmware accepted for memory writes | `1.03`, `1.03.000` or patched `1.03.AZM` | `1.02`, radio type `K,2,1` |
 
-The [TH-D75 hardware checks](thd75/HARDWARE.md) cover the TH-D75A. The
+The [TH-D75 hardware checks](crates/thd75/HARDWARE.md) cover the TH-D75A. The
 TH-D75E has different transmit ranges and remains untested.
 
 ### TH-D75 apps for macOS and iPadOS
 
 | App | What it does | Rust library |
 | --- | --- | --- |
-| [Azimuth](azimuth/) | Manages memories, settings and APRS. With firmware `1.03.AZM` it also shows the radio's screen and sends key presses. | [`azimuth-core`](azimuth-core/) |
-| [Lodestar](lodestar/) | Plays calls from D-STAR reflectors without a radio or relays voice in both directions with a TH-D75. | [`lodestar-core`](lodestar-core/) |
+| [Azimuth](apps/azimuth/) | Manages memories, settings and APRS. With firmware `1.03.AZM` it also shows the radio's screen and sends key presses. | [`azimuth-core`](crates/azimuth-core/) |
+| [Lodestar](apps/lodestar/) | Plays calls from D-STAR reflectors without a radio or relays voice in both directions with a TH-D75. | [`lodestar-core`](crates/lodestar-core/) |
 
 ### TM-D750 firmware and emulation
 
 | Crate | What it does |
 | --- | --- |
-| [`tmd750-fw`](tmd750-fw/) | Reads firmware releases, verifies images and compares filesystems |
-| [`tmd750-fw-cli`](tmd750-fw-cli/) | Inspects firmware files and extracts components from the command line |
-| [`tmd750-panel`](tmd750-panel/) | Parses commands and configuration files for the Linux operation panel |
-| [`tmd750-emu`](tmd750-emu/) | Runs main-unit firmware on an emulated radio with the `unicorn` feature |
-| [`tmd750-emu-cli`](tmd750-emu-cli/) | Sends commands to the emulated radio and prepares or runs panel programs in QEMU |
+| [`tmd750-fw`](crates/tmd750-fw/) | Reads firmware releases, verifies images and compares filesystems |
+| [`tmd750-fw-cli`](crates/tmd750-fw-cli/) | Inspects firmware files and extracts components from the command line |
+| [`tmd750-panel`](crates/tmd750-panel/) | Parses commands and configuration files for the Linux operation panel |
+| [`tmd750-emu`](crates/tmd750-emu/) | Runs main-unit firmware on an emulated radio with the `unicorn` feature |
+| [`tmd750-emu-cli`](crates/tmd750-emu-cli/) | Sends commands to the emulated radio and prepares or runs panel programs in QEMU |
 
 ### Libraries and tools for both radios
 
 | Crate | What it does |
 | --- | --- |
-| [`kenwood-transport`](kenwood-transport/) | Provides serial, Bluetooth and scripted test connections |
-| [`kenwood-schema`](kenwood-schema/) | Encodes and decodes memory fields and looks up CTCSS tones and DCS codes by index |
-| [`kenwood-card`](kenwood-card/) | Reads and writes microSD card formats, including repeater lists and screen captures |
-| [`mcp-d75-extract`](mcp-d75-extract/) | Generates menu schemas and Rust field tables from Kenwood's programming software |
+| [`kenwood-transport`](crates/kenwood-transport/) | Provides serial, Bluetooth and scripted test connections |
+| [`kenwood-schema`](crates/kenwood-schema/) | Encodes and decodes memory fields and looks up CTCSS tones and DCS codes by index |
+| [`kenwood-card`](crates/kenwood-card/) | Reads and writes microSD card formats, including repeater lists and screen captures |
+| [`mcp-d75-extract`](crates/mcp-d75-extract/) | Generates menu schemas and Rust field tables from Kenwood's programming software |
 
 ## Packet radio and GPS
 
 | Crate | What it does |
 | --- | --- |
-| [`ax25-codec`](ax25-codec/) | Reads and writes AX.25 packets as bytes or text (`no_std` with `alloc`) |
-| [`kiss-tnc`](kiss-tnc/) | Encodes and decodes KISS frames (`no_std` with `alloc`) |
-| [`kiss-link`](kiss-link/) | Sends and receives AX.25 packets through a KISS modem with Tokio |
-| [`nmea-codec`](nmea-codec/) | Parses GPS sentences and tracks and calculates distance and bearing |
-| [`aprs`](aprs/) | Reads and builds APRS packets and D-PRS sentences, tracks stations and schedules messages and beacons |
-| [`aprs-is`](aprs-is/) | Connects to APRS-IS servers over TCP |
-| [`aprs-station`](aprs-station/) | Runs a station over a packet port and provides digipeater and Internet gateway rules |
+| [`ax25-codec`](crates/ax25-codec/) | Reads and writes AX.25 packets as bytes or text (`no_std` with `alloc`) |
+| [`kiss-tnc`](crates/kiss-tnc/) | Encodes and decodes KISS frames (`no_std` with `alloc`) |
+| [`kiss-link`](crates/kiss-link/) | Sends and receives AX.25 packets through a KISS modem with Tokio |
+| [`nmea-codec`](crates/nmea-codec/) | Parses GPS sentences and tracks and calculates distance and bearing |
+| [`aprs`](crates/aprs/) | Reads and builds APRS packets and D-PRS sentences, tracks stations and schedules messages and beacons |
+| [`aprs-is`](crates/aprs-is/) | Connects to APRS-IS servers over TCP |
+| [`aprs-station`](crates/aprs-station/) | Runs a station over a packet port and provides digipeater and Internet gateway rules |
 
 ## Digital voice modems
 
 | Crate | What it does |
 | --- | --- |
-| [`mmdvm-core`](mmdvm-core/) | Encodes and decodes MMDVM frames and parses modem version and status replies |
-| [`mmdvm`](mmdvm/) | Runs a modem session with Tokio. The optional `dstar` feature adds D-STAR reception and transmission. |
+| [`mmdvm-core`](crates/mmdvm-core/) | Encodes and decodes MMDVM frames and parses modem version and status replies |
+| [`mmdvm`](crates/mmdvm/) | Runs a modem session with Tokio. The optional `dstar` feature adds D-STAR reception and transmission. |
 
 ## Audio and signal processing
 
 | Crate | What it does |
 | --- | --- |
-| [`if-dsp`](if-dsp/) | Demodulates SSB, CW and AM from an intermediate frequency and computes spectra |
-| [`mbelib-rs`](mbelib-rs/) | Decodes D-STAR AMBE 3600×2400 voice frames, with optional encoding and audio enhancement |
-| [`thd75-listen`](thd75-listen/) | Receives SSB, CW and AM over TH-D75 USB audio and D-STAR voice over Bluetooth. Plays DPlus reflectors and D-STAR recordings without a radio. |
+| [`if-dsp`](crates/if-dsp/) | Demodulates SSB, CW and AM from an intermediate frequency and computes spectra |
+| [`mbelib-rs`](crates/mbelib-rs/) | Decodes D-STAR AMBE 3600×2400 voice frames, with optional encoding and audio enhancement |
+| [`thd75-listen`](crates/thd75-listen/) | Receives SSB, CW and AM over TH-D75 USB audio and D-STAR voice over Bluetooth. Plays DPlus reflectors and D-STAR recordings without a radio. |
 
 ## D-STAR reflectors
 
 | Crate | What it does |
 | --- | --- |
-| [`dstar-gateway-core`](dstar-gateway-core/) | Handles DPlus, DExtra and DCS packets, sessions and slow data without I/O |
-| [`dstar-gateway`](dstar-gateway/) | Connects to reflectors with Tokio or the optional `blocking` feature |
-| [`dstar-gateway-server`](dstar-gateway-server/) | Serves all three protocols and includes the `polaris` test reflector |
-| [`sextant`](sextant/) | Lets you listen and talk on a reflector from a desktop computer |
-| [`stargazer`](stargazer/) | Records calls and surveys reflector activity |
+| [`dstar-gateway-core`](crates/dstar-gateway-core/) | Handles DPlus, DExtra and DCS packets, sessions and slow data without I/O |
+| [`dstar-gateway`](crates/dstar-gateway/) | Connects to reflectors with Tokio or the optional `blocking` feature |
+| [`dstar-gateway-server`](crates/dstar-gateway-server/) | Serves all three protocols and includes the `polaris` test reflector |
+| [`sextant`](crates/sextant/) | Lets you listen and talk on a reflector from a desktop computer |
+| [`stargazer`](crates/stargazer/) | Records calls and surveys reflector activity |
 
 ## DMR over BrandMeister
 
 | Crate | What it does |
 | --- | --- |
-| [`dmr-rewind-core`](dmr-rewind-core/) | Encodes and decodes REWIND packets without I/O |
-| [`dmr-rewind`](dmr-rewind/) | Receives calls from a BrandMeister server with Tokio |
-| [`pulsar`](pulsar/) | Records talkgroup calls and private calls to selected DMR IDs |
+| [`dmr-rewind-core`](crates/dmr-rewind-core/) | Encodes and decodes REWIND packets without I/O |
+| [`dmr-rewind`](crates/dmr-rewind/) | Receives calls from a BrandMeister server with Tokio |
+| [`pulsar`](crates/pulsar/) | Records talkgroup calls and private calls to selected DMR IDs |
 
 ## Shared utilities and development tools
 
 | Crate | What it does |
 | --- | --- |
-| [`cli-console`](cli-console/) | Handles terminal output, log files, environment variables and exit codes |
-| [`durable-file`](durable-file/) | Creates, replaces and locks files |
-| [`recorder-core`](recorder-core/) | Shares archive formats, recording files and reconnect delays between Pulsar and Stargazer |
-| [`checked-newtype`](checked-newtype/) | Implements standard traits for validated values through macros |
-| [`workspace-policy`](workspace-policy/) | Checks the package list, lint settings, feature sets and documentation |
+| [`cli-console`](crates/cli-console/) | Handles terminal output, log files, environment variables and exit codes |
+| [`durable-file`](crates/durable-file/) | Creates, replaces and locks files |
+| [`recorder-core`](crates/recorder-core/) | Shares archive formats, recording files and reconnect delays between Pulsar and Stargazer |
+| [`checked-newtype`](crates/checked-newtype/) | Implements standard traits for validated values through macros |
+| [`workspace-policy`](crates/workspace-policy/) | Checks the package list, lint settings, feature sets and documentation |
 
 ## Building
 
@@ -154,25 +154,26 @@ cargo test --workspace
 
 GPL-2.0-or-later. Work of others:
 
-- [`mmdvm`](mmdvm/) and [`mmdvm-core`](mmdvm-core/): parts come from
+- [`mmdvm`](crates/mmdvm/) and [`mmdvm-core`](crates/mmdvm-core/) use parts of
   [MMDVMHost](https://github.com/g4klx/MMDVMHost) by Jonathan Naylor G4KLX
   (2015–2026, GPL-2.0-or-later).
-- [`dstar-gateway-core`](dstar-gateway-core/): constants of the protocols and
-  times of the sessions come from
+- [`dstar-gateway-core`](crates/dstar-gateway-core/) uses protocol constants
+  and session timings from
   [ircDDBGateway](https://github.com/g4klx/ircDDBGateway) by Jonathan Naylor
   G4KLX (GPL-2.0-or-later) and [xlxd](https://github.com/LX3JL/xlxd) by LX3JL
   and contributors (GPL-3.0-or-later).
-- [`mbelib-rs`](mbelib-rs/): a port of
+- [`mbelib-rs`](crates/mbelib-rs/) is a port of
   [mbelib](https://github.com/szechyjs/mbelib) and
   [DSD](https://github.com/szechyjs/dsd) by szechyjs (ISC), passed on under the
   GPL as in [mbelib-neo](https://github.com/arancormonk/mbelib-neo) by
   arancormonk. The optional encoder has code of OP25 (GPL-3.0-or-later).
-- [`aprs`](aprs/): SmartBeaconing is an algorithm of Tony Arnerich KD7TA and
-  Steve Bragg KA9MVA (HamHUD).
-- [`dmr-rewind-core`](dmr-rewind-core/): written for this repository, and
-  compared with BrandMeister's
+- [`aprs`](crates/aprs/) uses the SmartBeaconing algorithm of Tony Arnerich
+  KD7TA and Steve Bragg KA9MVA (HamHUD).
+- [`dmr-rewind-core`](crates/dmr-rewind-core/) was written for this repository
+  and compared with BrandMeister's
   [go-brandmeister](https://github.com/BrandMeister/go-brandmeister),
   [DigestPlay](https://github.com/BrandMeister/DigestPlay) and
   [callrec](https://github.com/BrandMeister/callrec).
-- [`kiss-tnc`](kiss-tnc/) and [`ax25-codec`](ax25-codec/) follow the public
-  specifications of KISS (Chepponis and Karn, 1987) and AX.25 2.2 (TAPR, 1998).
+- [`kiss-tnc`](crates/kiss-tnc/) and [`ax25-codec`](crates/ax25-codec/) follow
+  the public specifications of KISS (Chepponis and Karn, 1987) and AX.25 2.2
+  (TAPR, 1998).

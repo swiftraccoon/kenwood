@@ -3,6 +3,11 @@
 The workspace follows [RUST_STANDARDS.md](RUST_STANDARDS.md). Read the root and
 affected crates' `AGENTS.md` files before editing.
 
+Rust libraries, command-line programs and development tools live in
+[`crates/`](crates/). The native app projects live in [`apps/`](apps/).
+List each new Rust package in both `Cargo.toml` and `.config/rust-policy.toml`
+using its path from the repository root.
+
 ## Toolchain and checks
 
 Packages require Rust 1.99 or later. Use the pinned Rust 1.99.1 compiler and its
