@@ -90,7 +90,7 @@ pub(crate) const fn flag_region(slot: u16) -> Region {
 }
 
 /// The record of a slot. A page has six, and 16 unused bytes.
-const fn record_region(slot: u16) -> Region {
+pub(crate) const fn record_region(slot: u16) -> Region {
     let slot = slot as u32;
     let start = 0x4000 + 256 * (slot / 6) + 40 * (slot % 6);
     Region::const_new(start, start + 40)

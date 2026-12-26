@@ -6,8 +6,8 @@ use std::time::Duration;
 use kenwood_transport::{Transport, TransportError};
 use tokio::time::Instant;
 
-use super::{MAX_CAT_LINE_BYTES, OUTPUT_LINES_KEPT, ProtocolState, Radio, programming};
-use crate::error::{Error, McpError, ProtocolError, TimeoutOperation};
+use super::{MAX_CAT_LINE_BYTES, OUTPUT_LINES_KEPT, ProtocolState, Radio};
+use crate::error::{Error, ProtocolError, TimeoutOperation};
 use crate::pc_output::PcOutput;
 use crate::protocol::cat::{LINE_TERMINATOR, Response};
 
@@ -158,34 +158,6 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Read `len` bytes in programming mode. What has arrived beyond them stays for
-    /// the next call, and so does everything when this future is dropped.
-    ///
-    /// When they do not come after a pause that may have ended the session, this is
-    /// a [`McpError::SessionExpired`].
-    pub(crate) async fn read_exact(
-        &mut self,
-        len: usize,
-        operation: TimeoutOperation,
-    ) -> Result<Vec<u8>, Error> {
-        let timeout = self.timeout();
-        tokio::time::timeout(timeout, async {
-            while self.receive_buffer.len() < len {
-                self.receive_more().await?;
-            }
-            Ok(self.receive_buffer.drain(..len).collect())
-        })
-        .await
-        .map_err(|_| {
-            if programming::may_have_expired(self.silence) {
-                let silence = self.silence;
-                McpError::SessionExpired { silence }.into()
-            } else {
-                Error::Timeout { operation, timeout }
-            }
-        })?
-    }
-
     /// Keep `line` when the radio sent it by itself.
     fn keep_output(&mut self, line: &[u8]) -> bool {
         PcOutput::from_line(line)
@@ -264,6 +236,7 @@ impl<T: Transport> Radio<T> {
         }
     }
 
+    /// Wait for more bytes and add them to the received ones.
     pub(super) async fn receive_more(&mut self) -> Result<(), Error> {
         let mut buffer = [0; 256];
         let count = self

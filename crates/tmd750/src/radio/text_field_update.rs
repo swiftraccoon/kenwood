@@ -19,7 +19,8 @@ use crate::memory::{
     TextFieldUpdate, TextFieldUpdateError, TextFieldUpdateEvent, TextFieldUpdateSession,
     TextFieldUpdateStatus, TextValue,
 };
-use crate::radio::probe::{McpProbeExit, McpProbeSegment};
+use crate::radio::probe::McpProbeSegment;
+use crate::radio::session::SessionExit;
 use crate::types::{Address, DvGatewayMode, PAGE_SIZE, Page};
 use kenwood_transport::Transport;
 
@@ -113,7 +114,7 @@ pub struct TextFieldUpdateSessionReport {
     /// The pages that were read, in order.
     pub segments: Vec<McpProbeSegment>,
     /// How programming mode ended.
-    pub exit: McpProbeExit,
+    pub exit: SessionExit,
     /// Whether the page was written.
     pub write: TextFieldUpdateWriteDisposition,
     /// The state of the update after this session.
@@ -134,7 +135,7 @@ impl TextFieldUpdateSessionReport {
             gateway_mode: None,
             entry_reply: None,
             segments: Vec::new(),
-            exit: McpProbeExit::NotEntered,
+            exit: SessionExit::NotEntered,
             write: TextFieldUpdateWriteDisposition::NotAttempted,
             status,
             outcome: TextFieldUpdateSessionOutcome::AwaitingCatVerification,
@@ -377,7 +378,7 @@ impl<T: Transport> Radio<T> {
                 return Ok(());
             }
         }
-        report.exit = McpProbeExit::RecoveryRequired;
+        report.exit = SessionExit::RecoveryRequired;
         let session = self
             .enter_mcp()
             .await
@@ -541,9 +542,9 @@ impl<T: Transport> Radio<T> {
             Err(error) => Err(error),
         };
         match result {
-            Ok(()) => report.exit = McpProbeExit::Acknowledged,
+            Ok(()) => report.exit = SessionExit::Acknowledged,
             Err(error) => {
-                report.exit = McpProbeExit::NotAcknowledged;
+                report.exit = SessionExit::NotAcknowledged;
                 if matches!(report.outcome, Outcome::Failed { .. }) {
                     report.cleanup_error = Some(error);
                 } else {

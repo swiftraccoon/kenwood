@@ -35,8 +35,8 @@ use kenwood_tmd750::protocol::mcp::{ACK, Header};
 use kenwood_tmd750::radio::SESSION_IDLE_LIMIT;
 use kenwood_tmd750::types::PhysicalChannel;
 use kenwood_tmd750::{
-    Address, Error, FirmwareIdentity, Identity, McpError, McpProbeExit, Page, Radio, RadioModel,
-    RadioType, TextFieldUpdateSessionError, TextFieldUpdateSessionOutcome,
+    Address, Error, FirmwareIdentity, Identity, McpError, Page, Radio, RadioModel, RadioType,
+    SessionExit, TextFieldUpdateSessionError, TextFieldUpdateSessionOutcome,
     TextFieldUpdateSessionReport, TextFieldUpdateSessionStage, TextFieldUpdateWriteDisposition,
 };
 use kenwood_transport::{MockTransport, Transport, TransportError};
@@ -232,7 +232,7 @@ fn assert_session_success(report: &TextFieldUpdateSessionReport, update: &Channe
     );
     assert_eq!(
         report.exit,
-        McpProbeExit::Acknowledged,
+        SessionExit::Acknowledged,
         "exit must be acknowledged"
     );
     assert!(
@@ -348,7 +348,7 @@ async fn firmware_or_type_mismatch_prevents_entry_and_the_intent_journal() -> Te
             report.outcome
         );
         assert!(report.entry_reply.is_none(), "MCP must not be entered");
-        assert_eq!(report.exit, McpProbeExit::NotEntered);
+        assert_eq!(report.exit, SessionExit::NotEntered);
         assert_eq!(report.write, TextFieldUpdateWriteDisposition::NotAttempted);
         assert_eq!(report.status, TextFieldUpdateStatus::NotWritten);
         assert_eq!(intents.get(), 0, "no intent may be recorded");
@@ -390,7 +390,7 @@ async fn whole_page_drift_refuses_w_without_merging_and_still_exits() -> TestRes
         report.outcome
     );
     assert_eq!(report.write, TextFieldUpdateWriteDisposition::NotAttempted);
-    assert_eq!(report.exit, McpProbeExit::Acknowledged);
+    assert_eq!(report.exit, SessionExit::Acknowledged);
     assert_eq!(report.status, TextFieldUpdateStatus::NotWritten);
     assert_eq!(intents.get(), 0, "no intent may be recorded");
     assert_eq!(report.segments.len(), 2);
@@ -429,7 +429,7 @@ async fn failed_intent_journal_prevents_w_and_exits() -> TestResult {
         TextFieldUpdateStatus::NotWritten,
         "an unrecorded intent leaves no write risk"
     );
-    assert_eq!(report.exit, McpProbeExit::Acknowledged);
+    assert_eq!(report.exit, SessionExit::Acknowledged);
     assert!(update.next_session().is_err(), "the update must halt");
     radio.into_transport().assert_complete();
     Ok(())
@@ -475,7 +475,7 @@ async fn missing_write_ack_sends_no_readback_exit_retry_or_rollback() -> TestRes
     );
     assert_eq!(
         report.exit,
-        McpProbeExit::RecoveryRequired,
+        SessionExit::RecoveryRequired,
         "an uncertain exchange sends no E"
     );
     assert_eq!(
@@ -507,6 +507,9 @@ async fn a_slow_journal_is_followed_by_a_page_read_before_the_write() -> TestRes
             mock.expect(b"E", &[ACK]);
         } else {
             mock.expect_hang(&Header::read_request(small));
+            for zeros in [0, 239, 0] {
+                mock.expect_hang([vec![0; zeros], vec![ACK]].concat());
+            }
         }
         let mut radio = Radio::new(mock);
         radio.set_timeout(Duration::from_millis(100));
@@ -522,7 +525,7 @@ async fn a_slow_journal_is_followed_by_a_page_read_before_the_write() -> TestRes
             .await;
         if listening {
             assert_eq!(report.write, TextFieldUpdateWriteDisposition::Acknowledged);
-            assert_eq!(report.exit, McpProbeExit::Acknowledged);
+            assert_eq!(report.exit, SessionExit::Acknowledged);
         } else {
             assert!(
                 matches!(
@@ -537,7 +540,7 @@ async fn a_slow_journal_is_followed_by_a_page_read_before_the_write() -> TestRes
                 "{report:?}"
             );
             assert_eq!(report.write, TextFieldUpdateWriteDisposition::NotAttempted);
-            assert_eq!(report.exit, McpProbeExit::RecoveryRequired);
+            assert_eq!(report.exit, SessionExit::RecoveryRequired);
         }
         radio.into_transport().assert_complete();
     }
@@ -590,7 +593,7 @@ async fn pre_write_cancellation_prevents_intent_at_the_first_and_last_boundary()
     );
     assert_eq!(intents.get(), 0, "no intent may be recorded");
     assert_eq!(report.write, TextFieldUpdateWriteDisposition::NotAttempted);
-    assert_eq!(report.exit, McpProbeExit::Acknowledged);
+    assert_eq!(report.exit, SessionExit::Acknowledged);
     assert_eq!(report.status, TextFieldUpdateStatus::NotWritten);
     assert!(update.next_session().is_err(), "a cancelled update halts");
     radio.into_transport().assert_complete();

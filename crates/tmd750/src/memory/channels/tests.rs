@@ -51,7 +51,9 @@ fn changed(
     channels.store(&mut after)?;
     let pages = before.replacements(&after)?;
     let pages = pages.iter().map(|page| page.page().address().as_u32());
-    Ok((after, pages.collect()))
+    let mut pages: Vec<u32> = pages.collect();
+    pages.sort_unstable();
+    Ok((after, pages))
 }
 
 fn regular(number: u16) -> Result<MemoryChannelAddress, ValidationError> {

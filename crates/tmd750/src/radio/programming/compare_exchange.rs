@@ -2,6 +2,7 @@
 
 use std::{fmt, io};
 
+use super::exchange::{halves, write_request};
 use super::{McpSession, Progress};
 use crate::error::{Error, McpError, McpWriteOperation};
 use crate::protocol::mcp::regions;
@@ -76,15 +77,88 @@ impl PageReplacement {
     pub fn is_noop(&self) -> bool {
         self.expected == self.replacement
     }
+
+    /// The change that takes this one back.
+    ///
+    /// To take several back, reverse their order as well:
+    ///
+    /// ```
+    /// use kenwood_tmd750::PageReplacement;
+    ///
+    /// fn take_back(changes: &[PageReplacement]) -> Vec<PageReplacement> {
+    ///     changes.iter().rev().map(PageReplacement::reversed).collect()
+    /// }
+    /// ```
+    #[must_use]
+    pub fn reversed(&self) -> Self {
+        Self {
+            page: self.page,
+            expected: self.replacement.clone(),
+            replacement: self.expected.clone(),
+        }
+    }
+
+    /// The requests that write it, in the order in which a session sends them. The
+    /// radio confirms each with [`ACK`](crate::protocol::mcp::ACK).
+    ///
+    /// A page is divided at its byte 128, and only the parts that change go out.
+    /// This is for tests that play the radio:
+    ///
+    /// ```
+    /// use kenwood_tmd750::protocol::mcp::ACK;
+    /// use kenwood_tmd750::{Address, Page, PageReplacement};
+    /// use kenwood_transport::MockTransport;
+    ///
+    /// let page = Page::new(Address::new(512)?, 256)?;
+    /// let old = [0; 256];
+    /// let mut new = old;
+    /// new[200] = 7;
+    /// let change = PageReplacement::new(page, &old, &new)?;
+    ///
+    /// let requests = change.requests();
+    /// assert_eq!(requests.len(), 1, "the first half does not change");
+    ///
+    /// let mut radio = MockTransport::new();
+    /// for request in requests {
+    ///     radio.expect(request, &[ACK]);
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn requests(&self) -> Vec<Vec<u8>> {
+        halves(self.page)
+            .filter_map(|(half, range)| {
+                let new = self.replacement.get(range.clone())?;
+                (self.expected.get(range) != Some(new)).then(|| write_request(half, new))
+            })
+            .collect()
+    }
+
+    /// The first byte of `current` that is not the expected one, in a part of the
+    /// page that does not hold its new bytes either.
+    fn first_foreign_byte(&self, current: &[u8]) -> Option<usize> {
+        halves(self.page).find_map(|(_, range)| {
+            let start = range.start;
+            let part = current.get(range.clone())?;
+            if self.replacement.get(range.clone()) == Some(part) {
+                return None;
+            }
+            Some(start + first_difference(self.expected.get(range)?, part)?)
+        })
+    }
 }
 
 /// What one call has compared and written, in the order of its pages.
 ///
+/// Each page is in [`Self::compared_pages`] or in [`Self::already_written_pages`].
 /// [`McpSession::journal`] has what the whole session has written.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpCompareExchangeReport {
-    /// Pages that held the expected bytes.
+    /// Pages that held the expected bytes. One that was being written when an
+    /// earlier call was interrupted can hold a part of its new bytes already.
     pub compared_pages: Vec<Page>,
+    /// Pages that held their new bytes already, so that they were not written.
+    pub already_written_pages: Vec<Page>,
     /// Pages that were written and read back.
     pub verified_pages: Vec<Page>,
     /// Pages that were compared only, because their new bytes are the old ones.
@@ -147,24 +221,62 @@ fn validate_disjoint(pages: &[Page]) -> Result<(), McpError> {
     Ok(())
 }
 
+/// The place of the first byte in which two pages differ.
+fn first_difference(one: &[u8], other: &[u8]) -> Option<usize> {
+    one.iter().zip(other).position(|(one, other)| one != other)
+}
+
 impl<T: Transport> McpSession<'_, T> {
     /// Write pages, if all of them still hold the expected bytes.
     ///
-    /// It reads all pages and compares them. If one differs, nothing is written.
-    /// Then it takes the pages that change one after the other: it calls
+    /// It reads all pages and compares them. If one holds other bytes, nothing is
+    /// written. Then it takes the pages that change in the given order: it calls
     /// `before_write`, writes the page and reads it back. `progress` is called
     /// after each page.
     ///
+    /// A page that holds its new bytes already is skipped, and so is a half of a
+    /// page. So when a call was interrupted, another one with the same pages
+    /// finishes the change, also in a later session. One with the pages
+    /// [`reversed`](PageReplacement::reversed) takes it back.
+    ///
     /// Save the old bytes in `before_write`, in a file that is synchronized with
     /// the disk; [`PageReplacement`] has them. When it returns an error, the page
-    /// is not written. The radio waits while `before_write` and `progress` run, so
-    /// they have to return well within
-    /// [`SESSION_IDLE_LIMIT`](crate::radio::SESSION_IDLE_LIMIT). After a longer
-    /// pause a page is read before the next is written.
+    /// is not written. The session is [kept alive](Self::keep_alive_while) until
+    /// the futures of `before_write` and `progress` are done, however long they
+    /// take. They must not block the thread:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::radio::McpSession;
+    /// use kenwood_tmd750::{Error, PageReplacement};
+    /// use kenwood_transport::Transport;
+    ///
+    /// async fn write<T: Transport>(
+    ///     session: &mut McpSession<'_, T>,
+    ///     pages: &[PageReplacement],
+    /// ) -> Result<(), Error> {
+    ///     let save = |page: &PageReplacement| {
+    ///         let file = format!("{}.bin", page.page().address().as_u32());
+    ///         let old = page.expected().to_vec();
+    ///         async move {
+    ///             tokio::task::spawn_blocking(move || {
+    ///                 use std::io::Write;
+    ///                 let mut file = std::fs::File::create(file)?;
+    ///                 file.write_all(&old)?;
+    ///                 file.sync_all()
+    ///             })
+    ///             .await?
+    ///         }
+    ///     };
+    ///     let report = session
+    ///         .compare_exchange_pages(pages, save, |_| async {})
+    ///         .await?;
+    ///     println!("{} pages written", report.verified_pages.len());
+    ///     Ok(())
+    /// }
+    /// ```
     ///
     /// This does not look at what the pages mean. [`MenuUpdatePlan`] and
-    /// [`TerminalPlan`] also check the format of the memory, the PM profile in use
-    /// and DV Gateway Mode.
+    /// [`TerminalPlan`] do, and make the pages for a change of settings.
     ///
     /// After an error the pages that are written already keep their new bytes;
     /// [`Self::journal`] lists them.
@@ -174,21 +286,27 @@ impl<T: Transport> McpSession<'_, T> {
     /// Returns [`Error::UnsupportedWriteTarget`],
     /// [`McpError::DuplicateReplacement`] or [`McpError::OverlappingReplacements`]
     /// before anything is sent. Every later error is a [`McpError::Interrupted`]
-    /// with the cause:
+    /// with the cause, such as:
     ///
-    /// - [`McpError::CompareMismatch`]: a page holds other bytes than expected.
-    ///   Nothing was written.
+    /// - [`McpError::CompareMismatch`]: a page holds neither the expected bytes nor
+    ///   the new ones. Nothing was written.
     /// - [`McpError::IntentJournal`]: `before_write` returned an error.
+    /// - [`McpError::WriteNotTaken`], [`McpError::Refused`]: the radio did not take
+    ///   a write. That part of the page has its old bytes.
     /// - [`McpError::VerifyMismatch`]: a page holds other bytes than were written.
     ///
-    /// After these three, end the session with [`Self::exit`]. After any other
-    /// cause it has ended.
-    pub async fn compare_exchange_pages(
+    /// After these, end the session with [`Self::exit`]. After any other one
+    /// [`Self::is_ready`] says whether that is possible.
+    pub async fn compare_exchange_pages<S, P>(
         &mut self,
         replacements: &[PageReplacement],
-        before_write: impl FnMut(&PageReplacement) -> io::Result<()>,
-        progress: impl FnMut(Progress),
-    ) -> Result<McpCompareExchangeReport, Error> {
+        before_write: impl FnMut(&PageReplacement) -> S,
+        progress: impl FnMut(Progress) -> P,
+    ) -> Result<McpCompareExchangeReport, Error>
+    where
+        S: Future<Output = io::Result<()>>,
+        P: Future<Output = ()>,
+    {
         self.radio.require_mcp_ready()?;
         self.require_write_target()?;
         self.compare_exchange_admitted(replacements, before_write, progress)
@@ -198,20 +316,23 @@ impl<T: Transport> McpSession<'_, T> {
     /// Write a [`MenuUpdatePlan`], as [`Self::compare_exchange_pages`] does.
     ///
     /// The radio must have the identity that the plan was made for. The plan also
-    /// has pages that it does not change. They are compared too, so nothing is
-    /// written when the memory has another format, another PM profile is in use, or
-    /// DV Gateway Mode is on.
+    /// has pages that it does not change, such as the one with the format of the
+    /// memory. They are compared too.
     ///
     /// # Errors
     ///
     /// Returns [`MenuUpdateError`] for another identity, before anything is sent,
     /// and the errors of [`Self::compare_exchange_pages`].
-    pub async fn compare_exchange_menu_update(
+    pub async fn compare_exchange_menu_update<S, P>(
         &mut self,
         plan: &MenuUpdatePlan,
-        before_write: impl FnMut(&PageReplacement) -> io::Result<()>,
-        progress: impl FnMut(Progress),
-    ) -> Result<McpCompareExchangeReport, MenuUpdateError> {
+        before_write: impl FnMut(&PageReplacement) -> S,
+        progress: impl FnMut(Progress) -> P,
+    ) -> Result<McpCompareExchangeReport, MenuUpdateError>
+    where
+        S: Future<Output = io::Result<()>>,
+        P: Future<Output = ()>,
+    {
         self.radio.require_mcp_ready()?;
         let identity = self
             .radio
@@ -235,12 +356,16 @@ impl<T: Transport> McpSession<'_, T> {
     ///
     /// Returns [`TerminalPlanError`] for another identity, before anything is sent,
     /// and the errors of [`Self::compare_exchange_pages`].
-    pub async fn compare_exchange_terminal(
+    pub async fn compare_exchange_terminal<S, P>(
         &mut self,
         plan: &TerminalPlan,
-        before_write: impl FnMut(&PageReplacement) -> io::Result<()>,
-        progress: impl FnMut(Progress),
-    ) -> Result<McpCompareExchangeReport, TerminalPlanError> {
+        before_write: impl FnMut(&PageReplacement) -> S,
+        progress: impl FnMut(Progress) -> P,
+    ) -> Result<McpCompareExchangeReport, TerminalPlanError>
+    where
+        S: Future<Output = io::Result<()>>,
+        P: Future<Output = ()>,
+    {
         self.radio.require_mcp_ready()?;
         let identity = self
             .radio
@@ -254,12 +379,16 @@ impl<T: Transport> McpSession<'_, T> {
     }
 
     /// Write pages, after the caller has checked the session and the radio.
-    async fn compare_exchange_admitted(
+    async fn compare_exchange_admitted<S, P>(
         &mut self,
         replacements: &[PageReplacement],
-        mut before_write: impl FnMut(&PageReplacement) -> io::Result<()>,
-        mut progress: impl FnMut(Progress),
-    ) -> Result<McpCompareExchangeReport, Error> {
+        mut before_write: impl FnMut(&PageReplacement) -> S,
+        mut progress: impl FnMut(Progress) -> P,
+    ) -> Result<McpCompareExchangeReport, Error>
+    where
+        S: Future<Output = io::Result<()>>,
+        P: Future<Output = ()>,
+    {
         validate_batch(replacements)?;
         self.compare_exchange_validated(replacements, &mut before_write, &mut progress)
             .await
@@ -274,46 +403,118 @@ impl<T: Transport> McpSession<'_, T> {
             })
     }
 
-    async fn compare_exchange_validated(
+    async fn compare_exchange_validated<S, P>(
         &mut self,
         replacements: &[PageReplacement],
-        before_write: &mut impl FnMut(&PageReplacement) -> io::Result<()>,
-        progress: &mut impl FnMut(Progress),
-    ) -> Result<McpCompareExchangeReport, Error> {
+        before_write: &mut impl FnMut(&PageReplacement) -> S,
+        progress: &mut impl FnMut(Progress) -> P,
+    ) -> Result<McpCompareExchangeReport, Error>
+    where
+        S: Future<Output = io::Result<()>>,
+        P: Future<Output = ()>,
+    {
         let mut report = McpCompareExchangeReport::default();
+        let mut read = Vec::with_capacity(replacements.len());
         for replacement in replacements {
             let current = self.read_page(replacement.page).await?;
-            if let Some(offset) = replacement
-                .expected
-                .iter()
-                .zip(&current)
-                .position(|(expected, actual)| expected != actual)
-            {
+            if let Some(offset) = replacement.first_foreign_byte(&current) {
                 return Err(McpError::CompareMismatch {
                     address: replacement.page.address().as_u32(),
                     offset,
                 }
                 .into());
             }
-            report.compared_pages.push(replacement.page);
+            if current == replacement.replacement && !replacement.is_noop() {
+                report.already_written_pages.push(replacement.page);
+            } else {
+                report.compared_pages.push(replacement.page);
+            }
+            read.push(current);
         }
-        for (index, replacement) in replacements.iter().enumerate() {
+        for (index, (replacement, current)) in replacements.iter().zip(read).enumerate() {
             if replacement.is_noop() {
                 report.unchanged_pages.push(replacement.page);
-            } else {
-                before_write(replacement).map_err(|source| McpError::IntentJournal {
+            } else if current != replacement.replacement {
+                let (saved, alive) = self.keep_alive_while(before_write(replacement)).await;
+                saved.map_err(|source| McpError::IntentJournal {
                     address: replacement.page.address().as_u32(),
                     source,
                 })?;
-                self.write_data_verified(replacement.page, &replacement.replacement)
-                    .await?;
+                alive?;
+                self.write_page(replacement, current).await?;
                 report.verified_pages.push(replacement.page);
             }
-            progress(Progress {
+            let done = Progress {
                 done: index + 1,
                 total: replacements.len(),
-            });
+            };
+            let ((), alive) = self.keep_alive_while(progress(done)).await;
+            alive?;
         }
         Ok(report)
     }
+
+    /// Write the parts of a page that differ from `current`, which it holds, and
+    /// read it back. A part that differs then is written once more.
+    async fn write_page(
+        &mut self,
+        replacement: &PageReplacement,
+        mut current: Vec<u8>,
+    ) -> Result<(), Error> {
+        let page = replacement.page;
+        self.confirm_alive().await?;
+        self.journal.verified.retain(|previous| *previous != page);
+        let mut untouched = !self.journal.possibly_written.contains(&page);
+        if untouched {
+            self.journal.possibly_written.push(page);
+        }
+        let mut again = false;
+        loop {
+            for (half, range) in halves(page) {
+                let start = range.start;
+                let old = current.get(range.clone()).unwrap_or_default();
+                let new = replacement.replacement.get(range).unwrap_or_default();
+                let Some(offset) = first_difference(new, old) else {
+                    continue;
+                };
+                match self.write_half(half, old, new).await {
+                    Ok(()) => untouched = false,
+                    Err(error) if !is_not_taken(&error) => return Err(error),
+                    Err(_) if again => return Err(mismatch(page, start + offset)),
+                    Err(error) => {
+                        if untouched {
+                            self.journal.possibly_written.retain(|other| *other != page);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            current = self.read_page(page).await?;
+            match first_difference(&replacement.replacement, &current) {
+                None => {
+                    self.journal.verified.push(page);
+                    return Ok(());
+                }
+                Some(offset) if again => return Err(mismatch(page, offset)),
+                Some(_) => again = true,
+            }
+        }
+    }
+}
+
+/// Whether the radio has not taken a write, so that nothing changed.
+const fn is_not_taken(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Mcp(McpError::Refused { .. } | McpError::WriteNotTaken { .. })
+    )
+}
+
+/// The error for a page that holds another byte at `offset` than was written.
+fn mismatch(page: Page, offset: usize) -> Error {
+    McpError::VerifyMismatch {
+        address: page.address().as_u32(),
+        offset,
+    }
+    .into()
 }

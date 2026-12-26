@@ -311,9 +311,11 @@ async fn run_pages<T: Transport>(
         .compare_exchange_terminal(
             &plan,
             |page| {
-                record_before_write(journal, phase, page, &mut progress.write_started, cancelled)
+                let started = &mut progress.write_started;
+                let recorded = record_before_write(journal, phase, page, started, cancelled);
+                std::future::ready(recorded)
             },
-            |_progress| {},
+            |_progress| async {},
         )
         .await
         .map_err(operation_from_plan_error)?;

@@ -458,7 +458,8 @@ impl<T: Transport> Radio<T> {
     /// A method that sends several commands gives this time to each of them. A
     /// reply that has begun to arrive by then is still read to its end. The reply
     /// to [`Self::set_bluetooth`] gets at least [`BLUETOOTH_WRITE_TIMEOUT`], and the
-    /// one to [`Self::receive`] at least [`RELEASE_TIMEOUT`].
+    /// one to [`Self::receive`] at least [`RELEASE_TIMEOUT`]. The answers in
+    /// [programming mode](programming) have times of their own.
     pub const fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = Some(timeout);
     }

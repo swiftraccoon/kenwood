@@ -29,6 +29,7 @@ pub use diff::{ChangedByte, ChangedPage, ConfigurationDiff};
 mod diff;
 #[cfg(test)]
 pub(crate) mod fixture;
+mod order;
 #[cfg(test)]
 mod tests;
 
@@ -353,8 +354,7 @@ impl Configuration {
     /// same radio, byte by byte.
     ///
     /// After a write that ended with an error, a new backup compared with the
-    /// one from before tells what the radio took. Do not repeat the write to
-    /// find out.
+    /// one from before tells what the radio took.
     ///
     /// # Errors
     ///
@@ -367,12 +367,20 @@ impl Configuration {
         ConfigurationDiff::between(self, later)
     }
 
-    /// The pages to write, in address order, so that a radio that holds these
-    /// bytes holds those of `changed`.
+    /// The pages to write, so that a radio that holds these bytes holds those of
+    /// `changed`.
     ///
     /// Each has these bytes as [`PageReplacement::expected`], which
     /// [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages)
     /// compares with the radio before it writes.
+    ///
+    /// They are in the order in which they are written, so that an interrupted
+    /// write leaves an empty channel and not one without a frequency: first the
+    /// data of channels that are stored, and everything else; then the marks that
+    /// say which channels are stored; at last the data of channels that are
+    /// cleared. Each of the three is in address order. A page has the data of six
+    /// channels. If one of them is stored and another one cleared, the page is
+    /// among the first.
     ///
     /// # Errors
     ///
@@ -402,13 +410,14 @@ impl Configuration {
                 place = (page.end() - part.region.start()) as usize;
             }
         }
+        order::sort(&mut replacements, changed);
         Ok(replacements)
     }
 
-    /// [`Self::replacements`] plus the pages that a change relies on, once
-    /// each in address order. A programming session compares even unchanged
-    /// pages before writing. For a channel copy include the source and
-    /// destination pages from [`crate::Channels::entry_pages`].
+    /// [`Self::replacements`] and the pages that a change relies on, each page
+    /// once. A programming session compares unchanged pages too before it writes.
+    /// For a channel copy include the source and destination pages from
+    /// [`crate::Channels::entry_pages`].
     ///
     /// # Errors
     ///
@@ -435,7 +444,9 @@ impl Configuration {
                 let _same = place.insert(self.replacement(changed, page)?);
             }
         }
-        Ok(replacements.into_values().collect())
+        let mut replacements: Vec<PageReplacement> = replacements.into_values().collect();
+        order::sort(&mut replacements, changed);
+        Ok(replacements)
     }
 
     /// What turns `page` into that of `changed`.

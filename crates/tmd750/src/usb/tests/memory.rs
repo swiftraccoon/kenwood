@@ -779,16 +779,18 @@ async fn what_the_radio_refuses_to_send_is_not_asked_for() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_radio_that_refuses_a_part_has_to_be_turned_off_and_on() -> TestResult {
+async fn a_radio_that_refuses_a_part_goes_on() -> TestResult {
     let mut radio = fresh()?;
     set_fault(&radio, Fault::Refuses(0x5_1200));
     let devices = crate::memory::PairedDeviceList::regions();
     let error = failed(radio.read_memory(&devices).await)?;
-    assert!(
-        matches!(error.failure(), Failure::Radio(Error::Timeout { .. })),
-        "one byte is no answer: {error}"
-    );
+    let refused = McpError::Refused {
+        address: 0x5_1200,
+        len: 256,
+    };
+    assert_eq!(error.to_string(), format!("{refused}; nothing was changed"));
     assert_eq!(error.written(), Written::Nothing, "{error}");
-    assert!(error.needs_power_cycle(), "it answers nothing now: {error}");
+    assert!(!error.needs_power_cycle(), "the session ended in order");
+    let _settings = radio.read_settings().await?;
     Ok(())
 }

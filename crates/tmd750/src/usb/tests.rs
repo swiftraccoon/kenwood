@@ -111,7 +111,7 @@ async fn an_old_plan_needs_the_radio_it_was_made_for() -> TestResult {
         let _identity = radio.identify().await?;
         let mut session = radio.enter_mcp().await?;
         let written = session
-            .compare_exchange_pages(pages, |_page| Ok(()), |_progress| {})
+            .compare_exchange_pages(pages, |_page| async { Ok(()) }, |_progress| async {})
             .await;
         session.exit().await?;
         assert_eq!(written.is_ok(), goes_through, "{profile}: {written:?}");

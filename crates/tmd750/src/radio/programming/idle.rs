@@ -18,12 +18,14 @@ mod tests;
 /// After it, firmware 1.02 shows "An error occurred during communication" and
 /// answers nothing, on either USB port, until it is turned off and on. The next
 /// request then fails with [`McpError::SessionExpired`]. This was measured with
-/// the firmware running in an emulator, not on a radio.
+/// firmware 1.02 and 1.03 running in an emulator. A radio did not answer a
+/// request that came 1.2 seconds after the last one.
 ///
 /// [`McpError::SessionExpired`]: crate::McpError::SessionExpired
 pub const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(1);
 
-/// The pause that [`McpSession::keep_alive_while`] leaves between two requests.
+/// The pause that [`McpSession::keep_alive_while`] leaves between two requests,
+/// and that a session leaves while the radio stores a write.
 pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(300);
 
 /// How much shorter than [`SESSION_IDLE_LIMIT`] a pause can be and still have
@@ -45,8 +47,8 @@ impl<T: Transport> McpSession<'_, T> {
     /// and again, [`KEEP_ALIVE_INTERVAL`] after the last answer, and drops what
     /// it holds.
     ///
-    /// `work` must not block the thread, or nothing can be sent. Give blocking
-    /// work to a thread of its own:
+    /// `work` must not block the thread, or nothing can be sent. For files use
+    /// `tokio::fs`, or give the work to a thread of its own:
     ///
     /// ```
     /// # async fn save<T: kenwood_transport::Transport>(

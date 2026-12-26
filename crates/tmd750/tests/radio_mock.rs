@@ -16,7 +16,7 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header, NAK};
+use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header};
 use kenwood_tmd750::radio::Radio;
 use kenwood_tmd750::{
     Address, Band, CommandName, DvGatewayMode, Error, McpError, OperatingMode, Page, ProtocolError,
@@ -529,7 +529,10 @@ async fn read_regions_handles_data_and_fill_replies() -> TestResult {
     let mut session = radio.enter_mcp().await?;
     let mut seen = Vec::new();
     let memory = session
-        .read_regions(&[region], |progress| seen.push(progress.done))
+        .read_regions(&[region], |progress| {
+            seen.push(progress.done);
+            std::future::ready(())
+        })
         .await?;
     assert_eq!(seen, vec![1, 2]);
     assert_eq!(memory.identity().firmware.as_str(), "1.00");
@@ -564,36 +567,14 @@ async fn a_page_the_radio_refuses_is_never_requested() -> TestResult {
         "{one_page:?}"
     );
     let regions = [Region::new(8, 48)?, Region::new(1_929_000, 1_929_300)?];
-    let mut pages_read = 0;
-    let several = session.read_regions(&regions, |_| pages_read += 1).await;
+    // The first region can be read, but it is not asked for either.
+    let several = session.read_regions(&regions, |_| async {}).await;
     assert!(
         matches!(several, Err(Error::Mcp(McpError::PageNotReadable { .. }))),
         "{several:?}"
     );
-    assert_eq!(pages_read, 0, "the refusal precedes the first request");
     session.exit().await?;
     radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn echo_mismatch_is_a_protocol_error() -> TestResult {
-    let page = Page::new(Address::new(8)?, 40)?;
-    let other = Page::new(Address::new(56)?, 40)?;
-    let mut mock = MockTransport::new();
-    scripted_identity(&mut mock);
-    mock.expect(ENTER, b"0M\r");
-    mock.expect(&Header::read_request(page), read_reply(other, &[0; 40]));
-    let mut radio = Radio::new(mock);
-    let mut session = radio.enter_mcp().await?;
-    let result = session.read_regions(&[page.region()], |_| {}).await;
-    assert!(
-        matches!(
-            result,
-            Err(Error::Protocol(ProtocolError::HeaderEcho { .. }))
-        ),
-        "{result:?}"
-    );
     Ok(())
 }
 
@@ -997,10 +978,14 @@ async fn an_unset_clock_reads_as_not_available() -> TestResult {
 #[tokio::test]
 async fn receive_is_refused_while_programming_mode_is_uncertain() -> TestResult {
     let mut mock = MockTransport::new();
+    mock.pend_when_empty();
     scripted_live_identity(&mut mock);
-    mock.expect_partial_then_hang(b"0M PROGRAM\r", b"0");
+    mock.expect(ENTER, b"0");
+    mock.expect_reads(b"ID\r", []);
+    for zeros in [0, 239, 0] {
+        mock.expect_reads([vec![0; zeros], vec![ACK]].concat(), []);
+    }
     let mut radio = Radio::new(mock);
-    radio.set_timeout(std::time::Duration::from_millis(20));
     assert!(
         radio.enter_mcp().await.is_err(),
         "the entry reply never completes"
@@ -1011,80 +996,5 @@ async fn receive_is_refused_while_programming_mode_is_uncertain() -> TestResult 
         "no CAT bytes are sent into uncertain MCP framing: {released:?}"
     );
     radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn mcp_fill_page_and_region_send_z_and_verify_readback() -> TestResult {
-    let page = Page::new(Address::new(0x5_1200)?, 256)?;
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(ENTER, b"0M\r");
-    let mut fill_frame = Header::fill_request(page).to_vec();
-    fill_frame.push(0xEE);
-    mock.expect(&fill_frame, &[ACK]);
-    mock.expect(&Header::read_request(page), read_reply(page, &[0xEE; 256]));
-    mock.expect(&[ACK], &[ACK]);
-    mock.expect(&[EXIT], &[ACK]);
-    let mut radio = Radio::new(mock);
-    let mut session = radio.enter_mcp().await?;
-    session.fill_page(page, 0xEE).await?;
-    assert_eq!(session.journal().possibly_written, vec![page]);
-    assert_eq!(session.journal().verified, vec![page]);
-    session.exit().await?;
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn mcp_fill_region_fills_each_canonical_page_in_order() -> TestResult {
-    let region = Region::new(0x5_1200, 0x5_1400)?;
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(ENTER, b"0M\r");
-    for page in region.pages() {
-        let mut fill_frame = Header::fill_request(page).to_vec();
-        fill_frame.push(0xAA);
-        mock.expect(&fill_frame, &[ACK]);
-        mock.expect(&Header::read_request(page), read_reply(page, &[0xAA; 256]));
-        mock.expect(&[ACK], &[ACK]);
-    }
-    mock.expect(&[EXIT], &[ACK]);
-    let mut radio = Radio::new(mock);
-    let mut session = radio.enter_mcp().await?;
-    let mut progress = Vec::new();
-    session
-        .fill_region(region, 0xAA, |value| {
-            progress.push((value.done, value.total));
-        })
-        .await?;
-    assert_eq!(progress, vec![(1, 2), (2, 2)]);
-    assert_eq!(session.journal().verified, region.pages());
-    session.exit().await?;
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn mcp_nak_is_reported_as_a_missing_acknowledgement() -> TestResult {
-    let page = Page::new(Address::new(0x5_1200)?, 256)?;
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(ENTER, b"0M\r");
-    let mut fill_frame = Header::fill_request(page).to_vec();
-    fill_frame.push(0x00);
-    mock.expect(&fill_frame, &[NAK]);
-    let mut radio = Radio::new(mock);
-    let mut session = radio.enter_mcp().await?;
-    let result = session.fill_page(page, 0x00).await;
-    assert!(
-        matches!(
-            result,
-            Err(Error::Protocol(ref error))
-                if matches!(error, ProtocolError::MissingAck { byte, .. } if *byte == NAK)
-                    && error.is_nak()
-        ),
-        "{result:?}"
-    );
     Ok(())
 }

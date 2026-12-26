@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kenwood_tmd750::memory::Configuration;
-use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header};
+use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header, NAK};
 use kenwood_tmd750::radio::McpJournal;
 use kenwood_tmd750::{DvGatewayMode, Error, McpError, ProtocolError, Radio, Region};
 use kenwood_transport::{MockTransport, Transport, TransportError};
@@ -161,7 +161,7 @@ async fn read_fragment<T: Transport>(
         }
     };
     let operation = session
-        .read_regions(&[region], |_| {})
+        .read_regions(&[region], |_| async {})
         .await
         .map_err(ReadFailure::from)
         .and_then(|memory| {
@@ -274,7 +274,11 @@ async fn mcp_failure_retains_exit_and_close_failures() -> ExampleResult {
     let mut mock = identity_script();
     mock.expect(ENTER, b"0M\r");
     page_script(&mut mock, region)?;
-    mock.expect(&[EXIT], &[0x15]); // Complete but invalid exit acknowledgement.
+    // The radio does not take the exit: it goes on answering a lone ACK with NAK.
+    for _ in 0..3 {
+        mock.expect_hang(&[EXIT]);
+        mock.expect(&[ACK], &[NAK]);
+    }
     let mut radio = Radio::new(Fixture::new(mock, CloseResult::Failure));
     let operation = read_fragment(&mut radio, region, 0).await;
     let closed = retire(radio, operation).await;

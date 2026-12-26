@@ -115,6 +115,29 @@ fn protected_noncanonical_and_incomplete_images_are_rejected() -> TestResult {
 }
 
 #[test]
+fn a_page_may_hold_old_and_new_bytes_in_different_halves_only() -> TestResult {
+    let page = Page::new(Address::new(512)?, 256)?;
+    let change = PageReplacement::new(page, &[1; 256], &[2; 256])?;
+    let halves = |first, second| [[first; 128], [second; 128]].concat();
+    for current in [halves(1, 1), halves(2, 1), halves(1, 2), halves(2, 2)] {
+        assert_eq!(change.first_foreign_byte(&current), None, "{current:?}");
+    }
+    for (place, foreign) in [(0, 0), (127, 2), (128, 2), (255, 3)] {
+        let mut current = halves(1, 1);
+        *current.get_mut(place).ok_or("a place in the page")? = foreign;
+        assert_eq!(change.first_foreign_byte(&current), Some(place));
+    }
+    let mut current = halves(2, 1);
+    *current.get_mut(100).ok_or("a place in the page")? = 1;
+    assert_eq!(
+        change.first_foreign_byte(&current),
+        Some(0),
+        "the first byte that is not the expected one"
+    );
+    Ok(())
+}
+
+#[test]
 fn duplicate_and_overlapping_ranges_are_rejected_independently_of_input_order() -> TestResult {
     let first = PageReplacement::new(Page::new(Address::new(512)?, 256)?, &[0; 256], &[1; 256])?;
     let second = PageReplacement::new(Page::new(Address::new(768)?, 256)?, &[0; 256], &[1; 256])?;
@@ -174,9 +197,9 @@ async fn every_batch_element_is_revalidated_before_any_page_traffic() -> TestRes
                 &[first, invalid],
                 |_| {
                     called = true;
-                    Ok(())
+                    async { Ok(()) }
                 },
-                |_| {},
+                |_| async {},
             )
             .await;
         assert!(

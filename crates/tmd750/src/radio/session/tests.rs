@@ -139,9 +139,9 @@ async fn a_plan_is_written_then_verified_on_a_fresh_identity() -> TestResult {
     session.expect(b"GW\r", b"GW 0\r");
     session.expect(b"0M PROGRAM\r", b"0M\r");
     read(&mut session, replacement.page(), replacement.expected());
-    let mut frame = Header::write_request(replacement.page()).to_vec();
-    frame.extend_from_slice(replacement.replacement());
-    session.expect(frame, &[ACK]);
+    for request in replacement.requests() {
+        session.expect(request, &[ACK]);
+    }
     read(&mut session, replacement.page(), replacement.replacement());
     session.expect(b"E", &[ACK]);
     let mut host = Host::new(vec![session, fresh(true)]);
@@ -271,7 +271,6 @@ async fn cancellation_after_the_open_closes_without_entering() -> TestResult {
 async fn a_backup_session_reads_every_page_and_verifies_the_identity() -> TestResult {
     let mut session = MockTransport::new();
     identify(&mut session, "1.02");
-    session.expect(b"GW\r", b"GW 0\r");
     session.expect(b"0M PROGRAM\r", b"0M\r");
     let pages: Vec<Page> = regions::menu_regions()
         .into_iter()
@@ -281,7 +280,7 @@ async fn a_backup_session_reads_every_page_and_verifies_the_identity() -> TestRe
         read(&mut session, *page, &vec![0xA5; page.len()]);
     }
     session.expect(b"E", &[ACK]);
-    let mut host = Host::new(vec![session, fresh(true)]);
+    let mut host = Host::new(vec![session, fresh(false)]);
     let endpoint = host.endpoint.clone();
     let backup = backup(
         &mut host,
@@ -340,41 +339,52 @@ async fn backup_rejects_an_unexpected_identity_before_entry() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn backup_rejects_an_active_gateway_before_entry() -> TestResult {
-    let mut session = MockTransport::new();
-    identify(&mut session, "1.02");
-    session.expect(b"GW\r", b"GW 2\r");
-    let mut host = Host::new(vec![session]);
+/// Such as a cross-band repeater. Its connection goes on, so there is nothing to
+/// wait for.
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_ignores_the_entry_has_not_entered_programming_mode() -> TestResult {
+    let ignoring = |gateway: bool| {
+        let mut session = MockTransport::new();
+        identify(&mut session, "1.02");
+        if gateway {
+            session.expect(b"GW\r", b"GW 0\r");
+        }
+        session.expect_hang(b"0M PROGRAM\r");
+        session.expect(b"ID\r", b"ID TM-D750\r");
+        session
+    };
+    let mut host = Host::new(vec![ignoring(false), ignoring(true)]);
     let endpoint = host.endpoint.clone();
-    let captured = backup(
-        &mut host,
-        &endpoint,
-        DEFAULT_BAUD,
-        &identity()?,
-        &AtomicBool::new(false),
-    )
-    .await;
+    let stop = AtomicBool::new(false);
+    let captured = backup(&mut host, &endpoint, DEFAULT_BAUD, &identity()?, &stop).await;
+    assert_eq!(captured.session.exit, SessionExit::NotEntered);
     let report = captured.backup.as_ref().ok_or("missing backup report")?;
     assert!(
         matches!(
             report.outcome,
             McpBackupOutcome::Failed {
-                stage: McpBackupStage::Gateway,
-                error: Error::GatewayNotOff { .. },
+                stage: McpBackupStage::Entry,
+                error: Error::Mcp(McpError::EntryIgnored),
             }
         ),
         "{captured:?}"
     );
-    assert_eq!(captured.session.exit, SessionExit::NotEntered);
-    assert_eq!(
-        host.opens, 1,
-        "refusal must not open a readiness connection"
-    );
+    let report = write_pages(
+        &mut host,
+        &endpoint,
+        DEFAULT_BAUD,
+        &identity()?,
+        &[replacement()?],
+        &mut |_page: &PageReplacement| Ok(()),
+        &stop,
+    )
+    .await;
+    assert_eq!(report.exit, SessionExit::NotEntered);
     assert!(
-        matches!(captured.session.close, Some(Ok(()))),
-        "{captured:?}"
+        matches!(report.error, Some(Error::Mcp(McpError::EntryIgnored))),
+        "{report:?}"
     );
-    assert!(report.segments.is_empty(), "no MCP page may be read");
+    assert!(report.readiness.is_none(), "nothing starts again");
+    assert_eq!(host.opens, 2);
     Ok(())
 }

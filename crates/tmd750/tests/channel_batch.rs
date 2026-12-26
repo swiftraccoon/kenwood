@@ -21,7 +21,9 @@ use kenwood_tmd750::memory::ChannelNameText;
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
 use kenwood_tmd750::radio::{ChannelBatchError, ChannelWrite, Radio};
 use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress};
-use kenwood_tmd750::{Address, Band, Channels, CommandName, Error, Page, Progress, ProtocolError};
+use kenwood_tmd750::{
+    Address, Band, Channels, CommandName, Error, Page, PageReplacement, Progress, ProtocolError,
+};
 use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -174,15 +176,17 @@ async fn channel_names_are_read_changed_and_written_in_one_session() -> TestResu
         read(&mut mock, page, &before);
     }
     read(&mut mock, names_page, &before);
-    let mut frame = Header::write_request(names_page).to_vec();
-    frame.extend_from_slice(&after);
-    mock.expect(&frame, &[ACK]);
+    for request in PageReplacement::new(names_page, &before, &after)?.requests() {
+        mock.expect(request, &[ACK]);
+    }
     read(&mut mock, names_page, &after);
     mock.expect(b"E", &[ACK]);
 
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
-    let memory = session.read_regions(&Channels::regions(), |_| {}).await?;
+    let memory = session
+        .read_regions(&Channels::regions(), |_| async {})
+        .await?;
     let mut channels = Channels::read(&memory)?;
     let name = ChannelNameText::new("Repeater 1")?;
     channels.set_name(MemoryChannelAddress::regular(0)?, &name);
@@ -194,9 +198,9 @@ async fn channel_names_are_read_changed_and_written_in_one_session() -> TestResu
             &memory.replacements(&changed)?,
             |_| {
                 intents += 1;
-                Ok(())
+                async { Ok(()) }
             },
-            |_| {},
+            |_| async {},
         )
         .await?;
     assert_eq!(report.verified_pages, [names_page]);

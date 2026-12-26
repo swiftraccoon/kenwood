@@ -4,7 +4,6 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
@@ -580,12 +579,12 @@ struct IntentTransport {
 
 impl Transport for IntentTransport {
     async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        if bytes.first() == Some(&b'W') {
+        if matches!(bytes.first(), Some(b'W' | b'Z')) {
             self.writes += 1;
             assert_eq!(
                 self.intents.load(Ordering::Relaxed),
                 self.writes,
-                "a journaled intent must precede each W"
+                "a journaled intent must precede each write, and one half changes on a page"
             );
         }
         self.mock.write(bytes).await
@@ -614,7 +613,9 @@ async fn exercise_exchange_directions(forward: &TerminalPlan, changed_pages: usi
         let mut mock = ready("1.02");
         preflight(&mut mock, plan);
         for replacement in plan.replacements().iter().filter(|page| !page.is_noop()) {
-            mock.expect(frame(replacement.page(), replacement.replacement()), &[ACK]);
+            for request in replacement.requests() {
+                mock.expect(request, &[ACK]);
+            }
             read(&mut mock, replacement.page(), replacement.replacement());
         }
         mock.expect(b"E", &[ACK]);
@@ -631,9 +632,12 @@ async fn exercise_exchange_directions(forward: &TerminalPlan, changed_pages: usi
                 plan,
                 |_| {
                     let _previous = intents.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
+                    async { Ok(()) }
                 },
-                |value| progress.push(value),
+                |value| {
+                    progress.push(value);
+                    async {}
+                },
             )
             .await?;
         assert_eq!(
@@ -684,9 +688,9 @@ async fn late_guard_conflict_prevents_writes_including_exact_restoration() -> Te
                 plan,
                 |_| {
                     callbacks += 1;
-                    Ok(())
+                    async { Ok(()) }
                 },
-                |_| {},
+                |_| async {},
             )
             .await;
         assert!(
@@ -711,7 +715,7 @@ async fn identity_and_write_target_gates_fail_before_any_page_traffic() -> TestR
         let mut session = radio.enter_mcp().await?;
         assert!(matches!(
             session
-                .compare_exchange_terminal(&plan, |_| Ok(()), |_| {})
+                .compare_exchange_terminal(&plan, |_| async { Ok(()) }, |_| async {})
                 .await,
             Err(TerminalPlanError::IdentityMismatch { .. })
         ));
@@ -724,7 +728,7 @@ async fn identity_and_write_target_gates_fail_before_any_page_traffic() -> TestR
     let mut session = radio.enter_mcp().await?;
     assert!(matches!(
         session
-            .compare_exchange_pages(plan.replacements(), |_| Ok(()), |_| {})
+            .compare_exchange_pages(plan.replacements(), |_| async { Ok(()) }, |_| async {})
             .await,
         Err(Error::UnsupportedWriteTarget { .. })
     ));
@@ -744,8 +748,8 @@ async fn failed_journal_callback_sends_no_write_and_preserves_ready_exit() -> Te
     let result = session
         .compare_exchange_terminal(
             &plan,
-            |_| Err(io::Error::other("intent sync failed")),
-            |_| {},
+            |_| async { Err(io::Error::other("intent sync failed")) },
+            |_| async {},
         )
         .await;
     assert!(
@@ -775,9 +779,9 @@ async fn satisfied_terminal_plan_compares_all_guards_without_intent_or_writes() 
             &plan,
             |_| {
                 callbacks += 1;
-                Ok(())
+                async { Ok(()) }
             },
-            |_| {},
+            |_| async {},
         )
         .await?;
     assert_eq!(callbacks, 0);
@@ -791,23 +795,29 @@ async fn satisfied_terminal_plan_compares_all_guards_without_intent_or_writes() 
     Ok(())
 }
 
-#[tokio::test]
-async fn missing_write_ack_retains_debt_and_forbids_readback_exit_and_retry() -> TestResult {
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_falls_silent_retains_debt_and_forbids_readback_exit_and_retry() -> TestResult
+{
     let plan = entry_plan()?;
     let changed = plan
         .replacements()
         .iter()
         .find(|page| !page.is_noop())
         .ok_or("one changed page required")?;
-    let write = frame(changed.page(), changed.replacement());
     let mut mock = ready("1.02");
     preflight(&mut mock, &plan);
-    mock.expect_hang(&write);
+    let requests = changed.requests();
+    let [write] = requests.as_slice() else {
+        return Err("one half of the page must change".into());
+    };
+    mock.expect_hang(write);
+    for _ in 0..3 {
+        mock.expect_hang(&[ACK]);
+    }
     let mut radio = Radio::new(mock);
-    radio.set_timeout(Duration::from_millis(1));
     let mut session = radio.enter_mcp().await?;
     let result = session
-        .compare_exchange_terminal(&plan, |_| Ok(()), |_| {})
+        .compare_exchange_terminal(&plan, |_| async { Ok(()) }, |_| async {})
         .await;
     assert!(matches!(
         result,
@@ -824,7 +834,7 @@ async fn missing_write_ack_retains_debt_and_forbids_readback_exit_and_retry() ->
     assert!(!session.is_ready());
     assert!(matches!(
         session
-            .compare_exchange_terminal(&plan, |_| Ok(()), |_| {})
+            .compare_exchange_terminal(&plan, |_| async { Ok(()) }, |_| async {})
             .await,
         Err(TerminalPlanError::Operation(Error::Mcp(
             McpError::RecoveryRequired
@@ -834,9 +844,7 @@ async fn missing_write_ack_retains_debt_and_forbids_readback_exit_and_retry() ->
         session.exit().await,
         Err(Error::Mcp(McpError::RecoveryRequired))
     ));
-    let mock = radio.into_transport();
-    assert_eq!(mock.writes().last(), Some(&write));
-    mock.assert_complete();
+    radio.into_transport().assert_complete();
     Ok(())
 }
 
@@ -852,13 +860,18 @@ async fn complete_readback_mismatch_retains_debt_but_permits_clean_exit() -> Tes
     *actual.last_mut().ok_or("complete destination required")? ^= 1;
     let mut mock = ready("1.02");
     preflight(&mut mock, &plan);
-    mock.expect(frame(changed.page(), changed.replacement()), &[ACK]);
-    read(&mut mock, changed.page(), &actual);
+    let again = PageReplacement::new(changed.page(), &actual, changed.replacement())?;
+    for request in [changed.requests(), again.requests()] {
+        for half in request {
+            mock.expect(half, &[ACK]);
+        }
+        read(&mut mock, changed.page(), &actual);
+    }
     mock.expect(b"E", &[ACK]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
     let result = session
-        .compare_exchange_terminal(&plan, |_| Ok(()), |_| {})
+        .compare_exchange_terminal(&plan, |_| async { Ok(()) }, |_| async {})
         .await;
     assert!(
         matches!(result, Err(TerminalPlanError::Operation(Error::Mcp(McpError::Interrupted { possibly_written: 1, verified: 0, source, .. }))) if matches!(*source, Error::Mcp(McpError::VerifyMismatch { offset: 255, .. })))

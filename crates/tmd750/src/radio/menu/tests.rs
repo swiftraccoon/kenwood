@@ -5,15 +5,15 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::Radio;
-use crate::error::McpError;
+use crate::error::{Error, McpError};
 use crate::memory::configuration::fixture;
 use crate::memory::{
-    FieldDescriptor, MCP_D750_MENU_FIELDS, MenuValueError, NotRead, PatchPlanner, PatchSet,
-    menu_field,
+    Configuration, FieldDescriptor, MCP_D750_MENU_FIELDS, MenuValueError, NotRead, PatchPlanner,
+    PatchSet, menu_field,
 };
 use crate::protocol::mcp::{ACK, Header, PagePatch};
 use crate::radio::programming::PageReplacement;
+use crate::radio::{Progress, Radio};
 use crate::types::{Address, PROFILE_STRIDE};
 use kenwood_schema::{ChoiceError, CodecSpec, DecodedFieldValue, Endian, FieldCodec, FieldValue};
 use kenwood_transport::MockTransport;
@@ -98,9 +98,9 @@ fn queue_read(mock: &mut MockTransport, page: Page, bytes: &[u8]) {
 }
 
 fn queue_verified_write(mock: &mut MockTransport, replacement: &PageReplacement) {
-    let mut frame = Header::write_request(replacement.page()).to_vec();
-    frame.extend_from_slice(replacement.replacement());
-    mock.expect(frame, &[ACK]);
+    for request in replacement.requests() {
+        mock.expect(request, &[ACK]);
+    }
     queue_read(mock, replacement.page(), replacement.replacement());
 }
 
@@ -349,8 +349,12 @@ async fn reading_cross_page_fields_deduplicates_and_orders_two_profiles() -> Tes
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
     let mut progress = Vec::new();
+    let regions = [pm1, off, pm1, off].map(ScopedMenuField::region);
     let snapshot = session
-        .read_fields(&[pm1, off, pm1, off], |event| progress.push(event))
+        .read_regions(&regions, |event| {
+            progress.push(event);
+            async {}
+        })
         .await?;
     assert_eq!(
         snapshot.identity(),
@@ -392,14 +396,16 @@ async fn a_page_that_the_radio_refuses_fails_before_page_traffic() -> TestResult
     let fm = field("radio.TxEqualizerFmNfm")?;
     let selection = ScopedMenuField::new(fm, Some(Profile::PmOff))?;
     let refused = cross_page_field(420, None);
+    let regions = [selection, ScopedMenuField::new(&refused, None)?].map(ScopedMenuField::region);
     let mut mock = entry_mock();
     mock.expect(b"E", &[ACK]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
     let callbacks = Cell::new(0);
     let result = session
-        .read_fields(&[selection, ScopedMenuField::new(&refused, None)?], |_| {
+        .read_regions(&regions, |_| {
             callbacks.set(callbacks.get() + 1);
+            async {}
         })
         .await;
     assert!(
@@ -415,7 +421,7 @@ async fn a_page_that_the_radio_refuses_fails_before_page_traffic() -> TestResult
         "invalid requests must emit neither intent nor progress"
     );
     assert_eq!(
-        session.read_fields(&[], |_| {}).await?.pages().len(),
+        session.read_regions(&[], |_| async {}).await?.pages().len(),
         0,
         "empty valid reads must remain traffic-free"
     );
@@ -465,9 +471,12 @@ async fn menu_batch_compares_every_page_before_writing_and_skips_noops() -> Test
             &exchanges,
             |change| {
                 intents.push(change.clone());
-                Ok(())
+                async { Ok(()) }
             },
-            |event| progress.push(event),
+            |event| {
+                progress.push(event);
+                async {}
+            },
         )
         .await?;
     assert_eq!(
@@ -536,9 +545,9 @@ async fn stale_later_page_prevents_every_write_in_the_menu_batch() -> TestResult
             &changes,
             |_| {
                 called = true;
-                Ok(())
+                async { Ok(()) }
             },
-            |_| {},
+            |_| async {},
         )
         .await;
     let Err(Error::Mcp(McpError::Interrupted {
@@ -572,22 +581,28 @@ async fn stale_later_page_prevents_every_write_in_the_menu_batch() -> TestResult
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn uncertain_read_refuses_even_an_empty_menu_request_without_more_traffic() -> TestResult {
     let selection = ScopedMenuField::new(field("radio.RepeaterMode")?, None)?;
     let pages = selection.pages();
     let target = *pages.first().ok_or("repeater mode must occupy a page")?;
     let mut mock = entry_mock();
-    mock.expect(&Header::read_request(target), &[0; 5]);
+    mock.expect_hang(&Header::read_request(target));
+    for zeros in [0, 239, 0] {
+        mock.expect_hang([vec![0; zeros], vec![ACK]].concat());
+    }
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
+    let silent = session
+        .read_regions(&[selection.region()], |_| async {})
+        .await;
     assert!(
-        session.read_fields(&[selection], |_| {}).await.is_err(),
-        "invalid read header must fail the exchange"
+        matches!(silent, Err(Error::Timeout { .. })),
+        "a radio that answers nothing more must fail the exchange: {silent:?}"
     );
     assert!(
         matches!(
-            session.read_fields(&[], |_| {}).await,
+            session.read_regions(&[], |_| async {}).await,
             Err(Error::Mcp(McpError::RecoveryRequired))
         ),
         "empty selection must not conceal recovery-required session state"

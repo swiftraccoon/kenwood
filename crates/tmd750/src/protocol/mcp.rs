@@ -11,11 +11,16 @@
 //! | write a page | a header with `W`, then the bytes | [`ACK`] |
 //! | fill a page with one byte | a header with `Z`, then the byte | [`ACK`] |
 //! | end | [`EXIT`] | [`ACK`] |
+//! | ask whether the radio waits for a request | [`ACK`] | [`NAK`] |
 //!
-//! The radio answers a request with [`NAK`] if it does not know the first byte,
-//! if the length is wrong, or if it refuses the page. The protocol also has an
-//! answer to `R` with `Z` and one byte, for a page whose bytes are all equal.
-//! Firmware 1.02 does not send it, but
+//! The radio also answers with [`NAK`] when it refuses a page.
+//!
+//! A request has at most 240 bytes. The panel passes a longer one on in parts,
+//! and the radio does not report a lost part. So a page of 256 bytes is written
+//! in two halves.
+//!
+//! The protocol also has an answer to `R` with `Z` and one byte, for a page whose
+//! bytes are all equal. Firmware 1.02 does not send it, but
 //! [`McpSession`](crate::radio::McpSession) takes it.
 
 use std::collections::BTreeMap;
@@ -32,9 +37,11 @@ pub const ENTER_RESPONSE: &[u8] = b"0M";
 /// The byte that ends programming mode.
 pub const EXIT: u8 = b'E';
 /// The byte that confirms a page or the end.
+///
+/// The radio answers one that confirms nothing with [`NAK`], and goes on.
 pub const ACK: u8 = 0x06;
 /// The byte that refuses a request, such as one to read a page of
-/// [`regions::REFUSED`].
+/// [`regions::REFUSED`]. The next request is answered.
 pub const NAK: u8 = 0x15;
 /// The first byte of a request to read a page.
 pub const READ: u8 = b'R';
@@ -438,11 +445,9 @@ pub mod regions {
 
     /// The two ranges that the radio refuses to read.
     ///
-    /// It answers a request for a page that touches one of them with
-    /// [`NAK`](super::NAK). After that it answers nothing more, not even
-    /// [`EXIT`](super::EXIT), until it is turned off and on.
-    /// [`McpSession::read_page`](crate::radio::McpSession::read_page) returns an
-    /// error for such a page and sends nothing.
+    /// It answers a request that touches one of them with [`NAK`](super::NAK) and
+    /// goes on. [`McpSession::read_page`](crate::radio::McpSession::read_page)
+    /// returns an error for such a page and sends nothing.
     pub const REFUSED: [Region; 2] = [
         Region::const_new(416, 480),
         Region::const_new(1_929_216, 1_929_472),

@@ -1,8 +1,8 @@
 //! Writing one of the pages that hold the name of PM1, the callsign MY1 of PM
 //! Off, or the names of channels.
 
-use super::Radio;
-use crate::error::{AckStage, Error, ProtocolError, TimeoutOperation};
+use super::{Radio, programming};
+use crate::error::{AckStage, Error, McpError, ProtocolError, TimeoutOperation};
 use crate::memory::channels::name_region;
 use crate::protocol::mcp::{ACK, Header};
 use crate::types::{Address, PAGE_SIZE, PAGE_SIZE_U32, PHYSICAL_CHANNEL_COUNT, Page};
@@ -56,16 +56,33 @@ impl<T: Transport> Radio<T> {
         self.mark_mcp_uncertain();
         self.write_all(&frame).await?;
         let stage = AckStage::TextFieldWrite;
-        let reply = self
-            .read_exact(1, TimeoutOperation::Acknowledgement(stage))
-            .await?;
-        if reply.as_slice() != [ACK] {
-            return Err(Error::Protocol(ProtocolError::MissingAck {
-                stage,
-                byte: reply.first().copied().unwrap_or_default(),
-            }));
+        let byte = self.acknowledgement(stage).await?;
+        if byte != ACK {
+            return Err(Error::Protocol(ProtocolError::MissingAck { stage, byte }));
         }
         self.mark_mcp_ready();
         Ok(())
+    }
+
+    /// Read one byte.
+    async fn acknowledgement(&mut self, stage: AckStage) -> Result<u8, Error> {
+        let timeout = self.timeout();
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(byte) = self.receive_buffer.pop_front() {
+                    return Ok(byte);
+                }
+                self.receive_more().await?;
+            }
+        })
+        .await
+        .map_err(|_| {
+            let silence = self.silence;
+            if programming::may_have_expired(silence) {
+                return McpError::SessionExpired { silence }.into();
+            }
+            let operation = TimeoutOperation::Acknowledgement(stage);
+            Error::Timeout { operation, timeout }
+        })?
     }
 }

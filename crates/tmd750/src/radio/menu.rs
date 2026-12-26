@@ -1,17 +1,16 @@
 //! Menu fields in a programming session.
 //!
-//! [`McpSession::read_fields`] reads the pages that hold some fields.
-//! [`MenuUpdatePlan`] turns new values into the pages that
-//! [`McpSession::compare_exchange_menu_update`] writes.
+//! [`McpSession::read_regions`] reads the values of fields, given the
+//! [region](ScopedMenuField::region) of each. [`MenuUpdatePlan`] turns new values
+//! into the pages that [`McpSession::compare_exchange_menu_update`] writes.
+//!
+//! [`McpSession::read_regions`]: super::McpSession::read_regions
+//! [`McpSession::compare_exchange_menu_update`]: super::McpSession::compare_exchange_menu_update
 
-use crate::error::{Error, SchemaError};
-use crate::memory::{Configuration, MenuField};
+use crate::error::SchemaError;
+use crate::memory::MenuField;
 use crate::protocol::mcp::regions;
 use crate::types::{Page, Profile, Region};
-use kenwood_transport::Transport;
-
-use super::Progress;
-use super::programming::McpSession;
 
 pub use update::{MenuAssignment, MenuUpdateError, MenuUpdatePlan};
 
@@ -70,23 +69,5 @@ impl<'a> ScopedMenuField<'a> {
     #[must_use]
     pub fn pages(self) -> Vec<Page> {
         regions::pages_holding(&[self.region])
-    }
-}
-
-impl<T: Transport> McpSession<'_, T> {
-    /// Read the pages that hold `fields`, each page once and in address order.
-    ///
-    /// `progress` is called after each page. Without a field, nothing is sent.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::read_regions`].
-    pub async fn read_fields(
-        &mut self,
-        fields: &[ScopedMenuField<'_>],
-        progress: impl FnMut(Progress),
-    ) -> Result<Configuration, Error> {
-        let regions: Vec<Region> = fields.iter().map(|field| field.region()).collect();
-        self.read_regions(&regions, progress).await
     }
 }

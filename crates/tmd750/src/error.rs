@@ -743,6 +743,36 @@ pub enum McpError {
     /// Close it and open a new one.
     #[error("the radio has ended this connection; open a new one")]
     ConnectionRetired,
+    /// The radio answers commands, but does not enter programming mode. It does so
+    /// while it works as a cross-band repeater, or is under wireless remote
+    /// control.
+    ///
+    /// The connection goes on.
+    #[error(
+        "the radio answers commands but does not enter programming mode; \
+         end the cross-band repeater or the wireless remote control at the radio"
+    )]
+    EntryIgnored,
+    /// The radio refused a request to read or to write a page. The page has not
+    /// changed, and the session goes on.
+    #[error("the radio refused the request for the page at {address} (len {len})")]
+    Refused {
+        /// The address in the request.
+        address: u32,
+        /// The length in the request.
+        len: usize,
+    },
+    /// The radio did not get a write. The page was read back and has its old
+    /// bytes, and the session goes on.
+    #[error(
+        "the radio did not take the write at {address} (len {len}); the old bytes are still there"
+    )]
+    WriteNotTaken {
+        /// The address in the request.
+        address: u32,
+        /// The length in the request.
+        len: usize,
+    },
     /// The radio refuses to read a page that touches one of
     /// [`regions::REFUSED`](crate::protocol::mcp::regions::REFUSED). The page was
     /// not asked for.
@@ -802,13 +832,13 @@ pub enum McpError {
         /// The address of the higher page.
         second: u32,
     },
-    /// A page holds other bytes than the change expects, so nothing of the change
-    /// was written.
+    /// A page holds neither the bytes that the change expects nor the new ones, so
+    /// nothing of the change was written.
     #[error("fresh page at {address} differs from its expected bytes at offset {offset}")]
     CompareMismatch {
         /// The address of the page.
         address: u32,
-        /// The place of the first byte that differs.
+        /// The place of the first byte that differs from the expected ones.
         offset: usize,
     },
     /// The function `before_write` returned an error, so the page was not written.
@@ -821,7 +851,8 @@ pub enum McpError {
         #[source]
         source: std::io::Error,
     },
-    /// A page holds other bytes than those that were written to it.
+    /// A page holds other bytes than those that were written to it, also after
+    /// what differed was sent once more.
     #[error("read-back of page at {address} differs from the written bytes at offset {offset}")]
     VerifyMismatch {
         /// The address of the page.

@@ -34,8 +34,8 @@ use kenwood_tmd750::memory::{
 };
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
 use kenwood_tmd750::{
-    Address, DvGatewayMode, Error, FirmwareIdentity, Identity, McpError, McpProbeExit, Page, Radio,
-    RadioModel, RadioType, TextFieldUpdateSessionError as SessionError,
+    Address, DvGatewayMode, Error, FirmwareIdentity, Identity, McpError, Page, Radio, RadioModel,
+    RadioType, SessionExit, TextFieldUpdateSessionError as SessionError,
     TextFieldUpdateSessionOutcome as Outcome, TextFieldUpdateSessionReport as Report,
     TextFieldUpdateSessionStage as Stage, TextFieldUpdateWriteDisposition as WriteDisposition,
 };
@@ -78,6 +78,14 @@ fn entry(mock: &mut MockTransport) {
     identity(mock, "1.02", "K,2,1");
     mock.expect(b"GW\r", b"GW 0\r");
     mock.expect(b"0M PROGRAM\r", b"0M\r");
+}
+
+/// A radio that goes on waiting for a request, however often the exit comes.
+fn exit_that_is_not_taken(mock: &mut MockTransport) {
+    for _ in 0..3 {
+        mock.expect_hang(b"E");
+        mock.expect(&[ACK], &[0x15]);
+    }
 }
 
 fn frame(page: Page, data: &[u8]) -> Vec<u8> {
@@ -277,7 +285,7 @@ fn assert_success(report: &Report, update: &My1CallsignUpdate) {
     );
     assert_eq!(
         report.exit,
-        McpProbeExit::Acknowledged,
+        SessionExit::Acknowledged,
         "require E/ACK before retirement"
     );
     assert_eq!(
@@ -500,7 +508,7 @@ async fn mismatching_fresh_identity_blocks_gateway_entry_and_intent() -> TestRes
         );
         assert_eq!(
             report.exit,
-            McpProbeExit::NotEntered,
+            SessionExit::NotEntered,
             "identity mismatch must prevent MCP entry"
         );
         assert_eq!(
@@ -581,7 +589,7 @@ async fn active_unknown_rejected_and_partial_gateway_replies_prevent_entry() -> 
         }
         assert_eq!(
             report.exit,
-            McpProbeExit::NotEntered,
+            SessionExit::NotEntered,
             "Gateway refusal prohibits MCP entry"
         );
         assert_eq!(
@@ -649,7 +657,7 @@ async fn format_control_and_target_drift_prevent_intent_without_rebasing() -> Te
         assert_failed(&report, Stage::FreshComparison);
         assert_eq!(
             report.exit,
-            McpProbeExit::Acknowledged,
+            SessionExit::Acknowledged,
             "complete scope mismatches permit detached exit"
         );
         assert_eq!(
@@ -687,7 +695,11 @@ async fn failed_intent_journal_preserves_the_first_error_and_any_exit_error() ->
         let mut update = fixture()?;
         let mut mock = MockTransport::new();
         preflight(&mut mock, &update, update.original_page())?;
-        mock.expect(b"E", &[exit_ack]);
+        if exit_ack == ACK {
+            mock.expect(b"E", &[ACK]);
+        } else {
+            exit_that_is_not_taken(&mut mock);
+        }
         let mut radio = Radio::new(mock);
         let report = radio
             .set_text_field_session_until_exit(
@@ -717,9 +729,9 @@ async fn failed_intent_journal_preserves_the_first_error_and_any_exit_error() ->
         assert_eq!(
             report.exit,
             if exit_ack == ACK {
-                McpProbeExit::Acknowledged
+                SessionExit::Acknowledged
             } else {
-                McpProbeExit::NotAcknowledged
+                SessionExit::NotAcknowledged
             },
             "report the actual detached-exit result"
         );
@@ -733,7 +745,9 @@ async fn failed_intent_journal_preserves_the_first_error_and_any_exit_error() ->
             Status::NotWritten,
             "a rejected intent cannot establish possible dispatch"
         );
-        assert_blocked(&mut radio).await;
+        if exit_ack == ACK {
+            assert_blocked(&mut radio).await;
+        }
         radio.into_transport().assert_complete();
     }
     Ok(())
@@ -799,9 +813,9 @@ async fn every_pre_intent_cancellation_boundary_stops_at_complete_exchanges() ->
         assert_eq!(
             report.exit,
             if boundary > 2 {
-                McpProbeExit::Acknowledged
+                SessionExit::Acknowledged
             } else {
-                McpProbeExit::NotEntered
+                SessionExit::NotEntered
             },
             "only entered complete sessions require E/ACK"
         );
@@ -925,7 +939,7 @@ async fn failed_dispatch_or_ack_never_sends_readback_exit_retry_or_rollback() ->
         );
         assert_eq!(
             report.exit,
-            McpProbeExit::RecoveryRequired,
+            SessionExit::RecoveryRequired,
             "uncertain exchange prohibits speculative E"
         );
         assert_eq!(
@@ -982,7 +996,7 @@ async fn complete_last_byte_readback_mismatch_exits_without_rollback_or_verifica
     );
     assert_eq!(
         report.exit,
-        McpProbeExit::Acknowledged,
+        SessionExit::Acknowledged,
         "complete readback leaves a known exit boundary"
     );
     assert_eq!(
@@ -1058,7 +1072,7 @@ async fn uncertain_entry_or_guard_reads_prohibit_intent_exit_and_handle_reuse() 
         assert_failed(&report, expected_stage);
         assert_eq!(
             report.exit,
-            McpProbeExit::RecoveryRequired,
+            SessionExit::RecoveryRequired,
             "uncertain entry/read prohibits E"
         );
         assert_eq!(
@@ -1088,7 +1102,7 @@ async fn uncertain_entry_or_guard_reads_prohibit_intent_exit_and_handle_reuse() 
 
 #[tokio::test]
 async fn readback_and_exit_uncertainty_preserve_distinct_completed_evidence() -> TestResult {
-    for boundary in 0..3 {
+    for boundary in 0..2 {
         let mut update = fixture()?;
         let mut mock = MockTransport::new();
         preflight(&mut mock, &update, update.original_page())?;
@@ -1097,11 +1111,7 @@ async fn readback_and_exit_uncertainty_preserve_distinct_completed_evidence() ->
             mock.expect_partial_then_hang(&Header::read_request(update.page()), b"W\x05");
         } else {
             read(&mut mock, update.page(), update.desired_page());
-            if boundary == 1 {
-                mock.expect(b"E", &[0x15]);
-            } else {
-                mock.expect_hang(b"E");
-            }
+            exit_that_is_not_taken(&mut mock);
         }
         let mut radio = Radio::new(mock);
         radio.set_timeout(Duration::from_millis(1));
@@ -1134,9 +1144,9 @@ async fn readback_and_exit_uncertainty_preserve_distinct_completed_evidence() ->
         assert_eq!(
             report.exit,
             if boundary == 0 {
-                McpProbeExit::RecoveryRequired
+                SessionExit::RecoveryRequired
             } else {
-                McpProbeExit::NotAcknowledged
+                SessionExit::NotAcknowledged
             },
             "distinguish no safe exit from a failed attempted exit"
         );
@@ -1148,7 +1158,9 @@ async fn readback_and_exit_uncertainty_preserve_distinct_completed_evidence() ->
             update.next_session().is_err(),
             "partial lifecycle must halt further sessions"
         );
-        assert_blocked(&mut radio).await;
+        if boundary == 0 {
+            assert_blocked(&mut radio).await;
+        }
         radio.into_transport().assert_complete();
     }
     Ok(())
@@ -1203,7 +1215,7 @@ async fn separate_session_final_byte_drift_never_rewrites_despite_late_cancellat
         );
         assert_eq!(
             report.exit,
-            McpProbeExit::Acknowledged,
+            SessionExit::Acknowledged,
             "complete mismatching pages permit detached exit"
         );
         assert!(
@@ -1254,7 +1266,7 @@ async fn halted_or_unfinalized_updates_refuse_even_a_fresh_transport() -> TestRe
         );
         assert_eq!(
             report.exit,
-            McpProbeExit::NotEntered,
+            SessionExit::NotEntered,
             "preparation refusal cannot enter MCP"
         );
         assert_eq!(

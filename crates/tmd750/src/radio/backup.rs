@@ -4,13 +4,13 @@
 //! changes nothing.
 //!
 //! ```rust,no_run
+//! use kenwood_tmd750::radio::Progress;
 //! use kenwood_tmd750::{McpBackupOutcome, Radio};
 //! use kenwood_transport::Transport;
 //!
 //! async fn save<T: Transport>(mut radio: Radio<T>) -> Result<(), Box<dyn std::error::Error>> {
-//!     let report = radio
-//!         .backup_mcp_until_exit(|| false, |pages| println!("{} of {}", pages.done, pages.total))
-//!         .await;
+//!     let progress = async |pages: Progress| println!("{} of {}", pages.done, pages.total);
+//!     let report = radio.backup_mcp_until_exit(|| false, progress).await;
 //!     radio.into_transport().close().await?;
 //!     if let McpBackupOutcome::Failed { stage, error } = report.outcome {
 //!         return Err(format!("{stage:?}: {error}").into());
@@ -27,11 +27,12 @@
 //! file, and [`session::backup`](super::session::backup) also waits until the
 //! radio answers again.
 
-use super::probe::{McpProbeExit, McpProbeSegment};
-use super::{Identity, Progress, Radio};
+use super::probe::McpProbeSegment;
+use super::session::SessionExit;
+use super::{Identity, McpSession, Progress, Radio};
 use crate::error::Error;
 use crate::protocol::mcp::{ENTER_RESPONSE, regions};
-use crate::types::{DvGatewayMode, Page, Profile, Region};
+use crate::types::{Page, Profile, Region};
 use kenwood_transport::Transport;
 
 /// The steps of a backup.
@@ -39,8 +40,6 @@ use kenwood_transport::Transport;
 pub enum McpBackupStage {
     /// Asking which radio it is.
     Identity,
-    /// Reading DV Gateway Mode.
-    Gateway,
     /// Entering programming mode.
     Entry,
     /// Reading a page.
@@ -113,9 +112,6 @@ impl BackupExtra {
 pub struct McpBackupReport {
     /// The radio, if it answered.
     pub identity: Option<Identity>,
-    /// DV Gateway Mode before the backup, which only
-    /// [`Radio::backup_mcp_gateway_off_until_exit`] reads.
-    pub gateway_mode: Option<DvGatewayMode>,
     /// What the radio answered when it entered programming mode, without the
     /// carriage return.
     pub entry_reply: Option<Vec<u8>>,
@@ -129,7 +125,7 @@ pub struct McpBackupReport {
     /// The pages of [`BackupExtra::StartupPictures`], if they were asked for.
     pub startup_pictures: Vec<McpProbeSegment>,
     /// How programming mode ended.
-    pub exit: McpProbeExit,
+    pub exit: SessionExit,
     /// How the backup ended.
     pub outcome: McpBackupOutcome,
 }
@@ -138,13 +134,12 @@ impl McpBackupReport {
     const fn pending() -> Self {
         Self {
             identity: None,
-            gateway_mode: None,
             entry_reply: None,
             segments: Vec::new(),
             position_memory: Vec::new(),
             access_points: Vec::new(),
             startup_pictures: Vec::new(),
-            exit: McpProbeExit::NotEntered,
+            exit: SessionExit::NotEntered,
             outcome: McpBackupOutcome::AwaitingCatVerification,
         }
     }
@@ -182,7 +177,7 @@ impl McpBackupReport {
         if !matches!(self.outcome, McpBackupOutcome::AwaitingCatVerification)
             || self.identity.is_none()
             || self.entry_reply.as_deref() != Some(ENTER_RESPONSE)
-            || self.exit != McpProbeExit::Acknowledged
+            || self.exit != SessionExit::Acknowledged
         {
             return false;
         }
@@ -207,72 +202,27 @@ fn configuration_pages() -> Vec<Page> {
 }
 
 impl<T: Transport> Radio<T> {
-    /// [`Self::backup_mcp_until_exit`] for a radio that is about to be written.
-    ///
-    /// As for a change of the memory, the radio has to be one of
-    /// [`WRITE_TARGETS`](super::WRITE_TARGETS), and DV Gateway Mode (Menu 650) has
-    /// to be off. Otherwise programming mode is not entered, and the report has
-    /// [`Error::UnsupportedWriteTarget`] or [`Error::GatewayNotOff`].
-    pub async fn backup_mcp_gateway_off_until_exit(
+    /// [`Self::backup_mcp_until_exit`] of the radio `expected`, and of no other.
+    pub(super) async fn backup_mcp_of_until_exit<P: Future<Output = ()>>(
         &mut self,
-        should_cancel: impl FnMut() -> bool,
-        progress: impl FnMut(Progress),
-    ) -> McpBackupReport {
-        self.backup_mcp_checked_until_exit(None, should_cancel, progress)
-            .await
-    }
-
-    /// [`Self::backup_mcp_gateway_off_until_exit`], for the radio `expected` if one
-    /// is given.
-    pub(super) async fn backup_mcp_checked_until_exit(
-        &mut self,
-        expected: Option<&Identity>,
+        expected: &Identity,
         mut should_cancel: impl FnMut() -> bool,
-        mut progress: impl FnMut(Progress),
+        mut progress: impl FnMut(Progress) -> P,
     ) -> McpBackupReport {
         let mut report = McpBackupReport::pending();
         if !self.identify_backup(&mut should_cancel, &mut report).await {
             return report;
         }
-        if let Some(identity) = report
+        if let Some(actual) = report
             .identity
             .clone()
-            .filter(|identity| !identity.is_write_target())
+            .filter(|identity| identity != expected)
         {
-            report.fail(
-                McpBackupStage::Identity,
-                Error::UnsupportedWriteTarget { actual: identity },
-            );
-            return report;
-        }
-        if let (Some(expected), Some(actual)) = (expected, report.identity.as_ref())
-            && expected != actual
-        {
-            report.fail(
-                McpBackupStage::Identity,
-                Error::IdentityMismatch {
-                    expected: expected.clone(),
-                    actual: actual.clone(),
-                },
-            );
-            return report;
-        }
-        if should_cancel() {
-            report.outcome = McpBackupOutcome::Cancelled;
-            return report;
-        }
-        match self.get_dv_gateway_mode().await {
-            Ok(mode) => report.gateway_mode = Some(mode),
-            Err(error) => {
-                report.fail(McpBackupStage::Gateway, error);
-                return report;
-            }
-        }
-        if let Some(observed) = report
-            .gateway_mode
-            .filter(|mode| *mode != DvGatewayMode::Off)
-        {
-            report.fail(McpBackupStage::Gateway, Error::GatewayNotOff { observed });
+            let error = Error::IdentityMismatch {
+                expected: expected.clone(),
+                actual,
+            };
+            report.fail(McpBackupStage::Identity, error);
             return report;
         }
         self.finish_backup(&mut should_cancel, &mut progress, &mut report, &[])
@@ -291,16 +241,20 @@ impl<T: Transport> Radio<T> {
     /// [`Self::into_transport`], close it, and open a new one when [the radio is
     /// ready](super::readiness).
     ///
-    /// `progress` is called after each page. `should_cancel` is asked before each
-    /// step and each page; when it returns `true`, programming mode is left and no
-    /// more is read. After a page that failed, nothing more is sent.
+    /// `progress` is called after each page, and the session is [kept
+    /// alive](McpSession::keep_alive_while) until the future that it returns is
+    /// done. To do nothing, give `|_| async {}`.
+    ///
+    /// `should_cancel` is asked before each step and each page. When it returns
+    /// `true`, no more is read. The radio waits meanwhile, so it has to return at
+    /// once. Programming mode is left in any case, also after a page that failed.
     ///
     /// Await this to its end. When the future is dropped halfway, the pages are
     /// lost and the radio has to be turned off and on.
-    pub async fn backup_mcp_until_exit(
+    pub async fn backup_mcp_until_exit<P: Future<Output = ()>>(
         &mut self,
         mut should_cancel: impl FnMut() -> bool,
-        mut progress: impl FnMut(Progress),
+        mut progress: impl FnMut(Progress) -> P,
     ) -> McpBackupReport {
         let mut report = McpBackupReport::pending();
         if self.identify_backup(&mut should_cancel, &mut report).await {
@@ -316,11 +270,11 @@ impl<T: Transport> Radio<T> {
     /// [`BackupExtra::ALL`] and each once. `progress` counts all pages.
     /// Selecting [`BackupExtra::AccessPoints`] includes plaintext passwords
     /// in the report and in any recording of the connection.
-    pub async fn backup_mcp_with_extras_until_exit(
+    pub async fn backup_mcp_with_extras_until_exit<P: Future<Output = ()>>(
         &mut self,
         extras: &[BackupExtra],
         mut should_cancel: impl FnMut() -> bool,
-        mut progress: impl FnMut(Progress),
+        mut progress: impl FnMut(Progress) -> P,
     ) -> McpBackupReport {
         let mut report = McpBackupReport::pending();
         if self.identify_backup(&mut should_cancel, &mut report).await {
@@ -353,10 +307,10 @@ impl<T: Transport> Radio<T> {
 
     /// Enter programming mode, read the pages, those of `extras` last, and leave
     /// it.
-    async fn finish_backup(
+    async fn finish_backup<P: Future<Output = ()>>(
         &mut self,
         should_cancel: &mut impl FnMut() -> bool,
-        progress: &mut impl FnMut(Progress),
+        progress: &mut impl FnMut(Progress) -> P,
         report: &mut McpBackupReport,
         extras: &[BackupExtra],
     ) {
@@ -367,48 +321,62 @@ impl<T: Transport> Radio<T> {
         let mut session = match self.enter_mcp().await {
             Ok(session) => session,
             Err(error) => {
-                report.exit = McpProbeExit::RecoveryRequired;
+                report.exit = SessionExit::after_failed_entry(&error);
                 report.fail(McpBackupStage::Entry, error);
                 return;
             }
         };
         report.entry_reply = Some(session.entry_reply().to_vec());
-        report.exit = McpProbeExit::RecoveryRequired;
-        let mut pages: Vec<(Option<BackupExtra>, Page)> = Vec::new();
-        pages.extend(configuration_pages().into_iter().map(|page| (None, page)));
-        for extra in BackupExtra::ALL {
-            if extras.contains(&extra) {
-                pages.extend(extra.pages().into_iter().map(|page| (Some(extra), page)));
-            }
+        read_backup(&mut session, should_cancel, progress, report, extras).await;
+        let (exit, left) = session.leave().await;
+        report.exit = exit;
+        if let Err(error) = left
+            && !matches!(report.outcome, McpBackupOutcome::Failed { .. })
+        {
+            report.fail(McpBackupStage::Exit, error);
         }
-        let total = pages.len();
-        for (number, (extra, page)) in pages.into_iter().enumerate() {
-            if should_cancel() {
-                report.outcome = McpBackupOutcome::Cancelled;
-                break;
-            }
-            match session.read_page(page).await {
-                Ok(data) => report
-                    .segments_of(extra)
-                    .push(McpProbeSegment { page, data }),
-                Err(error) => {
-                    report.fail(McpBackupStage::Read { page }, error);
-                    return;
-                }
-            }
-            progress(Progress {
-                done: number + 1,
-                total,
-            });
+    }
+}
+
+/// Read the pages of a backup, those of `extras` last, until one fails or the
+/// caller stops it.
+async fn read_backup<T: Transport, P: Future<Output = ()>>(
+    session: &mut McpSession<'_, T>,
+    should_cancel: &mut impl FnMut() -> bool,
+    progress: &mut impl FnMut(Progress) -> P,
+    report: &mut McpBackupReport,
+    extras: &[BackupExtra],
+) {
+    let mut pages: Vec<(Option<BackupExtra>, Page)> = Vec::new();
+    pages.extend(configuration_pages().into_iter().map(|page| (None, page)));
+    for extra in BackupExtra::ALL {
+        if extras.contains(&extra) {
+            pages.extend(extra.pages().into_iter().map(|page| (Some(extra), page)));
         }
+    }
+    let total = pages.len();
+    for (number, (extra, page)) in pages.into_iter().enumerate() {
         if should_cancel() {
             report.outcome = McpBackupOutcome::Cancelled;
-        }
-        if let Err(error) = session.exit().await {
-            report.exit = McpProbeExit::NotAcknowledged;
-            report.fail(McpBackupStage::Exit, error);
             return;
         }
-        report.exit = McpProbeExit::Acknowledged;
+        let read = match session.read_page(page).await {
+            Ok(data) => {
+                let segment = McpProbeSegment { page, data };
+                report.segments_of(extra).push(segment);
+                let done = number + 1;
+                let reported = progress(Progress { done, total });
+                let ((), alive) = session.keep_alive_while(reported).await;
+                alive
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = read {
+            report.fail(McpBackupStage::Read { page }, error);
+            return;
+        }
+    }
+    if should_cancel() {
+        report.outcome = McpBackupOutcome::Cancelled;
     }
 }

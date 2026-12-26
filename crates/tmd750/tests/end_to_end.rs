@@ -21,7 +21,7 @@ use kenwood_tmd750::memory::menu_field;
 use kenwood_tmd750::protocol::mcp::regions::{GLOBAL_SETTINGS, profile_menu};
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header};
 use kenwood_tmd750::radio::Radio;
-use kenwood_tmd750::{Page, Profile, Region};
+use kenwood_tmd750::{Page, PageReplacement, Profile, Region};
 use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -73,10 +73,11 @@ async fn a_changed_pm_name_is_one_written_page() -> TestResult {
         script_read(&mut mock, *page, &stored(*page, &before)?);
     }
     script_read(&mut mock, changed, &stored(changed, &before)?);
-    let mut frame = Header::write_request(changed).to_vec();
-    frame.extend(stored(changed, &after)?);
-    mock.expect(&frame, &[ACK]);
-    script_read(&mut mock, changed, &stored(changed, &after)?);
+    let (old, new) = (stored(changed, &before)?, stored(changed, &after)?);
+    for request in PageReplacement::new(changed, &old, &new)?.requests() {
+        mock.expect(request, &[ACK]);
+    }
+    script_read(&mut mock, changed, &new);
     mock.expect(&[EXIT], &[ACK]);
 
     let mut radio = Radio::new(mock);
@@ -86,7 +87,7 @@ async fn a_changed_pm_name_is_one_written_page() -> TestResult {
         "the scripted radio is a write target"
     );
     let mut session = radio.enter_mcp().await?;
-    let read = session.read_regions(&regions, |_| {}).await?;
+    let read = session.read_regions(&regions, |_| async {}).await?;
     assert_eq!(read.identity(), &identity);
     assert_eq!(
         read.field(&pm_name.descriptor, None)?,
@@ -99,7 +100,11 @@ async fn a_changed_pm_name_is_one_written_page() -> TestResult {
     let mut wanted = read.clone();
     wanted.set_field(&pm_name.descriptor, None, FieldValue::Text("MOBILE"))?;
     let report = session
-        .compare_exchange_pages(&read.replacements(&wanted)?, |_| Ok(()), |_| {})
+        .compare_exchange_pages(
+            &read.replacements(&wanted)?,
+            |_| async { Ok(()) },
+            |_| async {},
+        )
         .await?;
     assert_eq!(report.verified_pages, [changed]);
     session.exit().await?;

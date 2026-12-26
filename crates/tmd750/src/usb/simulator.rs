@@ -20,9 +20,9 @@ use crate::types::IMAGE_LENGTH;
 /// What goes wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fault {
-    /// The connection breaks when this many pages were written.
+    /// The connection breaks after this many requests to write.
     BreakAfterWrites(usize),
-    /// The exit gets no answer.
+    /// The radio does not take the exit, however often it comes.
     ExitUnanswered,
     /// The port does not come back after programming mode.
     PortStaysAway,
@@ -34,7 +34,7 @@ pub(super) enum Fault {
     Changes(u32),
     /// The connection breaks when this page is read a second time.
     BreakOnSecondRead(u32),
-    /// The radio refuses to read this page, and ignores everything after that.
+    /// The radio refuses to read this page.
     Refuses(u32),
     /// The port vanishes when KISS mode begins.
     BreakEnteringKiss,
@@ -68,16 +68,18 @@ pub(super) struct Machine {
     pub(super) closes: usize,
     /// When programming mode began or the last bytes came in it.
     programming: Option<Instant>,
+    /// Whether it waits for the confirmation of a page that it has sent.
+    sent_page: bool,
     /// Whether it gave up programming mode, so that it ignores everything.
     gave_up: bool,
     present: bool,
 }
 
 impl Machine {
-    /// The pages written so far.
+    /// The requests to write so far, one for each half of a page that changed.
     pub(super) fn writes(&self) -> usize {
-        let written = self.heard.iter().filter(|line| line.starts_with('W'));
-        written.count()
+        let written = self.heard.iter();
+        written.filter(|line| line.starts_with(['W', 'Z'])).count()
     }
 
     /// Whether the read of the page at `address` that was just heard breaks the
@@ -144,6 +146,9 @@ impl Machine {
             };
             self.heard.push(heard);
         }
+        if data == b"E" && self.fault == Some(Fault::ExitUnanswered) {
+            return None;
+        }
         Some(self.frame(data).unwrap_or_default())
     }
 
@@ -190,13 +195,14 @@ impl Machine {
     /// Answer one frame, or `None` when the connection breaks.
     fn frame(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
         if frame == [ACK] {
-            return Some(vec![ACK]);
+            let confirms = std::mem::take(&mut self.sent_page);
+            return Some(vec![if confirms { ACK } else { NAK }]);
         }
         if frame == b"E" {
             self.programming = None;
             self.present = self.fault != Some(Fault::PortStaysAway)
                 && self.setting(0x5_0547).copied() != Some(MASS_STORAGE);
-            return (self.fault != Some(Fault::ExitUnanswered)).then(|| vec![ACK]);
+            return Some(vec![ACK]);
         }
         let (header, data) = frame.split_first_chunk::<HEADER_LEN>()?;
         let header = Header::decode(header).ok()?;
@@ -216,16 +222,20 @@ impl Machine {
                     let first = self.memory.get_mut(start)?;
                     *first = first.wrapping_add(1);
                 }
+                self.sent_page = true;
                 Some(reply)
             }
-            HeaderCommand::Write => {
+            HeaderCommand::Write | HeaderCommand::Fill => {
                 if self.fault == Some(Fault::BreakAfterWrites(self.writes() - 1)) {
                     return None;
                 }
-                self.memory.get_mut(page)?.copy_from_slice(data);
+                let place = self.memory.get_mut(page)?;
+                match data {
+                    [byte] => place.fill(*byte),
+                    _ => place.copy_from_slice(data),
+                }
                 Some(vec![ACK])
             }
-            HeaderCommand::Fill => None,
         }
     }
 }
@@ -381,6 +391,7 @@ impl Computer {
                 opens: 0,
                 closes: 0,
                 programming: None,
+                sent_page: false,
                 gave_up: false,
                 present: true,
             })),

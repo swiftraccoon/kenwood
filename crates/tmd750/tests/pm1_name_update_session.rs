@@ -35,8 +35,8 @@ use kenwood_tmd750::memory::{
 };
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
 use kenwood_tmd750::{
-    Address, Error, FirmwareIdentity, Identity, McpError, McpProbeExit, Page, Radio, RadioModel,
-    RadioType, TextFieldUpdateSessionError, TextFieldUpdateSessionOutcome,
+    Address, Error, FirmwareIdentity, Identity, McpError, Page, Radio, RadioModel, RadioType,
+    SessionExit, TextFieldUpdateSessionError, TextFieldUpdateSessionOutcome,
     TextFieldUpdateSessionReport, TextFieldUpdateSessionStage, TextFieldUpdateWriteDisposition,
 };
 use kenwood_transport::{MockTransport, Transport, TransportError};
@@ -234,7 +234,7 @@ fn assert_session_success(report: &TextFieldUpdateSessionReport, update: &Pm1Nam
     );
     assert_eq!(
         report.exit,
-        McpProbeExit::Acknowledged,
+        SessionExit::Acknowledged,
         "exit must be acknowledged"
     );
     assert!(
@@ -341,7 +341,7 @@ async fn firmware_or_type_mismatch_prevents_entry_and_the_intent_journal() -> Te
             ),
             "identity mismatch must stop at identity: {report:?}"
         );
-        assert_eq!(report.exit, McpProbeExit::NotEntered);
+        assert_eq!(report.exit, SessionExit::NotEntered);
         assert_eq!(report.status, TextFieldUpdateStatus::NotWritten);
         assert!(!called, "identity mismatch must prevent intent");
         assert!(
@@ -393,7 +393,7 @@ async fn whole_page_drift_or_unsupported_format_refuses_w_without_merging() -> T
             ),
             "the fresh comparison must reject drift before intent: {report:?}"
         );
-        assert_eq!(report.exit, McpProbeExit::Acknowledged);
+        assert_eq!(report.exit, SessionExit::Acknowledged);
         assert_eq!(report.write, TextFieldUpdateWriteDisposition::NotAttempted);
         assert_eq!(report.status, TextFieldUpdateStatus::NotWritten);
         assert_eq!(report.segments.len(), 2);
@@ -410,7 +410,15 @@ async fn failed_intent_journal_prevents_w_and_retains_an_additional_exit_error()
         let mut update = fixture()?;
         let mut mock = MockTransport::new();
         preflight(&mut mock, &update, update.original_page())?;
-        mock.expect(b"E", &[exit_ack]);
+        if exit_ack == ACK {
+            mock.expect(b"E", &[ACK]);
+        } else {
+            // The radio goes on waiting for a request.
+            for _ in 0..3 {
+                mock.expect_hang(b"E");
+                mock.expect(&[ACK], &[exit_ack]);
+            }
+        }
         let mut radio = Radio::new(mock);
         let report = radio
             .set_text_field_session_until_exit(
@@ -433,14 +441,16 @@ async fn failed_intent_journal_prevents_w_and_retains_an_additional_exit_error()
         assert_eq!(
             report.exit,
             if exit_ack == ACK {
-                McpProbeExit::Acknowledged
+                SessionExit::Acknowledged
             } else {
-                McpProbeExit::NotAcknowledged
+                SessionExit::NotAcknowledged
             }
         );
         assert_eq!(report.write, TextFieldUpdateWriteDisposition::NotAttempted);
         assert_eq!(report.status, TextFieldUpdateStatus::NotWritten);
-        assert_blocked(&mut radio).await;
+        if exit_ack == ACK {
+            assert_blocked(&mut radio).await;
+        }
         radio.into_transport().assert_complete();
     }
     Ok(())
@@ -491,9 +501,9 @@ async fn every_pre_write_cancellation_boundary_prevents_intent() -> TestResult {
         assert_eq!(
             report.exit,
             if boundary > 1 {
-                McpProbeExit::Acknowledged
+                SessionExit::Acknowledged
             } else {
-                McpProbeExit::NotEntered
+                SessionExit::NotEntered
             }
         );
         assert!(!called, "safe cancellation must not journal an intent");
@@ -567,7 +577,7 @@ async fn missing_write_ack_sends_no_readback_exit_retry_or_rollback() -> TestRes
             ),
             "missing ACK must fail the write exchange: {report:?}"
         );
-        assert_eq!(report.exit, McpProbeExit::RecoveryRequired);
+        assert_eq!(report.exit, SessionExit::RecoveryRequired);
         assert_eq!(report.status, TextFieldUpdateStatus::PossiblyChanged);
         assert_eq!(
             report.write,
@@ -625,7 +635,7 @@ async fn failed_or_timed_out_dispatch_preserves_uncertainty_without_followup_tra
             TextFieldUpdateWriteDisposition::PossiblyDispatched
         );
         assert_eq!(report.status, TextFieldUpdateStatus::PossiblyChanged);
-        assert_eq!(report.exit, McpProbeExit::RecoveryRequired);
+        assert_eq!(report.exit, SessionExit::RecoveryRequired);
         assert_blocked(&mut radio).await;
         let transport = radio.into_transport();
         assert_eq!(transport.memory_writes, 1);
@@ -662,7 +672,7 @@ async fn halted_update_is_rejected_before_any_radio_traffic() -> TestResult {
         "halted updates must fail before identity I/O: {report:?}"
     );
     assert_eq!(report.session_id(), None);
-    assert_eq!(report.exit, McpProbeExit::NotEntered);
+    assert_eq!(report.exit, SessionExit::NotEntered);
     assert_eq!(report.status, TextFieldUpdateStatus::NotWritten);
     assert!(!called, "halted updates must not journal an intent");
     let mock = radio.into_transport();
@@ -699,7 +709,7 @@ async fn complete_wrong_readback_exits_without_claiming_verification_or_rolling_
         ),
         "wrong immediate bytes must remain a readback mismatch: {report:?}"
     );
-    assert_eq!(report.exit, McpProbeExit::Acknowledged);
+    assert_eq!(report.exit, SessionExit::Acknowledged);
     assert_eq!(report.status, TextFieldUpdateStatus::PossiblyChanged);
     assert_eq!(
         report
@@ -743,7 +753,7 @@ async fn incomplete_entry_or_preflight_sends_no_exit() -> TestResult {
             matches!(report.outcome, TextFieldUpdateSessionOutcome::Failed { .. }),
             "incomplete preflight must fail without speculative cleanup: {report:?}"
         );
-        assert_eq!(report.exit, McpProbeExit::RecoveryRequired);
+        assert_eq!(report.exit, SessionExit::RecoveryRequired);
         assert_eq!(report.status, TextFieldUpdateStatus::NotWritten);
         assert_eq!(report.segments.len(), usize::from(stage == 2));
         assert_blocked(&mut radio).await;
@@ -774,7 +784,7 @@ async fn partial_post_write_readback_preserves_possible_change_and_refuses_exit(
         ),
         "partial readback must fail at the readback stage: {report:?}"
     );
-    assert_eq!(report.exit, McpProbeExit::RecoveryRequired);
+    assert_eq!(report.exit, SessionExit::RecoveryRequired);
     assert_eq!(report.status, TextFieldUpdateStatus::PossiblyChanged);
     assert_eq!(report.segments.len(), 2);
     assert_eq!(report.write, TextFieldUpdateWriteDisposition::Acknowledged);
@@ -871,7 +881,7 @@ async fn separate_session_drift_never_rewrites_or_attests_verification() -> Test
     assert!(!called, "verification cannot journal a second intent");
     assert_eq!(report.write, TextFieldUpdateWriteDisposition::NotAttempted);
     assert_eq!(report.status, TextFieldUpdateStatus::PossiblyChanged);
-    assert_eq!(report.exit, McpProbeExit::Acknowledged);
+    assert_eq!(report.exit, SessionExit::Acknowledged);
     assert_blocked(&mut radio).await;
     radio.into_transport().assert_complete();
     Ok(())

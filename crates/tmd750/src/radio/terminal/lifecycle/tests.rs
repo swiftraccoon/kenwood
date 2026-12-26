@@ -107,7 +107,9 @@ fn program_into(
         read(mock, page.page(), page.expected());
     }
     for page in plan.replacements().iter().filter(|page| !page.is_noop()) {
-        mock.expect(frame(page.page(), page.replacement()), &[ACK]);
+        for request in page.requests() {
+            mock.expect(request, &[ACK]);
+        }
         read(mock, page.page(), page.replacement());
     }
     mock.expect(b"E", &[ACK]);

@@ -1,4 +1,5 @@
-//! Public complete-page compare-and-exchange behavior with simulated transports.
+//! Tests of the way in which a session writes pages: what it sends in which order,
+//! and what stops it.
 
 use ax25_codec as _;
 use checked_newtype as _;
@@ -16,16 +17,17 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use std::future::{Future, poll_fn};
+use std::cell::{Cell, RefCell};
+use std::fmt::Debug;
+use std::future::{Future, Ready, poll_fn, ready};
 use std::io;
 use std::num::NonZeroU32;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::slice::from_ref;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
-use std::time::Duration;
 
-use kenwood_tmd750::protocol::mcp::{ACK, Header};
+use kenwood_tmd750::protocol::mcp::{ACK, Header, NAK};
 use kenwood_tmd750::radio::programming::{McpJournal, PageReplacement};
 use kenwood_tmd750::{Address, Error, McpError, Page, Progress, Radio};
 use kenwood_transport::{MockTransport, Transport, TransportError};
@@ -37,7 +39,30 @@ fn page(address: u32, length: usize) -> Result<Page, TestError> {
     Ok(Page::new(Address::new(address)?, length)?)
 }
 
-fn ready(firmware: &str) -> MockTransport {
+/// The bytes 0 to 255.
+fn counting() -> Vec<u8> {
+    (0..=u8::MAX).collect()
+}
+
+/// The page `bytes` with another last byte.
+fn ending_with(byte: u8, mut bytes: Vec<u8>) -> Vec<u8> {
+    let _last = bytes.pop();
+    bytes.push(byte);
+    bytes
+}
+
+/// A change of a whole page to other bytes, from `counting` or back to it.
+fn change(address: u32) -> Result<PageReplacement, TestError> {
+    let other: Vec<u8> = counting().iter().map(|byte| !byte).collect();
+    Ok(PageReplacement::new(
+        page(address, 256)?,
+        &counting(),
+        &other,
+    )?)
+}
+
+/// A radio that enters programming mode.
+fn entering(firmware: &str) -> MockTransport {
     let mut mock = MockTransport::new();
     mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"FV\r", format!("FV {firmware}\r").as_bytes());
@@ -46,87 +71,71 @@ fn ready(firmware: &str) -> MockTransport {
     mock
 }
 
-fn frame(page: Page, data: &[u8]) -> Vec<u8> {
-    let mut bytes = Header::write_request(page).to_vec();
-    bytes.extend_from_slice(data);
-    bytes
-}
-
+/// Expect that `page` is read, which holds `data`.
 fn read(mock: &mut MockTransport, page: Page, data: &[u8]) {
-    mock.expect(&Header::read_request(page), frame(page, data));
+    let answer = [&Header::write_request(page)[..], data].concat();
+    mock.expect(&Header::read_request(page), answer);
     mock.expect(&[ACK], &[ACK]);
 }
 
-fn write_and_verify(mock: &mut MockTransport, replacement: &PageReplacement) {
-    mock.expect(frame(replacement.page(), replacement.replacement()), &[ACK]);
-    read(mock, replacement.page(), replacement.replacement());
+/// Expect that a change is written and read back.
+fn written(mock: &mut MockTransport, change: &PageReplacement) {
+    for request in change.requests() {
+        mock.expect(request, &[ACK]);
+    }
+    read(mock, change.page(), change.replacement());
 }
 
-fn interrupted(error: &Error, possible: usize, verified: usize) -> Result<&Error, TestError> {
-    let Error::Mcp(McpError::Interrupted {
-        possibly_written,
-        verified: actual_verified,
-        source,
-        ..
-    }) = error
-    else {
-        return Err(format!("missing conservative interruption context: {error:?}").into());
-    };
-    assert_eq!(
-        *possibly_written, possible,
-        "retain the entire session's possible-write count"
-    );
-    assert_eq!(
-        *actual_verified, verified,
-        "retain only current full-page verifications"
-    );
-    Ok(source)
+/// Do nothing before a page is written.
+fn unsaved(_page: &PageReplacement) -> Ready<io::Result<()>> {
+    ready(Ok(()))
 }
 
-async fn assert_retired<T: Transport>(radio: &mut Radio<T>) {
-    assert!(
-        matches!(
-            radio.identify().await,
-            Err(Error::Mcp(
-                McpError::RecoveryRequired | McpError::ConnectionRetired
-            ))
-        ),
-        "retired or uncertain handles must prohibit CAT without I/O"
-    );
-    assert!(
-        matches!(
-            radio.mcp_session(),
-            Err(Error::Mcp(
-                McpError::RecoveryRequired | McpError::ConnectionRetired
-            ))
-        ),
-        "retired or uncertain handles must prohibit another MCP borrow"
-    );
-}
+async fn silent(_progress: Progress) {}
 
-#[derive(Debug)]
-struct AuditedTransport {
-    mock: MockTransport,
-    wire: Arc<Mutex<Vec<Vec<u8>>>>,
-    intents: Arc<AtomicUsize>,
-    writes: usize,
-    baud_changes: Vec<u32>,
-}
-
-impl Transport for AuditedTransport {
-    async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        if bytes.first() == Some(&b'W') {
-            self.writes += 1;
+/// The cause of an interrupted change, which must have written so many pages.
+fn interrupted(
+    error: &Error,
+    possibly_written: usize,
+    verified: usize,
+) -> Result<&Error, TestError> {
+    match error {
+        Error::Mcp(McpError::Interrupted {
+            possibly_written: written,
+            verified: read_back,
+            source,
+            ..
+        }) => {
             assert_eq!(
-                self.intents.load(Ordering::SeqCst),
-                self.writes,
-                "each W requires its own completed journal callback"
+                (*written, *read_back),
+                (possibly_written, verified),
+                "{error}"
             );
+            Ok(source)
         }
-        self.wire
-            .lock()
-            .map_err(|_| TransportError::Write(io::Error::other("wire log poisoned")))?
-            .push(bytes.to_vec());
+        other => Err(format!("not interrupted: {other:?}").into()),
+    }
+}
+
+/// A connection that takes down every request.
+#[derive(Debug)]
+struct Recorded {
+    mock: MockTransport,
+    log: Arc<Mutex<Vec<Vec<u8>>>>,
+    speeds: Vec<u32>,
+}
+
+/// Add an entry to a log.
+fn note(log: &Mutex<Vec<Vec<u8>>>, entry: impl AsRef<[u8]>) -> io::Result<()> {
+    log.lock()
+        .map_err(|_| io::Error::other("another thread failed"))?
+        .push(entry.as_ref().to_vec());
+    Ok(())
+}
+
+impl Transport for Recorded {
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        note(&self.log, bytes).map_err(TransportError::Write)?;
         self.mock.write(bytes).await
     }
 
@@ -139,18 +148,71 @@ impl Transport for AuditedTransport {
     }
 
     fn set_baud_rate(&mut self, baud: NonZeroU32) -> Result<(), TransportError> {
-        self.baud_changes.push(baud.get());
+        self.speeds.push(baud.get());
         self.mock.set_baud_rate(baud)
     }
 }
 
-fn expected_success_wire() -> Vec<Vec<u8>> {
-    let mut first = b"W\0\x03\0\0".to_vec();
-    first.extend_from_slice(&[0x5A; 256]);
-    let mut second = b"W\0\x02\0\0".to_vec();
-    second.extend_from_slice(&[0x33; 256]);
-    [
-        b"ID\r".as_slice(),
+/// Every request of a change, and where the functions of the caller run.
+#[tokio::test]
+async fn all_pages_are_compared_before_the_first_one_is_saved_and_written() -> TestResult {
+    let last_byte = ending_with(0, counting());
+    let changes = [
+        // All bytes become equal.
+        PageReplacement::new(page(768, 256)?, &counting(), &[0x5A; 256])?,
+        PageReplacement::new(page(8, 40)?, &[0x11; 40], &[0x11; 40])?,
+        PageReplacement::new(page(512, 256)?, &counting(), &last_byte)?,
+    ];
+    let mut mock = entering("1.02");
+    for change in &changes {
+        read(&mut mock, change.page(), change.expected());
+    }
+    written(&mut mock, &changes[0]);
+    written(&mut mock, &changes[2]);
+    mock.expect(b"E", &[ACK]);
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut radio = Radio::new(Recorded {
+        mock,
+        log: Arc::clone(&log),
+        speeds: Vec::new(),
+    });
+    let mut session = radio.enter_mcp().await?;
+    let report = session
+        .compare_exchange_pages(
+            &changes,
+            |change| {
+                let address = change.page().address().as_u32();
+                ready(note(&log, format!("save {address}")))
+            },
+            |Progress { done, total }| {
+                let noted = note(&log, format!("{done} of {total}"));
+                assert!(noted.is_ok(), "{noted:?}");
+                ready(())
+            },
+        )
+        .await?;
+    let [first, second, third] = changes.each_ref().map(PageReplacement::page);
+    assert_eq!(
+        report.compared_pages,
+        [first, second, third],
+        "in the given order"
+    );
+    assert_eq!(report.already_written_pages, []);
+    assert_eq!(report.unchanged_pages, [second]);
+    assert_eq!(report.verified_pages, [first, third]);
+    assert_eq!(
+        session.journal(),
+        &McpJournal {
+            possibly_written: report.verified_pages.clone(),
+            verified: report.verified_pages
+        }
+    );
+    session.exit().await?;
+
+    let second_half = last_byte.get(128..).unwrap_or_default();
+    let expected: Vec<Vec<u8>> = [
+        &b"ID\r"[..],
         b"FV\r",
         b"TY\r",
         b"0M PROGRAM\r",
@@ -160,146 +222,56 @@ fn expected_success_wire() -> Vec<Vec<u8>> {
         &[ACK],
         b"R\0\x02\0\0",
         &[ACK],
-        &first,
+        b"save 768",
+        b"Z\0\x03\0\x80\x5A",
+        b"Z\0\x03\x80\x80\x5A",
         b"R\0\x03\0\0",
         &[ACK],
-        &second,
+        b"1 of 3",
+        b"2 of 3",
+        b"save 512",
+        &[b"W\0\x02\x80\x80", second_half].concat(),
         b"R\0\x02\0\0",
         &[ACK],
+        b"3 of 3",
         b"E",
     ]
     .into_iter()
     .map(<[u8]>::to_vec)
-    .collect()
-}
-
-#[tokio::test]
-async fn every_page_is_compared_before_the_first_write_with_exact_wire_and_noop_scope() -> TestResult
-{
-    let replacements = [
-        PageReplacement::new(page(768, 256)?, &[0xA5; 256], &[0x5A; 256])?,
-        PageReplacement::new(page(8, 40)?, &[0x11; 40], &[0x11; 40])?,
-        PageReplacement::new(page(512, 256)?, &[0x22; 256], &[0x33; 256])?,
-    ];
-    let mut mock = ready("1.02");
-    for replacement in &replacements {
-        read(&mut mock, replacement.page(), replacement.expected());
-    }
-    for replacement in &replacements {
-        if !replacement.is_noop() {
-            write_and_verify(&mut mock, replacement);
-        }
-    }
-    mock.expect(b"E", &[ACK]);
-    let wire = Arc::new(Mutex::new(Vec::new()));
-    let intents = Arc::new(AtomicUsize::new(0));
-    let mut radio = Radio::new(AuditedTransport {
-        mock,
-        wire: Arc::clone(&wire),
-        intents: Arc::clone(&intents),
-        writes: 0,
-        baud_changes: Vec::new(),
-    });
-    let mut session = radio.enter_mcp().await?;
-    let mut progress = Vec::new();
-    let report = session.compare_exchange_pages(&replacements, |_| {
-        if intents.load(Ordering::SeqCst) == 0 {
-            let wire = wire.lock().map_err(|_| io::Error::other("wire log poisoned"))?;
-            let reads = wire.iter().filter(|bytes| bytes.first() == Some(&b'R')).count();
-            drop(wire);
-            assert_eq!(reads, 3, "all expected pages, including no-ops, must be freshly compared before intent");
-        }
-        let _previous = intents.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }, |value| progress.push(value)).await?;
-    assert_eq!(
-        report.compared_pages,
-        replacements
-            .iter()
-            .map(PageReplacement::page)
-            .collect::<Vec<_>>(),
-        "validation sorting must not reorder caller operations"
-    );
-    assert_eq!(
-        report.verified_pages,
-        [page(768, 256)?, page(512, 256)?],
-        "only changed pages require W and readback"
-    );
-    assert_eq!(
-        report.unchanged_pages,
-        [page(8, 40)?],
-        "no-op remains read-only"
-    );
-    assert_eq!(
-        progress,
-        [
-            Progress { done: 1, total: 3 },
-            Progress { done: 2, total: 3 },
-            Progress { done: 3, total: 3 }
-        ],
-        "progress counts fully resolved replacements"
-    );
-    assert_eq!(
-        session.journal(),
-        &McpJournal {
-            possibly_written: report.verified_pages.clone(),
-            verified: report.verified_pages
-        },
-        "only actual dispatches belong in the session write journal"
-    );
-    session.exit().await?;
-    assert_retired(&mut radio).await;
+    .collect();
+    let log = log.lock().map_err(|_| "another thread failed")?.clone();
+    assert_eq!(log, expected);
     let transport = radio.into_transport();
-    assert_eq!(
-        transport.baud_changes,
-        [9600],
-        "detached exit cannot perform an old-handle baud operation"
-    );
-    assert_eq!(
-        transport.writes, 2,
-        "each changed page is exactly one write"
-    );
-    assert_eq!(
-        transport.mock.writes(),
-        expected_success_wire(),
-        "literal framing pins every read, ACK, complete W, and detached exit"
-    );
+    assert_eq!(transport.speeds, [9600], "the speed is set once");
     transport.mock.assert_complete();
     Ok(())
 }
 
 #[tokio::test]
-async fn stale_final_byte_of_a_later_page_prevents_every_write_and_intent() -> TestResult {
-    let replacements = [
-        PageReplacement::new(page(512, 256)?, &[0; 256], &[1; 256])?,
-        PageReplacement::new(page(768, 256)?, &[2; 256], &[3; 256])?,
-    ];
-    let mut stale = [2; 256];
-    *stale.last_mut().ok_or("tail missing")? = 4;
-    let mut mock = ready("1.02");
-    read(
-        &mut mock,
-        replacements[0].page(),
-        replacements[0].expected(),
-    );
-    read(&mut mock, replacements[1].page(), &stale);
+async fn one_page_with_other_bytes_stops_a_change_before_it_begins() -> TestResult {
+    let changes = [change(512)?, change(768)?];
+    let mut mock = entering("1.02");
+    read(&mut mock, changes[0].page(), changes[0].expected());
+    read(&mut mock, changes[1].page(), &ending_with(7, counting()));
     mock.expect(b"E", &[ACK]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
-    let mut intents = 0;
-    let mut progress = Vec::new();
+    let called = Cell::new(false);
     let error = session
         .compare_exchange_pages(
-            &replacements,
-            |_| {
-                intents += 1;
-                Ok(())
+            &changes,
+            |change| {
+                called.set(true);
+                unsaved(change)
             },
-            |value| progress.push(value),
+            |_| {
+                called.set(true);
+                ready(())
+            },
         )
         .await
         .err()
-        .ok_or("stale page unexpectedly passed")?;
+        .ok_or("the page is another one now")?;
     assert!(
         matches!(
             interrupted(&error, 0, 0)?,
@@ -308,43 +280,91 @@ async fn stale_final_byte_of_a_later_page_prevents_every_write_and_intent() -> T
                 offset: 255
             })
         ),
-        "all bytes of every expected page participate in preflight"
+        "{error:?}"
     );
-    assert_eq!(
-        intents, 0,
-        "global comparison must precede the first intent"
-    );
-    assert!(
-        progress.is_empty(),
-        "failed global preflight must not claim completed replacements"
-    );
-    assert!(
-        session.is_ready(),
-        "complete mismatch remains a safe exit boundary"
-    );
+    assert!(!called.get(), "nothing is saved, and no page is done");
+    session.exit().await?;
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+/// The first page is written, the second one half, and the third one not at all.
+#[tokio::test]
+async fn an_interrupted_change_is_finished_or_taken_back() -> TestResult {
+    let changes = [change(512)?, change(768)?, change(1024)?];
+    let halves = |first: &[u8], second: &[u8]| {
+        let (first, _) = first.split_at(128);
+        let (_, second) = second.split_at(128);
+        [first, second].concat()
+    };
+    let holds = [
+        changes[0].replacement().to_vec(),
+        halves(changes[1].replacement(), changes[1].expected()),
+        changes[2].expected().to_vec(),
+    ];
+
+    let mut mock = entering("1.03");
+    for (change, held) in changes.iter().zip(&holds) {
+        read(&mut mock, change.page(), held);
+    }
+    let requests = changes[1].requests();
+    mock.expect(requests.last().ok_or("two halves")?, &[ACK]);
+    read(&mut mock, changes[1].page(), changes[1].replacement());
+    written(&mut mock, &changes[2]);
+    mock.expect(b"E", &[ACK]);
+    let mut radio = Radio::new(mock);
+    let mut session = radio.enter_mcp().await?;
+    let saved = RefCell::new(Vec::new());
+    let report = session
+        .compare_exchange_pages(
+            &changes,
+            |change| {
+                saved.borrow_mut().push(change.page());
+                unsaved(change)
+            },
+            silent,
+        )
+        .await?;
+    let [first, second, third] = changes.each_ref().map(PageReplacement::page);
+    assert_eq!(report.already_written_pages, [first]);
+    assert_eq!(report.compared_pages, [second, third]);
+    assert_eq!(report.verified_pages, [second, third]);
+    assert_eq!(*saved.borrow(), [second, third], "only what is written");
+    session.exit().await?;
+    radio.into_transport().assert_complete();
+
+    let mut back = changes.each_ref().map(PageReplacement::reversed);
+    back.reverse();
+    let mut mock = entering("1.03");
+    for (change, held) in back.iter().zip(holds.iter().rev()) {
+        read(&mut mock, change.page(), held);
+    }
+    let requests = back[1].requests();
+    mock.expect(requests.first().ok_or("two halves")?, &[ACK]);
+    read(&mut mock, second, &counting());
+    written(&mut mock, &back[2]);
+    mock.expect(b"E", &[ACK]);
+    let mut radio = Radio::new(mock);
+    let mut session = radio.enter_mcp().await?;
+    let report = session
+        .compare_exchange_pages(&back, unsaved, silent)
+        .await?;
+    assert_eq!(report.already_written_pages, [third]);
+    assert_eq!(report.verified_pages, [second, first]);
     session.exit().await?;
     radio.into_transport().assert_complete();
     Ok(())
 }
 
 #[tokio::test]
-async fn duplicates_and_unsupported_firmware_fail_before_page_traffic() -> TestResult {
+async fn a_page_twice_and_an_untested_firmware_are_errors_before_a_page_is_read() -> TestResult {
     for firmware in ["1.02", "1.01"] {
-        let replacement = PageReplacement::new(page(512, 256)?, &[0; 256], &[1; 256])?;
-        let mut mock = ready(firmware);
+        let mut mock = entering(firmware);
         mock.expect(b"E", &[ACK]);
         let mut radio = Radio::new(mock);
         let mut session = radio.enter_mcp().await?;
-        let mut called = false;
         let result = session
-            .compare_exchange_pages(
-                &[replacement.clone(), replacement],
-                |_| {
-                    called = true;
-                    Ok(())
-                },
-                |_| {},
-            )
+            .compare_exchange_pages(&[change(512)?, change(512)?], unsaved, silent)
             .await;
         if firmware == "1.02" {
             assert!(
@@ -352,27 +372,19 @@ async fn duplicates_and_unsupported_firmware_fail_before_page_traffic() -> TestR
                     result,
                     Err(Error::Mcp(McpError::DuplicateReplacement { address: 512 }))
                 ),
-                "duplicate batch entries must fail up front"
+                "{result:?}"
             );
         } else {
             assert!(
                 matches!(
-                    result,
-                    Err(Error::UnsupportedWriteTarget { ref actual })
+                    &result,
+                    Err(Error::UnsupportedWriteTarget { actual })
                         if actual.firmware.as_str() == "1.01"
                 ),
-                "compare-and-exchange admits only a write target"
+                "{result:?}"
             );
         }
-        assert!(
-            !called,
-            "up-front rejection must never reach the journal callback"
-        );
-        assert_eq!(
-            session.journal(),
-            &McpJournal::default(),
-            "admission failure must not change the journal"
-        );
+        assert_eq!(session.journal(), &McpJournal::default());
         session.exit().await?;
         radio.into_transport().assert_complete();
     }
@@ -380,71 +392,41 @@ async fn duplicates_and_unsupported_firmware_fail_before_page_traffic() -> TestR
 }
 
 #[tokio::test]
-async fn noops_and_empty_batches_never_dispatch_but_still_enforce_scope() -> TestResult {
+async fn a_change_that_changes_nothing_reads_only() -> TestResult {
     for firmware in ["1.02", "1.01"] {
-        let replacement = PageReplacement::new(page(8, 40)?, &[0xA5; 40], &[0xA5; 40])?;
-        let mut mock = ready(firmware);
+        let equal = PageReplacement::new(page(8, 40)?, &[0xA5; 40], &[0xA5; 40])?;
+        let mut mock = entering(firmware);
         if firmware == "1.02" {
-            read(&mut mock, replacement.page(), replacement.expected());
+            read(&mut mock, equal.page(), equal.expected());
         }
         mock.expect(b"E", &[ACK]);
         let mut radio = Radio::new(mock);
         let mut session = radio.enter_mcp().await?;
-        let called = std::cell::Cell::new(false);
-        let empty = session
-            .compare_exchange_pages(
-                &[],
-                |_| {
-                    called.set(true);
-                    Ok(())
-                },
-                |_| called.set(true),
-            )
-            .await;
-        let noop = session
-            .compare_exchange_pages(
-                &[replacement],
-                |_| {
-                    called.set(true);
-                    Ok(())
-                },
-                |_| {},
-            )
+        let called = Cell::new(false);
+        let save = |change: &PageReplacement| {
+            called.set(true);
+            unsaved(change)
+        };
+        let empty = session.compare_exchange_pages(&[], save, silent).await;
+        let compared = session
+            .compare_exchange_pages(from_ref(&equal), save, silent)
             .await;
         if firmware == "1.02" {
-            assert!(
-                empty?.compared_pages.is_empty(),
-                "empty batches return empty results without progress"
-            );
-            let report = noop?;
-            assert_eq!(
-                report.unchanged_pages,
-                [page(8, 40)?],
-                "canonical short no-op fragments require comparison only"
-            );
-            assert!(
-                report.verified_pages.is_empty(),
-                "read-only comparison cannot manufacture a verified write"
-            );
+            assert_eq!(empty?, kenwood_tmd750::McpCompareExchangeReport::default());
+            let compared = compared?;
+            assert_eq!(compared.compared_pages, [equal.page()]);
+            assert_eq!(compared.unchanged_pages, [equal.page()]);
+            assert_eq!(compared.verified_pages, []);
         } else {
-            assert!(
-                matches!(empty, Err(Error::UnsupportedWriteTarget { .. })),
-                "empty batches do not bypass firmware admission"
-            );
-            assert!(
-                matches!(noop, Err(Error::UnsupportedWriteTarget { .. })),
-                "no-op batches do not bypass firmware admission"
-            );
+            for result in [empty, compared] {
+                assert!(
+                    matches!(result, Err(Error::UnsupportedWriteTarget { .. })),
+                    "{result:?}"
+                );
+            }
         }
-        assert!(
-            !called.get(),
-            "empty and no-op batches must not call the journal callback"
-        );
-        assert_eq!(
-            session.journal(),
-            &McpJournal::default(),
-            "read-only comparisons leave prior write state untouched"
-        );
+        assert!(!called.get(), "there is nothing to save");
+        assert_eq!(session.journal(), &McpJournal::default());
         session.exit().await?;
         radio.into_transport().assert_complete();
     }
@@ -452,127 +434,79 @@ async fn noops_and_empty_batches_never_dispatch_but_still_enforce_scope() -> Tes
 }
 
 #[tokio::test]
-async fn callback_failure_prevents_its_write_without_rolling_back_earlier_pages() -> TestResult {
-    for failed in 0..2 {
-        let replacements = [
-            PageReplacement::new(page(512, 256)?, &[0; 256], &[1; 256])?,
-            PageReplacement::new(page(768, 256)?, &[2; 256], &[3; 256])?,
-        ];
-        let mut mock = ready("1.02");
-        for replacement in &replacements {
-            read(&mut mock, replacement.page(), replacement.expected());
+async fn a_page_that_was_not_saved_is_not_written() -> TestResult {
+    for failing in 0..2 {
+        let changes = [change(512)?, change(768)?];
+        let mut mock = entering("1.02");
+        for change in &changes {
+            read(&mut mock, change.page(), change.expected());
         }
-        if failed == 1 {
-            write_and_verify(&mut mock, &replacements[0]);
+        if failing == 1 {
+            written(&mut mock, &changes[0]);
         }
         mock.expect(b"E", &[ACK]);
         let mut radio = Radio::new(mock);
         let mut session = radio.enter_mcp().await?;
-        let mut intents = 0;
+        let mut called = 0;
         let error = session
             .compare_exchange_pages(
-                &replacements,
+                &changes,
                 |_| {
-                    let reject = intents == failed;
-                    intents += 1;
-                    if reject {
-                        Err(io::Error::other("journal synchronization failed"))
-                    } else {
-                        Ok(())
+                    let fails = called == failing;
+                    called += 1;
+                    async move {
+                        if fails {
+                            Err(io::Error::other("the disk is full"))
+                        } else {
+                            Ok(())
+                        }
                     }
                 },
-                |_| {},
+                silent,
             )
             .await
             .err()
-            .ok_or("callback failure unexpectedly passed")?;
-        let cause = interrupted(&error, failed, failed)?;
+            .ok_or("the page cannot be saved")?;
+        let cause = interrupted(&error, failing, failing)?;
         assert!(
-            matches!(cause, Error::Mcp(McpError::IntentJournal { source, .. }) if source.to_string() == "journal synchronization failed"),
-            "retain the original intent journal error"
+            matches!(
+                cause,
+                Error::Mcp(McpError::IntentJournal { source, .. })
+                    if source.to_string() == "the disk is full"
+            ),
+            "{cause:?}"
         );
-        assert_eq!(
-            intents,
-            failed + 1,
-            "failed callback must prohibit later intents"
-        );
-        assert_eq!(
-            session.journal().possibly_written.len(),
-            failed,
-            "only completed prior dispatches belong in the journal"
-        );
-        assert!(
-            session.is_ready(),
-            "callback failure occurs between complete exchanges"
-        );
+        assert_eq!(called, failing + 1, "it stops there");
+        assert_eq!(session.journal().possibly_written.len(), failing);
         session.exit().await?;
         radio.into_transport().assert_complete();
     }
     Ok(())
 }
 
+/// The last byte of the page stays another one, also after the second half was sent
+/// once more.
 #[tokio::test]
-async fn uncertain_write_ack_preserves_possible_change_and_forbids_speculative_exit() -> TestResult
-{
-    for timeout in [false, true] {
-        let replacement = PageReplacement::new(page(512, 256)?, &[0; 256], &[1; 256])?;
-        let mut mock = ready("1.02");
-        read(&mut mock, replacement.page(), replacement.expected());
-        let write = frame(replacement.page(), replacement.replacement());
-        if timeout {
-            mock.expect_hang(&write);
-        } else {
-            mock.expect(&write, &[0x15]);
-        }
-        let mut radio = Radio::new(mock);
-        radio.set_timeout(Duration::from_millis(1));
-        let mut session = radio.enter_mcp().await?;
-        let error = session
-            .compare_exchange_pages(&[replacement], |_| Ok(()), |_| {})
-            .await
-            .err()
-            .ok_or("uncertain ACK unexpectedly passed")?;
-        let _cause = interrupted(&error, 1, 0)?;
-        assert!(
-            !session.is_ready(),
-            "unacknowledged W leaves framing uncertain"
-        );
-        assert!(
-            matches!(
-                session.exit().await,
-                Err(Error::Mcp(McpError::RecoveryRequired))
-            ),
-            "an uncertain write prohibits speculative E"
-        );
-        assert_retired(&mut radio).await;
-        let mock = radio.into_transport();
-        assert_eq!(
-            mock.writes().last(),
-            Some(&write),
-            "no readback, retry, rollback, or exit may follow uncertain W"
-        );
-        mock.assert_complete();
+async fn a_page_that_holds_other_bytes_than_were_written_is_an_error() -> TestResult {
+    let change = change(512)?;
+    let wrong = ending_with(7, change.replacement().to_vec());
+    let mut mock = entering("1.02");
+    read(&mut mock, change.page(), change.expected());
+    let requests = change.requests();
+    for request in &requests {
+        mock.expect(request, &[ACK]);
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn complete_last_byte_readback_mismatch_retains_actual_possible_write() -> TestResult {
-    let replacement = PageReplacement::new(page(512, 256)?, &[0; 256], &[1; 256])?;
-    let mut wrong = [1; 256];
-    *wrong.last_mut().ok_or("tail missing")? = 2;
-    let mut mock = ready("1.02");
-    read(&mut mock, replacement.page(), replacement.expected());
-    mock.expect(frame(replacement.page(), replacement.replacement()), &[ACK]);
-    read(&mut mock, replacement.page(), &wrong);
+    read(&mut mock, change.page(), &wrong);
+    mock.expect(requests.last().ok_or("two halves")?, &[ACK]);
+    read(&mut mock, change.page(), &wrong);
     mock.expect(b"E", &[ACK]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
     let error = session
-        .compare_exchange_pages(&[replacement], |_| Ok(()), |_| {})
+        .compare_exchange_pages(&[change], unsaved, silent)
         .await
         .err()
-        .ok_or("wrong readback unexpectedly passed")?;
+        .ok_or("the page has another byte")?;
     assert!(
         matches!(
             interrupted(&error, 1, 0)?,
@@ -581,133 +515,142 @@ async fn complete_last_byte_readback_mismatch_retains_actual_possible_write() ->
                 offset: 255
             })
         ),
-        "immediate readback must compare the final unrelated byte too"
-    );
-    assert!(
-        session.is_ready(),
-        "a complete mismatching readback permits explicit detached exit"
+        "{error:?}"
     );
     session.exit().await?;
     radio.into_transport().assert_complete();
     Ok(())
 }
 
-#[tokio::test]
-async fn incomplete_preflight_or_readback_preserves_distinct_journal_states() -> TestResult {
+/// The beginning of a page arrives, and then nothing more.
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_falls_silent_gets_nothing_more() -> TestResult {
     for after_write in [false, true] {
-        let replacement = PageReplacement::new(page(512, 256)?, &[0; 256], &[1; 256])?;
-        let mut mock = ready("1.02");
+        let change = change(512)?;
+        let mut mock = entering("1.02");
         if after_write {
-            read(&mut mock, replacement.page(), replacement.expected());
-            mock.expect(frame(replacement.page(), replacement.replacement()), &[ACK]);
+            read(&mut mock, change.page(), change.expected());
+            for request in change.requests() {
+                mock.expect(request, &[ACK]);
+            }
         }
-        mock.expect_partial_then_hang(&Header::read_request(replacement.page()), b"W\0");
+        mock.expect_partial_then_hang(&Header::read_request(change.page()), b"W\0");
+        for zeros in [0, 239, 0] {
+            mock.expect_hang([vec![0; zeros], vec![ACK]].concat());
+        }
         let mut radio = Radio::new(mock);
-        radio.set_timeout(Duration::from_millis(1));
         let mut session = radio.enter_mcp().await?;
         let error = session
-            .compare_exchange_pages(&[replacement], |_| Ok(()), |_| {})
+            .compare_exchange_pages(&[change], unsaved, silent)
             .await
             .err()
-            .ok_or("incomplete read unexpectedly passed")?;
-        let _cause = interrupted(&error, usize::from(after_write), 0)?;
+            .ok_or("the radio is silent")?;
+        let cause = interrupted(&error, usize::from(after_write), 0)?;
+        assert!(matches!(cause, Error::Timeout { .. }), "{cause:?}");
+        assert!(!session.is_ready());
+        let exit = session.exit().await;
         assert!(
-            !session.is_ready(),
-            "partial page framing prohibits more protocol traffic"
+            matches!(exit, Err(Error::Mcp(McpError::RecoveryRequired))),
+            "{exit:?}"
         );
-        assert!(
-            matches!(
-                session.exit().await,
-                Err(Error::Mcp(McpError::RecoveryRequired))
-            ),
-            "partial read must not send speculative E"
-        );
-        assert_retired(&mut radio).await;
+        assert_closed(&mut radio).await;
         radio.into_transport().assert_complete();
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn failed_rewrite_cannot_inherit_an_earlier_verification_of_the_same_page() -> TestResult {
-    let first = PageReplacement::new(page(512, 256)?, &[0; 256], &[1; 256])?;
-    let second = PageReplacement::new(first.page(), first.replacement(), &[2; 256])?;
-    let mut mock = ready("1.02");
+async fn a_page_that_is_written_again_is_not_verified_until_it_is_read_back() -> TestResult {
+    let first = change(512)?;
+    let second = first.reversed();
+    let mut mock = entering("1.02");
     read(&mut mock, first.page(), first.expected());
-    write_and_verify(&mut mock, &first);
+    written(&mut mock, &first);
     read(&mut mock, second.page(), second.expected());
-    mock.expect(frame(second.page(), second.replacement()), &[0x15]);
+    let requests = second.requests();
+    mock.expect(requests.first().ok_or("two halves")?, &[NAK]);
+    let first_half = Page::new(second.page().address(), 128)?;
+    let (old, _) = second.expected().split_at(128);
+    read(&mut mock, first_half, old);
+    mock.expect(b"E", &[ACK]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
     let report = session
-        .compare_exchange_pages(&[first], |_| Ok(()), |_| {})
+        .compare_exchange_pages(from_ref(&first), unsaved, silent)
         .await?;
-    assert_eq!(
-        report.verified_pages,
-        [page(512, 256)?],
-        "the earlier write must actually have verified"
-    );
+    assert_eq!(report.verified_pages, [first.page()]);
     let error = session
-        .compare_exchange_pages(&[second], |_| Ok(()), |_| {})
+        .compare_exchange_pages(&[second], unsaved, silent)
         .await
         .err()
-        .ok_or("failed rewrite unexpectedly passed")?;
-    let _cause = interrupted(&error, 1, 0)?;
-    assert_eq!(
-        session.journal().possibly_written,
-        [page(512, 256)?],
-        "one page has an unresolved latest write"
-    );
-    assert!(
-        session.journal().verified.is_empty(),
-        "a new dispatch must invalidate stale verification"
-    );
+        .ok_or("the radio refused the write")?;
     assert!(
         matches!(
-            session.exit().await,
-            Err(Error::Mcp(McpError::RecoveryRequired))
+            interrupted(&error, 1, 0)?,
+            Error::Mcp(McpError::Refused {
+                address: 512,
+                len: 128
+            })
         ),
-        "failed rewrite cannot permit exit"
+        "{error:?}"
     );
+    assert_eq!(
+        session.journal(),
+        &McpJournal {
+            possibly_written: vec![first.page()],
+            verified: Vec::new()
+        },
+        "the first change wrote it"
+    );
+    session.exit().await?;
     radio.into_transport().assert_complete();
     Ok(())
 }
 
+/// Poll `future` once, and drop it.
 async fn drop_pending(future: impl Future) {
     let mut future = pin!(future);
     let result = poll_fn(|context| Poll::Ready(future.as_mut().poll(context))).await;
-    assert!(
-        result.is_pending(),
-        "scripted incomplete exchange must still be pending"
-    );
+    assert!(result.is_pending(), "the radio has not answered yet");
 }
 
 #[tokio::test]
-async fn dropped_write_future_retains_possible_dispatch_and_blocks_protocol_reuse() -> TestResult {
-    let replacement = PageReplacement::new(page(512, 256)?, &[0; 256], &[1; 256])?;
-    let mut mock = ready("1.02");
-    read(&mut mock, replacement.page(), replacement.expected());
-    mock.expect_hang(frame(replacement.page(), replacement.replacement()));
+async fn a_dropped_write_ends_the_session() -> TestResult {
+    let change = change(512)?;
+    let page = change.page();
+    let mut mock = entering("1.02");
+    read(&mut mock, page, change.expected());
+    mock.expect_hang(change.requests().first().ok_or("two halves")?);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
-    drop_pending(session.compare_exchange_pages(&[replacement], |_| Ok(()), |_| {})).await;
+    drop_pending(session.compare_exchange_pages(&[change], unsaved, silent)).await;
     assert_eq!(
-        session.journal().possibly_written,
-        [page(512, 256)?],
-        "possible dispatch must be marked before awaiting the exchange"
+        session.journal(),
+        &McpJournal {
+            possibly_written: vec![page],
+            verified: Vec::new()
+        }
     );
+    let exit = session.exit().await;
     assert!(
-        session.journal().verified.is_empty(),
-        "an abandoned ACK cannot count as readback verification"
+        matches!(exit, Err(Error::Mcp(McpError::RecoveryRequired))),
+        "{exit:?}"
     );
-    assert!(
-        matches!(
-            session.exit().await,
-            Err(Error::Mcp(McpError::RecoveryRequired))
-        ),
-        "dropped write future cannot permit speculative E"
-    );
-    assert_retired(&mut radio).await;
+    assert_closed(&mut radio).await;
     radio.into_transport().assert_complete();
     Ok(())
+}
+
+/// Neither a command nor the session can be used any more, and nothing is sent.
+async fn assert_closed<T: Transport + Debug>(radio: &mut Radio<T>) {
+    let command = radio.identify().await;
+    assert!(
+        matches!(command, Err(Error::Mcp(McpError::RecoveryRequired))),
+        "{command:?}"
+    );
+    let session = radio.mcp_session();
+    assert!(
+        matches!(session, Err(Error::Mcp(McpError::RecoveryRequired))),
+        "{session:?}"
+    );
 }

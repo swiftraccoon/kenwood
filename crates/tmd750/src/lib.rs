@@ -48,15 +48,13 @@ pub use protocol::mcp::regions;
 pub use radio::backup::{BackupExtra, McpBackupOutcome, McpBackupReport, McpBackupStage};
 pub use radio::kiss::{KissModeError, KissSession};
 pub use radio::menu::{MenuAssignment, MenuUpdateError, MenuUpdatePlan, ScopedMenuField};
-pub use radio::probe::{
-    McpGatewayOffProbeReport, McpProbeExit, McpProbeOutcome, McpProbeReport, McpProbeSegment,
-    McpProbeStage,
-};
+pub use radio::probe::{McpProbeOutcome, McpProbeReport, McpProbeSegment, McpProbeStage};
 pub use radio::programming::{McpCompareExchangeReport, PageReplacement};
 pub use radio::readiness::{
     ControlHost, ControlStage, ObservationReport, ReadinessReport, SettleReport, SystemControlHost,
     await_continuous_enumeration, await_settled, observe_control, verify_readiness,
 };
+pub use radio::session::SessionExit;
 pub use radio::terminal::lifecycle::{
     LifecycleError, RestorationError, RestorationReport, RestorationState, TerminalLifecycle,
     TerminalRecovery, TerminalStartup,

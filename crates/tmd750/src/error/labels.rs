@@ -366,12 +366,8 @@ labels! {
     AckStage {
         /// The end of programming mode.
         Exit => "MCP exit",
-        /// A page that was read.
-        PageRead => "MCP page read",
         /// A page that was written.
         PageWrite => "MCP page write",
-        /// A page that was filled with one byte.
-        PageFill => "MCP page fill",
         /// A page that was written for a [text field](crate::radio::text_field_update).
         TextFieldWrite => "text field page write",
     }
@@ -386,12 +382,8 @@ pub enum TimeoutOperation {
     SerialWrite,
     /// The reply to the command that begins programming mode.
     ProgrammingEntry,
-    /// The first five bytes of the answer with a page.
-    McpReadHeader,
-    /// The bytes of a page.
-    McpPageData,
-    /// The one byte that stands for a whole page.
-    McpFillByte,
+    /// A page, in programming mode.
+    McpPage,
     /// The byte that confirms something.
     Acknowledgement(AckStage),
 }
@@ -402,9 +394,7 @@ impl std::fmt::Display for TimeoutOperation {
             Self::Command(command) => command.fmt(formatter),
             Self::SerialWrite => formatter.pad("serial write"),
             Self::ProgrammingEntry => formatter.pad("programming mode entry"),
-            Self::McpReadHeader => formatter.pad("MCP read header"),
-            Self::McpPageData => formatter.pad("MCP page data"),
-            Self::McpFillByte => formatter.pad("MCP fill byte"),
+            Self::McpPage => formatter.pad("MCP page"),
             Self::Acknowledgement(stage) => stage.fmt(formatter),
         }
     }
@@ -417,15 +407,6 @@ labels! {
         /// [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages)
         /// or one of its forms for a plan.
         CompareExchange => "page compare-and-exchange",
-    }
-}
-
-impl super::ProtocolError {
-    /// Whether the radio refused a request in programming mode with
-    /// [`NAK`](crate::protocol::mcp::NAK).
-    #[must_use]
-    pub const fn is_nak(&self) -> bool {
-        matches!(self, Self::MissingAck { byte, .. } if *byte == crate::protocol::mcp::NAK)
     }
 }
 

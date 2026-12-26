@@ -16,6 +16,8 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
+use std::future::ready;
+
 use kenwood_tmd750::protocol::mcp::{ACK, Header, regions};
 use kenwood_tmd750::{
     Configuration, FirmwareIdentity, Identity, MenuAssignment, MenuUpdatePlan, Page,
@@ -73,9 +75,9 @@ fn read(mock: &mut MockTransport, page: Page, bytes: &[u8]) {
 }
 
 fn write(mock: &mut MockTransport, replacement: &PageReplacement) {
-    let mut frame = Header::write_request(replacement.page()).to_vec();
-    frame.extend_from_slice(replacement.replacement());
-    mock.expect(&frame, &[ACK]);
+    for request in replacement.requests() {
+        mock.expect(request, &[ACK]);
+    }
     read(mock, replacement.page(), replacement.replacement());
 }
 
@@ -98,9 +100,9 @@ async fn registered_batch_on_102_compares_guards_then_writes_complete_pages() ->
             &plan,
             |replacement| {
                 intents.push(replacement.clone());
-                Ok(())
+                ready(Ok(()))
             },
-            |_| {},
+            |_| async {},
         )
         .await?;
     assert_eq!(
@@ -144,7 +146,7 @@ async fn session_identity_disagreement_refuses_menu_pages_before_any_traffic() -
     let mut session = radio.enter_mcp().await?;
     assert!(
         session
-            .compare_exchange_menu_update(&plan, |_| Ok(()), |_| {})
+            .compare_exchange_menu_update(&plan, |_| ready(Ok(())), |_| async {})
             .await
             .is_err(),
         "a source plan cannot be applied to a different exact firmware identity"
@@ -186,9 +188,9 @@ async fn a_page_that_was_changed_since_prevents_every_menu_write() -> TestResult
                 &plan,
                 |_| {
                     intents += 1;
-                    Ok(())
+                    ready(Ok(()))
                 },
-                |_| {},
+                |_| async {},
             )
             .await;
         assert!(

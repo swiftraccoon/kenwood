@@ -1,4 +1,5 @@
-//! Fixed-region backup coverage, partial captures, and detached lifecycle safety.
+//! Tests of the pages that a backup reads, and of what is left of one that fails or
+//! is stopped.
 
 use ax25_codec as _;
 use checked_newtype as _;
@@ -17,15 +18,16 @@ use tokio_serial as _;
 use tracing as _;
 
 use std::cell::Cell;
+use std::future::ready;
 use std::io;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 use kenwood_tmd750::memory::Configuration;
-use kenwood_tmd750::protocol::mcp::{ACK, Header};
+use kenwood_tmd750::protocol::mcp::{ACK, Header, NAK};
 use kenwood_tmd750::{
-    BackupExtra, DvGatewayMode, Error, McpBackupOutcome, McpBackupReport, McpBackupStage, McpError,
-    McpProbeExit, Page, Progress, Radio, Region, ValidationError,
+    BackupExtra, Error, McpBackupOutcome, McpBackupReport, McpBackupStage, McpError, Page,
+    Progress, Radio, Region, SessionExit, ValidationError,
 };
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
@@ -218,168 +220,8 @@ fn assert_data(report: &McpBackupReport, pages: &[Page]) {
     }
 }
 
-#[tokio::test]
-async fn guarded_backup_refuses_unqualified_identity_before_gateway_or_entry() -> TestResult {
-    for (firmware, radio_type) in [
-        (b"FV 1.01\r".as_slice(), b"TY K,2,1\r".as_slice()),
-        (b"FV 1.02\r".as_slice(), b"TY K,2,2\r".as_slice()),
-    ] {
-        let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TM-D750\r");
-        mock.expect(b"FV\r", firmware);
-        mock.expect(b"TY\r", radio_type);
-        let mut radio = Radio::new(mock);
-        let report = radio
-            .backup_mcp_gateway_off_until_exit(|| false, |_| {})
-            .await;
-        assert!(
-            matches!(
-                report.outcome,
-                McpBackupOutcome::Failed {
-                    stage: McpBackupStage::Identity,
-                    ..
-                }
-            ),
-            "an unqualified tuple must fail before querying Gateway or entering MCP: {report:?}"
-        );
-        assert_eq!(radio.into_transport().writes().len(), 3);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn guarded_backup_requires_gateway_off_without_a_second_identity() -> TestResult {
-    for reply in [
-        b"GW 2\r".as_slice(),
-        b"GW 3\r".as_slice(),
-        b"N\r".as_slice(),
-    ] {
-        let mut mock = MockTransport::new();
-        identity(&mut mock);
-        mock.expect(b"GW\r", reply);
-        let mut radio = Radio::new(mock);
-        let report = radio
-            .backup_mcp_gateway_off_until_exit(|| false, |_| {})
-            .await;
-        assert!(matches!(
-            report.outcome,
-            McpBackupOutcome::Failed {
-                stage: McpBackupStage::Gateway,
-                ..
-            }
-        ));
-        assert_eq!(report.exit, McpProbeExit::NotEntered);
-        assert_eq!(report.segments, []);
-        let mock = radio.into_transport();
-        assert_eq!(mock.writes().len(), 4);
-        mock.assert_complete();
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_active_gateway_fails_the_guarded_backup_with_the_observed_state() -> TestResult {
-    let mut mock = MockTransport::new();
-    identity(&mut mock);
-    mock.expect(b"GW\r", b"GW 2\r");
-    let mut radio = Radio::new(mock);
-    let report = radio
-        .backup_mcp_gateway_off_until_exit(|| false, |_| {})
-        .await;
-    assert!(
-        matches!(
-            report.outcome,
-            McpBackupOutcome::Failed {
-                stage: McpBackupStage::Gateway,
-                error: Error::GatewayNotOff {
-                    observed: DvGatewayMode::Terminal
-                },
-            }
-        ),
-        "{:?}",
-        report.outcome
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn guarded_backup_reads_the_same_standard_pages_and_detaches_after_exit() -> TestResult {
-    let pages = expected_pages()?;
-    let mut mock = MockTransport::new();
-    identity(&mut mock);
-    mock.expect(b"GW\r", b"GW 0\r");
-    mock.expect(b"0M PROGRAM\r", b"0M\r");
-    for page in &pages {
-        read(&mut mock, *page, 0x42);
-    }
-    mock.expect(b"E", &[ACK]);
-    let mut radio = Radio::new(DepartingEndpoint::new(mock));
-    let report = radio
-        .backup_mcp_gateway_off_until_exit(|| false, |_| {})
-        .await;
-    assert!(report.has_complete_configuration());
-    assert_eq!(report.gateway_mode, Some(DvGatewayMode::Off));
-    assert_data(&report, &pages);
-    assert_protocol_is_blocked(&mut radio).await;
-    let transport = radio.into_transport();
-    assert_eq!(transport.mock.writes().len(), 6 + 2 * pages.len());
-    assert_eq!(transport.post_exit_baud_changes, 0);
-    assert!(
-        transport
-            .mock
-            .writes()
-            .iter()
-            .all(|write| { !matches!(write.first(), Some(b'W' | b'Z')) })
-    );
-    transport.mock.assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn guarded_backup_cancels_at_complete_admission_and_page_boundaries() -> TestResult {
-    let page = expected_pages()?.into_iter().next().ok_or("first page")?;
-    for cancel_at in 1..=5 {
-        let mut mock = MockTransport::new();
-        if cancel_at > 1 {
-            identity(&mut mock);
-        }
-        if cancel_at > 2 {
-            mock.expect(b"GW\r", b"GW 0\r");
-        }
-        if cancel_at > 3 {
-            mock.expect(b"0M PROGRAM\r", b"0M\r");
-            if cancel_at > 4 {
-                read(&mut mock, page, 0x42);
-            }
-            mock.expect(b"E", &[ACK]);
-        }
-        let calls = Cell::new(0);
-        let mut radio = Radio::new(mock);
-        let report = radio
-            .backup_mcp_gateway_off_until_exit(
-                || {
-                    calls.set(calls.get() + 1);
-                    calls.get() >= cancel_at
-                },
-                |_| {},
-            )
-            .await;
-        assert!(matches!(report.outcome, McpBackupOutcome::Cancelled));
-        assert_eq!(report.segments.len(), usize::from(cancel_at > 4));
-        assert_eq!(
-            report.exit,
-            if cancel_at > 3 {
-                McpProbeExit::Acknowledged
-            } else {
-                McpProbeExit::NotEntered
-            }
-        );
-        radio.into_transport().assert_complete();
-    }
-    Ok(())
-}
-
+/// A backup asks for nothing but its pages, so it also works while DV Gateway Mode
+/// is on.
 #[tokio::test]
 async fn complete_backup_reads_exact_official_regions_and_retires_the_handle() -> TestResult {
     let pages = expected_pages()?;
@@ -388,7 +230,13 @@ async fn complete_backup_reads_exact_official_regions_and_retires_the_handle() -
     let mut radio = Radio::new(DepartingEndpoint::new(script(&pages)));
     let mut progress = Vec::new();
     let report = radio
-        .backup_mcp_until_exit(|| false, |value| progress.push(value))
+        .backup_mcp_until_exit(
+            || false,
+            |value| {
+                progress.push(value);
+                ready(())
+            },
+        )
         .await;
     assert!(
         matches!(report.outcome, McpBackupOutcome::AwaitingCatVerification),
@@ -396,7 +244,7 @@ async fn complete_backup_reads_exact_official_regions_and_retires_the_handle() -
         report.outcome
     );
     assert!(report.has_complete_configuration());
-    assert_eq!(report.exit, McpProbeExit::Acknowledged);
+    assert_eq!(report.exit, SessionExit::Acknowledged);
     assert_eq!(report.entry_reply.as_deref(), Some(b"0M".as_slice()));
     assert_eq!(
         report
@@ -459,7 +307,14 @@ async fn a_backup_reads_its_extras_after_the_standard_pages() -> TestResult {
         let mut radio = Radio::new(DepartingEndpoint::new(script(&all)));
         let mut progress = Vec::new();
         let report = radio
-            .backup_mcp_with_extras_until_exit(extras, || false, |value| progress.push(value))
+            .backup_mcp_with_extras_until_exit(
+                extras,
+                || false,
+                |value| {
+                    progress.push(value);
+                    ready(())
+                },
+            )
             .await;
         assert!(
             matches!(report.outcome, McpBackupOutcome::AwaitingCatVerification),
@@ -503,11 +358,17 @@ async fn cancellation_at_a_page_boundary_preserves_progress_and_exits() -> TestR
     let mut radio = Radio::new(DepartingEndpoint::new(script(&pages)));
     let completed = Cell::new(0);
     let report = radio
-        .backup_mcp_until_exit(|| completed.get() >= 2, |value| completed.set(value.done))
+        .backup_mcp_until_exit(
+            || completed.get() >= 2,
+            |value| {
+                completed.set(value.done);
+                ready(())
+            },
+        )
         .await;
     assert!(matches!(report.outcome, McpBackupOutcome::Cancelled));
     assert!(!report.has_complete_configuration());
-    assert_eq!(report.exit, McpProbeExit::Acknowledged);
+    assert_eq!(report.exit, SessionExit::Acknowledged);
     assert_data(&report, &pages);
     assert_protocol_is_blocked(&mut radio).await;
     assert_detached(&radio.into_transport(), 2);
@@ -530,11 +391,14 @@ async fn cancellation_before_identity_or_entry_never_enters_programming() -> Tes
                     checks += 1;
                     !after_identity || checks >= 2
                 },
-                |value| progress.push(value),
+                |value| {
+                    progress.push(value);
+                    ready(())
+                },
             )
             .await;
         assert!(matches!(report.outcome, McpBackupOutcome::Cancelled));
-        assert_eq!(report.exit, McpProbeExit::NotEntered);
+        assert_eq!(report.exit, SessionExit::NotEntered);
         assert_eq!(report.identity.is_some(), after_identity);
         assert!(report.entry_reply.is_none());
         assert_eq!(report.segments, []);
@@ -546,37 +410,65 @@ async fn cancellation_before_identity_or_entry_never_enters_programming() -> Tes
     Ok(())
 }
 
-#[tokio::test]
-async fn read_failure_keeps_completed_pages_and_never_sends_exit() -> TestResult {
+/// Twice the radio refuses the sixth page, or it falls silent there.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_fails_keeps_those_before_it() -> TestResult {
     let pages = expected_pages()?.into_iter().take(6).collect::<Vec<_>>();
     let failed_page = *pages.last().ok_or("failed page missing")?;
     let completed = pages.iter().copied().take(5).collect::<Vec<_>>();
-    let mut mock = MockTransport::new();
-    entry(&mut mock);
-    for page in &completed {
-        read(&mut mock, *page, 0x42);
+    for silent in [false, true] {
+        let mut mock = MockTransport::new();
+        entry(&mut mock);
+        for page in &completed {
+            read(&mut mock, *page, 0x42);
+        }
+        let request = Header::read_request(failed_page);
+        if silent {
+            mock.expect_hang(&request);
+            for zeros in [0, 239, 0] {
+                mock.expect_hang([vec![0; zeros], vec![ACK]].concat());
+            }
+        } else {
+            for _ in 0..2 {
+                mock.expect(&request, &[NAK]);
+                mock.expect(&[ACK], &[NAK]);
+            }
+            mock.expect(b"E", &[ACK]);
+        }
+        let mut radio = Radio::new(DepartingEndpoint::new(mock));
+        let mut progress = Vec::new();
+        let report = radio
+            .backup_mcp_until_exit(
+                || false,
+                |value| {
+                    progress.push(value);
+                    ready(())
+                },
+            )
+            .await;
+        let McpBackupOutcome::Failed {
+            stage: McpBackupStage::Read { page },
+            error,
+        } = &report.outcome
+        else {
+            return Err(format!("the page failed: {:?}", report.outcome).into());
+        };
+        assert_eq!(*page, failed_page);
+        let expected = if silent {
+            assert!(matches!(error, Error::Timeout { .. }), "{error:?}");
+            SessionExit::RecoveryRequired
+        } else {
+            let refused = matches!(error, Error::Mcp(McpError::Refused { .. }));
+            assert!(refused, "{error:?}");
+            SessionExit::Acknowledged
+        };
+        assert_eq!(report.exit, expected);
+        assert!(!report.has_complete_configuration());
+        assert_data(&report, &completed);
+        assert_eq!(progress.len(), 5);
+        assert_protocol_is_blocked(&mut radio).await;
+        radio.into_transport().mock.assert_complete();
     }
-    mock.expect(&Header::read_request(failed_page), &[b'W', 0, 0, 8, 40]);
-    let mut radio = Radio::new(DepartingEndpoint::new(mock));
-    let mut progress = Vec::new();
-    let report = radio
-        .backup_mcp_until_exit(|| false, |value| progress.push(value))
-        .await;
-    assert!(
-        matches!(report.outcome, McpBackupOutcome::Failed { stage: McpBackupStage::Read { page }, .. } if page == failed_page)
-    );
-    assert_eq!(report.exit, McpProbeExit::RecoveryRequired);
-    assert!(!report.has_complete_configuration());
-    assert_data(&report, &completed);
-    assert_eq!(progress.len(), 5);
-    assert_protocol_is_blocked(&mut radio).await;
-    let transport = radio.into_transport();
-    assert_eq!(transport.mock.writes().len(), 15);
-    assert_eq!(
-        transport.mock.writes().last().map(Vec::as_slice),
-        Some(Header::read_request(failed_page).as_slice())
-    );
-    transport.mock.assert_complete();
     Ok(())
 }
 
@@ -586,7 +478,7 @@ async fn rejected_entry_keeps_identity_and_sends_no_page_or_exit() -> TestResult
     identity(&mut mock);
     mock.expect(b"0M PROGRAM\r", b"unexpected\r");
     let mut radio = Radio::new(DepartingEndpoint::new(mock));
-    let report = radio.backup_mcp_until_exit(|| false, |_| {}).await;
+    let report = radio.backup_mcp_until_exit(|| false, |_| async {}).await;
     assert!(matches!(
         report.outcome,
         McpBackupOutcome::Failed {
@@ -597,7 +489,7 @@ async fn rejected_entry_keeps_identity_and_sends_no_page_or_exit() -> TestResult
     assert!(report.identity.is_some());
     assert!(report.entry_reply.is_none());
     assert_eq!(report.segments, []);
-    assert_eq!(report.exit, McpProbeExit::RecoveryRequired);
+    assert_eq!(report.exit, SessionExit::RecoveryRequired);
     assert_protocol_is_blocked(&mut radio).await;
     let transport = radio.into_transport();
     assert_eq!(transport.mock.writes().len(), 4);
@@ -605,17 +497,27 @@ async fn rejected_entry_keeps_identity_and_sends_no_page_or_exit() -> TestResult
     Ok(())
 }
 
-#[tokio::test]
+/// The radio goes on waiting for a request, however often the end is sent.
+#[tokio::test(start_paused = true)]
 async fn failed_exit_overrides_cancellation_but_keeps_page_evidence() -> TestResult {
     let page = *expected_pages()?.first().ok_or("first page missing")?;
     let mut mock = MockTransport::new();
     entry(&mut mock);
     read(&mut mock, page, 0x42);
-    mock.expect(b"E", &[0x15]);
+    for _ in 0..3 {
+        mock.expect_hang(b"E");
+        mock.expect(&[ACK], &[NAK]);
+    }
     let mut radio = Radio::new(DepartingEndpoint::new(mock));
     let completed = Cell::new(false);
     let report = radio
-        .backup_mcp_until_exit(|| completed.get(), |_| completed.set(true))
+        .backup_mcp_until_exit(
+            || completed.get(),
+            |_| {
+                completed.set(true);
+                ready(())
+            },
+        )
         .await;
     assert!(matches!(
         report.outcome,
@@ -624,11 +526,10 @@ async fn failed_exit_overrides_cancellation_but_keeps_page_evidence() -> TestRes
             ..
         }
     ));
-    assert_eq!(report.exit, McpProbeExit::NotAcknowledged);
+    assert_eq!(report.exit, SessionExit::NotAcknowledged);
     assert!(!report.has_complete_configuration());
     assert_data(&report, &[page]);
-    assert_protocol_is_blocked(&mut radio).await;
-    assert_detached(&radio.into_transport(), 1);
+    radio.into_transport().mock.assert_complete();
     Ok(())
 }
 
@@ -639,10 +540,9 @@ async fn dropping_a_mid_page_backup_blocks_all_subsequent_protocol_traffic() -> 
     entry(&mut mock);
     mock.expect_hang(&Header::read_request(page));
     let mut radio = Radio::new(DepartingEndpoint::new(mock));
-    radio.set_timeout(Duration::from_secs(1));
     let result = tokio::time::timeout(
         Duration::from_millis(5),
-        radio.backup_mcp_until_exit(|| false, |_| {}),
+        radio.backup_mcp_until_exit(|| false, |_| async {}),
     )
     .await;
     assert!(
@@ -664,7 +564,7 @@ async fn dropping_a_mid_page_backup_blocks_all_subsequent_protocol_traffic() -> 
 async fn completeness_checks_all_page_and_lifecycle_evidence() -> TestResult {
     let pages = expected_pages()?;
     let mut radio = Radio::new(DepartingEndpoint::new(script(&pages)));
-    let mut report = radio.backup_mcp_until_exit(|| false, |_| {}).await;
+    let mut report = radio.backup_mcp_until_exit(|| false, |_| async {}).await;
     assert!(report.has_complete_configuration());
     let identity = report.identity.take();
     assert!(!report.has_complete_configuration());
@@ -672,9 +572,9 @@ async fn completeness_checks_all_page_and_lifecycle_evidence() -> TestResult {
     report.entry_reply = Some(b"unexpected".to_vec());
     assert!(!report.has_complete_configuration());
     report.entry_reply = Some(b"0M".to_vec());
-    report.exit = McpProbeExit::NotAcknowledged;
+    report.exit = SessionExit::NotAcknowledged;
     assert!(!report.has_complete_configuration());
-    report.exit = McpProbeExit::Acknowledged;
+    report.exit = SessionExit::Acknowledged;
     report.outcome = McpBackupOutcome::Cancelled;
     assert!(!report.has_complete_configuration());
     report.outcome = McpBackupOutcome::AwaitingCatVerification;

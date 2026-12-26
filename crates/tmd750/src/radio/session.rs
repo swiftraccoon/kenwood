@@ -2,8 +2,9 @@
 //!
 //! [`write_pages`] writes pages, and [`backup`] reads the settings, channels
 //! and lists. Both wait until the port is steady, open it, check that the radio
-//! is the expected one with DV Gateway Mode (Menu 650) off, do their work in
-//! programming mode, close the port, and wait until the radio answers again.
+//! is the expected one, do their work in programming mode, close the port, and
+//! wait until the radio answers again. To write, DV Gateway Mode (Menu 650) has
+//! to be off.
 //!
 //! ```rust,no_run
 //! use std::sync::atomic::AtomicBool;
@@ -42,14 +43,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use kenwood_transport::Transport;
 
 use super::backup::McpBackupReport;
-use super::probe::McpProbeExit;
 use super::programming::{McpCompareExchangeReport, McpJournal, McpSession, PageReplacement};
 use super::readiness::{
     CloseFailure, ControlHost, ControlStage, ReadinessReport, SettleReport, await_settled,
     verify_readiness,
 };
 use super::{Identity, Progress, Radio};
-use crate::error::Error;
+use crate::error::{Error, McpError};
 use crate::transport::{SerialCandidate, UsbRole};
 use crate::types::{DvGatewayMode, Page};
 
@@ -82,13 +82,29 @@ impl<F: FnMut(&PageReplacement) -> io::Result<()>> WriteJournal for F {
 pub enum SessionExit {
     /// It was not entered.
     NotEntered,
-    /// The radio acknowledged its end, and starts again.
+    /// The radio left it, and starts again.
     Acknowledged,
-    /// The end was sent but not acknowledged. Turn the radio off and on.
+    /// The end was sent, but the radio did not take it. Turn the radio off and on.
     NotAcknowledged,
     /// An exchange was not completed, so the end was not sent. Turn the radio off
     /// and on.
     RecoveryRequired,
+}
+
+impl SessionExit {
+    /// How a session ended that [`Radio::enter_mcp`] did not begin because of
+    /// `error`.
+    ///
+    /// After [`McpError::EntryIgnored`] the radio goes on taking commands:
+    /// [`Self::NotEntered`]. After any other error it may be in programming mode:
+    /// [`Self::RecoveryRequired`].
+    #[must_use]
+    pub const fn after_failed_entry(error: &Error) -> Self {
+        match error {
+            Error::Mcp(McpError::EntryIgnored) => Self::NotEntered,
+            _ => Self::RecoveryRequired,
+        }
+    }
 }
 
 /// How far a programming session came.
@@ -102,7 +118,8 @@ pub struct SessionReport {
     pub cancelled: bool,
     /// The radio that answered.
     pub identity: Option<Identity>,
-    /// Its DV Gateway Mode before programming mode.
+    /// Its DV Gateway Mode before programming mode, which [`backup`] does not ask
+    /// for.
     pub gateway: Option<DvGatewayMode>,
     /// How programming mode ended.
     pub exit: SessionExit,
@@ -248,20 +265,14 @@ pub async fn backup<C: ControlHost>(
         };
     };
     let captured = radio
-        .backup_mcp_checked_until_exit(
-            Some(identity),
+        .backup_mcp_of_until_exit(
+            identity,
             || cancelled.load(Ordering::Relaxed),
-            |_progress| {},
+            |_progress| async {},
         )
         .await;
     report.identity.clone_from(&captured.identity);
-    report.gateway = captured.gateway_mode;
-    report.exit = match captured.exit {
-        McpProbeExit::Acknowledged => SessionExit::Acknowledged,
-        McpProbeExit::NotAcknowledged => SessionExit::NotAcknowledged,
-        McpProbeExit::NotEntered => SessionExit::NotEntered,
-        McpProbeExit::RecoveryRequired => SessionExit::RecoveryRequired,
-    };
+    report.exit = captured.exit;
     if let Some(actual) = report
         .identity
         .clone()
@@ -272,16 +283,7 @@ pub async fn backup<C: ControlHost>(
             actual,
         });
     }
-    finish(
-        host,
-        radio,
-        endpoint,
-        baud,
-        identity,
-        Some(DvGatewayMode::Off),
-        &mut report,
-    )
-    .await;
+    finish(host, radio, endpoint, baud, identity, None, &mut report).await;
     BackupSession {
         session: report,
         backup: Some(captured),
@@ -315,12 +317,15 @@ async fn program<T: Transport>(
         return Ok(());
     }
     report.exit = SessionExit::RecoveryRequired;
-    let mut session = radio.enter_mcp().await?;
+    let mut session = radio
+        .enter_mcp()
+        .await
+        .inspect_err(|error| report.exit = SessionExit::after_failed_entry(error))?;
     let outcome = session
         .compare_exchange_pages(
             replacements,
-            |replacement| journal.before_write(replacement),
-            |_progress| {},
+            |replacement| std::future::ready(journal.before_write(replacement)),
+            |_progress| async {},
         )
         .await;
     leave(session, report).await;
@@ -566,7 +571,9 @@ where
         return Ok(());
     }
     finished.report.exit = SessionExit::RecoveryRequired;
-    let mut mcp = radio.enter_mcp().await?;
+    let mut mcp = radio.enter_mcp().await.inspect_err(|error| {
+        finished.report.exit = SessionExit::after_failed_entry(error);
+    })?;
     let exchanged = exchange(&mut mcp, identity, session, prepare, progress, finished).await;
     leave(mcp, &mut finished.report).await;
     exchanged
@@ -641,8 +648,11 @@ where
     let written = mcp
         .compare_exchange_pages(
             &writes.replacements,
-            |_replacement| Ok(()),
-            |done| progress(SessionStep::Writing(done)),
+            |_replacement| async { Ok(()) },
+            |done| {
+                progress(SessionStep::Writing(done));
+                std::future::ready(())
+            },
         )
         .await?;
     finished.report.compare_exchange = Some(written);

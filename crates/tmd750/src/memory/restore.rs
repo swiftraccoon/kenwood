@@ -170,7 +170,7 @@ impl RestorePlan {
         })
     }
 
-    /// The pages to write, in address order.
+    /// The pages to write, in the order of [`Configuration::replacements`].
     #[must_use]
     pub fn replacements(&self) -> &[PageReplacement] {
         &self.replacements

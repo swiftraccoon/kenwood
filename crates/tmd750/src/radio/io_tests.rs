@@ -5,7 +5,6 @@ use kenwood_transport::TransportError;
 
 use super::receive::Wait;
 use super::*;
-use crate::AckStage;
 use crate::status::fixture::Bench;
 use crate::types::TuningMode;
 
@@ -226,27 +225,11 @@ async fn stale_lines_after_the_deadline_end_the_command() -> TestResult {
 }
 
 #[tokio::test]
-async fn cat_and_binary_reads_share_one_lossless_receive_buffer() -> TestResult {
-    let transport =
-        TestTransport::new([b"0M\rW\x00\x00\x38\x04\xAA\xBB\xCC\xDD\x06GW 0\r".to_vec()]);
-    let mut radio = Radio::new(transport);
+async fn two_lines_that_come_at_once_are_two_replies() -> TestResult {
+    let mut radio = Radio::new(TestTransport::new([b"0M\rGW 0\r".to_vec()]));
     assert_eq!(
         reply_line(&mut radio, TimeoutOperation::ProgrammingEntry).await?,
         b"0M"
-    );
-    assert_eq!(
-        radio.read_exact(5, TimeoutOperation::McpReadHeader).await?,
-        b"W\x00\x00\x38\x04"
-    );
-    assert_eq!(
-        radio.read_exact(4, TimeoutOperation::McpPageData).await?,
-        b"\xAA\xBB\xCC\xDD"
-    );
-    assert_eq!(
-        radio
-            .read_exact(1, TimeoutOperation::Acknowledgement(AckStage::PageRead))
-            .await?,
-        b"\x06"
     );
     assert_eq!(
         reply_line(&mut radio, TimeoutOperation::Command(CommandName::Gw)).await?,
@@ -257,22 +240,7 @@ async fn cat_and_binary_reads_share_one_lossless_receive_buffer() -> TestResult 
 }
 
 #[tokio::test]
-async fn binary_read_retains_the_remainder_of_a_larger_transport_chunk() -> TestResult {
-    let mut radio = Radio::new(TestTransport::new([b"\x01\x02\x03\x04\x05".to_vec()]));
-    assert_eq!(
-        radio.read_exact(2, TimeoutOperation::McpPageData).await?,
-        [1, 2]
-    );
-    assert_eq!(
-        radio.read_exact(3, TimeoutOperation::McpPageData).await?,
-        [3, 4, 5]
-    );
-    assert_eq!(radio.into_transport().reads, 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn cancellation_retains_partial_cat_and_binary_input() -> TestResult {
+async fn cancellation_retains_the_beginning_of_a_line() -> TestResult {
     let mut radio = Radio::new(TestTransport::new([b"ID ".to_vec()]));
     let interrupted = tokio::time::timeout(
         Duration::from_millis(1),
@@ -284,19 +252,6 @@ async fn cancellation_retains_partial_cat_and_binary_input() -> TestResult {
     assert_eq!(
         reply_line(&mut radio, TimeoutOperation::Command(CommandName::Id)).await?,
         b"ID TM-D750"
-    );
-
-    radio.transport.chunks.push_back(vec![1, 2]);
-    let interrupted = tokio::time::timeout(
-        Duration::from_millis(1),
-        radio.read_exact(4, TimeoutOperation::McpPageData),
-    )
-    .await;
-    assert!(interrupted.is_err());
-    radio.transport.chunks.push_back(vec![3, 4]);
-    assert_eq!(
-        radio.read_exact(4, TimeoutOperation::McpPageData).await?,
-        [1, 2, 3, 4]
     );
     Ok(())
 }

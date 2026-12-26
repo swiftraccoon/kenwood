@@ -346,6 +346,11 @@ fn the_pages_to_write_are_those_with_a_changed_byte() -> TestResult {
 fn a_change_anywhere_in_a_page_is_found() -> TestResult {
     let before = whole(0)?;
     let pages: Vec<Page> = pages_holding(&writable_regions());
+    // The marks of the channels come last, and the others by their addresses.
+    let marks = Region::new(0x2000, 0x31C8)?;
+    let (last, mut expected): (Vec<Page>, Vec<Page>) =
+        pages.iter().partition(|page| marks.overlaps(page.region()));
+    expected.extend(last);
     for at_the_end in [false, true] {
         let mut after = before.clone();
         for page in &pages {
@@ -361,15 +366,7 @@ fn a_change_anywhere_in_a_page_is_found() -> TestResult {
             .iter()
             .map(PageReplacement::page)
             .collect();
-        assert_eq!(found.len(), pages.len(), "at the end: {at_the_end}");
-        assert!(
-            pages.iter().all(|page| found.contains(page)),
-            "at the end: {at_the_end}"
-        );
-        assert!(
-            found.is_sorted_by_key(|page| page.address()),
-            "in address order"
-        );
+        assert_eq!(found, expected, "at the end: {at_the_end}");
     }
     Ok(())
 }

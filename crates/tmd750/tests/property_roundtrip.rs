@@ -1085,7 +1085,7 @@ proptest! {
         prop_assert_eq!(&actual, &expected, "every changed byte and nothing else, in address order");
         prop_assert_eq!(diff.changed_bytes(), diff.pages().iter().map(|page| page.changes().len()).sum::<usize>());
         prop_assert!(diff.pages().iter().all(|page| !page.changes().is_empty()), "an equal page is not listed");
-        let written: Vec<(u32, u8, u8)> = earlier
+        let mut written: Vec<(u32, u8, u8)> = earlier
             .replacements(&later)
             .map_err(to_test_err)?
             .iter()
@@ -1098,6 +1098,7 @@ proptest! {
                     .collect::<Vec<_>>()
             })
             .collect();
+        written.sort_unstable();
         prop_assert_eq!(&written, &expected, "the pages to write change the same bytes");
         let unchanged = earlier.diff(&earlier).map_err(to_test_err)?;
         prop_assert_eq!(unchanged.changed_bytes(), 0);
