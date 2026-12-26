@@ -3,9 +3,9 @@ name: changelog
 on:
   pull_request:
     paths:
-      - 'dstar-gateway-core/**/*.rs'
-      - 'dstar-gateway/**/*.rs'
-      - 'dstar-gateway-server/**/*.rs'
+      - 'crates/dstar-gateway-core/**/*.rs'
+      - 'crates/dstar-gateway/**/*.rs'
+      - 'crates/dstar-gateway-server/**/*.rs'
 
 # Minimum required permissions: the check reads the diff between PR and
 # base branch, no writes needed. BASE_REF input is already properly
@@ -25,10 +25,10 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           base="origin/${BASE_REF}"
-          if git diff --name-only "${base}"...HEAD | grep -qE '^(dstar-gateway-core|dstar-gateway|dstar-gateway-server)/.*\.rs$' \
-             && ! git diff --name-only "${base}"...HEAD | grep -q '^dstar-gateway/CHANGELOG\.md$'; then
+          if git diff --name-only "${base}"...HEAD | grep -qE '^crates/dstar-gateway(-core|-server)?/.*\.rs$' \
+             && ! git diff --name-only "${base}"...HEAD | grep -q '^crates/dstar-gateway/CHANGELOG\.md$'; then
             echo "PR touches Rust code in dstar-gateway-core, dstar-gateway, or dstar-gateway-server"
-            echo "but does not update dstar-gateway/CHANGELOG.md."
+            echo "but does not update crates/dstar-gateway/CHANGELOG.md."
             echo ""
             echo "Say there what changes for a program that uses the crates,"
             echo "under a heading with the date. The newest date stands first."

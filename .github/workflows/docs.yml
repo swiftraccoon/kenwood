@@ -7,11 +7,11 @@ on:
     paths:
       - .github/workflows/docs.yml
       - Cargo.toml
-      - tmd750-emu/**
-      - tmd750-emu-cli/**
-      - tmd750-fw/**
-      - tmd750-fw-cli/**
-      - tmd750-panel/**
+      - crates/tmd750-emu/**
+      - crates/tmd750-emu-cli/**
+      - crates/tmd750-fw/**
+      - crates/tmd750-fw-cli/**
+      - crates/tmd750-panel/**
 # Standard Pages pattern: one deploy at a time, never cancelled
 # mid-flight so a half-uploaded artifact is never published.
 concurrency:

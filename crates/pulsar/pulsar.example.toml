@@ -1,0 +1,18 @@
+# Copy this file to pulsar.toml in the workspace root and edit the copy.
+# crates/pulsar/README.md describes every setting.
+recordings_dir = "dmr-recordings"
+max_capture_records_per_call = 20000
+call_hang_secs = 3
+server_timeout_secs = 15
+
+[[master]]
+name = "bm-us-chicago"
+host = "3104.master.brandmeister.network"
+port = 54006
+# Your own DMR ID, seven digits. This one is a placeholder.
+dmr_id = 3101234
+# The environment variable that has your Hotspot Security password. Never write
+# the password itself into this file.
+password_env = "PULSAR_BM_PASSWORD"
+talkgroups = [91, 3100]
+private_ids = []

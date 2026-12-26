@@ -1,32 +1,32 @@
 version = 1
 generated = [
-  "mcp-d75-extract/tests/fixtures",
-  "thd75/data/mcp_d75_menu_schema.json",
-  "thd75/src/memory/menu_fields.rs",
-  "tmd750/data/mcp_d750_menu_schema.json",
-  "tmd750/src/memory/menu_fields.rs",
+  "crates/mcp-d75-extract/tests/fixtures",
+  "crates/thd75/data/mcp_d75_menu_schema.json",
+  "crates/thd75/src/memory/menu_fields.rs",
+  "crates/tmd750/data/mcp_d750_menu_schema.json",
+  "crates/tmd750/src/memory/menu_fields.rs",
 ]
 
 [[packages]]
 name = "checked-newtype"
-path = "checked-newtype"
+path = "crates/checked-newtype"
 
 [[packages]]
 name = "durable-file"
-path = "durable-file"
+path = "crates/durable-file"
 
 [[packages]]
 name = "cli-console"
-path = "cli-console"
+path = "crates/cli-console"
 features = ["--all-features"]
 
 [[packages]]
 name = "kenwood-schema"
-path = "kenwood-schema"
+path = "crates/kenwood-schema"
 
 [[packages]]
 name = "kenwood-transport"
-path = "kenwood-transport"
+path = "crates/kenwood-transport"
 features = [
   "--no-default-features",
   "--no-default-features --features native-bluetooth",
@@ -35,114 +35,114 @@ features = [
 
 [[packages]]
 name = "kenwood-card"
-path = "kenwood-card"
+path = "crates/kenwood-card"
 
 [[packages]]
 name = "kenwood-thd75"
-path = "thd75"
+path = "crates/thd75"
 features = ["--no-default-features", "--no-default-features --features dstar"]
 
 [[packages]]
 name = "thd75-tui"
-path = "thd75-tui"
+path = "crates/thd75-tui"
 
 [[packages]]
 name = "thd75-repl"
-path = "thd75-repl"
+path = "crates/thd75-repl"
 features = ["--features testing"]
 
 [[packages]]
 name = "dstar-gateway"
-path = "dstar-gateway"
+path = "crates/dstar-gateway"
 features = ["--all-features"]
 
 [[packages]]
 name = "dstar-gateway-core"
-path = "dstar-gateway-core"
+path = "crates/dstar-gateway-core"
 
 [[packages]]
 name = "dstar-gateway-server"
-path = "dstar-gateway-server"
+path = "crates/dstar-gateway-server"
 
 [[packages]]
 name = "if-dsp"
-path = "if-dsp"
+path = "crates/if-dsp"
 
 [[packages]]
 name = "thd75-listen"
-path = "thd75-listen"
+path = "crates/thd75-listen"
 
 [[packages]]
 name = "aprs"
-path = "aprs"
+path = "crates/aprs"
 
 [[packages]]
 name = "aprs-is"
-path = "aprs-is"
+path = "crates/aprs-is"
 
 [[packages]]
 name = "aprs-station"
-path = "aprs-station"
+path = "crates/aprs-station"
 
 [[packages]]
 name = "ax25-codec"
-path = "ax25-codec"
+path = "crates/ax25-codec"
 
 [[packages]]
 name = "kiss-link"
-path = "kiss-link"
+path = "crates/kiss-link"
 
 [[packages]]
 name = "kiss-tnc"
-path = "kiss-tnc"
+path = "crates/kiss-tnc"
 
 [[packages]]
 name = "nmea-codec"
-path = "nmea-codec"
+path = "crates/nmea-codec"
 
 [[packages]]
 name = "mbelib-rs"
-path = "mbelib-rs"
+path = "crates/mbelib-rs"
 features = ["--features encoder", "--features kenwood-tables", "--all-features"]
 
 [[packages]]
 name = "mcp-d75-extract"
-path = "mcp-d75-extract"
+path = "crates/mcp-d75-extract"
 
 [[packages]]
 name = "kenwood-tmd750"
-path = "tmd750"
+path = "crates/tmd750"
 
 [[packages]]
 name = "tmd750-repl"
-path = "tmd750-repl"
+path = "crates/tmd750-repl"
 
 [[packages]]
 name = "tmd750-fw"
-path = "tmd750-fw"
+path = "crates/tmd750-fw"
 features = ["--features testing"]
 
 [[packages]]
 name = "tmd750-fw-cli"
-path = "tmd750-fw-cli"
+path = "crates/tmd750-fw-cli"
 
 [[packages]]
 name = "tmd750-emu"
-path = "tmd750-emu"
+path = "crates/tmd750-emu"
 features = ["--features unicorn"]
 
 [[packages]]
 name = "tmd750-emu-cli"
-path = "tmd750-emu-cli"
+path = "crates/tmd750-emu-cli"
 features = ["--features unicorn"]
 
 [[packages]]
 name = "tmd750-panel"
-path = "tmd750-panel"
+path = "crates/tmd750-panel"
 
 [[packages]]
 name = "mmdvm"
-path = "mmdvm"
+path = "crates/mmdvm"
 features = [
   "--no-default-features",
   "--no-default-features --features probe",
@@ -151,62 +151,62 @@ features = [
 
 [[packages]]
 name = "mmdvm-core"
-path = "mmdvm-core"
+path = "crates/mmdvm-core"
 
 [[packages]]
 name = "dmr-rewind"
-path = "dmr-rewind"
+path = "crates/dmr-rewind"
 
 [[packages]]
 name = "dmr-rewind-core"
-path = "dmr-rewind-core"
+path = "crates/dmr-rewind-core"
 
 [[packages]]
 name = "pulsar"
-path = "pulsar"
+path = "crates/pulsar"
 
 [[packages]]
 name = "recorder-core"
-path = "recorder-core"
+path = "crates/recorder-core"
 
 [[packages]]
 name = "sextant"
-path = "sextant"
+path = "crates/sextant"
 
 [[packages]]
 name = "stargazer"
-path = "stargazer"
+path = "crates/stargazer"
 
 [[packages]]
 name = "lodestar-core"
-path = "lodestar-core"
+path = "crates/lodestar-core"
 
 [[packages]]
 name = "azimuth-core"
-path = "azimuth-core"
+path = "crates/azimuth-core"
 features = ["--features bindgen-cli"]
 
 [[packages]]
 name = "workspace-policy"
-path = "workspace-policy"
+path = "crates/workspace-policy"
 
 [[fuzz]]
-manifest = "aprs/fuzz/Cargo.toml"
+manifest = "crates/aprs/fuzz/Cargo.toml"
 
 [[fuzz]]
-manifest = "dstar-gateway-core/fuzz/Cargo.toml"
+manifest = "crates/dstar-gateway-core/fuzz/Cargo.toml"
 
 [[fuzz]]
-manifest = "kenwood-card/fuzz/Cargo.toml"
+manifest = "crates/kenwood-card/fuzz/Cargo.toml"
 
 [[fuzz]]
-manifest = "nmea-codec/fuzz/Cargo.toml"
+manifest = "crates/nmea-codec/fuzz/Cargo.toml"
 
 [[fuzz]]
-manifest = "thd75/fuzz/Cargo.toml"
+manifest = "crates/thd75/fuzz/Cargo.toml"
 
 [[fuzz]]
-manifest = "tmd750/fuzz/Cargo.toml"
+manifest = "crates/tmd750/fuzz/Cargo.toml"
 
 [[deviations]]
 package = "kenwood-transport"

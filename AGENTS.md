@@ -16,7 +16,7 @@ Rust workspace for the Kenwood TH-D75 and TM-D750, a D-STAR reflector stack, a B
 ## Process rules
 
 - Experimental APIs prioritize correctness and clarity over compatibility: make breaking changes when they improve the design, migrate workspace consumers, and add no compatibility shims.
-- No em dashes (U+2014) in committed prose: doc comments, code comments, markdown, shell/TOML/YAML comments, user-facing strings. Choose punctuation per sentence (semicolon, colon, comma pair, parentheses, or reword); never a mechanical hyphen swap. En dashes and box-drawing characters are fine. The generated manifests, generated registries and `mcp-d75-extract/tests/fixtures/` are exempt; `lint.sh` enforces the ban everywhere else.
+- No em dashes (U+2014) in committed prose: doc comments, code comments, markdown, shell/TOML/YAML comments, user-facing strings. Choose punctuation per sentence (semicolon, colon, comma pair, parentheses, or reword); never a mechanical hyphen swap. En dashes and box-drawing characters are fine. The generated manifests, generated registries and `crates/mcp-d75-extract/tests/fixtures/` are exempt. `lint.sh` enforces the ban everywhere else.
 - Commit locally as work completes, without asking. NEVER push until the user says to. NEVER `git add -A`; stage explicit paths. NEVER add Co-Authored-By lines.
 - Split staged work into several commits by unstaging the other paths (`git reset -q -- <paths>`) and running `git commit` without a pathspec; `git commit -- <paths>` commits working-tree contents and sweeps in unstaged edits.
 - NEVER use bulk text replacement (sed, perl, awk, python one-liners, shell loops over files) on source or prose. Read each file and edit it individually; every bulk insertion in this codebase has broken a file.
@@ -69,7 +69,7 @@ cargo test -p <package> --doc                            # doctests; nextest nev
 - Two crates ship `examples/monitor.rs` (thd75, aprs-is) and collide in the shared target directory: always `cargo run -p <crate> --example monitor`, never `./target/debug/examples/monitor`.
 - `-E 'test(<substring>)'` matches test names (module path included), never binary names: an integration binary whose tests lack the substring is skipped silently, so check the `N tests run` count or use `binary(<target>)`.
 - Run `cargo fmt --all` once at the end of an edit batch: a mid-batch format rewrites anchors and forces every later edit to re-read its file.
-- Run `cargo fmt` inside each edited standalone fuzz workspace (`thd75/fuzz`, `tmd750/fuzz`, `dstar-gateway-core/fuzz`). A new target also needs its `[[bin]]` in that `fuzz/Cargo.toml` and a row in `.github/workflows/fuzz.yml`, whose matrix lists every target CI runs.
+- Run `cargo fmt` inside each edited standalone fuzz workspace under `crates/*/fuzz`. A new target also needs its `[[bin]]` in that `fuzz/Cargo.toml` and a row in `.github/workflows/fuzz.yml`, whose matrix lists every target CI runs.
 
 ## Workspace boundaries
 
@@ -87,14 +87,14 @@ cargo test -p <package> --doc                            # doctests; nextest nev
   `aprs-is` owns the TCP connection and its clock. `aprs-station` combines
   the packet port with APRS and gateway rules.
 - `dstar-gateway-core`, `mmdvm-core` and `dmr-rewind-core` are sans-io and never read the clock; their tokio shells `dstar-gateway`, `mmdvm` and `dmr-rewind` own the I/O and the clock.
-- `unsafe_code = "forbid"` is workspace-wide. Hand-written unsafe is confined to `kenwood-transport/src/bluetooth.rs` and `thd75/src/screen/vision.rs`; `lodestar-core` and `azimuth-core` omit the Cargo lint only for generated UniFFI scaffolding. `lint.sh` audits this exact path list.
+- `unsafe_code = "forbid"` is workspace-wide. Hand-written unsafe is confined to `crates/kenwood-transport/src/bluetooth.rs` and `crates/thd75/src/screen/vision.rs`. `lodestar-core` and `azimuth-core` omit the Cargo lint only for generated UniFFI scaffolding. `lint.sh` audits this exact path list.
 - New dependencies need large community support and many active maintainers.
 - Tracked developer automation is Rust-only; `tools/` is untracked local scratch. Product sources also include the Swift/DriverKit Lodestar and Azimuth apps.
 
 ## Reference hierarchy
 
 - Verified third-party sources (MMDVMHost, ircDDBGateway, dsdcc, mbelib, OP25, DStarRepeater, dsd-fme; public GitHub repos, cloned locally under gitignored `ref/`) are the reference for protocol behavior. In committed code cite them de-pathed: `MMDVMHost/Modem.cpp:42`, never `ref/...`.
-- Non-public references (decompiled software, RE data, firmware images) are never cited in committed content, with two carve-outs: `mbelib-rs/src/encode/kenwood/` (firmware provenance for opaque tables, extracted under DMCA §1201(f)) and the MCP menu-schema pipeline (`mcp-d75-extract`, the generated manifests and registries, the "decompiled member name" phrase in `thd75/README.md`). The carve-outs cover provenance, not conclusions: a firmware-derived claim that proves wrong is corrected in the committed doc.
+- Non-public references (decompiled software, RE data, firmware images) are never cited in committed content, with two carve-outs: `crates/mbelib-rs/src/encode/kenwood/` (firmware provenance for opaque tables, extracted under DMCA §1201(f)) and the MCP menu-schema pipeline (`mcp-d75-extract`, the generated manifests and registries, the "decompiled member name" phrase in `crates/thd75/README.md`). The carve-outs cover provenance, not conclusions: a firmware-derived claim that proves wrong is corrected in the committed doc.
 - Our own code is not a reference for firmware behavior; never justify a hypothesis with "Lodestar does X".
 - Never reference D74 documentation; D74 assumptions have been wrong every time.
 - The TM-D750 MCP text writer uses NUL padding; the TH-D75 space-padding override for `MyCallsignDvGateway` is D75-only.
@@ -109,7 +109,7 @@ cargo test -p <package> --doc                            # doctests; nextest nev
 - `gh run list --commit <sha>` returns nothing here; list unfiltered with `--json headSha` and filter. A scratch `git worktree` with CRLF-converted files stands in for the Windows runner.
 - nextest flags tests `slow` when the first run after a source change includes the rebuild; rerun before diagnosing.
 - The Ubuntu, Fedora, macOS and Windows jobs run `workspace-policy ci`: it lints and tests each package by itself, with its default features and with each feature set that `.config/rust-policy.toml` lists for it. `lint.sh` and `ci-local.sh` take their feature sets from the same list. Docs publishing runs on macOS so native transport API pages exist. The publisher keeps implicit library-over-binary target selection. A local render checks the generated pages. Deployment runs on pushes to main.
-- KI4LAX spec comparisons in `thd75/tests/spec_audit.rs` are `#[ignore]`; run them with `THD75_KI4LAX_SPEC=/absolute/path.json cargo test -p kenwood-thd75 --test spec_audit -- --ignored`.
+- KI4LAX spec comparisons in `crates/thd75/tests/spec_audit.rs` are `#[ignore]`. Run them with `THD75_KI4LAX_SPEC=/absolute/path.json cargo test -p kenwood-thd75 --test spec_audit -- --ignored`.
 - `lint.sh` requires `cargo-audit`, `cargo-deny`, `cargo-machete`, `cargo-nextest`, `shellcheck`, `taplo` and `mdbook`. The full gate and both TM-D750 emulator gates build the bundled Unicorn engine unless `pkg-config` finds Unicorn 2 or later. The bundled build needs CMake and a native C/C++ toolchain. Use Make or Ninja on Unix and Ninja for MSVC. AArch64 and x86-64 GNU/Linux builds also need `libatomic`.
 - Windows: D-STAR fixtures that touch directory durability go through the explicit durability seam, never a Unix directory open plus sync.
 - `ci-local.sh` runs Ubuntu and Fedora on k8s pods; its macOS step is commented out, so `./lint.sh` covers macOS. Its source snapshot includes the ignored `Cargo.lock`; the pods check that resolved graph, while GitHub CI resolves a fresh one. The script deletes stale pods before starting and reports kubectl errors. macOS `ar` warnings starting `warning: kenwood-thd75@` are harmless. zsh: `$pipestatus` is lowercase and unquoted variables do not word-split (use `xargs` or `${=var}`).
@@ -142,8 +142,8 @@ cargo test -p <package> --doc                            # doctests; nextest nev
 - Removing a `use` can break an intra-doc link that resolved through it; clippy still passes. Link by full path instead.
 - Implicit `cargo doc` selection prefers a library over its same-name binary (`thd75-repl` is the trap); the full gate selects `--lib --bins`. Do not add `--lib` to a bin-only package such as `sextant`.
 - Every README included through `#![doc = include_str!]` is a published API front page. Put identifiers in backticks (`clippy::doc_markdown`), use absolute GitHub URLs for repository links and mark Rust examples that open ports with `rust,no_run`. `cargo test --doc` skips binary crates, prose and fences marked `text` or `ignore`.
-- The only mdBook is `dstar-gateway/book`; its `book.toml` sets `create-missing = false`. mdbook does not validate inline `[text](page.md)` links; check them by hand when deleting a page.
-- Generated registries (`thd75/src/memory/menu_fields.rs`, `tmd750/src/memory/menu_fields.rs`) and manifests are never hand-edited; change the generator templates in `mcp-d75-extract/src/rustgen.rs`, regenerate, and keep the untouched artifacts SHA-identical.
+- The only mdBook is `crates/dstar-gateway/book`. Its `book.toml` sets `create-missing = false`. mdbook does not validate inline `[text](page.md)` links. Check them by hand when deleting a page.
+- Generated registries (`crates/thd75/src/memory/menu_fields.rs`, `crates/tmd750/src/memory/menu_fields.rs`) and manifests are never hand-edited. Change the generator templates in `crates/mcp-d75-extract/src/rustgen.rs`, regenerate, and keep the untouched artifacts SHA-identical.
 
 ## Rust knowledge hygiene
 

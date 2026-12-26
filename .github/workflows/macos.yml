@@ -27,19 +27,19 @@ jobs:
         run: cargo run --quiet -p workspace-policy -- ci
       - name: Check native-only transport documentation
         run: cargo doc --no-deps --document-private-items --no-default-features --features native-bluetooth --lib
-        working-directory: kenwood-transport
+        working-directory: crates/kenwood-transport
         env:
           RUSTDOCFLAGS: "-D warnings"
-          CARGO_TARGET_DIR: ../target/doc-transport-native
+          CARGO_TARGET_DIR: ../../target/doc-transport-native
       - name: Check combined serial and native transport documentation
         run: cargo doc --no-deps --document-private-items --all-features --lib
-        working-directory: kenwood-transport
+        working-directory: crates/kenwood-transport
         env:
           RUSTDOCFLAGS: "-D warnings"
-          CARGO_TARGET_DIR: ../target/doc-transport-all
+          CARGO_TARGET_DIR: ../../target/doc-transport-all
       - name: Check native TM-D750 REPL documentation
         run: cargo doc --no-deps --document-private-items --bins
-        working-directory: tmd750-repl
+        working-directory: crates/tmd750-repl
         env:
           RUSTDOCFLAGS: "-D warnings"
-          CARGO_TARGET_DIR: ../target/doc-tmd750-repl-native
+          CARGO_TARGET_DIR: ../../target/doc-tmd750-repl-native

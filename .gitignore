@@ -1,6 +1,6 @@
 # Build
 /target
-*/target
+/crates/*/target
 Cargo.lock
 __pycache__/
 
@@ -36,11 +36,9 @@ thd75_re/
 !README.md
 !/CONTRIBUTING.md
 !/RUST_STANDARDS.md
-!/thd75/HARDWARE.md
-!/tmd750-repl/REPORTS.md
-!/tmd750/HARDWARE.md
-!azimuth/README.md
-!azimuth-core/README.md
+!/crates/thd75/HARDWARE.md
+!/crates/tmd750-repl/REPORTS.md
+!/crates/tmd750/HARDWARE.md
 
 # Agent instructions are tracked: AGENTS.md is the tool-neutral file and the
 # CLAUDE.md beside it holds only the `@AGENTS.md` import that Claude Code reads.
@@ -51,35 +49,27 @@ thd75_re/
 CLAUDE.local.md
 
 # dstar-gateway: its documents are committed
-!dstar-gateway/README.md
-!dstar-gateway/ARCHITECTURE.md
-!dstar-gateway/REFERENCES.md
-!dstar-gateway/CHANGELOG.md
-!dstar-gateway/book/
-!dstar-gateway/book/book.toml
-!dstar-gateway/book/src/
-!dstar-gateway/book/src/**/*.md
+!/crates/dstar-gateway/ARCHITECTURE.md
+!/crates/dstar-gateway/REFERENCES.md
+!/crates/dstar-gateway/CHANGELOG.md
+!/crates/dstar-gateway/book/src/**/*.md
 # but NOT the mdbook build output
-dstar-gateway/book/book/
+/crates/dstar-gateway/book/book/
 # Captured traffic has callsigns and addresses of other people.
-dstar-gateway/tests/conformance/corpus/*/
-
-# DMR REWIND protocol and recorder documentation
-!dmr-rewind-core/README.md
-!dmr-rewind/README.md
-!pulsar/README.md
+/crates/dstar-gateway/tests/conformance/corpus/*/
 
 ref/
 ref_tools/
 refs/
 
 # Lodestar build artifacts (xcframework, generated Swift, Xcode-generated project)
-lodestar/LodestarKit.xcframework/
-lodestar/Generated/
-lodestar/build/
-lodestar/Lodestar.xcodeproj/
-lodestar/*.xcworkspace/
-lodestar/DerivedData/
+/apps/lodestar/LodestarKit.xcframework/
+/apps/lodestar/Generated/
+/apps/lodestar/build/
+/apps/lodestar/Lodestar.xcodeproj/
+/apps/lodestar/*.xcworkspace/
+/apps/lodestar/DerivedData/
+/apps/lodestar/Signing.local.xcconfig
 
 # stargazer operator data (recordings + survey archives + local config)
 /recordings/
@@ -90,18 +80,17 @@ lodestar/DerivedData/
 /pulsar.toml
 # ML working set derived from recordings (never committed)
 /dataset/
-/lodestar/Signing.local.xcconfig
 
 # Azimuth build artifacts (xcframework, generated Swift, Xcode project)
-azimuth/AzimuthCore.xcframework/
-azimuth/Generated/
-azimuth/Azimuth.xcodeproj/
-azimuth/Signing.local.xcconfig
-azimuth/build/
-azimuth/DerivedData/
-azimuth/.build/
-azimuth/.derived-*/
-azimuth/*.xcworkspace/
+/apps/azimuth/AzimuthCore.xcframework/
+/apps/azimuth/Generated/
+/apps/azimuth/Azimuth.xcodeproj/
+/apps/azimuth/Signing.local.xcconfig
+/apps/azimuth/build/
+/apps/azimuth/DerivedData/
+/apps/azimuth/.build/
+/apps/azimuth/.derived-*/
+/apps/azimuth/*.xcworkspace/
 
 # Local paths, firmware keys and masks
 .env

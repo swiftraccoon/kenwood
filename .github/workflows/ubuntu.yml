@@ -28,35 +28,35 @@ jobs:
       - name: Check every package with each of its feature sets
         run: cargo run --quiet -p workspace-policy -- ci
       - name: Compare disposable ext4 images
-        working-directory: tmd750-fw-cli
+        working-directory: crates/tmd750-fw-cli
         run: cargo test --test commands -- --ignored --exact compare_disposable_ext4_images
       - name: Check isolated schema documentation
         run: cargo doc --no-deps --document-private-items --lib
-        working-directory: kenwood-schema
+        working-directory: crates/kenwood-schema
         env:
           RUSTDOCFLAGS: "-D warnings"
-          CARGO_TARGET_DIR: ../target/doc-schema
+          CARGO_TARGET_DIR: ../../target/doc-schema
       - name: Check transport documentation with serial support
         run: cargo doc --no-deps --document-private-items --lib
-        working-directory: kenwood-transport
+        working-directory: crates/kenwood-transport
         env:
           RUSTDOCFLAGS: "-D warnings"
-          CARGO_TARGET_DIR: ../target/doc-transport-default
+          CARGO_TARGET_DIR: ../../target/doc-transport-default
       - name: Check transport documentation without optional backends
         run: cargo doc --no-deps --document-private-items --no-default-features --lib
-        working-directory: kenwood-transport
+        working-directory: crates/kenwood-transport
         env:
           RUSTDOCFLAGS: "-D warnings"
-          CARGO_TARGET_DIR: ../target/doc-transport-core
+          CARGO_TARGET_DIR: ../../target/doc-transport-core
       - name: Check isolated TM-D750 documentation
         run: cargo doc --no-deps --document-private-items --lib
-        working-directory: tmd750
+        working-directory: crates/tmd750
         env:
           RUSTDOCFLAGS: "-D warnings"
-          CARGO_TARGET_DIR: ../target/doc-tmd750
+          CARGO_TARGET_DIR: ../../target/doc-tmd750
       - name: Check isolated TM-D750 REPL documentation
         run: cargo doc --no-deps --document-private-items --bins
-        working-directory: tmd750-repl
+        working-directory: crates/tmd750-repl
         env:
           RUSTDOCFLAGS: "-D warnings"
-          CARGO_TARGET_DIR: ../target/doc-tmd750-repl
+          CARGO_TARGET_DIR: ../../target/doc-tmd750-repl
