@@ -6,13 +6,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 
 use super::{Failure, UsbRadio, UsbRadioError, backup_of, captured, standard_pages};
-use crate::memory::Configuration;
-use crate::protocol::mcp::regions::pages_holding;
+use crate::memory::{AccessPointList, Configuration};
+use crate::protocol::mcp::regions::{menu_regions, pages_holding};
 use crate::radio::programming::require_readable;
 use crate::radio::readiness::ControlHost;
 use crate::radio::session::{Access, Further, Writes};
 use crate::settings::{Difference, Settings};
-use crate::types::Region;
+use crate::types::{Page, Region};
 
 /// What a change of the memory did, and what the function that made it
 /// returned.
@@ -130,6 +130,30 @@ impl<H: ControlHost> UsbRadio<H> {
         self.read(&pages, None).await
     }
 
+    /// Read the settings and the Wi-Fi networks of the radio.
+    ///
+    /// One programming session reads the pages of a standard backup and the
+    /// [access point list](crate::memory::AccessPointList). The settings are
+    /// read as by [`Self::read_settings`], and the networks as by
+    /// [`AccessPointList::read`].
+    ///
+    /// This uses programming mode: the radio stops receiving and starts again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsbRadioError`]; reading changes nothing.
+    /// [`Failure::Settings`] holds a settings error and
+    /// [`Failure::AccessPoints`] an error of the access point list.
+    pub async fn read_settings_and_access_points(
+        &mut self,
+    ) -> Result<(Settings, AccessPointList), UsbRadioError> {
+        let pages = settings_and_access_point_pages();
+        let configuration = self.read(&pages, None).await?;
+        let networks = AccessPointList::read(&configuration).map_err(Failure::AccessPoints)?;
+        let settings = Settings::new(configuration).map_err(Failure::Settings)?;
+        Ok((settings, networks))
+    }
+
     /// Change the radio's channels, lists and settings.
     ///
     /// The function `change` gets what a standard backup reads, and changes it:
@@ -176,9 +200,11 @@ impl<H: ControlHost> UsbRadio<H> {
     ///
     /// What a standard backup leaves out, as [`Self::back_up`] says, `change`
     /// cannot read or change either: it gets [`NotRead`](crate::memory::NotRead).
-    /// To change that, read it with [`Self::read_memory`], and write what
-    /// [`Configuration::replacements`] returns in a programming session of your
-    /// own: [`Self::connect`], [`Radio::enter_mcp`] and
+    /// For the Wi-Fi networks, use [`Self::change_memory_with_access_points`],
+    /// which reads and writes them in the same session. To change anything else
+    /// that a standard backup leaves out, read it with [`Self::read_memory`], and
+    /// write what [`Configuration::replacements`] returns in a programming
+    /// session of your own: [`Self::connect`], [`Radio::enter_mcp`] and
     /// [`McpSession::compare_exchange_pages`].
     ///
     /// # Errors
@@ -199,12 +225,84 @@ impl<H: ControlHost> UsbRadio<H> {
         + Send
         + 'static,
     ) -> Result<MemoryReport<T>, UsbRadioError> {
+        let pages = standard_pages();
+        self.change_memory_pages(backup, &pages, change).await
+    }
+
+    /// Change the radio's channels, lists, settings and Wi-Fi networks.
+    ///
+    /// Like [`Self::change_memory`], but the function `change` also gets the
+    /// [access point list](crate::memory::AccessPointList), which it can read
+    /// and store with [`AccessPointList::read`] and [`AccessPointList::store`].
+    /// One programming session reads the pages of a standard backup and of the
+    /// access point list, saves all of them in `backup`, and writes what
+    /// `change` has changed.
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::memory::{
+    ///     AccessPoint, AccessPointList, AccessPointSecurity,
+    /// };
+    /// use kenwood_tmd750::{Setting, UsbRadio};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut radio = UsbRadio::find()?;
+    /// let report = radio
+    ///     .change_memory_with_access_points("before.d750", |memory| {
+    ///         let mut networks = AccessPointList::read(memory)?;
+    ///         let network = AccessPoint::new(
+    ///             "Home",
+    ///             AccessPointSecurity::Wpa2Psk,
+    ///             "a password",
+    ///             true,
+    ///         )?;
+    ///         let _slot = networks.upsert(network)?;
+    ///         networks.store(memory)?;
+    ///         memory.change_settings([Setting::BeepVolume.to("Level 3")?])?;
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    /// println!("{report}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The backup is a `.d750` file that holds the access points too.
+    /// Everything else is as [`Self::change_memory`] says.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsbRadioError`]. [`UsbRadioError::written`] tells whether
+    /// anything was changed. [`Failure::Change`] holds the error of `change`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `change` does, once the session has ended.
+    pub async fn change_memory_with_access_points<T: Send + 'static>(
+        &mut self,
+        backup: impl AsRef<Path>,
+        change: impl FnOnce(&mut Configuration) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + 'static,
+    ) -> Result<MemoryReport<T>, UsbRadioError> {
+        let pages = settings_and_access_point_pages();
+        self.change_memory_pages(backup, &pages, change).await
+    }
+
+    /// Change the memory of `pages` in one programming session.
+    async fn change_memory_pages<T: Send + 'static>(
+        &mut self,
+        backup: impl AsRef<Path>,
+        pages: &[Page],
+        change: impl FnOnce(&mut Configuration) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + 'static,
+    ) -> Result<MemoryReport<T>, UsbRadioError> {
         let backup = backup.as_ref().to_owned();
         durable_file::check_new(&backup).map_err(Failure::from)?;
         let finished = self
             .session(
                 Access::Write,
-                &standard_pages(),
+                pages,
                 Further::NONE,
                 move |identity, pages| {
                     let settings = Settings::new(captured(identity, pages))?;
@@ -221,6 +319,13 @@ impl<H: ControlHost> UsbRadio<H> {
             report.unwrap_or_else(|| unreachable!("a session that succeeds has called `change`"));
         Ok(MemoryReport { backup, ..report })
     }
+}
+
+/// The pages of a standard backup and of the Wi-Fi networks.
+pub(super) fn settings_and_access_point_pages() -> Vec<Page> {
+    let mut regions = menu_regions();
+    regions.extend(AccessPointList::regions());
+    pages_holding(&regions)
 }
 
 /// What `change` returned and did, or the value it panicked with.

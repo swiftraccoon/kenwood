@@ -321,6 +321,35 @@ impl AccessPointList {
         self.set(slot, AccessPoint::default())
     }
 
+    /// The slot of the network named `ssid`, counted from 0. An empty entry
+    /// has the name `""`.
+    #[must_use]
+    pub fn find_ssid(&self, ssid: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.ssid() == ssid)
+    }
+
+    /// The first slot without a network, counted from 0.
+    #[must_use]
+    pub fn first_empty(&self) -> Option<usize> {
+        self.entries.iter().position(AccessPoint::is_empty)
+    }
+
+    /// Put `network` in place of the network with its name, or into the first
+    /// empty slot, and return the slot it went into.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessPointError::Full`] when every slot holds a network and
+    /// none has the name of `network`.
+    pub fn upsert(&mut self, network: AccessPoint) -> Result<usize, AccessPointError> {
+        let slot = self
+            .find_ssid(&network.ssid())
+            .or_else(|| self.first_empty())
+            .ok_or(AccessPointError::Full)?;
+        self.set(slot, network)?;
+        Ok(slot)
+    }
+
     /// Store the list.
     ///
     /// # Errors
@@ -455,6 +484,9 @@ pub enum AccessPointError {
         /// The slot that was asked for.
         slot: usize,
     },
+    /// Every slot holds a network.
+    #[error("the access point list is full; clear a slot in Menu 711")]
+    Full,
 }
 
 /// Why the copies of the address of the reflector list cannot be read or
@@ -507,4 +539,103 @@ fn padded_printable_ascii(bytes: &[u8]) -> Option<&str> {
     let text = before_padding(bytes)?;
     let is_text = text.iter().copied().all(is_printable_ascii);
     std::str::from_utf8(text).ok().filter(|_| is_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn network(ssid: &str) -> Result<AccessPoint, AccessPointError> {
+        AccessPoint::new(ssid, AccessPointSecurity::Wpa2Psk, "password", true)
+    }
+
+    #[test]
+    fn upsert_replaces_the_network_with_the_same_ssid() -> TestResult {
+        let mut list = AccessPointList::default();
+        let first = network("Home")?;
+        let second = network("Car")?;
+        assert_eq!(
+            list.upsert(first.clone())?,
+            0,
+            "the first network goes into slot 0"
+        );
+        assert_eq!(
+            list.upsert(second)?,
+            1,
+            "the second network goes into slot 1"
+        );
+        let replacement = AccessPoint::new("Car", AccessPointSecurity::Sae, "other", false)?;
+        assert_eq!(
+            list.upsert(replacement.clone())?,
+            1,
+            "the matching SSID is replaced in place"
+        );
+        assert_eq!(
+            list.get(1),
+            Some(&replacement),
+            "slot 1 holds the replacement"
+        );
+        assert_eq!(list.get(0), Some(&first), "slot 0 is unchanged");
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_uses_the_first_empty_slot() -> TestResult {
+        let mut list = AccessPointList::default();
+        let first = network("Home")?;
+        list.set(0, first)?;
+        let added = network("Car")?;
+        assert_eq!(list.upsert(added.clone())?, 1, "the first empty slot is 1");
+        assert_eq!(list.get(1), Some(&added), "slot 1 holds the added network");
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_reports_full_when_every_slot_is_occupied() -> TestResult {
+        let mut list = AccessPointList::default();
+        for slot in 0..ACCESS_POINT_LIST_ENTRIES {
+            list.set(slot, network(&format!("Net {slot}"))?)?;
+        }
+        assert_eq!(list.first_empty(), None, "no slot is empty");
+        let result = list.upsert(network("Extra")?);
+        assert!(
+            matches!(&result, Err(AccessPointError::Full)),
+            "a full list returns Full: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_list_has_no_network_and_inserts_at_zero() -> TestResult {
+        let mut list = AccessPointList::default();
+        assert_eq!(
+            list.find_ssid("Home"),
+            None,
+            "an empty list has no named network"
+        );
+        assert_eq!(
+            list.first_empty(),
+            Some(0),
+            "slot 0 is the first empty slot"
+        );
+        let added = network("Home")?;
+        assert_eq!(
+            list.upsert(added.clone())?,
+            0,
+            "the first network goes into slot 0"
+        );
+        assert_eq!(list.get(0), Some(&added), "slot 0 holds the added network");
+        Ok(())
+    }
+
+    #[test]
+    fn find_ssid_returns_none_for_a_missing_name() -> TestResult {
+        let mut list = AccessPointList::default();
+        list.set(2, network("Home")?)?;
+        assert_eq!(list.find_ssid("Home"), Some(2), "Home is in slot 2");
+        assert_eq!(list.find_ssid("Car"), None, "Car is not in the list");
+        Ok(())
+    }
 }

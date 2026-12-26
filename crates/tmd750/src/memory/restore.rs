@@ -25,7 +25,9 @@
 //! decide which profile is in use, what the radio transmits by itself, how it
 //! connects to other devices and when it turns itself off, and they keep the
 //! value that the radio has. [`RestoreExtra`] names what can be restored
-//! besides.
+//! besides. [`UsbRadio::restore`] restores the Wi-Fi networks of a `.d750` file
+//! that holds them too; a [`RestorePlan`] restores them only when it is given
+//! [`RestoreExtra::AccessPoints`].
 //!
 //! [`McpSession::compare_exchange_pages`]: crate::radio::McpSession::compare_exchange_pages
 //! [`UsbRadio::restore`]: crate::UsbRadio::restore

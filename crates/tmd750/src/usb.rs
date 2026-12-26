@@ -80,9 +80,9 @@ use nmea_codec::Fix;
 
 use crate::error::{Error, FileError, McpError, debug_is_message};
 use crate::file::{D750File, D750Layout, UnreadFill};
-use crate::memory::Configuration;
-use crate::memory::restore::{RestoreError, RestorePlan};
-use crate::protocol::mcp::regions::menu_regions;
+use crate::memory::restore::{RestoreError, RestoreExtra, RestorePlan};
+use crate::memory::{AccessPointError, Configuration};
+use crate::protocol::mcp::regions::{ACCESS_POINT_LIST, menu_regions};
 use crate::radio::readiness::{
     CloseFailure, ControlHost, ControlStage, ReadinessError, ReadinessReport, SettleOutcome,
     SystemControlHost, await_settled,
@@ -565,6 +565,10 @@ impl<H: ControlHost> UsbRadio<H> {
     /// their value; [`RestoreReport::kept`] lists those for which the file holds
     /// another one.
     ///
+    /// When the file holds Wi-Fi networks, they are restored too and the backup
+    /// holds the radio's networks; a file without them leaves the radio's
+    /// networks as they are.
+    ///
     /// Start-up pictures, which a file of the official program holds, are left out:
     /// [`StartupPicture::read`](crate::StartupPicture::read) takes one from the
     /// file, and [`Self::change_startup_picture_in`] stores it.
@@ -579,17 +583,27 @@ impl<H: ControlHost> UsbRadio<H> {
         file: impl AsRef<Path>,
     ) -> Result<RestoreReport, UsbRadioError> {
         let backup = backup.as_ref().to_owned();
-        let wanted = open_d750(file.as_ref())?;
+        let (wanted, access_points) = open_d750(file.as_ref())?;
+        let pages = if access_points {
+            memory::settings_and_access_point_pages()
+        } else {
+            standard_pages()
+        };
         durable_file::check_new(&backup).map_err(Failure::from)?;
         let finished = self
             .session(
                 Access::Write,
-                &standard_pages(),
+                &pages,
                 Further::NONE,
                 move |identity, pages| {
                     let settings = Settings::new(captured(identity, pages))?;
                     let target = settings.hold_back(&wanted);
-                    let plan = RestorePlan::new(settings.configuration(), &target, &[])?;
+                    let extras: &[RestoreExtra] = if access_points {
+                        &[RestoreExtra::AccessPoints]
+                    } else {
+                        &[]
+                    };
+                    let plan = RestorePlan::new(settings.configuration(), &target, extras)?;
                     let writes = Writes {
                         backup: (!plan.replacements().is_empty())
                             .then(|| backup_of(backup, settings.configuration()))
@@ -776,16 +790,54 @@ fn captured(identity: Identity, pages: Vec<(Page, Vec<u8>)>) -> Configuration {
 }
 
 /// Read the settings, and the memory that they are part of, from the `.d750`
-/// file to restore.
-fn open_d750(file: &Path) -> Result<Settings, Failure> {
-    let bytes = std::fs::read(file).map_err(|source| Failure::File {
+/// file to restore, and whether the file holds the access points.
+///
+/// A file holds the access points unless every byte of their region is the
+/// `0xFF` with which a file marks what was not read.
+fn open_d750(file: &Path) -> Result<(Settings, bool), Failure> {
+    let contents = std::fs::read(file).map_err(|source| Failure::File {
         file: file.to_owned(),
         source,
     })?;
-    Settings::from_d750(&bytes).map_err(|source| Failure::Contents {
+    let contents_error = |source: SettingsError| Failure::Contents {
         file: file.to_owned(),
         source: Box::new(source),
-    })
+    };
+    let saved = D750File::from_bytes(&contents).map_err(|source| contents_error(source.into()))?;
+    let region = ACCESS_POINT_LIST.start() as usize..ACCESS_POINT_LIST.end() as usize;
+    let held = saved.image_bytes().get(region.clone()).map(<[u8]>::to_vec);
+    let access_points = held
+        .as_deref()
+        .is_some_and(|bytes| bytes.iter().any(|&byte| byte != UnreadFill::Erased.byte()));
+    let (header, mut image) = saved.into_parts();
+    let uniform = held.as_deref().is_some_and(|bytes| {
+        bytes
+            .first()
+            .is_some_and(|first| bytes.iter().all(|byte| byte == first))
+    });
+    let marked = access_points && uniform;
+    let first = marked
+        .then(|| image.get_mut(region))
+        .flatten()
+        .and_then(|bytes| bytes.first_mut());
+    if let Some(first) = first {
+        *first = if *first == UnreadFill::Erased.byte() {
+            0
+        } else {
+            UnreadFill::Erased.byte()
+        };
+    }
+    let saved = D750File::new(header, image).map_err(|source| contents_error(source.into()))?;
+    let mut configuration =
+        Configuration::from_d750(&saved).map_err(|source| contents_error(source.into()))?;
+    if let Some(bytes) = marked.then_some(held).flatten() {
+        configuration
+            .bytes_mut(ACCESS_POINT_LIST)
+            .map_err(|source| contents_error(source.into()))?
+            .copy_from_slice(&bytes);
+    }
+    let settings = Settings::new(configuration).map_err(contents_error)?;
+    Ok((settings, access_points))
 }
 
 /// The backup of `configuration`, to be saved at `path`.
@@ -865,7 +917,11 @@ pub enum Failure {
     /// The settings could not be taken from the radio's memory.
     #[error(transparent)]
     Settings(#[from] SettingsError),
-    /// The function given to [`UsbRadio::change_memory`] returned this error. A
+    /// The Wi-Fi networks could not be taken from the radio's memory.
+    #[error(transparent)]
+    AccessPoints(#[from] AccessPointError),
+    /// The function given to [`UsbRadio::change_memory`] or
+    /// [`UsbRadio::change_memory_with_access_points`] returned this error. A
     /// [`ConfigurationError`](crate::memory::ConfigurationError) can also mean
     /// that it exchanged the memory for one that does not fit the radio.
     #[error("{0}")]

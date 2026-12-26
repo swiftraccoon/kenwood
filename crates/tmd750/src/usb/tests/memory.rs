@@ -2,11 +2,11 @@ use std::panic::resume_unwind;
 
 use super::*;
 use crate::memory::{
-    AccessPointError, AccessPointList, ChannelNameText, Channels, ChannelsError,
-    ConfigurationError, NotRead,
+    AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, ChannelNameText, Channels,
+    ChannelsError, ConfigurationError, NotRead,
 };
 use crate::protocol::channel::parse_memory_channel;
-use crate::protocol::mcp::regions::REFUSED;
+use crate::protocol::mcp::regions::{ACCESS_POINT_LIST, REFUSED};
 use crate::types::MemoryChannelAddress;
 
 type ChangeResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -45,6 +45,257 @@ fn empty_channels(radio: &UsbRadio<Computer>) {
 fn with(changes: &[Change]) -> Result<UsbRadio<Computer>, Box<dyn std::error::Error>> {
     let settings = Settings::new(stored(factory()?.configuration(), changes)?)?;
     Ok(found(Computer::with(&settings))?)
+}
+
+/// Zero the access-point pages of `radio` as firmware 1.02 does.
+fn empty_access_points(radio: &UsbRadio<Computer>) {
+    let mut machine = radio.host().machine();
+    let start = ACCESS_POINT_LIST.start() as usize;
+    let len = ACCESS_POINT_LIST.len() as usize;
+    for byte in machine.memory.iter_mut().skip(start).take(len) {
+        *byte = 0;
+    }
+}
+
+#[tokio::test]
+async fn settings_and_access_points_are_read_together() -> TestResult {
+    let mut radio = fresh()?;
+    empty_access_points(&radio);
+    let steps_seen = watch(&mut radio);
+    let (settings, networks) = radio.read_settings_and_access_points().await?;
+    assert_eq!(
+        taken(&steps_seen),
+        steps(EVERYTHING + 4, false, 0),
+        "the settings and the four pages of the access point list"
+    );
+    assert_eq!(settings.differences(&factory()?), [], "the settings");
+    assert!(
+        networks.iter().all(|(_, network)| network.is_empty()),
+        "no network is stored"
+    );
+    assert_eq!(radio.host().machine().writes(), 0, "nothing was written");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_access_point_read_error_is_reported_as_such() -> TestResult {
+    let mut radio = fresh()?;
+    let error = failed(radio.read_settings_and_access_points().await)?;
+    assert!(
+        matches!(
+            error.failure(),
+            Failure::AccessPoints(AccessPointError::Entry { slot: 0, .. })
+        ),
+        "the access point list failed: {error}"
+    );
+    assert_eq!(error.written(), Written::Nothing, "{error}");
+    assert!(!error.needs_power_cycle(), "the session ended: {error}");
+    assert_eq!(radio.host().machine().writes(), 0, "nothing was written");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_setting_and_an_access_point_change_together_and_the_backup_takes_them_back() -> TestResult
+{
+    let folder = Folder::new()?;
+    let backup = folder.file("before.d750");
+    let mut radio = fresh()?;
+    empty_access_points(&radio);
+    let original = memory(&radio);
+    let steps_seen = watch(&mut radio);
+    let louder = Setting::BeepVolume.to("Level 7")?;
+    let network = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "secret", true)?;
+    let stored_network = network.clone();
+    let report = radio
+        .change_memory_with_access_points(&backup, move |memory| {
+            memory.change_settings([louder])?;
+            let mut networks = AccessPointList::read(memory)?;
+            let slot = networks.upsert(stored_network)?;
+            networks.store(memory)?;
+            Ok(slot)
+        })
+        .await?;
+    assert_eq!(
+        report.to_string(),
+        format!(
+            "Menu 921 Beep Volume: Level 5 -> Level 7\n\
+             Memory channels, lists or band states were changed.\n\
+             What the radio held before is in {}.",
+            backup.display()
+        ),
+        "a line for the setting and one for the memory"
+    );
+    assert_eq!(report.changed().len(), 1, "one setting: {report}");
+    assert!(report.memory_changed(), "a network was stored");
+    assert_eq!(report.value(), &0, "the network went into slot 0");
+    assert_eq!(
+        taken(&steps_seen),
+        steps(EVERYTHING + 4, true, 2),
+        "the setting and the access point page"
+    );
+
+    let saved = D750File::from_bytes(&std::fs::read(&backup)?)?;
+    let saved_settings = Settings::new(Configuration::from_d750(&saved)?)?;
+    assert_eq!(
+        saved_settings.differences(&factory()?),
+        [],
+        "the old settings"
+    );
+    let start = ACCESS_POINT_LIST.start() as usize;
+    let end = ACCESS_POINT_LIST.end() as usize;
+    let saved_network = saved
+        .image_bytes()
+        .get(start..end)
+        .ok_or("the backup holds the access point list")?;
+    let original_network: Vec<u8> = original
+        .iter()
+        .skip(start)
+        .take(end - start)
+        .copied()
+        .collect();
+    assert_eq!(
+        saved_network,
+        original_network.as_slice(),
+        "the old access points"
+    );
+
+    let (settings, networks) = radio.read_settings_and_access_points().await?;
+    assert_eq!(
+        settings.get(Setting::BeepVolume),
+        "Level 7",
+        "it was stored"
+    );
+    assert_eq!(networks.get(0), Some(&network), "the network was stored");
+    assert_eq!(radio.host().machine().writes(), 2, "one write a page");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backup_with_access_points_takes_them_back() -> TestResult {
+    let folder = Folder::new()?;
+    let backup = folder.file("before.d750");
+    let mut radio = fresh()?;
+    empty_access_points(&radio);
+    let old = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "secret", true)?;
+    let old_stored = old.clone();
+    let _report = radio
+        .change_memory_with_access_points(folder.file("old.d750"), move |memory| {
+            let mut networks = AccessPointList::read(memory)?;
+            let _slot = networks.upsert(old_stored)?;
+            networks.store(memory)?;
+            Ok(())
+        })
+        .await?;
+    let original = memory(&radio);
+
+    let new = AccessPoint::new("Cafe", AccessPointSecurity::Open, "", false)?;
+    let new_stored = new.clone();
+    let _report = radio
+        .change_memory_with_access_points(&backup, move |memory| {
+            let mut networks = AccessPointList::read(memory)?;
+            networks.set(0, new_stored)?;
+            networks.store(memory)?;
+            Ok(())
+        })
+        .await?;
+    let (_, networks) = radio.read_settings_and_access_points().await?;
+    assert_eq!(networks.get(0), Some(&new), "the other network is stored");
+
+    let steps_seen = watch(&mut radio);
+    let report = radio.restore(folder.file("between.d750"), &backup).await?;
+    assert!(
+        report.memory_changed(),
+        "the network was restored: {report}"
+    );
+    assert_eq!(
+        taken(&steps_seen),
+        steps(EVERYTHING + 4, true, 1),
+        "the access point list was read and its page was written"
+    );
+    let (_, networks) = radio.read_settings_and_access_points().await?;
+    assert_eq!(networks.get(0), Some(&old), "the old network is back");
+    assert!(memory(&radio) == original, "every byte is back");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backup_with_an_empty_access_point_list_clears_the_networks() -> TestResult {
+    let folder = Folder::new()?;
+    let backup = folder.file("empty.d750");
+    let mut radio = fresh()?;
+    empty_access_points(&radio);
+    let original = memory(&radio);
+    let louder = Setting::BeepVolume.to("Level 7")?;
+    let _report = radio
+        .change_memory_with_access_points(&backup, move |memory| {
+            memory.change_settings([louder])?;
+            Ok(())
+        })
+        .await?;
+
+    let new = AccessPoint::new("Cafe", AccessPointSecurity::Open, "", false)?;
+    let new_stored = new.clone();
+    let _report = radio
+        .change_memory_with_access_points(folder.file("added.d750"), move |memory| {
+            let mut networks = AccessPointList::read(memory)?;
+            let _slot = networks.upsert(new_stored)?;
+            networks.store(memory)?;
+            Ok(())
+        })
+        .await?;
+    let (_, networks) = radio.read_settings_and_access_points().await?;
+    assert_eq!(networks.get(0), Some(&new), "the network is stored");
+
+    let steps_seen = watch(&mut radio);
+    let report = radio.restore(folder.file("between.d750"), &backup).await?;
+    assert!(
+        report.memory_changed(),
+        "the empty list was restored: {report}"
+    );
+    assert_eq!(
+        taken(&steps_seen),
+        steps(EVERYTHING + 4, true, 2),
+        "the setting and the access point page were written"
+    );
+    let (_, networks) = radio.read_settings_and_access_points().await?;
+    assert!(
+        networks.iter().all(|(_, network)| network.is_empty()),
+        "the list is empty"
+    );
+    assert!(memory(&radio) == original, "every byte is back");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_with_access_points_that_changes_nothing_writes_nothing() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = fresh()?;
+    empty_access_points(&radio);
+    let steps_seen = watch(&mut radio);
+    let report = radio
+        .change_memory_with_access_points(folder.file("before.d750"), |memory| {
+            let networks = AccessPointList::read(memory)?;
+            networks.store(memory)?;
+            Ok("looked at them")
+        })
+        .await?;
+    assert_eq!(
+        report.to_string(),
+        "Nothing to change: the radio holds this already.",
+        "the report says so"
+    );
+    assert_eq!(report.changed(), [], "no setting changed");
+    assert!(!report.memory_changed(), "and nothing else");
+    assert_eq!(report.backup_file(), None, "nothing was worth a backup");
+    assert_eq!(report.into_value(), "looked at them", "it was called");
+    assert_eq!(
+        taken(&steps_seen),
+        steps(EVERYTHING + 4, false, 0),
+        "the radio was only read"
+    );
+    assert_eq!(radio.host().machine().writes(), 0, "nothing was written");
+    assert_eq!(folder.files()?, 0, "there is no file");
+    Ok(())
 }
 
 #[tokio::test]
