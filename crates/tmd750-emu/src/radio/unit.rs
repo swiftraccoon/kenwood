@@ -67,9 +67,10 @@ impl Unit {
         self.started_at + self.machine.now()
     }
 
-    /// Whether the main unit has had enough time to start.
+    /// Expose the ports once the main unit has started and the panel has
+    /// sent any knob positions requested during startup.
     pub(super) fn is_ready(&self) -> bool {
-        self.machine.now() >= START_COUNTS
+        self.machine.now() >= START_COUNTS && !self.panel.start_pending()
     }
 
     /// The operation panel.
@@ -171,6 +172,11 @@ impl Unit {
         for message in self.panel.turn(knob, band, level) {
             self.machine.send(&message);
         }
+    }
+
+    /// Press a key of the panel, or let it go.
+    pub(super) fn press(&mut self, key: super::Key, is_down: bool) {
+        self.machine.send(&Panel::key(key, is_down));
     }
 
     /// Let the GPS receiver report a sentence.

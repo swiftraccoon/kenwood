@@ -1,20 +1,31 @@
-//! Every setting in every profile: the library writes it in programming mode,
-//! the firmware keeps it, and the commands report it.
+//! Every setting in every profile: the library plans it, the firmware keeps it
+//! after a restart, and the commands report it.
 //!
-//! A round gives every setting one of its values and every profile another
-//! one. After all rounds each setting has had all the values that
-//! [`values`] lists for it, except where a value does not go together with
-//! the others of its round.
+//! A round gives every setting another value, a different one in each profile.
+//! After all rounds each setting has had every value that [`values`] lists for
+//! it, in two profiles where each profile has a value of its own. A round leaves
+//! out what does not go together with its other values, and what takes the port
+//! of the test away.
 
-use kenwood_tmd750::settings::{PlanError, Settings, Value};
-use kenwood_tmd750::{Change, Profile, Setting, UsbRadio};
-use tmd750_emu::radio::EmulatedHost;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::support::{Failure, Findings, TestResult, switch_on, usb_radio};
+use kenwood_tmd750::settings::{Plan, PlanError, Settings, Value};
+use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress};
+use kenwood_tmd750::{Change, Channels, Market, Profile, Setting, UsbRole};
+use tmd750_emu::radio::{EmulatedRadio, Port};
+
+use crate::channels::plain;
+use crate::support::{
+    Failure, Findings, TestResult, connect, read_memory, switch_on, write_memory,
+};
 use crate::values::values;
 
 /// The tests share the rounds out, and run at the same time.
 const SHARES: usize = 8;
+/// How many profiles there are.
+const PROFILES: usize = Profile::ALL.len();
+/// In how many profiles each value is tried.
+const PROFILES_FOR_A_VALUE: usize = 2;
 
 /// How many rounds it takes until every setting has had all its values.
 fn rounds() -> usize {
@@ -23,7 +34,7 @@ fn rounds() -> usize {
         .map(|setting| {
             let count = values(*setting).len();
             if setting.is_per_profile() {
-                count.div_ceil(Profile::ALL.len())
+                count.div_ceil(PROFILES) * PROFILES_FOR_A_VALUE
             } else {
                 count
             }
@@ -32,61 +43,109 @@ fn rounds() -> usize {
         .unwrap_or(0)
 }
 
+/// The rounds of a share.
+fn rounds_of(share: usize) -> impl Iterator<Item = usize> {
+    (share..rounds()).step_by(SHARES)
+}
+
+/// Which of `count` values a profile gets in a round for the setting at
+/// `position`.
+///
+/// A pass of some rounds has all the values, and the next pass gives each value
+/// to another profile. Every two passes move the settings against one another,
+/// so that two of them do not always meet with the same pair of values.
+fn place(round: usize, position: usize, profile: Profile, count: usize) -> usize {
+    let length = count.div_ceil(PROFILES);
+    let pass = round / length;
+    let profile = (usize::from(profile.index()) + pass) % PROFILES;
+    let shift = position >> (pass / 2 % 9);
+    (round % length * PROFILES + profile + shift) % count
+}
+
 /// The changes of a round.
 fn changes(round: usize) -> Result<Vec<Change>, Failure> {
     let mut changes = Vec::new();
-    for setting in Setting::ALL.iter().copied() {
-        // While the gateway is on, nothing can be written any more.
-        if setting == Setting::DvGatewayMode {
-            continue;
-        }
+    for (position, setting) in Setting::ALL.iter().copied().enumerate() {
         let values = values(setting);
-        let change = |number| -> Result<Change, Failure> {
-            let value = values.iter().cycle().nth(number).ok_or("nothing to try")?;
+        let change = |place: usize| -> Result<Change, Failure> {
+            let value = values.get(place).ok_or("nothing to try")?;
             Ok(setting.to(value)?.allow_transmit().allow_disconnect())
         };
         if setting.is_per_profile() {
-            for (number, profile) in (round * Profile::ALL.len()..).zip(Profile::ALL) {
-                changes.push(change(number)?.in_profile(profile));
+            for profile in Profile::ALL {
+                let place = place(round, position, profile, values.len());
+                changes.push(change(place)?.in_profile(profile));
             }
         } else {
-            changes.push(change(round)?);
+            changes.push(change(round % values.len())?);
         }
     }
+    fit_fast_rates(&mut changes)?;
     Ok(changes)
 }
 
-/// The profile that is in use after the changes.
-fn profile_in_use(settings: &Settings, changes: &[Change]) -> Profile {
-    changes
+/// A slow rate of one minute (Menu 531) goes together with few fast rates
+/// (Menu 532), so a profile that gets it gets the shortest of them too.
+fn fit_fast_rates(changes: &mut [Change]) -> Result<(), Failure> {
+    let one_minute = Setting::AprsSmartBeaconingSlowRate.to("1 min")?;
+    let shortest = Setting::AprsSmartBeaconingFastRate.to("10 sec")?;
+    let is_meant = |change: &&Change| {
+        change.setting() == one_minute.setting() && change.value() == one_minute.value()
+    };
+    let profiles: Vec<_> = changes
         .iter()
-        .find(|change| change.setting() == Setting::ActiveProfile)
-        .and_then(|change| change.value().as_str().parse().ok())
-        .unwrap_or_else(|| settings.active_profile())
+        .filter(is_meant)
+        .map(Change::profile)
+        .collect();
+    for change in changes {
+        let profile = change
+            .profile()
+            .filter(|_| profiles.contains(&change.profile()));
+        if let Some(profile) = profile.filter(|_| change.setting() == shortest.setting()) {
+            *change = shortest.clone().in_profile(profile);
+        }
+    }
+    Ok(())
 }
 
-/// Leave out the changes that do not go together with the others.
-fn fitting(settings: &Settings, mut changes: Vec<Change>) -> Result<Vec<Change>, Failure> {
+/// Plan the changes that go together, and that leave the port of this test to
+/// the commands.
+fn plan(settings: &Settings, round: usize) -> Result<(Vec<Change>, Plan), Failure> {
+    let mut changes = changes(round)?;
+    let recalled = changes
+        .iter()
+        .find(|change| change.setting() == Setting::ActiveProfile)
+        .ok_or("no profile")?;
+    let in_use: Profile = recalled.value().as_str().parse()?;
     loop {
-        let count = changes.len();
-        match settings.plan(changes.clone()) {
-            Ok(_plan) => return Ok(changes),
+        let (setting, profile, is_taken) = match settings.plan(changes.clone()) {
+            Ok(plan) => match plan.after().port_taken_by(UsbRole::OperationPanel) {
+                None => return Ok((changes, plan)),
+                Some(setting) => (setting, Some(in_use), true),
+            },
             Err(PlanError::Rule {
                 setting, profile, ..
-            }) => {
-                let profile = profile.unwrap_or_else(|| profile_in_use(settings, &changes));
-                changes.retain(|change| {
-                    change.setting() != setting
-                        || change.profile().is_some_and(|other| other != profile)
-                });
-            }
-            Err(PlanError::Units { setting, .. }) => {
-                changes.retain(|change| change.setting() != setting);
-            }
+            }) => (setting, Some(profile.unwrap_or(in_use)), false),
+            Err(PlanError::Units { setting, .. }) => (setting, None, false),
             Err(error) => return Err(error.into()),
-        }
+        };
+        let is_meant = |change: &Change| {
+            let is_other = |profile| change.profile().is_some_and(|other| other != profile);
+            change.setting() == setting && !profile.is_some_and(is_other)
+        };
+        let count = changes.len();
+        changes.retain(|change| !is_meant(change));
         if changes.len() == count {
-            return Err("a rule speaks of no change".into());
+            return Err(format!("round {round} has no change of {setting}").into());
+        }
+        if is_taken {
+            // It may have the port since another round, so it is turned off.
+            let off = setting.to(setting.factory_default().ok_or("no factory default")?)?;
+            changes.push(if setting.is_per_profile() {
+                off.in_profile(in_use)
+            } else {
+                off
+            });
         }
     }
 }
@@ -99,17 +158,16 @@ fn is_held(found: &Value, wanted: &Value) -> bool {
     found == wanted || is_same_number
 }
 
-/// One round on a radio.
+/// One round on a radio, which holds `before`. Returns what it holds after.
 async fn check_round(
-    radio: &mut UsbRadio<EmulatedHost>,
-    backup: &std::path::Path,
+    emulated: &EmulatedRadio,
+    before: &Settings,
     round: usize,
     findings: &mut Findings,
-) -> TestResult {
-    let before = radio.read_settings().await?;
-    let changes = fitting(&before, changes(round)?)?;
-    let _report = radio.change_settings(backup, changes.clone()).await?;
-    let after = radio.read_settings().await?;
+) -> Result<Settings, Failure> {
+    let (changes, plan) = plan(before, round)?;
+    let after = write_memory(emulated, plan.guarded_replacements()).await?;
+    let after = Settings::new(after)?;
     for change in &changes {
         let (setting, wanted) = (change.setting(), change.value());
         let found = change.profile().map_or_else(
@@ -122,31 +180,118 @@ async fn check_round(
             format!("round {round}, {setting} in {profile:?}: {found} instead of {wanted}"),
         );
     }
-    for difference in before.differences(&after) {
-        let is_wanted = changes
-            .iter()
-            .any(|change| change.setting() == difference.setting());
-        findings.holds(is_wanted, format!("round {round}, by itself: {difference}"));
+    for difference in plan.after().differences(&after) {
+        findings.holds(
+            false,
+            format!("round {round}, after a restart: {difference}"),
+        );
     }
-    let mut radio = radio.connect().await?;
+    let mut radio = connect(emulated, Port::PanelUsb).await?;
     for setting in Setting::ALL.iter().copied() {
         if setting.has_command() {
             let what = format!("round {round}, {setting} by command");
             findings.equal(what, radio.get_setting(setting).await, &after.get(setting));
         }
     }
-    Ok(())
+    Ok(after)
+}
+
+/// What the table says about a new radio is what the firmware stores when it
+/// starts for the first time.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_new_radio_holds_the_factory_defaults() -> TestResult {
+    let memory = read_memory(&switch_on()?).await?;
+    let mut findings = Findings::default();
+    let radio_type = &memory.identity().radio_type;
+    findings.holds(
+        radio_type.market() == Some(Market::K)
+            && radio_type.model_code() == Some(2)
+            && radio_type.has_repeater_functions() == Some(true),
+        format!("the emulated radio is a TM-D750A, but reports {radio_type}"),
+    );
+    // These depend on the market.
+    let of_the_market = [
+        (Setting::TimeZone, "UTC-05:00"),
+        (Setting::SpeedDistanceUnits, "mi/h, mile"),
+        (Setting::AltitudeRainUnits, "feet, inch"),
+        (Setting::TemperatureUnit, "°F"),
+    ];
+    let settings = Settings::new(memory)?;
+    for setting in Setting::ALL.iter().copied() {
+        for profile in Profile::ALL {
+            let default = setting.factory_default_in(profile).or_else(|| {
+                let (_, value) = of_the_market.iter().find(|(other, _)| *other == setting)?;
+                Some(value)
+            });
+            let wanted = setting.to(default.ok_or("no factory default")?)?;
+            let found = settings.get_in(setting, profile);
+            findings.holds(
+                is_held(&found, wanted.value()),
+                format!(
+                    "{setting} in {profile}: {found} instead of {}",
+                    wanted.value()
+                ),
+            );
+        }
+    }
+    findings.conclude()
+}
+
+/// Switch on a radio, and store a frequency in the channel Pri, without which
+/// Priority Scan cannot be turned on.
+async fn prepared_radio() -> Result<(EmulatedRadio, Settings), Failure> {
+    let emulated = switch_on()?;
+    let new = read_memory(&emulated).await?;
+    let mut channels = Channels::read(&new)?;
+    let record = CatMemoryChannelRecord::from_channel(plain(146_520_000)?, false);
+    channels.set(MemoryChannelAddress::Priority, &record)?;
+    let mut prepared = new.clone();
+    channels.store(&mut prepared)?;
+    let prepared = write_memory(&emulated, &new.replacements(&prepared)?).await?;
+    Ok((emulated, Settings::new(prepared)?))
 }
 
 /// The rounds of one test.
 async fn check_share(share: usize) -> TestResult {
-    let files = tempfile::tempdir()?;
-    let emulated = switch_on()?;
-    let mut radio = usb_radio(&emulated).await?;
+    let (emulated, mut settings) = prepared_radio().await?;
     let mut findings = Findings::default();
-    for round in (share..rounds()).step_by(SHARES) {
-        let backup = files.path().join(format!("{round}.d750"));
-        check_round(&mut radio, &backup, round, &mut findings).await?;
+    for round in rounds_of(share) {
+        settings = check_round(&emulated, &settings, round, &mut findings).await?;
+    }
+    findings.conclude()
+}
+
+/// The rounds are only planned here: what one of them leaves out, another has.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn no_value_is_left_out_of_all_rounds() -> TestResult {
+    let (_emulated, prepared) = prepared_radio().await?;
+    let mut tried: BTreeMap<(Setting, String), BTreeSet<Option<Profile>>> = BTreeMap::new();
+    for share in 0..SHARES {
+        let mut settings = prepared.clone();
+        for round in rounds_of(share) {
+            let (changes, plan) = plan(&settings, round)?;
+            for change in changes {
+                let key = (change.setting(), change.value().to_string());
+                let _is_new = tried.entry(key).or_default().insert(change.profile());
+            }
+            settings = plan.after().clone();
+        }
+    }
+    let mut findings = Findings::default();
+    for setting in Setting::ALL.iter().copied() {
+        let wanted = if setting.is_per_profile() {
+            PROFILES_FOR_A_VALUE
+        } else {
+            1
+        };
+        for value in values(setting) {
+            let value = setting.to(&value)?.value().to_string();
+            let what = format!("{setting}: {value:?}");
+            let count = tried.get(&(setting, value)).map_or(0, BTreeSet::len);
+            findings.holds(count >= wanted, format!("{what} is tried {count} times"));
+        }
     }
     findings.conclude()
 }
@@ -156,7 +301,7 @@ macro_rules! shares {
     ($($name:ident = $share:literal),+ $(,)?) => {
         $(
             #[tokio::test(start_paused = true)]
-            #[ignore = "requires TMD750_V102_RELEASE"]
+            #[ignore = "requires a TM-D750 deck image"]
             async fn $name() -> TestResult {
                 check_share($share).await
             }

@@ -34,7 +34,7 @@ fn information(number: u8) -> Vec<u8> {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn received_packets_reach_the_computer_in_kiss_mode() -> TestResult {
     let (emulated, mut port) = in_kiss_mode().await?;
     for number in 0..30 {
@@ -47,7 +47,7 @@ async fn received_packets_reach_the_computer_in_kiss_mode() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn received_packets_become_lines_in_aprs_mode() -> TestResult {
     let emulated = switch_on()?;
     emulated.receive_packet(&packet("too early")?)?;
@@ -71,7 +71,7 @@ async fn received_packets_become_lines_in_aprs_mode() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn gps_sentences_reach_the_computer() -> TestResult {
     // Example values without a checksum error, at no real station.
     const POSITION: &str = "$GPGGA,120000,0000.0000,N,00000.0000,E,1,08,1.0,0.0,M,0.0,M,,*47";

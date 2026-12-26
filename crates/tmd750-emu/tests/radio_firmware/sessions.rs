@@ -14,8 +14,19 @@ use crate::support::{TestResult, connect, read_memory, received, switch_off_and_
 /// Longer than the radio waits for a request in programming mode.
 const TOO_LONG: Duration = Duration::from_millis(1_100);
 
+/// Probe as soon as the port appears, before even an identity exchange.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
+async fn the_first_read_already_has_the_knob_positions() -> TestResult {
+    let emulated = switch_on()?;
+    let mut radio = Radio::new(emulated.connect(Port::PanelUsb).await?);
+    assert_eq!(radio.get_squelch(Band::A).await?, SquelchLevel::new(5)?);
+    assert_eq!(radio.get_volume(Band::A).await?, VolumeLevel::new(40)?);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_radio_starts_again_after_a_session() -> TestResult {
     let emulated = switch_on()?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
@@ -34,7 +45,7 @@ async fn the_radio_starts_again_after_a_session() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn a_page_is_filled_and_put_back() -> TestResult {
     let emulated = switch_on()?;
     let before = read_memory(&emulated).await?;
@@ -61,7 +72,7 @@ async fn a_page_is_filled_and_put_back() -> TestResult {
 
 /// Changes by command are stored when the supply goes.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn changes_by_command_survive_switching_off() -> TestResult {
     let (on_a, on_b) = (Frequency::new(146_520_000)?, Frequency::new(446_000_000)?);
     let emulated = switch_on()?;
@@ -104,7 +115,7 @@ async fn changes_by_command_survive_switching_off() -> TestResult {
 /// Squelch and volume are where the knobs of the panel stand, once these are
 /// turned and at every start.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_knobs_set_squelch_and_volume_at_every_start() -> TestResult {
     let (by_command, by_knob) = (SquelchLevel::new(9)?, SquelchLevel::new(17)?);
     let (quiet, loud) = (VolumeLevel::new(10)?, VolumeLevel::new(123)?);
@@ -131,7 +142,7 @@ async fn the_knobs_set_squelch_and_volume_at_every_start() -> TestResult {
 /// The library sends its next request in time. Without one the radio leaves
 /// programming mode and answers nothing until it is switched off and on.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn silence_in_programming_mode_ends_all_answers() -> TestResult {
     let emulated = switch_on()?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
@@ -156,7 +167,7 @@ async fn silence_in_programming_mode_ends_all_answers() -> TestResult {
 /// Programming mode listens to every port, and an `E` or an `F` in a line
 /// ends it.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn a_line_from_another_port_can_end_a_session() -> TestResult {
     for (line, goes_on) in [(b"VM 0\r", true), (b"FQ 0\r", false)] {
         let emulated = switch_on()?;
@@ -174,7 +185,7 @@ async fn a_line_from_another_port_can_end_a_session() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn each_port_gets_its_own_answers() -> TestResult {
     let emulated = switch_on()?;
     let mut usb = connect(&emulated, Port::PanelUsb).await?;

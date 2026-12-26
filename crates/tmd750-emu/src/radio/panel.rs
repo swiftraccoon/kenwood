@@ -91,6 +91,8 @@ mod to_unit {
     pub(super) const SQUELCH: u32 = 0x0110_2302;
     /// Someone turned a knob.
     pub(super) const KNOB_TURNED: u32 = 0x0110_2602;
+    /// Someone pressed a key, or let it go.
+    pub(super) const KEY: u32 = 0x0110_2002;
     pub(super) const BLUETOOTH_ON: u32 = 0x0A10_0103;
     pub(super) const BLUETOOTH_OFF: u32 = 0x0A10_0203;
     /// A sentence of the GPS receiver.
@@ -136,6 +138,30 @@ struct Line {
 pub(super) enum Knob {
     Volume,
     Squelch,
+}
+
+/// A key of the operation panel that selects how the control band is tuned, for
+/// [`EmulatedRadio::hold_key`](super::EmulatedRadio::hold_key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Key {
+    /// `[CALL]`, for CALL mode.
+    Call,
+    /// `[VFO]`, for VFO mode.
+    Vfo,
+    /// `[MR]`, for Memory mode.
+    Memory,
+}
+
+impl Key {
+    /// The number of the key in the panel's messages.
+    const fn number(self) -> u8 {
+        match self {
+            Self::Call => 0,
+            Self::Vfo => 1,
+            Self::Memory => 2,
+        }
+    }
 }
 
 /// The levels at which the knobs of a band stand.
@@ -318,6 +344,11 @@ impl Panel {
         self.starts
     }
 
+    /// Whether the main unit is waiting for the initial knob reports.
+    pub(super) const fn start_pending(&self) -> bool {
+        self.started_at.is_some()
+    }
+
     /// Note that the main unit was powered up again.
     pub(super) fn count_start(&mut self) {
         self.starts += 1;
@@ -382,6 +413,16 @@ impl Panel {
             &[],
         ));
         reports
+    }
+
+    /// What the panel reports when a key is pressed, or let go.
+    pub(super) fn key(key: Key, is_down: bool) -> Message {
+        Message::new(
+            part::KNOBS,
+            unit_part::OPERATION,
+            to_unit::KEY,
+            &[key.number(), u8::from(is_down), 0, 0],
+        )
     }
 
     /// Turn a knob of band A (0) or band B (1) to a level. Gives what the panel
@@ -643,6 +684,20 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_reported_when_it_goes_down_and_up() {
+        let reports = [(Key::Vfo, true), (Key::Vfo, false), (Key::Memory, true)]
+            .map(|(key, is_down)| Panel::key(key, is_down));
+        assert_eq!(
+            contents(&reports),
+            [
+                (0x020E, 0x0110_2002, &[1, 1, 0, 0][..]),
+                (0x020E, 0x0110_2002, &[1, 0, 0, 0]),
+                (0x020E, 0x0110_2002, &[2, 1, 0, 0]),
+            ]
+        );
+    }
+
+    #[test]
     fn a_starting_unit_gets_the_positions_of_the_knobs() {
         let mut panel = Panel::new(Vec::new());
         let turned = panel.turn(Knob::Squelch, 1, 9);
@@ -666,8 +721,13 @@ mod tests {
         assert_eq!(panel.turn(Knob::Volume, 2, 1).len(), 0, "no such band");
         assert_eq!(ask(&mut panel, 0x0010_0501, &[2, 1, 0xFF, 0]), None);
         assert_eq!(panel.follow(START_COUNTS - 1), [], "it takes its time");
+        assert!(panel.start_pending(), "the knobs are still pending");
         assert_eq!(panel.next_event(), START_COUNTS, "the end of the start");
         let started = panel.follow(START_COUNTS);
+        assert!(
+            !panel.start_pending(),
+            "the panel has sent the knob positions"
+        );
         assert_eq!(
             contents(&started),
             [
@@ -682,6 +742,7 @@ mod tests {
         assert_eq!(panel.follow(2 * START_COUNTS), [], "only once");
         assert_eq!(ask(&mut panel, 0x0010_0501, &[2, 1, 0xFF, 0]), None);
         panel.count_start();
+        assert!(!panel.start_pending(), "a restart cancels the old reports");
         assert_eq!(panel.follow(4 * START_COUNTS), [], "the unit has gone");
     }
 

@@ -3,17 +3,21 @@
 
 use std::time::Duration;
 
+use kenwood_tmd750::memory::aprs_messages::AprsMessages;
+use kenwood_tmd750::memory::aprs_stations::AprsStations;
 use kenwood_tmd750::memory::rx_history::RxHistory;
 use kenwood_tmd750::memory::{
-    AccessPointList, ChannelNameText, PairedDeviceList, ReflectorHostsUrlCopies,
+    AccessPoint, AccessPointList, AccessPointSecurity, ChannelEdit, ChannelNameEdit,
+    ChannelNameText, MemoryGroup, PairedDeviceList,
 };
 use kenwood_tmd750::settings::Settings;
 use kenwood_tmd750::types::{
-    Band, CatMemoryChannelRecord, DstarCallsignEntry, DstarCallsignText, DstarSlot, Frequency,
-    MemoryChannelAddress, PowerLevel, ResetKind, SquelchLevel, VolumeLevel,
+    Band, CatMemoryChannelRecord, ChannelTone, ChannelTransmit, DstarCallsignEntry,
+    DstarCallsignText, DstarSlot, Frequency, MemoryChannelAddress, OffsetFrequency, PowerLevel,
+    ResetKind, ShiftDirection, SquelchLevel, ToneCode, ToneMode, VolumeLevel,
 };
 use kenwood_tmd750::{
-    Channels, Configuration, LiveStatus, Profile, Setting, StartupPicture, StatusEvent,
+    BackupExtra, Channels, Configuration, LiveStatus, Profile, Setting, StartupPicture, StatusEvent,
 };
 use tmd750_emu::radio::{Connection, Port};
 
@@ -23,7 +27,7 @@ use crate::support::{
 };
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn changes_are_undone_and_a_backup_is_restored() -> TestResult {
     let files = tempfile::tempdir()?;
     let file = |name: &str| files.path().join(name);
@@ -67,7 +71,7 @@ async fn changes_are_undone_and_a_backup_is_restored() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn a_channel_and_a_setting_are_changed_in_one_call() -> TestResult {
     let files = tempfile::tempdir()?;
     let file = |name: &str| files.path().join(name);
@@ -76,15 +80,24 @@ async fn a_channel_and_a_setting_are_changed_in_one_call() -> TestResult {
     let mut radio = usb_radio(&emulated).await?;
 
     let address = MemoryChannelAddress::regular(CHANNEL)?;
-    let record = CatMemoryChannelRecord::from_channel(plain(TUNED)?, true);
-    let name = ChannelNameText::new("Simplex")?;
+    let mut record = CatMemoryChannelRecord::from_channel(plain(146_940_000)?, true);
+    let tone = ToneCode::from_decihertz(885).ok_or("88.5 Hz")?;
+    let edit = ChannelEdit {
+        source: Some(record.clone()),
+        transmit: Some(ChannelTransmit::Minus(OffsetFrequency::new(600_000)?)),
+        tone: Some(ChannelTone::Ctcss(tone)),
+        name: Some(ChannelNameEdit::Set(ChannelNameText::new("Club")?)),
+        group: Some(MemoryGroup::new(17)?),
+        ..ChannelEdit::default()
+    };
+    record.channel.shift = ShiftDirection::Minus;
+    record.channel.tone_mode = ToneMode::Ctcss;
+    record.channel.ctcss_code = tone;
     let quiet = Setting::Beep.to("Off")?;
-    let sent = record.clone();
     let report = radio
         .change_memory(file("before.d750"), move |memory| {
             let mut channels = Channels::read(memory)?;
-            channels.set(address, &sent)?;
-            channels.set_name(address, &name);
+            channels.edit(address, &edit)?;
             channels.store(memory)?;
             memory.change_settings([quiet])?;
             Ok(channels.programmed().count())
@@ -107,7 +120,9 @@ async fn a_channel_and_a_setting_are_changed_in_one_call() -> TestResult {
     assert!(radio.read_setting(Setting::Beep).await?.is_off(), "quiet");
     let memory = radio.read_memory(&Channels::regions()).await?;
     let channels = Channels::read(&memory)?;
-    assert_eq!(channels.entry(address)?.name().to_string(), "Simplex");
+    let entry = channels.entry(address)?;
+    assert_eq!(entry.name().text(), "Club");
+    assert_eq!(entry.flag().group(), 17);
     assert_eq!(channels.programmed().count(), programmed, "no other");
 
     let _report = radio
@@ -120,29 +135,64 @@ async fn a_channel_and_a_setting_are_changed_in_one_call() -> TestResult {
     Ok(())
 }
 
-/// A backup leaves these lists out. The firmware sends them all the same, and
-/// a new radio has nothing in them.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
+async fn an_opt_in_backup_reads_the_last_saved_network_after_restart() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let emulated = switch_on()?;
+    let mut radio = usb_radio(&emulated).await?;
+    let network = AccessPoint::new("Example", AccessPointSecurity::Wpa2Psk, "test only")?;
+    let saved = network.clone();
+    let _report = radio
+        .change_memory_with_access_points(files.path().join("before.d750"), move |memory| {
+            let mut list = AccessPointList::read(memory)?;
+            list.set(6, saved)?;
+            list.store(memory)?;
+            Ok(())
+        })
+        .await?;
+    drop(radio);
+    let emulated = switch_off_and_on(emulated)?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let report = radio
+        .backup_mcp_with_extras_until_exit(&[BackupExtra::AccessPoints], || false, |_| {})
+        .await;
+    assert!(
+        report.has_complete_configuration(),
+        "standard pages and exit"
+    );
+    assert!(
+        report.has_complete(BackupExtra::AccessPoints),
+        "all Wi-Fi pages"
+    );
+    let list = AccessPointList::read(&Configuration::from_backup(&report)?)?;
+    assert_eq!(list.get(6), Some(&network), "last slot on the short page");
+    assert_eq!(list.len(), 1, "other slots");
+    Ok(())
+}
+
+/// Read the lists directly, including the ones a standard backup leaves out.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_lists_that_a_backup_leaves_out_are_read() -> TestResult {
     let emulated = switch_on()?;
     let mut radio = usb_radio(&emulated).await?;
     let regions = [
         PairedDeviceList::regions(),
         AccessPointList::regions(),
-        ReflectorHostsUrlCopies::regions(),
+        AprsStations::regions(),
+        AprsMessages::regions(),
         RxHistory::regions(),
     ];
     let memory = radio.read_memory(&regions.concat()).await?;
     let devices = PairedDeviceList::read(&memory)?;
-    assert_eq!(devices.iter().count(), 0, "no paired device");
+    assert!(devices.is_empty(), "no paired device");
     let networks = AccessPointList::read(&memory)?;
-    assert!(
-        networks.iter().all(|(_, network)| network.is_empty()),
-        "no network"
-    );
+    assert!(networks.is_empty(), "no network");
+    assert_eq!(networks.unreadable().count(), 0, "each slot can be read");
+    assert!(AprsStations::read(&memory)?.is_empty(), "no station");
+    assert!(AprsMessages::read(&memory)?.is_empty(), "no message");
     assert!(RxHistory::read(&memory)?.is_empty(), "no received call");
-    let _copies = ReflectorHostsUrlCopies::read(&memory)?;
     let settings = radio.read_settings().await?;
     assert_eq!(settings.identity(), memory.identity(), "it still answers");
     Ok(())
@@ -161,7 +211,7 @@ fn picture(first: u32) -> Result<StartupPicture, Failure> {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn every_profile_keeps_its_start_up_picture() -> TestResult {
     let files = tempfile::tempdir()?;
     let file = |name: &str| files.path().join(name);
@@ -272,7 +322,7 @@ async fn reset(kind: ResetKind) -> Result<AfterReset, Failure> {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn a_vfo_reset_keeps_settings_and_channels() -> TestResult {
     let after = reset(ResetKind::Vfo).await?;
     assert_ne!(after.frequency.as_hz(), TUNED, "the VFO is reset");
@@ -283,7 +333,7 @@ async fn a_vfo_reset_keeps_settings_and_channels() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn a_partial_reset_keeps_the_channels() -> TestResult {
     let after = reset(ResetKind::Partial).await?;
     assert_ne!(after.frequency.as_hz(), TUNED, "the VFO is reset");
@@ -295,7 +345,7 @@ async fn a_partial_reset_keeps_the_channels() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn a_full_reset_makes_the_radio_new() -> TestResult {
     let after = reset(ResetKind::Full).await?;
     assert!(!after.has_channel()?, "the channels");
@@ -311,7 +361,7 @@ async fn next(live: &mut LiveStatus<Connection>) -> Result<StatusEvent, Failure>
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn a_status_shows_what_others_change() -> TestResult {
     let emulated = switch_on()?;
     let mut usb = connect(&emulated, Port::PanelUsb).await?;

@@ -5,8 +5,8 @@ use std::time::Duration;
 use kenwood_tmd750::types::{
     BacklightControl, Band, BandControl, BandDisplay, BeaconMethod, ClockComponents,
     CurrentMemorySelector, DvGatewayMode, Frequency, OperatingMode, PowerLevel, RealTimeClock,
-    SMeterReading, SelectableMode, SelectableTncMode, SquelchLevel, StepSize, TncMode, TncState,
-    TuningMode, VolumeLevel, WeatherChannel,
+    SMeterReading, SelectableMode, SelectableTncMode, SquelchLevel, StepCount, StepDirection,
+    StepSize, Stepped, TncMode, TncState, TuningMode, VolumeLevel, WeatherChannel,
 };
 use kenwood_tmd750::{Change, Radio, Setting};
 use kenwood_transport::Transport;
@@ -31,7 +31,7 @@ macro_rules! set_and_read {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_controls_of_each_band_take_every_value() -> TestResult {
     let mut radio = new_radio().await?;
     let mut findings = Findings::default();
@@ -95,7 +95,7 @@ async fn the_controls_of_each_band_take_every_value() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_volume_takes_every_level() -> TestResult {
     let mut radio = new_radio().await?;
     let mut findings = Findings::default();
@@ -116,7 +116,7 @@ async fn the_volume_takes_every_level() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_controls_of_the_whole_radio_take_every_value() -> TestResult {
     let mut radio = new_radio().await?;
     let mut findings = Findings::default();
@@ -161,7 +161,7 @@ async fn the_controls_of_the_whole_radio_take_every_value() -> TestResult {
 
 /// Settings that have a command, with every value of [`values`].
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn every_setting_with_a_command_takes_its_values() -> TestResult {
     let mut radio = new_radio().await?;
     let mut findings = Findings::default();
@@ -198,7 +198,7 @@ async fn every_setting_with_a_command_takes_its_values() -> TestResult {
 /// The radio answers the command after a volume change twice, whichever port it
 /// comes from. The library knows that.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_command_after_a_volume_change_is_answered_twice() -> TestResult {
     let emulated = switch_on()?;
     let mut usb = emulated.connect(Port::PanelUsb).await?;
@@ -237,10 +237,10 @@ const fn other_sentence(setting: Setting) -> Option<Setting> {
     }
 }
 
-/// Every step size on each frequency range of a band, and one step up and
-/// down with it.
+/// Every step size on each frequency range of a band, and one step and seven
+/// steps up and down with it.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn stepping_moves_by_the_step_size() -> TestResult {
     let mut radio = new_radio().await?;
     let mut findings = Findings::default();
@@ -261,11 +261,6 @@ async fn stepping_moves_by_the_step_size() -> TestResult {
     findings.conclude()
 }
 
-/// Whether the radio takes this step size in the airband only.
-const fn is_airband_step(step: StepSize) -> bool {
-    matches!(step, StepSize::Hz8330)
-}
-
 async fn check_step(
     radio: &mut Radio<Connection>,
     band: Band,
@@ -275,46 +270,52 @@ async fn check_step(
 ) -> TestResult {
     let what = format!("step {step} on band {band} at {hz} Hz");
     let result = radio.set_step_size(band, step).await;
-    if is_airband_step(step) && hz != 118_000_000 {
+    if step == StepSize::Hz8330 && hz != 118_000_000 {
         findings.refused(&what, result);
         return Ok(());
     }
     let _done = findings.value(&what, result);
     findings.equal(&what, radio.get_step_size(band).await, &step);
     let start = radio.get_frequency(band).await?;
-    let up = findings.value(format!("{what}, up"), radio.frequency_up(band).await);
-    let down = findings.value(format!("{what}, down"), radio.frequency_down(band).await);
-    let (Some(up), Some(down)) = (up, down) else {
-        return Ok(());
-    };
-    // The channels of the 8.33 kHz raster are not evenly spaced.
-    let moved = up.as_hz() - start.as_hz();
-    findings.holds(
-        moved == step.as_hz() || is_airband_step(step),
-        format!("{what}: up by {moved} Hz"),
-    );
-    findings.holds(
-        down == start,
-        format!("{what}: {start}, up, down is {down}"),
-    );
+    for count in [StepCount::ONE, StepCount::new(7)?] {
+        let above = Frequency::new(start.as_hz() + step.as_hz() * u32::from(count.get()))?;
+        for (direction, frequency) in [
+            // The channels of the 8.33 kHz raster are not evenly spaced.
+            (StepDirection::Up, above.rounded_to(step)),
+            (StepDirection::Down, start),
+        ] {
+            let expected = Stepped {
+                frequency,
+                channel: None,
+            };
+            let what = format!("{what}, {count} {direction}");
+            let stepped = radio.step(band, direction, count).await;
+            findings.equal(what, stepped, &expected);
+        }
+    }
     Ok(())
 }
 
 /// The radio counts its seconds from one full minute to the next, so they are
 /// right only after the first full minute.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_clock_takes_a_time_and_goes_on() -> TestResult {
     let mut radio = new_radio().await?;
     let mut findings = Findings::default();
-    for (given, later) in [
-        ([26, 12, 22, 13, 14, 55], [26, 12, 22, 13, 15, 5]),
-        ([0, 1, 1, 0, 0, 55], [0, 1, 1, 0, 1, 5]),
-        ([98, 12, 31, 23, 59, 55], [99, 1, 1, 0, 0, 5]),
-        ([28, 2, 28, 23, 59, 55], [28, 2, 29, 0, 0, 5]),
-        ([27, 2, 28, 23, 59, 55], [27, 3, 1, 0, 0, 5]),
+    for (seconds, given, later) in [
+        (
+            1_797_945_295,
+            [26, 12, 22, 13, 14, 55],
+            [26, 12, 22, 13, 15, 5],
+        ),
+        (946_684_855, [0, 1, 1, 0, 0, 55], [0, 1, 1, 0, 1, 5]),
+        (4_070_908_795, [98, 12, 31, 23, 59, 55], [99, 1, 1, 0, 0, 5]),
+        (1_835_395_195, [28, 2, 28, 23, 59, 55], [28, 2, 29, 0, 0, 5]),
+        (1_803_859_195, [27, 2, 28, 23, 59, 55], [27, 3, 1, 0, 0, 5]),
     ] {
-        let set = clock(given)?;
+        let set = RealTimeClock::from_unix_time(seconds)?;
+        assert_eq!(set, clock(given)?, "{seconds} s after 1970");
         let result = radio.set_real_time_clock(set).await;
         let _done = findings.value(set.to_wire_string(), result);
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -337,7 +338,7 @@ fn clock([year, month, day, hour, minute, second]: [u8; 6]) -> Result<RealTimeCl
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_radio_transmits_and_stops() -> TestResult {
     let mut radio = new_radio().await?;
     let mut findings = Findings::default();
@@ -346,9 +347,9 @@ async fn the_radio_transmits_and_stops() -> TestResult {
         for ptt in BANDS {
             let roles = BandControl { control, ptt };
             let _done = findings.value("the roles", radio.set_band_control(roles).await);
-            let _done = findings.value(format!("transmit, {roles:?}"), radio.transmit().await);
+            let _done = findings.value(format!("transmit, {roles:?}"), radio.transmit(ptt).await);
             let _done = findings.value(format!("receive, {roles:?}"), radio.receive().await);
-            let keyed = radio.transmit_for(Duration::from_millis(300)).await;
+            let keyed = radio.transmit_for(ptt, Duration::from_millis(300)).await;
             let _done = findings.value(format!("0.3 seconds, {roles:?}"), keyed);
         }
     }
@@ -356,7 +357,7 @@ async fn the_radio_transmits_and_stops() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_packet_modes_change_and_a_beacon_needs_aprs() -> TestResult {
     let mut radio = new_radio().await?;
     let mut findings = Findings::default();
@@ -385,20 +386,18 @@ async fn the_packet_modes_change_and_a_beacon_needs_aprs() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn every_weather_channel_is_read_and_recalled() -> TestResult {
     let mut radio = new_radio().await?;
     let mut findings = Findings::default();
     for channel in WeatherChannel::all() {
         let what = channel.to_wire_string();
-        let stored = findings.value(&what, radio.get_weather_channel(channel).await);
+        let stored = findings.value(&what, radio.get_memory_channel(channel).await);
         findings.holds(stored.flatten().is_some(), format!("{what} is not stored"));
         for band in BANDS {
-            let memory = radio.set_tuning_mode(band, TuningMode::Memory).await;
-            let _done = findings.value("memory mode", memory);
-            let recalled = radio.recall_weather_channel(band, channel).await;
+            let recalled = radio.recall_channel(band, channel).await;
             let _done = findings.value(format!("{what} on band {band}"), recalled);
-            let expected = CurrentMemorySelector::Weather(channel);
+            let expected = Some(CurrentMemorySelector::Weather(channel));
             findings.equal(
                 "the channel",
                 radio.get_current_channel(band).await,

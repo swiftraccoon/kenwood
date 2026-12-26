@@ -63,7 +63,7 @@ async fn gps_receiver(emulated: &EmulatedRadio) -> Result<std::convert::Infallib
 
 /// The position comes from the receiver, and the radio is as before.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_position_is_read_with_one_call() -> TestResult {
     let emulated = switch_on()?;
     let mut usb = usb_radio(&emulated).await?;
@@ -156,7 +156,7 @@ async fn work(radio: &mut Radio<Connection>) -> Result<Vec<PcOutput>, Failure> {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn commands_go_on_and_no_line_is_lost() -> TestResult {
     let (emulated, mut radio) = talkative().await?;
     let mut sent = Vec::new();
@@ -174,28 +174,33 @@ async fn commands_go_on_and_no_line_is_lost() -> TestResult {
     Ok(())
 }
 
-/// The radio still sends a line when it was told to enter programming mode, and
-/// goes on after its restart.
+/// An unread GPS line survives entry into programming mode on every restart.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn sessions_begin_and_end_among_output() -> TestResult {
     let (emulated, radio) = talkative().await?;
     drop(radio);
     let sessions = async {
         change_settings(&emulated, [Setting::Beep.to("Off")?]).await?;
         let page = regions::writable_page_for(Address::new(0x1_2000)?).ok_or("no such page")?;
-        let mut at_entry = 0;
-        for _ in 0..5 {
+        for number in 3_000..3_005 {
             let mut radio = connect(&emulated, Port::PanelUsb).await?;
             while radio.take_output().is_some() {}
+            // Let the deck send a distinct line while the port is open but
+            // before the library starts reading the reply to the entry command.
+            let pending = sentence(number)?;
+            emulated.receive_gps_sentence(pending.as_str())?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
             let mut session = radio.enter_mcp().await?;
             assert_eq!(session.read_page(page).await?.len(), page.len());
             session.exit().await?;
-            at_entry += std::iter::from_fn(|| radio.take_output()).count();
+            let matched = std::iter::from_fn(|| radio.take_output())
+                .filter(|line| line.to_string() == pending.as_str())
+                .count();
+            assert_eq!(matched, 1, "GPS sentence {number} at entry");
             drop(radio);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        assert!(at_entry > 0, "no line came at the entry");
         Ok(())
     };
     let mut sent = Vec::new();
@@ -208,7 +213,7 @@ async fn sessions_begin_and_end_among_output() -> TestResult {
 /// While the radio is watched, a line is an event, and so is a change at the
 /// panel.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn lines_and_changes_are_events_of_a_watched_radio() -> TestResult {
     let (emulated, radio) = talkative().await?;
     let mut live = radio.watch().await?;
@@ -238,6 +243,40 @@ async fn lines_and_changes_are_events_of_a_watched_radio() -> TestResult {
         ),
         "{events:?}"
     );
+    Ok(())
+}
+
+/// The radio passes on what the GPS receiver says, also when that cannot be read.
+/// Neither commands nor a watched radio stop at it.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_sentence_that_cannot_be_read_ends_nothing() -> TestResult {
+    const WRONG: [&str; 2] = ["$GPGGA,120000,wrong*00", "$GPGGA,\u{1}*00"];
+    let (emulated, mut radio) = talkative().await?;
+    for wrong in WRONG {
+        emulated.receive_gps_sentence(wrong)?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let level = radio.get_squelch(Band::A).await?;
+        assert_eq!(level, SquelchLevel::new(5)?, "after {wrong:?}");
+        let output = radio.take_output();
+        assert!(matches!(output, Some(PcOutput::Other(_))), "{output:?}");
+    }
+
+    let mut live = radio.watch().await?;
+    for (wrong, level) in WRONG.into_iter().zip([11, 12]) {
+        emulated.receive_gps_sentence(wrong)?;
+        let level = SquelchLevel::new(level)?;
+        emulated.turn_squelch_knob(Band::A, level)?;
+        let (mut has_output, mut has_change) = (false, false);
+        while let Ok(event) = tokio::time::timeout(Duration::from_secs(2), live.next()).await {
+            match event.ok_or("it ended")?? {
+                StatusEvent::Output(PcOutput::Other(_)) => has_output = true,
+                StatusEvent::Squelch { to, .. } if to == level => has_change = true,
+                event => return Err(format!("unexpected: {event:?}").into()),
+            }
+        }
+        assert!(has_output && has_change, "{wrong:?}");
+    }
     Ok(())
 }
 
@@ -315,7 +354,7 @@ async fn waypoint(radio: &mut Radio<Connection>) -> Result<Waypoint, Failure> {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn waypoints_say_what_the_packets_said() -> TestResult {
     let mut findings = Findings::default();
     for format in ["NMEA", "MAGELLAN", "KENWOOD"] {

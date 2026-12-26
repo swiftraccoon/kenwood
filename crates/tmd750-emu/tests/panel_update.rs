@@ -663,7 +663,8 @@ fi
         let wants = unit.join("multi-user.target.wants");
         let wpa = unit.join("wpa_supplicant@wlan0.service.d");
         let ld = upper.join("ld.so.conf.d");
-        for directory in [&lib, &ssh, &wants, &wpa, &ld] {
+        let profile = upper.join("profile.d");
+        for directory in [&lib, &ssh, &wants, &wpa, &ld, &profile] {
             fs::create_dir_all(directory)?;
         }
         fs::write(unit.join("dropbear.service"), DROPBEAR_SERVICE)?;
@@ -688,6 +689,13 @@ fi
         fs::write(
             ld.join("armhf.conf"),
             "/usr/lib/arm-linux-gnueabihf\n/lib/arm-linux-gnueabihf\n",
+        )?;
+        let profile_script =
+            tmd750_panel::profile::guard_head_launch("/usr/bin/ex5240-Head_main -diSTM0 &\n")?;
+        fs::write(profile.join("ex5240-head.sh"), profile_script)?;
+        fs::set_permissions(
+            profile.join("ex5240-head.sh"),
+            Permissions::from_mode(0o755),
         )?;
         fs::set_permissions(&home, Permissions::from_mode(0o700))?;
         fs::set_permissions(&ssh, Permissions::from_mode(0o700))?;
@@ -1026,6 +1034,7 @@ fi
             "/upper/shadow",
             "/upper/ld.so.conf.d/armhf.conf",
             "/upper/ld.so.cache",
+            "/upper/profile.d/ex5240-head.sh",
         ] {
             assert!(entries.contains_key(path), "{path} is on p19");
         }
@@ -1085,6 +1094,11 @@ fi
         assert!(
             ld.contains("/usr/lib/arm-linux-gnueabihf"),
             "armhf library path on p19"
+        );
+        let profile = fs::read_to_string(p19_upper.join("profile.d/ex5240-head.sh"))?;
+        assert!(
+            profile.contains("[e]x5240-Head_main"),
+            "panel profile guard on p19"
         );
         for path in [
             "/usr/sbin/dropbear",

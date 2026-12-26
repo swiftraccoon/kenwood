@@ -10,14 +10,14 @@ use kenwood_tmd750::types::Region;
 use kenwood_tmd750::{Change, Configuration, PageReplacement, Radio, UsbRadio, regions};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::{Connection, EmulatedHost, EmulatedRadio, Port};
-use tmd750_fw::release::{FirmwareFile, Part};
+use tmd750_fw::release::{FirmwareFile, FirmwareVersion, Part};
 
 /// Why a test failed.
 pub(crate) type Failure = Box<dyn std::error::Error + Send + Sync>;
 /// What a test returns.
 pub(crate) type TestResult = Result<(), Failure>;
 
-/// The firmware of the main unit, read from the release once for all tests.
+/// The firmware of the main unit, read once for all tests.
 fn image() -> Result<&'static [u8], Failure> {
     static IMAGE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
     let image = IMAGE.get_or_init(|| read_image().map_err(|error| error.to_string()));
@@ -25,9 +25,19 @@ fn image() -> Result<&'static [u8], Failure> {
 }
 
 fn read_image() -> Result<Vec<u8>, Failure> {
-    let path = std::env::var_os("TMD750_V102_RELEASE")
-        .ok_or("set TMD750_V102_RELEASE to the file of a 1.02 release")?;
-    Ok(FirmwareFile::open(path)?.read_part(Part::Deck)?)
+    let (path, expected) = match (
+        std::env::var_os("TMD750_V102_RELEASE"),
+        std::env::var_os("TMD750_V103_DECK"),
+    ) {
+        (Some(path), None) => (path, FirmwareVersion::V102),
+        (None, Some(path)) => (path, FirmwareVersion::V103),
+        _ => return Err("set exactly one of TMD750_V102_RELEASE and TMD750_V103_DECK".into()),
+    };
+    let file = FirmwareFile::open(path)?;
+    if file.version() != Some(expected) {
+        return Err(format!("expected {expected}, found {:?}", file.version()).into());
+    }
+    Ok(file.read_part(Part::Deck)?)
 }
 
 /// Switch on a factory-new radio.
@@ -91,7 +101,7 @@ pub(crate) async fn connect(
     let identity = radio.identify().await?;
     assert!(
         identity.is_write_target(),
-        "the library writes to firmware 1.02 only, and this is {identity:?}"
+        "the library cannot write to {identity}"
     );
     Ok(radio)
 }

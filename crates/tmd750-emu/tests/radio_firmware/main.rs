@@ -4,12 +4,14 @@
 //! [`EmulatedRadio`](tmd750_emu::radio::EmulatedRadio), lets the library work
 //! on it, and compares that with what the firmware answers and stores.
 //!
-//! The firmware is not part of this repository. The environment variable
-//! `TMD750_V102_RELEASE` names the file of a decrypted 1.02 release, raw or
-//! gzip-compressed:
+//! Supply one image per run. The tests check its header before starting.
+//! Use a 1.02 release or its deck image, or a standalone 1.03 deck image.
+//! The files can be raw or gzip-compressed.
 //!
 //! ```text
 //! TMD750_V102_RELEASE=release.bin.gz cargo test --release -p tmd750-emu \
+//!     --features unicorn --test radio_firmware -- --ignored
+//! TMD750_V103_DECK=deck.bin cargo test --release -p tmd750-emu \
 //!     --features unicorn --test radio_firmware -- --ignored
 //! ```
 
@@ -24,8 +26,10 @@ use thiserror as _;
 use tmd750_panel as _;
 use unicorn_engine as _;
 
+mod aprs_lists;
 mod channels;
 mod commands;
+mod engine;
 mod kiss;
 mod lists;
 mod output;
@@ -33,5 +37,6 @@ mod packets;
 mod sessions;
 mod settings;
 mod support;
+mod tuning;
 mod usb_radio;
 mod values;

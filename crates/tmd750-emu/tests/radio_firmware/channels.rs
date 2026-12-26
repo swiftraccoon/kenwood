@@ -13,20 +13,20 @@ use tmd750_emu::radio::{Connection, Port};
 
 use crate::support::{Failure, Findings, TestResult, connect, new_radio, read_memory, switch_on};
 
-/// Frequencies that are a multiple of every evenly spaced step.
-const ON_EVERY_STEP: [u32; 3] = [145_800_000, 223_200_000, 440_100_000];
+/// Frequencies that every step leads to, one in each range that both bands
+/// receive. The first is in the air band, the only one for a step of 8.33 kHz.
+pub(crate) const ON_EVERY_STEP: [u32; 4] = [118_200_000, 145_800_000, 223_200_000, 440_100_000];
 
-/// First and last frequency of each range, on 5 kHz steps, and whether band A
-/// receives it. Band B receives them all.
-const RANGES: [(u32, u32, bool); 8] = [
-    (108_000_000, 117_995_000, true),
-    (118_000_000, 135_995_000, true),
-    (136_000_000, 173_995_000, true),
-    (174_000_000, 215_995_000, false),
-    (216_000_000, 259_995_000, true),
-    (260_000_000, 409_995_000, false),
-    (410_000_000, 469_995_000, true),
-    (470_000_000, 523_995_000, false),
+/// First and last frequency of each range, on 5 kHz steps.
+const RANGES: [[u32; 2]; 8] = [
+    [108_000_000, 117_995_000],
+    [118_000_000, 135_995_000],
+    [136_000_000, 173_995_000],
+    [174_000_000, 215_995_000],
+    [216_000_000, 259_995_000],
+    [260_000_000, 409_995_000],
+    [410_000_000, 469_995_000],
+    [470_000_000, 523_995_000],
 ];
 
 /// Destination callsigns of every form.
@@ -143,10 +143,11 @@ fn add_digital_fields(add: &mut Add<'_>) -> TestResult {
     Ok(())
 }
 
-/// Whether a VFO outside the airband takes the record. The 8.33 kHz step is
-/// for receiving in the airband.
+/// Whether a VFO takes the record. The 8.33 kHz step is for receiving in the air
+/// band.
 fn fits_a_vfo(record: &CatChannelRecord) -> bool {
-    record.receive_step != StepSize::Hz8330 && record.cross_tone.as_raw() <= 3
+    let is_air_band = record.receive_frequency.as_hz() < 136_000_000;
+    (is_air_band || record.receive_step != StepSize::Hz8330) && record.cross_tone.as_raw() <= 3
 }
 
 /// Whether a memory channel takes the record.
@@ -171,29 +172,60 @@ async fn check_vfo_records(band: Band) -> TestResult {
             }
         }
     }
-    for (first, last, on_a) in RANGES {
-        for hz in [first, last] {
-            let result = radio.set_channel_record(band, &plain(hz)?).await;
-            if on_a || band == Band::B {
-                let _done = findings.value(format!("{hz} on band {band}"), result);
-            } else {
-                findings.refused(format!("{hz} on band {band}"), result);
-            }
+    for hz in RANGES.into_iter().flatten() {
+        let record = plain(hz)?;
+        let what = format!("{hz} on band {band}");
+        let result = radio.set_channel_record(band, &record).await;
+        if band.receives(record.receive_frequency) {
+            let _done = findings.value(what, result);
+        } else {
+            findings.refused(what, result);
         }
     }
     findings.conclude()
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn band_a_takes_every_vfo_record() -> TestResult {
     check_vfo_records(Band::A).await
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn band_b_takes_every_vfo_record() -> TestResult {
     check_vfo_records(Band::B).await
+}
+
+/// Every step, in each range, after each other range. With 15 and 30 kHz the
+/// radio tunes one step too high the first time.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_vfo_record_is_exact_after_every_other_range() -> TestResult {
+    let mut radio = new_radio().await?;
+    let mut findings = Findings::default();
+    for band in [Band::A, Band::B] {
+        for before in ON_EVERY_STEP {
+            for hz in ON_EVERY_STEP {
+                for step in StepSize::ALL {
+                    let record = CatChannelRecord {
+                        receive_step: step,
+                        transmit_step: step,
+                        ..plain(hz)?
+                    };
+                    if !fits_a_vfo(&record) {
+                        continue;
+                    }
+                    let what = format!("{hz} with {step} after {before} on band {band}");
+                    let _start = radio.set_channel_record(band, &plain(before)?).await?;
+                    let result = radio.set_channel_record(band, &record).await;
+                    let _done = findings.value(&what, result);
+                    findings.equal(&what, radio.get_channel_record(band).await, &record);
+                }
+            }
+        }
+    }
+    findings.conclude()
 }
 
 /// A channel as it was sent to the radio, and as the radio returned it.
@@ -205,15 +237,12 @@ struct Written {
 /// The channels by number.
 type Stored = BTreeMap<u16, Written>;
 
-/// Records for memory channels: every variant, every range, and different
-/// frequencies for receiving and transmitting.
+/// Records for memory channels: every range, different frequencies for receiving
+/// and transmitting, and as many variants as there is room for.
 fn channel_records() -> Result<Vec<CatMemoryChannelRecord>, Failure> {
     let mut records = Vec::new();
-    for hz in ON_EVERY_STEP {
-        records.extend(variants(hz)?);
-    }
-    for (first, last, _on_a) in RANGES {
-        records.extend([plain(first)?, plain(last)?]);
+    for hz in RANGES.into_iter().flatten() {
+        records.push(plain(hz)?);
     }
     for (receive, transmit) in [
         (145_000_000, 146_000_000),
@@ -226,6 +255,9 @@ fn channel_records() -> Result<Vec<CatMemoryChannelRecord>, Failure> {
             transmit: TransmitSetting::Split(Frequency::new(transmit)?),
             ..plain(receive)?
         });
+    }
+    for hz in ON_EVERY_STEP {
+        records.extend(variants(hz)?);
     }
     let lockouts = [false, true].into_iter().cycle();
     let channels = records
@@ -259,24 +291,21 @@ async fn store(
     Ok(stored)
 }
 
-/// Recall a part of the channels on a band, and compare what it shows.
+/// Recall channels on a band, and compare what it shows: all that differ in their
+/// frequencies, and a part of the others.
 async fn recall(
     radio: &mut Radio<Connection>,
     band: Band,
     stored: &Stored,
     findings: &mut Findings,
 ) -> TestResult {
-    radio.set_tuning_mode(band, TuningMode::Memory).await?;
-    for (number, written) in stored.iter().step_by(7) {
+    let recalled = |number: &u16| *number < 50 || number.is_multiple_of(5);
+    for (number, written) in stored.iter().filter(|(number, _)| recalled(number)) {
         let expected = &written.returned.channel;
-        let hz = expected.receive_frequency.as_hz();
-        let on_band_a = RANGES
-            .iter()
-            .any(|(first, last, on_a)| *on_a && (*first..=*last).contains(&hz));
         let what = format!("channel {number} on band {band}");
         let address = MemoryChannelAddress::regular(*number)?;
-        let result = radio.recall_memory_channel(band, address).await;
-        if band == Band::B || on_band_a {
+        let result = radio.recall_channel(band, address).await;
+        if band.receives(expected.receive_frequency) {
             let _done = findings.value(&what, result);
             let shown = radio.get_channel_record(band).await;
             findings.equal(&what, shown, expected);
@@ -315,7 +344,7 @@ fn compare_bytes(memory: &Configuration, stored: &Stored, findings: &mut Finding
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn memory_channels_hold_every_record() -> TestResult {
     let emulated = switch_on()?;
     let mut findings = Findings::default();
@@ -340,7 +369,7 @@ async fn memory_channels_hold_every_record() -> TestResult {
 /// The channels with names of their own: those that hold the ends of a
 /// program scan can be written by command, the priority channel cannot.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn program_scan_channels_are_written_and_the_priority_channel_is_not() -> TestResult {
     let mut radio = new_radio().await?;
     let mut findings = Findings::default();

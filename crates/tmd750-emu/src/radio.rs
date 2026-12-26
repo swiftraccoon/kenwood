@@ -11,8 +11,9 @@
 //! for and nothing more:
 //!
 //! - The operation panel keeps the clock and the start-up pictures, has a
-//!   volume and a squelch knob for each band, and carries the bytes of its USB
-//!   port and of Bluetooth. It answers the main unit after one millisecond.
+//!   volume and a squelch knob for each band and three keys, and carries the
+//!   bytes of its USB port and of Bluetooth. It answers the main unit after one
+//!   millisecond.
 //! - Its GPS receiver reports the sentences that
 //!   [`receive_gps_sentence`](EmulatedRadio::receive_gps_sentence) gives it.
 //! - The radio-frequency board names itself and reports every transmit
@@ -61,6 +62,7 @@ use tokio::time::Instant;
 
 pub use connection::Connection;
 pub use host::EmulatedHost;
+pub use panel::Key;
 pub use storage::Storage;
 
 use crate::error::{EmuError, Result};
@@ -312,8 +314,8 @@ impl EmulatedRadio {
         })
     }
 
-    /// Open a port. There is none while the radio starts, which takes four
-    /// seconds.
+    /// Open a port. Ports appear after at least four simulated seconds and
+    /// once the panel has sent any pending startup reports.
     ///
     /// # Errors
     /// Returns [`EmuError::PortInUse`] when another connection has the port,
@@ -363,6 +365,28 @@ impl EmulatedRadio {
         self.with(move |unit| {
             unit.run(now, None)?;
             unit.turn(knob, band.into(), level);
+            Ok(())
+        })
+    }
+
+    /// Press a key of the panel, and let it go after `time`.
+    ///
+    /// A key that is pressed for a moment selects how the control band is tuned.
+    /// One that is held for more than a second starts a scan there.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub async fn hold_key(&self, key: Key, time: Duration) -> Result<()> {
+        self.press(key, true)?;
+        tokio::time::sleep(time).await;
+        self.press(key, false)
+    }
+
+    fn press(&self, key: Key, is_down: bool) -> Result<()> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.press(key, is_down);
             Ok(())
         })
     }

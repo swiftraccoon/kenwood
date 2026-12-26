@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use ax25_codec::Ax25Packet;
-use kenwood_tmd750::types::{SelectableMode, SelectableTncMode, TncMode, TncState};
+use kenwood_tmd750::types::{
+    Frequency, PacketDataRate, SelectableMode, SelectableTncMode, TncMode, TncState, TuningMode,
+};
 use kenwood_tmd750::{Band, Error, KissSession, ProtocolError, Radio, Setting, usb};
 use kenwood_transport::{Transport, TransportError};
 use kiss_link::{
@@ -13,8 +15,10 @@ use kiss_link::{
 use kiss_tnc::{FEND, FESC};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
+use crate::engine::store_a_repeater;
 use crate::support::{
-    Failure, TestResult, change_settings, connect, packet, switch_off_and_on, switch_on, usb_radio,
+    Failure, Findings, TestResult, change_settings, connect, packet, switch_off_and_on, switch_on,
+    usb_radio,
 };
 
 /// A line that takes some milliseconds for a frame, so that a call can be
@@ -100,7 +104,50 @@ async fn sends(
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
+async fn listening_at_both_packet_rates_leaves_the_transmitter_idle() -> TestResult {
+    let emulated = radio_with("USB (Panel)").await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let before = radio.get_tnc_mode().await?;
+    for rate in [PacketDataRate::Bps1200, PacketDataRate::Bps9600] {
+        radio.set_packet_data_rate(rate).await?;
+        let mut kiss = radio.enter_kiss(Band::B).await?;
+        for number in 0..12 {
+            let heard = packet_number(number)?;
+            emulated.receive_packet(&heard.to_bytes())?;
+            let received = tokio::time::timeout(Duration::from_secs(3), kiss.receive()).await??;
+            assert_eq!(
+                received,
+                Received::Packet(heard),
+                "{rate:?} packet {number}"
+            );
+        }
+        let quiet = tokio::time::timeout(Duration::from_secs(1), kiss.receive()).await;
+        assert!(
+            quiet.is_err(),
+            "unexpected trailing frame at {rate:?}: {quiet:?}"
+        );
+        radio = kiss.exit().await?;
+        assert_eq!(radio.get_tnc_mode().await?, before, "data band restored");
+        assert_eq!(
+            radio.get_packet_data_rate().await?,
+            rate,
+            "Menu 505 unchanged"
+        );
+        assert!(
+            radio.identify().await?.is_write_target(),
+            "CAT works after exit"
+        );
+        assert!(
+            emulated.take_sent_packets()?.is_empty(),
+            "receive only at {rate:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
 async fn every_packet_arrives_once_while_calls_are_dropped() -> TestResult {
     let emulated = radio_with("USB (Panel)").await?;
     let radio = Radio::new(SlowLine(emulated.connect(Port::PanelUsb).await?));
@@ -150,7 +197,7 @@ async fn every_packet_arrives_once_while_calls_are_dropped() -> TestResult {
 /// turns its transmitter on. After that packet it transmits nothing more until
 /// KISS mode ends.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn packets_that_come_close_together_can_be_lost() -> TestResult {
     // Longer than all packets of a step are on the air.
     const ALL_SENT: Duration = Duration::from_secs(30);
@@ -199,7 +246,7 @@ async fn packets_that_come_close_together_can_be_lost() -> TestResult {
 /// After KISS mode the radio transmits the packets that its transmitter has
 /// got, and refuses to change the TNC meanwhile.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_radio_transmits_after_the_end_of_kiss_mode() -> TestResult {
     let emulated = radio_with("USB (Panel)").await?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
@@ -237,7 +284,7 @@ async fn the_radio_transmits_after_the_end_of_kiss_mode() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn kiss_mode_begins_and_ends_on_either_band() -> TestResult {
     let emulated = radio_with("USB (Panel)").await?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
@@ -278,7 +325,7 @@ async fn kiss_mode_begins_and_ends_on_either_band() -> TestResult {
 
 /// The radio keeps the band of `TN` as Menu 506, and refuses a band in DV mode.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn the_menu_names_the_data_band_of_before() -> TestResult {
     let emulated = radio_with("USB (Panel)").await?;
     let mut usb = usb_radio(&emulated).await?;
@@ -309,7 +356,7 @@ async fn the_menu_names_the_data_band_of_before() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn only_the_port_of_menu_984_gets_the_packets() -> TestResult {
     let emulated = radio_with("USB (Main Unit)").await?;
     for port in [Port::PanelUsb, Port::Bluetooth] {
@@ -356,7 +403,7 @@ async fn only_the_port_of_menu_984_gets_the_packets() -> TestResult {
 
 /// The panel has the commands, and another program the packets over Bluetooth.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn another_program_has_the_packets_while_this_one_sends_commands() -> TestResult {
     let emulated = radio_with("Bluetooth").await?;
     let mut panel = connect(&emulated, Port::PanelUsb).await?;
@@ -399,7 +446,7 @@ async fn another_program_has_the_packets_while_this_one_sends_commands() -> Test
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn kiss_mode_needs_fm() -> TestResult {
     let emulated = radio_with("USB (Panel)").await?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
@@ -429,7 +476,7 @@ async fn begin_packet(connection: &mut Connection) -> Result<Vec<u8>, Failure> {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn kiss_mode_is_ended_from_every_state() -> TestResult {
     let mut emulated = radio_with("USB (Panel)").await?;
     // KISS mode is off.
@@ -471,10 +518,124 @@ async fn kiss_mode_is_ended_from_every_state() -> TestResult {
     Ok(())
 }
 
+/// When another port has used a command last, the `?` for the bytes that end KISS
+/// mode goes there, and the first question at this port has no answer.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn kiss_mode_is_ended_while_another_port_has_the_commands() -> TestResult {
+    let emulated = radio_with("USB (Panel)").await?;
+    let mut other = connect(&emulated, Port::Bluetooth).await?;
+    let level = other.get_squelch(Band::A).await?;
+    let mut radio = Radio::new(emulated.connect(Port::PanelUsb).await?);
+    radio.end_kiss().await?;
+    assert_eq!(other.get_squelch(Band::A).await?, level, "it was off");
+
+    for is_in_a_frame in [false, true] {
+        let mut connection = radio.enter_kiss(Band::A).await?.into_transport();
+        if is_in_a_frame {
+            let _part = begin_packet(&mut connection).await?;
+        }
+        drop(connection);
+        assert_eq!(other.get_squelch(Band::A).await?, level, "meanwhile");
+        radio = usb_radio(&emulated).await?.connect().await?;
+        let tnc = radio.get_tnc_mode().await?;
+        assert_eq!(tnc.mode, TncMode::Off, "in a frame: {is_in_a_frame}");
+        assert_eq!(other.get_squelch(Band::A).await?, level, "after that");
+    }
+    Ok(())
+}
+
+/// DV, DR and AM on the data band turn the TNC off, APRS and KISS mode alike, and
+/// the radio does not turn it on there. FM does not turn it on again.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn other_modes_of_the_data_band_turn_the_tnc_off() -> TestResult {
+    let emulated = radio_with("Bluetooth").await?;
+    store_a_repeater(&emulated).await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let start = radio.get_frequency(Band::A).await?;
+    let mut findings = Findings::default();
+    for is_kiss in [false, true] {
+        for change in ["DV", "DR", "AM", "the air band"] {
+            if is_kiss {
+                radio.start_kiss_on_other_port(Band::A).await?;
+            } else {
+                radio.set_tnc_mode(SelectableTncMode::Aprs, Band::A).await?;
+            }
+            match change {
+                "DV" => radio.set_operating_mode(Band::A, SelectableMode::Dv).await,
+                "DR" => {
+                    let tuning = TuningMode::DStarRepeater;
+                    radio.set_tuning_mode(Band::A, tuning).await
+                }
+                "AM" => radio.set_operating_mode(Band::A, SelectableMode::Am).await,
+                _ => {
+                    let frequency = Frequency::new(121_500_000)?;
+                    radio.set_frequency(Band::A, frequency).await
+                }
+            }?;
+            let off = TncState {
+                mode: TncMode::Off,
+                data_band: Band::A,
+            };
+            let what = format!("KISS mode {is_kiss}, then {change}");
+            findings.equal(&what, radio.get_tnc_mode().await, &off);
+            let again = radio.set_tnc_mode(SelectableTncMode::Aprs, Band::A).await;
+            findings.refused(&what, again);
+            radio.set_tuning_mode(Band::A, TuningMode::Vfo).await?;
+            radio.set_frequency(Band::A, start).await?;
+            radio
+                .set_operating_mode(Band::A, SelectableMode::Fm)
+                .await?;
+            let what = format!("{what}, then FM");
+            findings.equal(what, radio.get_tnc_mode().await, &off);
+        }
+    }
+    findings.conclude()
+}
+
+/// In APRS mode the radio acknowledges a message for its callsign that has a
+/// number, also when it sends beacons only on command. TX Inhibit prevents that.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_message_is_acknowledged_in_aprs_mode() -> TestResult {
+    let mut findings = Findings::default();
+    for inhibit in ["Off", "On"] {
+        let emulated = switch_on()?;
+        let changes = [
+            Setting::AprsMyCallsign.to("N0CALL-7")?,
+            Setting::AprsBeaconMethod.to("Manual")?,
+            Setting::TxInhibit.to(inhibit)?.allow_transmit(),
+        ];
+        change_settings(&emulated, changes).await?;
+        let mut radio = connect(&emulated, Port::PanelUsb).await?;
+        radio.set_tnc_mode(SelectableTncMode::Aprs, Band::A).await?;
+        for (message, acknowledgement) in [
+            (":N0CALL-7 :without a number", None),
+            (":N0CALL-8 :for another station{11", None),
+            (":N0CALL-7 :with a number{12", Some(":W1AW-7   :ack12\r")),
+        ] {
+            emulated.receive_packet(&packet(message)?)?;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let mut sent = Vec::new();
+            for packet in emulated.take_sent_packets()? {
+                let packet = Ax25Packet::from_bytes(&packet)?;
+                sent.push(String::from_utf8_lossy(packet.information()).into_owned());
+            }
+            let expected = acknowledgement.filter(|_| inhibit == "Off");
+            findings.holds(
+                sent.iter().map(String::as_str).eq(expected),
+                format!("TX Inhibit {inhibit}, {message}: {sent:?}"),
+            );
+        }
+    }
+    findings.conclude()
+}
+
 /// One call opens the port and begins KISS mode. A program that is stopped
 /// leaves KISS mode on, and the next call works all the same.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn one_call_begins_kiss_mode_and_ends_one_that_was_left_on() -> TestResult {
     let files = tempfile::tempdir()?;
     let emulated = switch_on()?;
@@ -518,7 +679,7 @@ async fn one_call_begins_kiss_mode_and_ends_one_that_was_left_on() -> TestResult
 /// port, and goes on with it in the next KISS mode. A session begins with whole
 /// frames all the same.
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn a_session_is_in_step_after_another_program_was_stopped() -> TestResult {
     let emulated = radio_with("USB (Panel)").await?;
     let mut other = connect(&emulated, Port::Bluetooth).await?;
@@ -538,7 +699,7 @@ async fn a_session_is_in_step_after_another_program_was_stopped() -> TestResult 
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "requires TMD750_V102_RELEASE"]
+#[ignore = "requires a TM-D750 deck image"]
 async fn a_radio_that_is_switched_off_ends_the_session() -> TestResult {
     let emulated = radio_with("USB (Panel)").await?;
     let radio = connect(&emulated, Port::PanelUsb).await?;

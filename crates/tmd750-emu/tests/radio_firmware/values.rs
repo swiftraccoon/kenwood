@@ -4,7 +4,7 @@ use kenwood_tmd750::Setting;
 use kenwood_tmd750::settings::{Accepts, Icon, Numbers};
 
 /// Texts of many kinds. Each setting is tried with those that it accepts.
-const TEXTS: [&str; 17] = [
+const TEXTS: [&str; 20] = [
     "",
     "A",
     "W1AW",
@@ -22,6 +22,9 @@ const TEXTS: [&str; 17] = [
     "Hello, world",
     "~!@#$%^&*()_+{}|:<>?",
     " x ",
+    "¡Olé",
+    "Zürich, café",
+    "Łódź",
 ];
 
 /// Longest range of numbers of which every number is tried.
@@ -79,9 +82,15 @@ fn numbers(range: Numbers) -> Vec<String> {
     tried
 }
 
+/// The texts, and some that take all the bytes there are. `ž` takes two.
 fn texts(longest: usize) -> Vec<String> {
-    let full = ["A", "7", "z"].map(|letter| letter.repeat(longest));
-    owned(&TEXTS).into_iter().chain(full).collect()
+    let full = ["A", "7", "z", "ÿ"].map(|letter| letter.repeat(longest));
+    let wide = "ž".repeat(longest / 2);
+    owned(&TEXTS)
+        .into_iter()
+        .chain(full)
+        .chain([wide])
+        .collect()
 }
 
 fn icons() -> Vec<String> {

@@ -62,7 +62,7 @@ works without this feature.
 | Part | In the emulator |
 | --- | --- |
 | Main unit | its own program, unchanged, on an emulated processor with timers, interrupts, serial ports and flash memory |
-| Operation panel | a stand-in with a clock, start-up pictures, volume and squelch knobs, a GPS receiver, a USB port and Bluetooth |
+| Operation panel | a stand-in with a clock, start-up pictures, volume and squelch knobs, three keys, a GPS receiver, a USB port and Bluetooth |
 | Radio-frequency board | a stand-in that reports every transmit frequency as locked |
 | Signal processor | a stand-in that takes every command, and carries packets |
 | Sound, display, microSD card, USB port of the main unit, other signals | nothing |
@@ -146,9 +146,26 @@ The plan keeps the original Linux device names.
 | Answer the commands of the panel's server `ex5240-head` | `FakeHeadServer` |
 | Run one function of the main unit's program | `mcu_emulator::DeckEmulator`, with `unicorn` |
 
+## Test a deck image
+
+Set one variable per run. The tests check the firmware version in the image
+header before starting the emulated radio. Both inputs can be raw or
+gzip-compressed.
+
+```sh
+TMD750_V102_RELEASE=release.bin cargo test --release -p tmd750-emu \
+    --features unicorn --test radio_firmware -- --ignored
+TMD750_V103_DECK=deck.bin cargo test --release -p tmd750-emu \
+    --features unicorn --test radio_firmware -- --ignored
+```
+
+The ports appear after at least four simulated seconds, once the panel
+has sent any pending startup reports. The tests read the initial volume
+and squelch as soon as the port appears.
+
 ## Limits
 
-- The tests run firmware 1.02 and compare `kenwood-tmd750` with it: the
+- The deck tests compare `kenwood-tmd750` with firmware 1.02 and 1.03 for
   commands, every setting in every profile, memory channels, lists, start-up
   pictures, packets, GPS sentences, resets and programming mode. One test
   installs firmware 1.03 with the panel's program, boots v1.03 with pristine
