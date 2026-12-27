@@ -3,6 +3,7 @@
 use kenwood_transport::MockTransport;
 use tokio::time::{Instant, timeout};
 
+use super::exchange::{PATIENCE, TUNING_LOOKS, TUNING_TIME};
 use super::*;
 use crate::protocol::line::CatLine;
 use crate::types::{BandControl, SquelchLevel, StepCount, StepDirection, TuningMode, VolumeLevel};
@@ -12,9 +13,13 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// Commands with what the radio answers.
 pub(super) type Script<'a> = &'a [(&'a str, &'a str)];
 
-const ID: (&str, &str) = ("ID", "ID TM-D750\r");
-const FIRMWARE_AND_TYPE: Script<'_> = &[("FV", "FV 1.03\r"), ("TY", "TY K,2,1\r")];
-pub(super) const IDENTITY: Script<'_> = &[ID, ("FV", "FV 1.03\r"), ("TY", "TY K,2,1\r")];
+pub(super) const ID: (&str, &str) = ("ID", "ID TM-D750\r");
+pub(super) const TYPE: (&str, &str) = ("TY", "TY K,2,1\r");
+const FIRMWARE_AND_TYPE: Script<'_> = &[("FV", "FV 1.03\r"), TYPE];
+pub(super) const IDENTITY: Script<'_> = &[ID, ("FV", "FV 1.03\r"), TYPE];
+/// What follows a command when the radio, which has answered before, answers
+/// nothing more.
+pub(super) const SILENT: [(&str, &str); 3] = [("ID", ""); 3];
 
 /// A connection to a radio that answers as in `script`.
 pub(super) fn connected(script: Script<'_>) -> Radio<MockTransport> {
@@ -117,11 +122,15 @@ async fn what_comes_around_the_answer_to_the_id_is_discarded() -> TestResult {
 async fn a_change_that_is_not_available_is_sent_again_once() -> TestResult {
     let mut radio = identified(&[
         ("SQ 0,7", "N\r"),
+        ID,
         ("SQ 0,7", "SQ 0,7\r"),
         ("SQ 0", "SQ 0,7\r"),
         ("SQ 0,7", "N\r"),
+        ID,
         ("SQ 0,7", "N\r"),
+        ID,
         ("SQ 0", "N\r"),
+        ID,
     ])
     .await?;
     let level = SquelchLevel::new(7)?;
@@ -140,12 +149,16 @@ async fn a_change_that_is_not_available_is_sent_again_once() -> TestResult {
 #[tokio::test(start_paused = true)]
 async fn what_does_more_the_second_time_is_sent_once() -> TestResult {
     let mut radio = identified(&[
+        ID,
         ("BE", "N\r"),
+        ID,
         ("BC", "BC 0,0\r"),
         ("VM 0", "VM 0,0\r"),
         ("FQ 0", "FQ 0,0145000000\r"),
         ("UP 001", "N\r"),
+        ID,
         ("VM 0,1", "N\r"),
+        ID,
     ])
     .await?;
     let beacon = radio.send_aprs_beacon().await;
@@ -166,7 +179,7 @@ async fn an_id_takes_the_second_answer_after_a_change_of_the_volume() -> TestRes
         ("ID", "ID TM-D750\rID TM-D750\r"),
         ("AG 0", "AG 0,050\r"),
         ("AG 0,060", "AG 0,060\r"),
-        ("ID", "ID TM-D750\rID TM-D750\r"),
+        ("TY", "TY K,2,1\rTY K,2,1\r"),
         ("BC", "BC 1,0\r"),
         ("AG 0", "AG 0,060\r"),
     ])
@@ -199,6 +212,301 @@ async fn an_id_takes_the_second_answer_after_a_change_of_the_volume() -> TestRes
     Ok(())
 }
 
+/// After a change of the volume at another port, the radio carries out a
+/// command twice. It can refuse it once, and answer the second time after the
+/// next command was sent.
+#[tokio::test(start_paused = true)]
+async fn a_command_that_is_answered_twice_gets_the_right_answer() -> TestResult {
+    let mut radio = identified(&[
+        // Refused the first time.
+        ("SQ 0,7", "N\r"),
+        ("ID", "SQ 0,7\rID TM-D750\r"),
+        ("SQ 0", "SQ 0,7\r"),
+        // Refused the second time, which comes when the next command is sent.
+        ("SQ 0,8", "SQ 0,8\r"),
+        ("SQ 0", "N\r"),
+        ("TY", "SQ 0,8\rTY K,2,1\r"),
+        // An answer that tells the value before a change.
+        ("SQ 0", "SQ 0,8\r"),
+        ("SQ 0,9", "SQ 0,8\r"),
+        ("ID", "SQ 0,9\rID TM-D750\r"),
+        ("SQ 0", "SQ 0,9\r"),
+        // The radio goes up once.
+        ("BC", "BC 0,0\r"),
+        ("VM 0", "VM 0,0\r"),
+        ("FQ 0", "FQ 0,0145000000\r"),
+        ("UP 001", "N\r"),
+        ("TY", "UP\rTY K,2,1\r"),
+        ("FQ 0", "FQ 0,0145005000\r"),
+    ])
+    .await?;
+    radio.set_squelch(Band::A, SquelchLevel::new(7)?).await?;
+    radio.set_squelch(Band::A, SquelchLevel::new(8)?).await?;
+    let before = radio.get_squelch(Band::A).await?;
+    assert_eq!(before.as_raw(), 8);
+    radio.set_squelch(Band::A, SquelchLevel::new(9)?).await?;
+    let stepped = radio
+        .step(Band::A, StepDirection::Up, StepCount::ONE)
+        .await?;
+    assert_eq!(stepped.frequency.as_hz(), 145_005_000);
+    assert_all_sent(radio);
+    Ok(())
+}
+
+/// The second answer to a command is discarded when it has come before the next
+/// one is sent. What the radio sends by itself is kept.
+#[tokio::test(start_paused = true)]
+async fn what_came_before_a_command_is_not_its_answer() -> TestResult {
+    let mut radio = identified(&[("SQ 0", "SQ 0,7\r")]).await?;
+    assert_eq!(radio.get_squelch(Band::A).await?.as_raw(), 7);
+    let position = b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
+    for arrived in [&b"SQ 0,7\r"[..], position, b"Hello\r", b"N\r"] {
+        radio.transport.queue_read(arrived);
+    }
+    radio.transport.expect(b"SQ 0\r", b"SQ 0,9\r");
+    assert_eq!(radio.get_squelch(Band::A).await?.as_raw(), 9);
+    let output = [radio.take_output(), radio.take_output()];
+    assert!(
+        matches!(&output, [Some(PcOutput::Sentence(_)), Some(PcOutput::DvData(data))] if data == b"Hello"),
+        "{output:?}"
+    );
+    assert_eq!(radio.take_output(), None);
+    Ok(())
+}
+
+/// The radio can put a command aside until the next one comes.
+#[tokio::test(start_paused = true)]
+async fn an_id_follows_a_command_that_is_not_answered() -> TestResult {
+    let mut radio = identified(&[
+        ("SQ 0,7", ""),
+        ("ID", "SQ 0,7\rID TM-D750\r"),
+        ("SQ 0", "SQ 0,7\r"),
+    ])
+    .await?;
+    let started = Instant::now();
+    radio.set_squelch(Band::A, SquelchLevel::new(7)?).await?;
+    assert_eq!(started.elapsed(), PATIENCE);
+    assert_all_sent(radio);
+    Ok(())
+}
+
+/// After several changes of the volume at another port, the radio can answer
+/// the `ID` first, and then what it had put aside. A second step would go too
+/// far.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_was_put_aside_is_not_sent_again() -> TestResult {
+    let mut radio = identified(&[
+        ("BC", "BC 0,0\r"),
+        ("VM 0", "VM 0,0\r"),
+        ("FQ 0", "FQ 0,0145000000\r"),
+        ("UP 001", ""),
+        ID,
+        ("TY", "ID TM-D750\rUP\rTY K,2,1\r"),
+        ("FQ 0", "FQ 0,0145005000\r"),
+        ("SQ 0", "N\r"),
+        ID,
+    ])
+    .await?;
+    let stepped = radio
+        .step(Band::A, StepDirection::Up, StepCount::ONE)
+        .await?;
+    assert_eq!(stepped.frequency.as_hz(), 145_005_000);
+    let refused = radio.get_squelch(Band::A).await;
+    assert!(is_not_available(&refused), "{refused:?}");
+    assert_all_sent(radio);
+    Ok(())
+}
+
+/// The answer can come out at the port of the next command, where another
+/// program is. Then the radio answers the `ID` alone.
+#[tokio::test(start_paused = true)]
+async fn a_command_without_an_answer_is_sent_again_if_it_can_be() -> TestResult {
+    let mut radio = identified(&[
+        ("SQ 0,7", ""),
+        ID,
+        ("SQ 0,7", "SQ 0,7\r"),
+        ("SQ 0", ""),
+        ID,
+        ("SQ 0", "SQ 0,7\r"),
+        ID,
+        ("BE", ""),
+        ID,
+        TYPE,
+        ("SQ 0", "SQ 0,7\r"),
+    ])
+    .await?;
+    radio.set_squelch(Band::A, SquelchLevel::new(7)?).await?;
+    let beacon = radio.send_aprs_beacon().await;
+    assert!(
+        matches!(
+            beacon,
+            Err(Error::Timeout {
+                operation: TimeoutOperation::Command(CommandName::Be),
+                timeout: PATIENCE,
+            })
+        ),
+        "{beacon:?}"
+    );
+    assert_eq!(radio.get_squelch(Band::A).await?.as_raw(), 7, "it goes on");
+    assert_all_sent(radio);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_that_is_never_answered_is_not_sent_forever() -> TestResult {
+    let lost = [("SQ 0", ""), ID];
+    let mut radio = identified(&[&lost[..], &lost, &lost, &[("GW", "GW 0\r")]].concat()).await?;
+    let result = radio.get_squelch(Band::A).await;
+    assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
+    assert_eq!(radio.get_dv_gateway_mode().await?, DvGatewayMode::Off);
+    assert_all_sent(radio);
+    Ok(())
+}
+
+/// The radio can put the `ID` aside as well, and answer it at the other port.
+#[tokio::test(start_paused = true)]
+async fn an_id_that_is_not_answered_is_sent_again() -> TestResult {
+    let lost = ("ID", "");
+    let mut radio = identified(&[
+        ("AG 0,050", "AG 0,050\r"),
+        lost,
+        ID,
+        ("AG 0", "AG 0,050\r"),
+        ("SQ 0,7", ""),
+        ("TY", ""),
+        ("TY", "SQ 0,7\rTY K,2,1\r"),
+        ("SQ 0", "SQ 0,7\r"),
+        ("SQ 0", "N\r"),
+        lost,
+        lost,
+        ID,
+    ])
+    .await?;
+    let started = Instant::now();
+    radio.set_volume(Band::A, VolumeLevel::new(50)?).await?;
+    assert_eq!(started.elapsed(), PATIENCE);
+    radio.set_squelch(Band::A, SquelchLevel::new(7)?).await?;
+    let refused = radio.get_squelch(Band::A).await;
+    assert!(is_not_available(&refused), "{refused:?}");
+    assert_all_sent(radio);
+    Ok(())
+}
+
+/// The radio can be busy with a command from another port. The answers to the
+/// `ID`s that come after it answer nothing else.
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_is_waited_for() -> TestResult {
+    let delay = Duration::from_millis(2200);
+    let mut radio = identified(&[]).await?;
+    radio.transport.expect(b"SQ 0\r", b"");
+    radio.transport.queue_read_delayed(b"SQ 0,7\r", delay);
+    for _ in 0..3 {
+        radio.transport.expect(b"ID\r", b"ID TM-D750\r");
+    }
+    radio.transport.expect(b"GW\r", b"GW 0\r");
+    let started = Instant::now();
+    assert_eq!(radio.get_squelch(Band::A).await?.as_raw(), 7);
+    assert_eq!(started.elapsed(), delay);
+    assert_eq!(radio.get_dv_gateway_mode().await?, DvGatewayMode::Off);
+    assert_all_sent(radio);
+    Ok(())
+}
+
+/// Over a slow link the answer to an `ID` comes when the next command waits for
+/// its own. It does not mean that the radio has not carried that out.
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_to_an_id_does_not_end_the_wait_for_the_next_command() -> TestResult {
+    let mut radio = identified(&[]).await?;
+    let link = &mut radio.transport;
+    let slow = Duration::from_millis(400);
+    link.expect(b"SQ 0\r", b"");
+    link.queue_read_delayed(b"SQ 0,7\r", slow);
+    link.expect(b"ID\r", b"");
+    link.expect(b"BE\r", b"");
+    link.queue_read_delayed(b"ID TM-D750\r", slow);
+    link.queue_read_delayed(b"BE\r", slow);
+    for _ in 0..2 {
+        link.expect(b"TY\r", b"");
+    }
+    assert_eq!(radio.get_squelch(Band::A).await?.as_raw(), 7);
+    let beacon = radio.command(&Command::SendAprsBeacon).await?;
+    assert_eq!(beacon, Response::AprsBeaconAck);
+    assert_all_sent(radio);
+    Ok(())
+}
+
+/// The second answer to a reading can come after the next change was sent, and
+/// the radio can answer that at the other port.
+#[tokio::test(start_paused = true)]
+async fn a_change_with_the_echo_of_an_earlier_value_is_sent_again() -> TestResult {
+    let mut radio = identified(&[
+        ("SQ 0,7", "SQ 0,2\r"),
+        ID,
+        ("SQ 0,7", "SQ 0,7\r"),
+        ("SQ 0", "SQ 0,7\r"),
+        // It says so again: the radio has another value.
+        ("SQ 0,8", "SQ 0,7\r"),
+        ID,
+        ("SQ 0,8", "SQ 0,7\r"),
+        ID,
+    ])
+    .await?;
+    radio.set_squelch(Band::A, SquelchLevel::new(7)?).await?;
+    let other = radio.set_squelch(Band::A, SquelchLevel::new(8)?).await;
+    assert!(
+        matches!(
+            other,
+            Err(Error::Protocol(ProtocolError::EchoMismatch { .. }))
+        ),
+        "{other:?}"
+    );
+    assert_all_sent(radio);
+    Ok(())
+}
+
+/// The radio never answers `TN 1` when someone tunes it at that moment. So it
+/// is sent when the control band has kept its frequency for a while.
+#[tokio::test(start_paused = true)]
+async fn aprs_mode_waits_until_nobody_tunes_the_radio() -> TestResult {
+    let roles = ("BC", "BC 1,0\r");
+    let aprs = ("TN 1,0", "TN 1,0\r");
+    let rests = ("FQ 1", "FQ 1,0145000000\r");
+    let [up, down] = ["FQ 1,0145005000\r", "FQ 1,0144995000\r"].map(|reply| ("FQ 1", reply));
+    for (looks, waits) in [
+        (&[rests, rests][..], 1),
+        (&[up, rests, rests], 2),
+        (&[rests, up, down, rests, rests], 4),
+    ] {
+        // The second time the band has been at rest since then.
+        let again = [roles, rests, aprs];
+        let script = [&[roles][..], looks, &[aprs], &again].concat();
+        let mut radio = identified(&script).await?;
+        let started = Instant::now();
+        for _ in 0..2 {
+            let _reply = radio.send_cat_line(&CatLine::new("TN 1,0")?).await?;
+            assert_eq!(started.elapsed(), waits * TUNING_TIME, "{looks:?}");
+        }
+        assert_all_sent(radio);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_band_that_never_rests_does_not_hold_up_a_command_for_long() -> TestResult {
+    let tuned: Vec<_> = (0..TUNING_LOOKS)
+        .map(|look| format!("FQ 0,{:010}\r", 145_000_000 + 5_000 * look))
+        .collect();
+    let mut script = vec![("BC", "BC 0,0\r")];
+    script.extend(tuned.iter().map(|reply| ("FQ 0", reply.as_str())));
+    script.push(("TN 1,1", "TN 1,1\r"));
+    let mut radio = identified(&script).await?;
+    let started = Instant::now();
+    let _reply = radio.send_cat_line(&CatLine::new("TN 1,1")?).await?;
+    assert_eq!(started.elapsed(), TUNING_LOOKS * TUNING_TIME);
+    assert_all_sent(radio);
+    Ok(())
+}
+
 /// What a stopped program has left at the port stands in front of the first
 /// `ID`.
 #[tokio::test(start_paused = true)]
@@ -213,7 +521,8 @@ async fn identify_asks_again_after_a_refusal() -> TestResult {
 
 #[tokio::test(start_paused = true)]
 async fn identify_reports_silence_and_never_a_refusal() -> TestResult {
-    for script in [&[("ID", "")][..], &[("ID", "?\r"), ("ID", "")]] {
+    let lost = ("ID", "");
+    for script in [&[lost][..], &[("ID", "?\r"), lost, lost, lost]] {
         let mut radio = connected(script);
         let silent = radio.identify().await;
         assert!(
@@ -236,7 +545,9 @@ async fn identify_brings_the_connection_back_after_a_timeout() -> TestResult {
     let mut radio = connected(
         &[
             IDENTITY,
-            &[("SQ 0", ""), ("ID", "SQ 0,7\rID TM-D750\r")],
+            &[("SQ 0", "")],
+            &SILENT,
+            &[("ID", "SQ 0,7\rID TM-D750\rID TM-D750\r")],
             FIRMWARE_AND_TYPE,
             &[("SQ 0", "SQ 0,9\r")],
         ]
@@ -271,7 +582,8 @@ async fn identify_brings_the_connection_back_after_a_timeout() -> TestResult {
 /// port.
 #[tokio::test(start_paused = true)]
 async fn a_reply_has_less_time_while_the_radio_is_silent() -> TestResult {
-    let mut radio = connected(&[&[("ID", "")], IDENTITY, &[("GW", ""), ("ID", "")]].concat());
+    let nothing = [("ID", "")];
+    let mut radio = connected(&[&nothing, IDENTITY, &[("GW", "")], &SILENT, &nothing].concat());
     for expected in [Some(FIRST_REPLY_TIMEOUT), None, Some(FIRST_REPLY_TIMEOUT)] {
         let started = Instant::now();
         let identity = radio.identify().await;
@@ -471,7 +783,7 @@ async fn an_unreadable_reply_leaves_the_connection_usable() -> TestResult {
 
 #[tokio::test(start_paused = true)]
 async fn an_error_names_the_command_of_a_callers_line() -> TestResult {
-    let mut radio = identified(&[("VM 0", "")]).await?;
+    let mut radio = identified(&[&[("VM 0", "")], &SILENT[..]].concat()).await?;
     let silent = radio.send_cat_line(&CatLine::new("VM 0")?).await;
     let Err(error) = silent else {
         return Err("the radio did not answer".into());

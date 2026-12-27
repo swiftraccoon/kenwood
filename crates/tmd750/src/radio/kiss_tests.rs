@@ -7,6 +7,7 @@ use kiss_link::{DataRate, KissSettings, PacketPort, Received};
 use kiss_tnc::KissFrame;
 use tokio::time::{Instant, timeout};
 
+use super::kiss::PORT_CHANGE;
 use super::*;
 use crate::types::{TncMode, TncState};
 
@@ -38,6 +39,20 @@ fn at_the_kiss_port() -> MockTransport {
     mock.expect(b"TN\r", b"TN 0,1\r");
     mock.expect(b"TN 2,1\r", b"TN 2,1\r");
     mock
+}
+
+/// The radio refuses `line`, with which it is not in KISS mode at this port.
+fn refuse(mock: &mut MockTransport, line: &str) {
+    mock.expect(format!("{line}\r").as_bytes(), b"N\r");
+    mock.expect(b"ID\r", b"ID TM-D750\r");
+}
+
+/// Nobody tunes the radio. It is asked for that before APRS mode begins.
+fn stay_tuned(mock: &mut MockTransport) {
+    mock.expect(b"BC\r", b"BC 0,0\r");
+    for _ in 0..2 {
+        mock.expect(b"FQ 0\r", b"FQ 0,0145000000\r");
+    }
 }
 
 fn packet(text: &str) -> Result<Ax25Packet, Box<dyn std::error::Error>> {
@@ -160,6 +175,9 @@ async fn at_another_port_the_tnc_is_put_back() -> TestResult {
         mock.expect(b"TN\r", b"?\r");
         mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"TN\r", b"TN 2,0\r");
+        if back.starts_with('1') {
+            stay_tuned(&mut mock);
+        }
         let old = format!("TN {back}\r");
         mock.expect(old.as_bytes(), old.as_bytes());
         mock.expect(b"TN\r", old.as_bytes());
@@ -185,8 +203,8 @@ async fn a_data_band_that_the_radio_refuses_is_no_error() -> TestResult {
     let mut mock = at_the_kiss_port();
     mock.expect(END, b"");
     mock.expect(b"TN\r", b"TN 0,1\r");
-    mock.expect(b"TN 0,0\r", b"N\r");
-    mock.expect(b"TN 0,0\r", b"N\r");
+    refuse(&mut mock, "TN 0,0");
+    refuse(&mut mock, "TN 0,0");
     mock.expect(b"TN\r", b"TN 0,1\r");
     mock.expect(b"MD 0\r", b"MD 0,1\r");
     let mut radio = Radio::new(mock).enter_kiss(Band::B).await?.exit().await?;
@@ -202,8 +220,8 @@ async fn a_data_band_that_the_radio_refuses_is_no_error() -> TestResult {
     mock.expect(b"TN\r", b"?\r");
     mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"TN\r", b"TN 2,0\r");
-    mock.expect(b"TN 0,1\r", b"N\r");
-    mock.expect(b"TN 0,1\r", b"N\r");
+    refuse(&mut mock, "TN 0,1");
+    refuse(&mut mock, "TN 0,1");
     mock.expect(b"TN\r", b"TN 2,0\r");
     mock.expect(b"TN 0,0\r", b"TN 0,0\r");
     mock.expect(b"TN\r", b"TN 0,0\r");
@@ -260,6 +278,7 @@ async fn another_program_cannot_have_the_packets_at_this_port() -> TestResult {
             mock.expect(END_AFTER_A_PART, b"");
         }
         mock.expect(b"TN\r", b"TN 0,1\r");
+        stay_tuned(&mut mock);
         mock.expect(b"TN 1,0\r", b"TN 1,0\r");
         mock.expect(b"TN\r", b"TN 1,0\r");
         mock.expect(b"MD 0\r", b"MD 0,0\r");
@@ -279,8 +298,8 @@ async fn another_program_cannot_have_the_packets_at_this_port() -> TestResult {
 async fn another_program_keeps_its_band_after_a_refusal() -> TestResult {
     let mut mock = radio_102();
     mock.expect(b"TN\r", b"TN 2,0\r");
-    mock.expect(b"TN 2,1\r", b"N\r");
-    mock.expect(b"TN 2,1\r", b"N\r");
+    refuse(&mut mock, "TN 2,1");
+    refuse(&mut mock, "TN 2,1");
     mock.expect(b"MD 1\r", b"MD 1,1\r");
     let mut radio = Radio::new(mock);
     let refused = radio.start_kiss_on_other_port(Band::B).await;
@@ -298,8 +317,8 @@ async fn a_band_in_another_mode_than_fm_is_named() -> TestResult {
         let answer = format!("MD 0,{mode}\r");
         let mut mock = radio_102();
         mock.expect(b"TN\r", b"TN 0,0\r");
-        mock.expect(b"TN 2,0\r", b"N\r");
-        mock.expect(b"TN 2,0\r", b"N\r");
+        refuse(&mut mock, "TN 2,0");
+        refuse(&mut mock, "TN 2,0");
         mock.expect(b"MD 0\r", answer.as_bytes());
         mock.expect(b"MD 0\r", answer.as_bytes());
         let (mut radio, error) = refused(mock).await?;
@@ -320,8 +339,8 @@ async fn a_band_in_another_mode_than_fm_is_named() -> TestResult {
 async fn a_radio_that_transmits_is_not_told_to_use_fm() -> TestResult {
     let mut at_once = radio_102();
     at_once.expect(b"TN\r", b"TN 1,0\r");
-    at_once.expect(b"TN 2,0\r", b"N\r");
-    at_once.expect(b"TN 2,0\r", b"N\r");
+    refuse(&mut at_once, "TN 2,0");
+    refuse(&mut at_once, "TN 2,0");
     at_once.expect(b"MD 0\r", b"MD 0,0\r");
 
     // It had a part of a packet, and transmits this when KISS mode begins.
@@ -330,11 +349,14 @@ async fn a_radio_that_transmits_is_not_told_to_use_fm() -> TestResult {
     the_second_time.expect(b"TN 2,0\r", b"TN 2,0\r");
     the_second_time.expect(END, b"");
     the_second_time.expect(b"TN\r", b"TN 0,0\r");
-    the_second_time.expect(b"TN 2,0\r", b"N\r");
-    the_second_time.expect(b"TN 2,0\r", b"N\r");
+    refuse(&mut the_second_time, "TN 2,0");
+    refuse(&mut the_second_time, "TN 2,0");
     the_second_time.expect(b"MD 0\r", b"MD 0,3\r");
-    the_second_time.expect(b"TN 1,0\r", b"N\r");
-    the_second_time.expect(b"TN 1,0\r", b"N\r");
+    stay_tuned(&mut the_second_time);
+    refuse(&mut the_second_time, "TN 1,0");
+    the_second_time.expect(b"BC\r", b"BC 0,0\r");
+    the_second_time.expect(b"FQ 0\r", b"FQ 0,0145000000\r");
+    refuse(&mut the_second_time, "TN 1,0");
     the_second_time.expect(b"TN\r", b"TN 0,0\r");
 
     for (mock, when) in [(at_once, "at once"), (the_second_time, "the second time")] {
@@ -360,6 +382,7 @@ async fn another_answer_than_the_requested_one_is_an_error() -> TestResult {
         let mut mock = radio_102();
         mock.expect(b"TN\r", b"TN 0,0\r");
         mock.expect(b"TN 2,0\r", format!("{answer}\r").as_bytes());
+        mock.expect(b"ID\r", b"ID TM-D750\r");
         let (radio, error) = refused(mock).await?;
         assert!(
             matches!(
@@ -373,6 +396,38 @@ async fn another_answer_than_the_requested_one_is_an_error() -> TestResult {
         );
         radio.into_transport().assert_complete();
     }
+    Ok(())
+}
+
+/// The radio answers `TN` a second time when the next command was sent. The
+/// `ID` after that arrives in KISS mode, which does not answer it.
+#[tokio::test(start_paused = true)]
+async fn the_second_answer_to_a_reading_is_not_the_one_to_kiss_mode() -> TestResult {
+    let mut mock = radio_102();
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    mock.expect_reads(b"TN 2,0\r", [b"TN 0,0\r".to_vec(), b"TN 2,0\r".to_vec()]);
+    mock.expect(b"ID\r", b"");
+    mock.expect(END, b"");
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    mock.expect(b"TN 2,0\r", b"TN 2,0\r");
+    let kiss = Radio::new(mock).enter_kiss(Band::A).await?;
+    kiss.into_transport().assert_complete();
+    Ok(())
+}
+
+/// A port that does not answer `TN 2` can be in KISS mode, so it gets no other
+/// command.
+#[tokio::test(start_paused = true)]
+async fn nothing_follows_kiss_mode_that_is_not_answered() -> TestResult {
+    let mut mock = radio_102();
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    mock.expect(b"TN 2,0\r", b"");
+    let (radio, error) = refused(mock).await?;
+    assert!(
+        matches!(error, Error::LostEnteringKiss(_) | Error::Timeout { .. }),
+        "{error:?}"
+    );
+    radio.into_transport().assert_complete();
     Ok(())
 }
 
@@ -548,6 +603,31 @@ async fn to_end_kiss_mode_does_not_reach_another_port() -> TestResult {
         mock.expect(b"TN\r", b"TN 2,1\r");
     })
     .await
+}
+
+/// KISS mode can begin only after the call was dropped. An end that comes
+/// before that is lost.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_kiss_mode_waits_after_a_dropped_call() -> TestResult {
+    const MOMENT: Duration = Duration::from_millis(1);
+    let mut mock = radio_102();
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    mock.expect_hang(b"TN 2,0\r");
+    mock.expect(END, b"");
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    let mut radio = Radio::new(mock);
+    let begun = timeout(MOMENT, radio.start_kiss_on_other_port(Band::A)).await;
+    assert!(begun.is_err(), "the answer does not come");
+    let sent = radio.transport.writes().len();
+
+    let too_short = PORT_CHANGE.saturating_sub(MOMENT);
+    let ended = timeout(too_short, radio.end_kiss()).await;
+    assert!(ended.is_err(), "it waits");
+    assert_eq!(radio.transport.writes().len(), sent, "nothing is sent yet");
+
+    radio.end_kiss().await?;
+    radio.into_transport().assert_complete();
+    Ok(())
 }
 
 /// Somebody has set Menu 984 to another port during the session. This one takes

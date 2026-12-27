@@ -133,14 +133,13 @@ readings.
 ## Tune
 
 ```rust,no_run
-use kenwood_tmd750::types::{Frequency, TuningMode};
+use kenwood_tmd750::types::Frequency;
 use kenwood_tmd750::{Band, TmD750};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tm_d750 = TmD750::find()?;
     let mut radio = tm_d750.connect().await?;
-    radio.set_tuning_mode(Band::A, TuningMode::Vfo).await?;
     radio.set_frequency(Band::A, Frequency::from_mhz_str("146.520")?).await?;
     println!("Band A: {}", radio.get_channel_record(Band::A).await?);
     Ok(())
@@ -152,9 +151,10 @@ power, channels, D-STAR callsigns, TNC, beacon, VOX, GPS and clock. Each setter
 reads the value back. `Radio::transmit_for` transmits, and
 `Radio::send_aprs_beacon` sends a beacon.
 
-The same methods work over Bluetooth: open the connection with
-[`kenwood-transport`](https://github.com/swiftraccoon/kenwood/tree/main/crates/kenwood-transport)
-and give it to `Radio::new_bluetooth`. The one-call API needs USB.
+All of this works over Bluetooth, too. With the feature `bluetooth`,
+`TmD750::bluetooth` finds a paired radio on macOS, and `TmD750::bluetooth_at`
+takes its address, on macOS and Linux. On Windows a paired radio has a COM port:
+give that to `TmD750::at`.
 
 ## Send and receive packets
 
@@ -254,7 +254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   needs `Change::allow_transmit` or `Change::allow_disconnect`.
 - Writing needs firmware 1.02 or 1.03 and the type `K,2,1`.
 
-No write is tried again or taken back by itself. If a call fails, its error says
+A call that fails is neither repeated nor taken back by itself. Its error says
 whether anything was written, which settings are in doubt, where the backup is
 and what to do next. While a call has stopped the radio, no other program may
 use it, not even over Bluetooth: what it sends can end the transfer. When both
@@ -267,6 +267,13 @@ meanwhile, and does not begin if another program has it.
   fewer operations than those on 1.02.
   [`HARDWARE.md`] lists what was tried on it, and what never was.
 - You are responsible for what you transmit.
+- Do not turn the tuning dial in the moment when a program begins to transmit,
+  turns on APRS mode, switches the attenuator or erases a channel. The firmware,
+  running in an emulator, then answered nothing until it was started again. The
+  library waits until nobody tunes the radio, but cannot see what comes next.
+- In D-STAR data mode (the keys F, then FROM), with a band in DV or DR mode, the
+  radio transmits what a program sends to the port of Menu 985, commands too.
+  Let that menu name a port that no program uses for commands.
 - The API is experimental and changes without notice.
 
 [`HARDWARE.md`]: https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750/HARDWARE.md

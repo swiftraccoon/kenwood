@@ -25,6 +25,7 @@ fn bytes(name: &str) -> Vec<u8> {
         "variant" => b"TY K,2,1\r".to_vec(),
         "0M" => b"0M\r".to_vec(),
         "?" => b"?\r".to_vec(),
+        "text" => b"Hello from W1AW\r".to_vec(),
         "position" => b"$GPGGA,000000,,,,,0,,,,,,,,*7A\r\n".to_vec(),
         "06" => vec![ACK],
         "long" => LONG_ACK.to_vec(),
@@ -67,6 +68,50 @@ async fn the_session_begins_when_the_radio_is_in_programming_mode() -> TestResul
             &[("enter", ""), ("identify", ""), ("06", "3:15")],
             1503,
         ),
+        (
+            "a late answer to an earlier command stands in front of the reply",
+            &[("enter", "3:model 970:0M")],
+            970,
+        ),
+        (
+            "the data of a D-STAR call stands in front of the reply",
+            &[("enter", "3:text 970:0M")],
+            970,
+        ),
+        (
+            "the entry was put aside until the next command",
+            &[("enter", ""), ("identify", "250:0M")],
+            1450,
+        ),
+        (
+            "the same, and the radio answers that command first",
+            &[("enter", ""), ("identify", "3:model 970:0M")],
+            2170,
+        ),
+        (
+            "the same, and the entry ends while the radio is asked again",
+            &[
+                ("enter", ""),
+                ("identify", "850:0M"),
+                ("06", ""),
+                ("long", ""),
+                ("06", ""),
+                ("06", "3:15"),
+            ],
+            2103,
+        ),
+        (
+            "the same, and the entry ends after that",
+            &[
+                ("enter", ""),
+                ("identify", "970:0M"),
+                ("06", ""),
+                ("long", ""),
+                ("06", ""),
+                ("06", "3:15"),
+            ],
+            2173,
+        ),
     ];
     for (case, steps, milliseconds) in cases {
         let page: &[Step] = &[("read", "20:page"), ("06", "3:06")];
@@ -98,10 +143,8 @@ async fn a_radio_that_only_answers_commands_has_ignored_the_entry() -> TestResul
         matches!(result, Err(Error::Mcp(McpError::EntryIgnored))),
         "{result:?}"
     );
-    assert_eq!(
-        started.elapsed(),
-        ENTRY_ANSWER_TIME + Duration::from_millis(3)
-    );
+    let answered = ENTRY_ANSWER_TIME + Duration::from_millis(3);
+    assert_eq!(started.elapsed(), answered + ENTRY_ANSWER_TIME);
     let session = radio.mcp_session().map(drop);
     assert!(
         matches!(session, Err(Error::Mcp(McpError::SessionNotActive))),

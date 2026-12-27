@@ -8,7 +8,7 @@ use kenwood_transport::Transport;
 use tokio::time::Instant;
 
 use crate::checks::commands::BANDS;
-use crate::checks::{Failure, Findings, TestResult, commands, records, steps, tuning};
+use crate::checks::{Failure, Findings, TestResult, commands, random, records, steps, tuning};
 use crate::support::{check_commands, connected, on_a_radio_like_new};
 
 #[tokio::test]
@@ -31,15 +31,18 @@ async fn every_command_works() -> TestResult {
                 steps::steps_go_on_in_the_next_segment,
                 steps::a_channel_is_recalled_from_every_tuning_mode,
                 steps::a_band_has_a_channel_only_in_memory_mode,
+                steps::a_channel_in_use_changes_only_with_its_band,
                 commands::each_band_takes_every_value,
                 volumes_are_set,
                 commands::the_whole_radio_takes_every_value,
                 commands::steps_are_as_large_as_the_step_size,
                 commands::settings_take_their_values,
                 commands::the_packet_mode_changes,
+                commands::the_packet_mode_of_a_hidden_band_ends,
                 commands::weather_channels_are_read_and_recalled,
                 the_clock_goes_on_afterwards,
                 tuning::a_band_is_tuned_from_every_state,
+                tuning::a_frequency_is_set_from_every_tuning_mode,
                 tuning::a_tuned_band_keeps_a_step_that_fits,
                 tuning::offset_tone_and_reverse_are_set_in_vfo_mode,
                 tuning::narrow_fm_stays_on_band_b_when_it_was_tuned,
@@ -47,6 +50,7 @@ async fn every_command_works() -> TestResult {
                 tuning::the_raster_of_the_air_band_is_exact,
                 tuning::band_b_can_be_at_524_mhz,
                 tuning::a_band_receives_what_the_library_says,
+                random::each_call_changes_what_it_says,
                 vfos_take_every_record,
                 records::a_record_is_exact_after_every_other_range,
                 records::program_scan_channels_are_written,

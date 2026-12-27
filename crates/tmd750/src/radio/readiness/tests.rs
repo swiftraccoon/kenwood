@@ -395,6 +395,14 @@ fn silent_script() -> MockTransport {
     script
 }
 
+/// Answer neither `command` nor the `ID`s that follow it.
+fn fall_silent_at(command: &[u8], script: &mut MockTransport) {
+    script.expect_hang(command);
+    for _ in 0..3 {
+        script.expect_hang(b"ID\r");
+    }
+}
+
 async fn readiness(
     host: &mut FakeHost,
     cancelled: &AtomicBool,
@@ -476,17 +484,20 @@ async fn an_incomplete_or_strange_answer_is_asked_for_again() -> TestResult {
     partial.expect_partial_then_hang(b"ID\r", b"ID TM-");
     let mut firmware = MockTransport::new();
     firmware.expect(b"ID\r", b"ID TM-D750\r");
-    firmware.expect_hang(b"FV\r");
+    fall_silent_at(b"FV\r", &mut firmware);
     let mut radio_type = MockTransport::new();
     radio_type.expect(b"ID\r", b"ID TM-D750\r");
     radio_type.expect(b"FV\r", b"FV 1.02\r");
-    radio_type.expect_hang(b"TY\r");
+    fall_silent_at(b"TY\r", &mut radio_type);
     let mut ended = MockTransport::new();
     ended.expect_eof(b"ID\r");
     let mut cases: Vec<(MockTransport, &[&[u8]])> = vec![
         (partial, &[b"ID\r"]),
-        (firmware, &[b"ID\r", b"FV\r"]),
-        (radio_type, IDENTITY_WRITES),
+        (firmware, &[b"ID\r", b"FV\r", b"ID\r", b"ID\r", b"ID\r"]),
+        (
+            radio_type,
+            &[b"ID\r", b"FV\r", b"TY\r", b"ID\r", b"ID\r", b"ID\r"],
+        ),
         (ended, &[b"ID\r"]),
     ];
     // Only a refused `ID` is sent once more, on the same connection.
@@ -735,13 +746,17 @@ async fn attempt_and_cleanup_time_consume_the_shared_retry_budget() -> TestResul
 
 #[tokio::test(start_paused = true)]
 async fn a_strange_or_missing_gateway_reply_is_asked_for_again() -> TestResult {
+    let and = |ids: usize| [GATEWAY_WRITES, &vec![&b"ID\r"[..]; ids]].concat();
     let mut silent = ready_script();
-    silent.expect_hang(b"GW\r");
-    let mut scripts = vec![silent];
-    for reply in [b"GW invalid\r".as_slice(), b"N\r", b"MD 0,0\r"] {
-        scripts.push(gateway_script(reply));
-    }
-    for script in scripts {
+    fall_silent_at(b"GW\r", &mut silent);
+    let mut refused = gateway_script(b"N\r");
+    refused.expect(b"ID\r", b"ID TM-D750\r");
+    for (script, writes) in [
+        (silent, and(3).as_slice()),
+        (refused, &and(1)),
+        (gateway_script(b"GW invalid\r"), GATEWAY_WRITES),
+        (gateway_script(b"MD 0,0\r"), GATEWAY_WRITES),
+    ] {
         let mut host = FakeHost::new([script, gateway_script(b"GW 0\r")]);
         let report = gateway_readiness(&mut host, &AtomicBool::new(false)).await?;
         assert!(report.succeeded(), "{report:?}");
@@ -749,7 +764,7 @@ async fn a_strange_or_missing_gateway_reply_is_asked_for_again() -> TestResult {
         let failed = failed.connection.as_ref().ok_or("no first connection")?;
         assert_eq!(failed.gateway, None);
         assert!(failed.released(), "{failed:?}");
-        host.assert_wire(&[GATEWAY_WRITES, GATEWAY_WRITES])?;
+        host.assert_wire(&[writes, GATEWAY_WRITES])?;
     }
     Ok(())
 }

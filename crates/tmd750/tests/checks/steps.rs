@@ -3,8 +3,8 @@
 use std::iter;
 
 use kenwood_tmd750::types::{
-    Band, BandControl, CurrentMemorySelector, Frequency, MemoryChannelAddress, OperatingMode,
-    SelectableMode, StepCount, StepDirection, StepSize, Stepped, Tuning, TuningMode,
+    Band, BandControl, BandDisplay, CurrentMemorySelector, Frequency, MemoryChannelAddress,
+    OperatingMode, SelectableMode, StepCount, StepDirection, StepSize, Stepped, Tuning, TuningMode,
     WeatherChannel,
 };
 use kenwood_tmd750::{Error, Radio};
@@ -192,6 +192,14 @@ pub(crate) async fn steps_in_memory_mode_go_from_channel_to_channel<T: Transport
             let current = radio.get_current_channel(band).await;
             findings.equal(&what, current, &expected.channel);
         }
+        // Only a step leads to the priority channel, also when there is one.
+        let before = radio.get_current_channel(band).await?;
+        let refused = radio
+            .recall_channel(band, MemoryChannelAddress::Priority)
+            .await;
+        findings.refused(format!("the priority channel on band {band}"), refused);
+        let current = radio.get_current_channel(band).await;
+        findings.equal("after the priority channel", current, &before);
         radio.set_tuning_mode(band, TuningMode::Vfo).await?;
     }
     Ok(())
@@ -234,9 +242,9 @@ pub(crate) async fn steps_in_dr_mode_go_from_repeater_to_repeater<T: Transport>(
     Ok(())
 }
 
-/// A stored channel is recalled. One that is empty, or that the band does not
-/// receive, leaves the band as it was. The radio has a repeater for DR mode,
-/// and channel 500 is empty.
+/// A stored channel is recalled. One that is empty, that the band does not
+/// receive, or that the radio refuses leaves the band as it was. The radio has
+/// a repeater for DR mode, and channel 500 is empty.
 pub(crate) async fn a_channel_is_recalled_from_every_tuning_mode<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -271,6 +279,10 @@ pub(crate) async fn a_channel_is_recalled_from_every_tuning_mode<T: Transport>(
                     format!("{what}: {refused:?}"),
                 );
             }
+            let refused = radio
+                .recall_channel(band, MemoryChannelAddress::Priority)
+                .await;
+            findings.refused(format!("{what}: the priority channel"), refused);
             findings.equal(&what, radio.get_tuning_mode(band).await, &mode);
             findings.equal(&what, radio.get_frequency(band).await, &before);
 
@@ -284,6 +296,64 @@ pub(crate) async fn a_channel_is_recalled_from_every_tuning_mode<T: Transport>(
     }
     let recalled = radio.recall_channel(Band::B, only_on_b).await;
     let _done = findings.value("300 MHz", recalled);
+    Ok(())
+}
+
+/// A band follows a change of the channel that it is on, or that it was on
+/// before CALL mode. When it cannot, because it is hidden or does not receive
+/// the frequency, the channel stays as it was. The radio would answer nothing
+/// more otherwise.
+pub(crate) async fn a_channel_in_use_changes_only_with_its_band<T: Transport>(
+    radio: &mut Radio<T>,
+    findings: &mut Findings,
+) -> TestResult {
+    let channel = MemoryChannelAddress::regular(21)?;
+    let other = MemoryChannelAddress::regular(22)?;
+    let first = fm(145_500_000)?;
+    let second = fm(146_520_000)?;
+    let only_on_b = fm(300_000_000)?;
+    for (band, shown) in [(Band::A, Band::B), (Band::B, Band::A)] {
+        for mode in [TuningMode::Memory, TuningMode::Call] {
+            let what = format!("band {band} in {mode} mode");
+            let _tuned = radio.tune(shown, &first).await?;
+            let _kept = radio.write_memory_channel(channel, first).await?;
+            radio.recall_channel(band, channel).await?;
+            radio.set_tuning_mode(band, mode).await?;
+            let is_in_use = |changed: &Result<(), Error>| matches!(changed, Err(Error::ChannelInUse { band: on, .. }) if *on == band);
+
+            if band == Band::A {
+                let write = radio.write_memory_channel(channel, only_on_b);
+                let refused = write.await.map(drop);
+                findings.holds(is_in_use(&refused), format!("{what}: {refused:?}"));
+            }
+            let roles = BandControl {
+                control: shown,
+                ptt: shown,
+            };
+            radio.set_band_control(roles).await?;
+            radio.set_band_display(BandDisplay::Single).await?;
+            let write = radio.write_memory_channel(channel, second);
+            let refused = write.await.map(drop);
+            findings.holds(is_in_use(&refused), format!("{what}, hidden: {refused:?}"));
+            let refused = radio.clear_memory_channel(channel).await;
+            findings.holds(is_in_use(&refused), format!("{what}, hidden: {refused:?}"));
+            let kept = radio.get_memory_channel(channel).await;
+            findings.equal(&what, kept, &Some(first.into()));
+            let free = radio.write_memory_channel(other, second).await;
+            let _done = findings.value(format!("{what}: another channel"), free);
+
+            radio.set_band_display(BandDisplay::Dual).await?;
+            let write = radio.write_memory_channel(channel, second).await;
+            let _done = findings.value(&what, write);
+            let frequency = radio.get_frequency(band).await;
+            findings.equal(&what, frequency, &second.frequency);
+            let mode = radio.get_tuning_mode(band).await;
+            findings.equal(&what, mode, &TuningMode::Memory);
+            let _done = findings.value(&what, radio.clear_memory_channel(channel).await);
+            let mode = radio.get_tuning_mode(band).await;
+            findings.equal(&what, mode, &TuningMode::Vfo);
+        }
+    }
     Ok(())
 }
 

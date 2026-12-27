@@ -319,6 +319,38 @@ pub(crate) async fn the_packet_mode_changes<T: Transport>(
     Ok(())
 }
 
+/// The TNC is off for the time that its band is hidden. Turned off on the other
+/// band, it stays off. The caller has set the manual beacon method.
+pub(crate) async fn the_packet_mode_of_a_hidden_band_ends<T: Transport>(
+    radio: &mut Radio<T>,
+    findings: &mut Findings,
+) -> TestResult {
+    for (shown, hidden) in [(Band::A, Band::B), (Band::B, Band::A)] {
+        let what = format!("band {hidden} is hidden");
+        let roles = BandControl {
+            control: shown,
+            ptt: shown,
+        };
+        let off = |data_band| TncState {
+            mode: TncMode::Off,
+            data_band,
+        };
+        radio.set_band_display(BandDisplay::Dual).await?;
+        radio.set_band_control(roles).await?;
+        radio.set_tnc_mode(SelectableTncMode::Aprs, hidden).await?;
+        radio.set_band_display(BandDisplay::Single).await?;
+        findings.equal(&what, radio.get_tnc_mode().await, &off(hidden));
+        let set = radio.set_tnc_mode(SelectableTncMode::Off, shown).await;
+        let _done = findings.value(&what, set);
+        findings.equal(&what, radio.get_tnc_mode().await, &off(shown));
+        radio.set_band_display(BandDisplay::Dual).await?;
+        let what = format!("band {hidden} is shown again");
+        findings.equal(&what, radio.get_tnc_mode().await, &off(shown));
+        radio.set_tnc_mode(SelectableTncMode::Off, hidden).await?;
+    }
+    Ok(())
+}
+
 /// The ten weather channels, on both bands.
 pub(crate) async fn weather_channels_are_read_and_recalled<T: Transport>(
     radio: &mut Radio<T>,

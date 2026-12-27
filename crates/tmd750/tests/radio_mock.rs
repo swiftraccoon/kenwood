@@ -40,6 +40,17 @@ fn scripted_live_identity(mock: &mut MockTransport) {
     mock.expect(b"TY\r", b"TY K,2,1\r");
 }
 
+/// Another answer to `line` than one that confirms it. An `ID` finds out
+/// whether that was the only one. A line that sets a value is then sent once
+/// more.
+fn answered_otherwise(mock: &mut MockTransport, line: &str, answer: &str) {
+    mock.expect(
+        format!("{line}\r").into_bytes(),
+        format!("{answer}\r").into_bytes(),
+    );
+    mock.expect(b"ID\r", b"ID TM-D750\r");
+}
+
 fn read_reply(page: Page, data: &[u8]) -> Vec<u8> {
     let mut reply = Header::write_request(page).to_vec();
     reply.extend_from_slice(data);
@@ -167,7 +178,9 @@ async fn mode_selection_refuses_an_unqualified_radio_type_before_writing() -> Te
 async fn mode_selection_refuses_a_mismatched_write_echo_before_readback() -> TestResult {
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
-    mock.expect(b"MD 0,1\r", b"MD 0,0\r");
+    for _ in 0..2 {
+        answered_otherwise(&mut mock, "MD 0,1", "MD 0,0");
+    }
     let mut radio = Radio::new(mock);
     let result = radio.set_operating_mode(Band::A, SelectableMode::Dv).await;
     assert!(
@@ -189,8 +202,8 @@ async fn mode_selection_refuses_a_mismatched_write_echo_before_readback() -> Tes
 async fn mode_selection_reports_a_rejected_or_unavailable_write() -> TestResult {
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
-    mock.expect(b"MD 0,1\r", b"N\r");
-    mock.expect(b"MD 0,1\r", b"N\r");
+    answered_otherwise(&mut mock, "MD 0,1", "N");
+    answered_otherwise(&mut mock, "MD 0,1", "N");
     let mut radio = Radio::new(mock);
     let result = radio.set_operating_mode(Band::A, SelectableMode::Dv).await;
     assert!(
@@ -206,8 +219,7 @@ async fn mode_selection_reports_a_rejected_or_unavailable_write() -> TestResult 
 
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
-    mock.expect(b"MD 0,1\r", b"?\r");
-    mock.expect(b"ID\r", b"ID TM-D750\r");
+    answered_otherwise(&mut mock, "MD 0,1", "?");
     let mut radio = Radio::new(mock);
     let result = radio.set_operating_mode(Band::A, SelectableMode::Dv).await;
     assert!(
@@ -263,6 +275,7 @@ async fn verified_setters_apply_the_gate_then_echo_then_readback() -> TestResult
 
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
+    mock.expect(b"VM 0\r", b"VM 0,0\r");
     mock.expect(b"FQ 0,0145200000\r", b"FQ 0,0145200000\r");
     mock.expect(b"FQ 0\r", b"FQ 0,0145200000\r");
     mock.expect(b"PC 1,2\r", b"PC 1,2\r");
@@ -335,7 +348,9 @@ async fn dstar_callsign_write_refuses_a_mismatched_echo() -> TestResult {
     scripted_live_identity(&mut mock);
     // A truncated memo echo is not the requested entry, so the write is a
     // protocol error and no readback follows.
-    mock.expect(b"DC 6,KQ4NIT,RIG\r", b"DC 6,KQ4NIT,RI\r");
+    for _ in 0..2 {
+        answered_otherwise(&mut mock, "DC 6,KQ4NIT,RIG", "DC 6,KQ4NIT,RI");
+    }
     let mut radio = Radio::new(mock);
     let result = radio
         .set_dstar_callsign(&DstarCallsignEntry::new(
@@ -389,7 +404,9 @@ async fn aprs_callsign_write_refuses_a_mismatched_echo() -> TestResult {
     scripted_live_identity(&mut mock);
     // The radio echoes the callsign without the SSID, so the write is not the
     // requested identity and no readback follows.
-    mock.expect(b"CS KQ4NIT-9\r", b"CS KQ4NIT\r");
+    for _ in 0..2 {
+        answered_otherwise(&mut mock, "CS KQ4NIT-9", "CS KQ4NIT");
+    }
     let mut radio = Radio::new(mock);
     let result = radio
         .set_aprs_callsign(&AprsCallsign::new("KQ4NIT-9")?)
@@ -423,7 +440,7 @@ async fn typed_reads_cover_the_remaining_state() -> TestResult {
         b"FO 0\r",
         b"FO 0,0145190000,0000600000,2,2,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00\r",
     );
-    mock.expect(b"ME 000\r", b"N\r");
+    answered_otherwise(&mut mock, "ME 000", "N");
     mock.expect(b"DC 1\r", b"DC 1,,\r");
     mock.expect(b"DS\r", b"DS 1\r");
     mock.expect(b"AS\r", b"AS 0\r");
@@ -586,6 +603,10 @@ async fn tnc_mode_writes_echo_and_read_back() -> TestResult {
 
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
+    // APRS mode begins when nobody tunes the radio.
+    mock.expect(b"BC\r", b"BC 0,0\r");
+    mock.expect(b"FQ 0\r", b"FQ 0,0145000000\r");
+    mock.expect(b"FQ 0\r", b"FQ 0,0145000000\r");
     mock.expect(b"TN 1,1\r", b"TN 1,1\r");
     mock.expect(b"TN\r", b"TN 1,1\r");
     mock.expect(b"TN 0,0\r", b"TN 0,0\r");
@@ -599,6 +620,23 @@ async fn tnc_mode_writes_echo_and_read_back() -> TestResult {
         TncMode::Aprs,
         "a selectable mode names its reported mode"
     );
+    Ok(())
+}
+
+/// APRS mode was on for the hidden band B, and goes on at band A.
+#[tokio::test]
+async fn the_tnc_is_turned_off_again_when_it_goes_on() -> TestResult {
+    use kenwood_tmd750::types::SelectableTncMode;
+
+    let mut mock = MockTransport::new();
+    scripted_live_identity(&mut mock);
+    mock.expect(b"TN 0,0\r", b"TN 0,0\r");
+    mock.expect(b"TN\r", b"TN 1,0\r");
+    mock.expect(b"TN 0,0\r", b"TN 0,0\r");
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    let mut radio = Radio::new(mock);
+    radio.set_tnc_mode(SelectableTncMode::Off, Band::A).await?;
+    radio.into_transport().assert_complete();
     Ok(())
 }
 
@@ -631,8 +669,12 @@ async fn vox_writes_echo_read_back_and_settle_before_returning() -> TestResult {
 async fn an_aprs_beacon_request_sends_be_and_requires_its_acknowledgement() -> TestResult {
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
+    // Another program has changed the volume, so the next command is carried out
+    // twice.
+    mock.expect(b"ID\r", b"ID TM-D750\rID TM-D750\r");
     mock.expect(b"BE\r", b"BE\r");
-    mock.expect(b"BE\r", b"N\r");
+    mock.expect(b"ID\r", b"ID TM-D750\r");
+    answered_otherwise(&mut mock, "BE", "N");
     let mut radio = Radio::new(mock);
     radio.send_aprs_beacon().await?;
     let refused = radio.send_aprs_beacon().await;
@@ -660,7 +702,7 @@ async fn volume_is_read_and_set_per_band() -> TestResult {
     mock.expect(b"ID\r", b"ID TM-D750\rID TM-D750\r");
     mock.expect(b"AG 1\r", b"AG 1,100\r");
     mock.expect(b"AG 0,000\r", b"AG 0,000\r");
-    mock.expect(b"ID\r", b"ID TM-D750\rID TM-D750\r");
+    mock.expect(b"TY\r", b"TY K,2,1\rTY K,2,1\r");
     mock.expect(b"AG 0\r", b"AG 0,097\r");
     let mut radio = Radio::new(mock);
     assert_eq!(radio.get_volume(Band::B).await?, VolumeLevel::new(97)?);
@@ -715,9 +757,10 @@ async fn a_caller_written_line_passes_the_write_gate_and_returns_its_reply() -> 
     scripted_live_identity(&mut mock);
     mock.expect(b"EB\r", b"EB 1\r");
     mock.expect(b"XX 7\r", b"XX 7\r");
-    mock.expect(b"ZZ\r", b"?\r");
-    mock.expect(b"ID\r", b"ID TM-D750\r");
+    answered_otherwise(&mut mock, "ZZ", "?");
+    // After some lines that it refuses, the radio answers the `ID` twice.
     mock.expect(b"YY\r", b"N\r");
+    mock.expect(b"TY\r", b"TY K,2,1\r");
     let mut radio = Radio::new(mock);
     assert_eq!(
         radio.send_cat_line(&CatLine::new("EB")?).await?,
@@ -867,7 +910,9 @@ async fn a_clock_write_refuses_any_other_readback_and_a_different_echo() -> Test
 
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
-    mock.expect(b"RT 261231235959\r", b"RT 261231235958\r");
+    for _ in 0..2 {
+        answered_otherwise(&mut mock, "RT 261231235959", "RT 261231235958");
+    }
     let mut radio = Radio::new(mock);
     let result = radio.set_real_time_clock(clock).await;
     assert!(

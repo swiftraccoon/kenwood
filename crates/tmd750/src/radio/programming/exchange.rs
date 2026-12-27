@@ -463,7 +463,7 @@ impl<T: Transport> McpSession<'_, T> {
     }
 
     /// Wait for more bytes, and return `false` when none have come by `end`.
-    async fn received_until(&mut self, end: Instant) -> Result<bool, Error> {
+    pub(super) async fn received_until(&mut self, end: Instant) -> Result<bool, Error> {
         timeout_at(end, self.radio.receive_more())
             .await
             .map_or(Ok(false), |received| received.map(|()| true))

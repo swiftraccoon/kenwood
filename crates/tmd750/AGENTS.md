@@ -34,33 +34,68 @@
 ## CAT contracts (firmware 1.02, type `K,2,1`, panel USB)
 
 - One command, one reply: `Radio::command` reads until a line answers the
-  command (`?`, `N`, or the typed reply with matching band, address or slot),
-  skipping at most `MAX_STALE_LINES` other lines, and after a `?` the next
-  `REJECTION_SETTLE_COMMANDS` commands discard what follows their reply within
-  `REPEAT_WINDOW`: the radio repeats the reply to the command after certain
-  rejected ones (`AI`, `BL`, `FS`, `FT`; after `FR` and `GM` it repeats the
-  `?`). Lines that the radio sends by itself (`PcOutput::from_line`) can come
-  between a command and its reply, and up to the `0M` of programming mode. They
-  count as no stale line and are kept for `Radio::next_output`; every new wait
-  for a reply goes through `reply_line`. No unconditional pre-write drain: every
-  transport read is a capture-transcript record in the REPL.
+  command (`?`, `N`, or the typed reply with matching band, address or slot).
+  After an `AG` write, and after some of the lines that it refuses (`AI`, `FS`
+  and others), the radio carries out and answers the next command twice,
+  whichever port that comes from. For some 15 ms after an `AG` at one port it
+  can put a command aside until the next one comes, or lose it, when programs at
+  two ports send. Its `?` can be for the line of another program. So
+  `radio/exchange.rs` sends an `ID` after every answer that does not confirm the
+  command (`?`, `N`, another value than the one sent), after `PATIENCE` without
+  an answer, and after every `AG` write: what comes before the answer to it
+  belongs to the command or to something earlier. While the answer to an earlier
+  `ID` can still come, it sends a `TY` in its place, and the other way round
+  (`Question`). A command that was not answered then was lost, and is sent again
+  when `Command::may_be_repeated`. After any other the second question follows,
+  because the radio can answer the first one before what it had put aside. A
+  question that is not answered for `PATIENCE` is sent again as well, up to
+  `TRIES` in all.
+- Lines that the radio sends by itself (`PcOutput::from_line`) can come between
+  a command and its reply, and up to the `0M` of programming mode. They are kept
+  for `Radio::next_output`; every new wait for a reply goes through
+  `reply_line`. Before each command `take_arrived` discards the late answers to
+  earlier ones. A read that finds nothing there is dropped, and so leaves no
+  record in a capture transcript of the REPL.
+- During a scan the radio answers the first write with `N` and ends the scan. So
+  a write that gets `N` is sent once more after `SCAN_END`, and so is one that
+  gets another value, which can be the late answer to an earlier reading. A
+  step, `TX`, `BE`, `SR` and a line of the caller are not
+  (`Command::is_sent_again_after`).
+- Four commands stop the radio from answering at every port, until it is
+  switched off, when it gets them while someone tunes it: `TX`, `TN 1`,
+  `RA band,value` and an `ME nnn,` that erases a channel. So each of them waits
+  until the control band has kept its frequency for `TUNING_TIME`
+  (`Command::needs_a_band_at_rest`). A method that checks something before it
+  sends one calls `ready_at_rest` first, so that little time passes between the
+  check and the command.
+- An `ME` for a channel that a hidden band is on, or whose new frequency its
+  band does not receive, does the same, some of them only with the next `ME`. In
+  CALL mode a band is still on the channel from before. So every `ME` that
+  changes a channel goes through `change_channel` or `require_bands_follow`,
+  which return `Error::ChannelInUse`. An `N` can have ended a scan on that very
+  channel, so the check comes again before the second try.
 - Every setter runs the firmware/type gate, requires an exact echo, then reads
   back. Wire domains were established by writing every value and observing the
   rejection of the next; a label the radio did not confirm is marked in the
   type's doc. Tone and DCS fields are indexes into the tables of
   `kenwood-schema`; the four `LC` values do the same. `FQ` outside a band's
   ranges is never `N`: the radio tunes and echoes a nearby in-range frequency,
-  so `set_frequency` errs after the VFO moved. `FO band,<18 fields>` replaces
-  the VFO record and echoes it in the read form, with an empty URCALL as
-  `CQCQCQ`. `FO`, `MD` and `SF` writes are `N` outside VFO tuning mode.
+  so `set_frequency` refuses such a one before it sends anything.
+  `FO band,<18 fields>` replaces the VFO record and echoes it in the read form,
+  with an empty URCALL as `CQCQCQ`. `FO`, `MD` and `SF` writes are `N` outside
+  VFO tuning mode. `FQ` is not: it tunes a band in Memory or DR mode, which then
+  goes on reporting that mode. So `set_frequency` and `tune` go to VFO mode
+  first.
 - Transmit-capable commands live in `radio/transmit.rs`. `TX` answers with the
   control band, not the PTT band that transmits; `RX` answers `RX` keyed or not;
   `BE` answers `BE` in APRS mode and `N` with the TNC off; `TN 1,band` is APRS
   mode; a `VX` write sent right after a `VX` readback is `N`, so `set_vox` waits
-  `VOX_SETTLE`; `PS 0` is `?`. `RX` is admitted on a CAT-uncertain connection
-  (`release_command`), and `transmit_until` sends it after every `TX` failure
-  except a refusal. A `BT 1` echo takes up to 2.2 s and holds up both ports:
-  hence `BLUETOOTH_WRITE_TIMEOUT` and `REPLY_TIME`.
+  `VOX_SETTLE`; `PS 0` is `?`. After a `TX` with a PTT band that `DL 1` hides,
+  the radio answers nothing until it is switched off, so `Radio::key` never
+  sends that. `RX` is admitted on a CAT-uncertain connection
+  (`release_command`), and `transmit_until` sends it after every `TX` that
+  failed, a refused one too. A `BT 1` echo takes up to 2.2 s and holds up both
+  ports: hence `BLUETOOTH_WRITE_TIMEOUT` and the length of `DEFAULT_TIMEOUT`.
 - `radio/kiss.rs` is the only way into KISS mode. `TN 2,band` is answered; then
   the port that Menu 984 names has the packets and takes no commands, while the
   other ports go on. The panel's USB port was lost once right after it.
@@ -86,7 +121,7 @@
 - `ME` and `MR` take three-character selectors. `MR band` reports `AP ` for the
   APRS channel, which both refuse, and `A01`-`A10` for a weather channel, which
   both accept and whose URCALL arrives as eight `0xFF` bytes.
-- A reading may never cost the connection: `await_reply` keeps it ready after a
+- A reading may never cost the connection: `await_answer` keeps it ready after a
   whole reply line with an unknown value.
 - `ME addr,<20 fields>` stores a channel, keeps its name and resets a regular
   channel's group to its hundreds digit (echo exact; readback identical except
@@ -96,9 +131,8 @@
 - `DC slot,callsign,memo` and `CS callsign` store their text verbatim and
   unpadded (a comma cannot be carried, so `DstarCallsignEntry` rejects it);
   `DC slot,,` is an unset or cleared MY slot, and an unconfigured `CS` reads
-  `NOCALL` (`N` for a lowercase base or `-0`, `?` for an over-length base). `DC`
-  is the list of six own callsigns, each with a memo, and `DS` selects the one
-  in use.
+  `NOCALL` (`N` for a lowercase or over-length base and for `-0`). `DC` is the
+  list of six own callsigns, each with a memo, and `DS` selects the one in use.
 - With PM Off active, `DC` slot N is image `0x50004 + 12 × (N − 1)` (8 callsign
   + 4 memo bytes, NUL padded) and `DS` is `0x50003` (zero-based), outside the
   registry. The DV Gateway MY list (`dv.MyCallsignDvGatewayList`, written by
@@ -107,21 +141,30 @@
   callsign in six bytes and `-SSID` in the next three, both NUL padded, which
   `FieldDescriptor` joins and splits.
 - Native Bluetooth holds a connection's first reply until about 5 s after the
-  previous close, or 20 to 22 s after an MCP exit ACK. Construct with
-  `Radio::new_bluetooth`, or after an exit `Radio::new_bluetooth_after_exit`;
+  previous close, or 20 to 22 s after an MCP exit ACK. `Radio::new` gives it
+  `BLUETOOTH_FIRST_REPLY_TIMEOUT`. After an exit, give the time from
+  `bluetooth_first_reply_timeout_after_exit` to `Radio::set_next_reply_timeout`;
   never a longer regular deadline.
 - `EB` is the DATA connector's band (Menu 987) and `ES` its speed (Menu 988).
   `AG band,level` is a band's receive volume; bare `AG` is `?`. The radio takes
   the volume and squelch level of both bands from the panel's controls at every
-  start, so what `AG` and `SQ` set is gone after a programming session. The
-  radio answers the command after an `AG` write twice, whichever port it comes
-  from, and may carry it out twice: only a read may follow (`set_volume` reads
-  back, `send_cat_line` sends `ID`), and never send `AG` writes in a tight loop,
-  which stopped a radio until both USB ports came back. An accepted `SR n` reset
-  drops both USB ports at once without a reply: never send `SR 1` or `SR 2` to a
-  radio in a test. Never send `US` (no CAT until a power cycle) or `0G` (leaves
-  normal operation). `CatLine` refuses `SR`, `US` and `0G`, and `TX` and `0M`,
-  which have methods.
+  start, so what `AG` and `SQ` set is gone after a programming session. Only a
+  reading may follow an `AG` write, because the radio carries that out twice.
+  Never send `AG` writes in a tight loop, which stopped a radio until both USB
+  ports came back.
+  An accepted `SR n` reset drops both USB ports at once without a reply: never
+  send `SR 1` or `SR 2` to a radio in a test. Never send `US` (no CAT until a
+  power cycle) or `0G` (leaves normal operation). `CatLine` refuses both, `GE`
+  (no answer), and what has a method: `0M`, `BE`, `SR`, `TN 2` and `TX`.
+- `UP nnn` and `DW nnn` take a count from 001 to 100, in three digits, and act
+  on the control band (first `BC` field). In VFO and CALL mode that is the
+  number of tuning steps, in DR mode of repeaters. In Memory mode the band goes
+  one channel, whatever the count is, so `Radio::step` sends one command for
+  each. The radio loses a step that comes within about 20 ms after another, and
+  a few in ten thousand without that. For some 20 ms after one step, and longer
+  after many, it answers a write with `N`. Hence `STEP_SPACING`, `STEP_ATTEMPTS`
+  and `settling_time`; a band that does not move is `Error::StepNotApplied`.
+  Selecting a step size rounds the VFO down to a multiple of it.
 
 ## Memory channel storage (image layout, verified on firmware 1.02)
 
@@ -133,14 +176,6 @@
   1152-1182. CALL mode `FO` reads it; `MD`/`FO` writes are `N`, so use MCP.
 - The band code is a receive-frequency segment, not bits (`BandCode`'s doc);
   not established: non-ASCII names.
-- `UP`/`DW` act on the control band (first `BC` field) and take no argument;
-  selecting a step rounds the VFO down to a multiple of it. The radio drops a
-  second step sent within about 15 ms and answers a setting write within
-  about 20 ms with `N`, so `frequency_up`/`frequency_down` keep `STEP_SPACING`,
-  poll `FQ` up to `STEP_READBACK_ATTEMPTS` times, return no sooner than
-  `STEP_SETTLE` after the acknowledgement, and fail with
-  `Error::StepNotApplied` when the frequency never changes. Every other
-  setter's echo arrives after the change.
 
 ## API contracts
 
@@ -159,7 +194,7 @@
   engine that reads, decides and writes in a single programming session.
   Settings with a command (`src/settings/command.rs`) use the stored form of
   their value, so both ways show and change the same thing.
-- `status::LiveStatus` polls, because firmware 1.02 reports no change by itself
+- `status::LiveStatus` polls, because the radio reports no change by itself
   (`AI` is `?`). It spawns no task and reads only while `next` is awaited; the
   reading under way stays in the struct, so `next` is cancel-safe. A new value
   adds its field, an `Item`, a `status_events!` row and a reply in

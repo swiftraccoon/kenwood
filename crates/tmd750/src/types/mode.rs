@@ -173,6 +173,15 @@ impl From<SelectableMode> for OperatingMode {
 /// [`Setting::DvGatewayMode`](crate::Setting::DvGatewayMode), and
 /// [`TmD750::start_terminal`](crate::TmD750::start_terminal) turns Terminal
 /// Mode on.
+///
+/// In Direct and Terminal Mode, band A belongs to the D-STAR calls. The radio
+/// then refuses to transmit on it, and refuses every change of the frequency,
+/// tuning mode, mode, power, squelch level and attenuator of both bands, and of
+/// a memory channel ([`ProtocolError::NotAvailable`]). Everything can be read.
+/// It still takes a new volume, steps band B, and transmits on band B. This was
+/// tried with firmware 1.02 and 1.03 in an emulator.
+///
+/// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DvGatewayMode {
     /// Off (`0`).

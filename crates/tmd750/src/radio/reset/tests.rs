@@ -68,6 +68,7 @@ async fn a_refused_one_leaves_the_connection_usable() -> TestResult {
     script.expect(b"SR 0\r", b"?\r");
     script.expect(b"ID\r", b"ID TM-D750\r");
     script.expect(b"SR 1\r", b"N\r");
+    script.expect(b"ID\r", b"ID TM-D750\r");
     script.expect(b"MD 0\r", b"MD 0,0\r");
     let mut radio = Radio::new(script);
     let rejected = radio.reset(ResetKind::Vfo).await;

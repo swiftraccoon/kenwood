@@ -317,7 +317,8 @@ impl fmt::Display for Identity {
 ///
 /// A radio that scans refuses the first change (`N`) and ends the scan. So a
 /// method that sets something or goes to a channel sends its command once more
-/// after an `N`.
+/// after an `N`. It does so after another value, too, because that can be the
+/// late answer to an earlier reading.
 ///
 /// # What stays
 ///
@@ -332,12 +333,12 @@ impl fmt::Display for Identity {
 /// | Error | What happened | The connection |
 /// |---|---|---|
 /// | [`ProtocolError::Rejected`] | the radio answered `?`: it does not take the command or the value | goes on |
-/// | [`ProtocolError::NotAvailable`] | the radio answered `N`: it transmits, scans, or is in a mode that does not have the setting | goes on |
+/// | [`ProtocolError::NotAvailable`] | the radio answered `N`: it transmits, scans, [does not show the band](Self::set_band_display), or is in a mode that does not have the setting | goes on |
 /// | [`ProtocolError::EchoMismatch`], [`ProtocolError::ReadbackMismatch`] | the radio reports another value than was sent, and may have set that | goes on |
 /// | [`ProtocolError::UnexpectedIdentity`] | the radio is another model | takes no commands |
 /// | any other [`ProtocolError`] | the reply holds something that this crate does not know | goes on |
 /// | [`Error::UnsupportedWriteTarget`] | this crate does not change this radio; the command was not sent | goes on |
-/// | [`Error::Timeout`] | the command or its reply took too long | takes no commands before [`Self::identify`] |
+/// | [`Error::Timeout`] | the command or its reply took too long, or the reply was lost | may take no commands before [`Self::identify`] |
 /// | [`McpError::RecoveryRequired`] | an earlier command was not answered; nothing was sent | takes no commands before [`Self::identify`] |
 /// | [`Error::Transport`] | the port or the Bluetooth connection failed | has ended |
 /// | [`McpError::SessionActive`] | the radio is in programming mode; nothing was sent | goes on with [`Self::mcp_session`] |
@@ -362,18 +363,39 @@ impl fmt::Display for Identity {
 /// command that it has got all the same, so a setting can be changed or not
 /// after this. The next method first waits for the reply to the dropped
 /// command, and discards it. After a dropped [`Self::transmit_until`] it first
-/// ends the transmission.
+/// ends the transmission. After a dropped [`Self::start_kiss_on_other_port`] or
+/// [`Self::end_kiss`], call [`Self::end_kiss`] before any other method.
 ///
 /// [`Self::next_output`] and [`LiveStatus::next`](crate::LiveStatus::next) lose
 /// nothing when they are dropped. In [programming mode](programming), await
 /// every method to its end.
 ///
-/// # What else arrives
+/// # While others use the radio
 ///
-/// A command reads until its reply comes, and discards what is left of an
-/// earlier one. After a `?` it sends `ID` and reads up to the answer, because
-/// the `?` can be for the line of another program. A reading is sent once more
-/// then.
+/// The radio carries out one command after the other, also those of programs at
+/// its other ports. So a reply can take longer than usual, and someone else can
+/// change a setting between two commands.
+///
+/// When a program at another port sets the volume, the radio can carry out the
+/// next command twice and answer it twice, or put it aside until another one
+/// comes. A `?` can be for the line of another program. So an `ID` follows each
+/// command whose reply does not confirm it or takes longer than 300 ms, or a
+/// `TY` while the answer to an earlier `ID` can still come. What comes before
+/// the answer to that belongs to the command. When nothing did, the command is
+/// sent again. If the radio would do more the second time, as for a step or a
+/// transmission, the other of the two is sent instead, and [`Error::Timeout`]
+/// is returned when still nothing comes before its answer.
+///
+/// The radio stops answering at every port, until it is switched off, when it
+/// gets one of four commands while someone tunes it: `TX`, `TN 1`, an `RA` that
+/// switches the attenuator, and an `ME` that erases a channel. So a method that
+/// sends one of them first waits until the control band has kept its frequency
+/// for 80 ms, for one second at most. It can still happen when someone turns
+/// the tuning dial, or another program tunes the radio, within some
+/// milliseconds of the command. This was seen with firmware 1.02 and 1.03 in an
+/// emulator.
+///
+/// # What else arrives
 ///
 /// GPS data, received packets, waypoints and the data of D-STAR calls arrive
 /// without a command, also in front of a reply. [`PcOutput`] says when, and
@@ -397,11 +419,16 @@ pub struct Radio<T: Transport = RadioPort> {
     is_silent: bool,
     /// The command that a dropped future has left without its reply.
     unanswered: Option<Box<exchange::Unanswered>>,
+    /// What follows a command whose reply is uncertain or late.
+    question: exchange::Question,
     /// Whether an `RX` has to be sent first, because the radio may transmit and
     /// nobody waits for the end.
     release_owed: bool,
     mcp_entry_reply: Option<Vec<u8>>,
     last_step: Option<tokio::time::Instant>,
+    /// The frequency of the control band when it was last looked at, and the
+    /// earliest look that has shown the same one.
+    tuned_since: Option<(Response, tokio::time::Instant)>,
     /// When the last exchange in programming mode was complete.
     last_mcp_exchange: Option<tokio::time::Instant>,
     /// How long nothing was sent before the exchange in programming mode that is
@@ -434,9 +461,11 @@ impl<T: Transport> Radio<T> {
             protocol_state: ProtocolState::CatReady,
             is_silent: true,
             unanswered: None,
+            question: exchange::Question::Model,
             release_owed: false,
             mcp_entry_reply: None,
             last_step: None,
+            tuned_since: None,
             last_mcp_exchange: None,
             silence: Duration::ZERO,
         }

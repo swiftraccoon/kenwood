@@ -82,15 +82,17 @@ pub(super) use idle::may_have_expired;
 
 use std::time::Duration;
 
-use super::receive::Wait;
+use super::receive::{Wait, discarded, is_dv_data};
 use super::session::SessionExit;
 use super::{Progress, Radio};
 use crate::error::{Error, McpError, ProtocolError, TimeoutOperation};
 use crate::memory::Configuration;
-use crate::protocol::cat::Command;
+use crate::pc_output::PcOutput;
+use crate::protocol::cat::{Command, Response};
 use crate::protocol::mcp::{BAUD, ENTER, ENTER_RESPONSE, regions};
 use crate::types::{Page, Region};
 use kenwood_transport::Transport;
+use tokio::time::Instant;
 
 mod compare_exchange;
 #[cfg(test)]
@@ -143,10 +145,11 @@ impl<T: Transport> Radio<T> {
             let _proven = self.identify().await?;
         }
         tracing::debug!("entering programming mode at {BAUD} baud");
+        self.take_arrived().await;
         self.mark_mcp_uncertain();
         self.set_baud(BAUD)?;
         self.write_all(ENTER).await?;
-        match self.entry_reply_within(ENTRY_ANSWER_TIME).await? {
+        match self.entry_reply_within(ENTRY_ANSWER_TIME, false).await? {
             Some(reply) if reply == ENTER_RESPONSE => {}
             Some(reply) => {
                 return Err(ProtocolError::EntryReply {
@@ -162,13 +165,32 @@ impl<T: Transport> Radio<T> {
         self.mcp_session()
     }
 
-    /// The reply to [`ENTER`], if one comes within `time`.
-    async fn entry_reply_within(&mut self, time: Duration) -> Result<Option<Vec<u8>>, Error> {
+    /// The reply to [`ENTER`], or to the `ID` after it if `id_follows`, when one
+    /// comes within `time`. A late answer to an earlier command is discarded.
+    async fn entry_reply_within(
+        &mut self,
+        time: Duration,
+        id_follows: bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
         let mut wait = Wait::new(TimeoutOperation::ProgrammingEntry, time);
-        match self.reply_line(&mut wait).await {
-            Ok(reply) => Ok(Some(reply)),
-            Err(Error::Timeout { .. }) => Ok(None),
-            Err(error) => Err(error),
+        loop {
+            let line = match self.reply_line(&mut wait).await {
+                Ok(line) => line,
+                Err(Error::Timeout { .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if line.starts_with(ENTER_RESPONSE) {
+                return Ok(Some(line));
+            }
+            match Response::from_bytes(&line) {
+                read if is_dv_data(&read) => self.keep(PcOutput::DvData(line)),
+                Ok(Response::Rejected | Response::NotAvailable) | Err(_) => return Ok(Some(line)),
+                Ok(Response::Identity { .. }) if id_follows => return Ok(Some(line)),
+                Ok(_) => discarded(&line),
+            }
+            if wait.go_on().is_err() {
+                return Ok(None);
+            }
         }
     }
 
@@ -178,15 +200,24 @@ impl<T: Transport> Radio<T> {
     /// It answers `ID` when it has not, and ignores it in programming mode. A lone
     /// [`ACK`](crate::protocol::mcp::ACK) comes only after that: a radio that takes
     /// commands would not understand the next one.
+    ///
+    /// When another program has just set the volume, the radio can have put the
+    /// entry aside until this `ID` came. Then it enters as long after that as
+    /// usual, and can answer the `ID` before.
     async fn find_out_about_entry(&mut self) -> Result<(), Error> {
+        let confirms = |reply: &[u8]| reply == ENTER_RESPONSE;
         self.write_all(&Command::Identify.encode()).await?;
-        match self.entry_reply_within(IDENTITY_ANSWER_TIME).await? {
-            Some(reply) if reply == ENTER_RESPONSE => return Ok(()),
-            Some(_) => {
-                self.mark_cat_ready();
-                return Err(McpError::EntryIgnored.into());
+        let latest = Instant::now() + ENTRY_ANSWER_TIME;
+        if let Some(reply) = self.entry_reply_within(IDENTITY_ANSWER_TIME, true).await? {
+            if confirms(&reply) {
+                return Ok(());
             }
-            None => {}
+            let reply = self.entry_reply_within(ENTRY_ANSWER_TIME, false).await?;
+            if reply.as_deref().is_some_and(confirms) {
+                return Ok(());
+            }
+            self.mark_cat_ready();
+            return Err(McpError::EntryIgnored.into());
         }
         self.receive_buffer.clear();
         let mut session = McpSession {
@@ -194,12 +225,17 @@ impl<T: Transport> Radio<T> {
             journal: McpJournal::default(),
             entry_reply: Vec::new(),
         };
-        if session.resynchronize().await? {
+        let mut has_entered = session.resynchronize().await?;
+        if !has_entered && session.received_until(latest).await? {
+            has_entered = session.resynchronize().await?;
+        }
+        self.receive_buffer.clear();
+        if has_entered {
             return Ok(());
         }
         Err(Error::Timeout {
             operation: TimeoutOperation::ProgrammingEntry,
-            timeout: ENTRY_ANSWER_TIME + IDENTITY_ANSWER_TIME + LONE_ACK_ANSWER_TIME * 3,
+            timeout: ENTRY_ANSWER_TIME * 2,
         })
     }
 

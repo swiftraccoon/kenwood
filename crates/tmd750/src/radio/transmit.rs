@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::error::Error;
+use crate::error::{Error, ProtocolError};
 use crate::protocol::cat::{Command, Response};
 use crate::types::{
     Band, BandDisplay, SelectableTncMode, SelectableVoxMode, TncMode, TncState, VoxMode,
@@ -40,12 +40,15 @@ impl<T: Transport> Radio<T> {
     ///   ([`Self::set_dstar_callsign`]).
     /// - TX Inhibit has to be off ([`Setting::TxInhibit`], Menu 110).
     /// - The radio must not scan or transmit already.
+    /// - Nobody may tune the radio at that moment. This
+    ///   [waits](Self#while-others-use-the-radio) until the control band has kept
+    ///   its frequency for 80 ms.
     ///
     /// # Errors
     ///
     /// - [`Error::NotPttBand`] and [`Error::PttBandHidden`] for the first two
-    ///   rules. Nothing was sent.
-    /// - [`ProtocolError::NotAvailable`] for the others.
+    ///   rules. No `TX` was sent.
+    /// - [`ProtocolError::NotAvailable`] for the next four.
     /// - [`Error::ReleaseUnconfirmed`]: the radio may transmit. After every error
     ///   of `TX` an `RX` is sent, and the radio did not answer that either. Call
     ///   [`Self::receive`] again.
@@ -53,7 +56,6 @@ impl<T: Transport> Radio<T> {
     /// After every other one of the [errors of a command](Self#errors) the radio
     /// does not transmit.
     ///
-    /// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
     /// [`Setting::TimeOutTimer`]: crate::Setting::TimeOutTimer
     /// [`Setting::TxInhibit`]: crate::Setting::TxInhibit
     pub async fn transmit(&mut self, band: Band) -> Result<(), Error> {
@@ -88,8 +90,9 @@ impl<T: Transport> Radio<T> {
     ///
     /// `stop` can be any future, such as a time limit or a key that is pressed. It
     /// is first asked after the radio has begun to transmit, and not at all when
-    /// the radio refuses to. This transmits until a line is entered, and for 30
-    /// seconds at most:
+    /// the radio refuses to. A `tokio::time::sleep` counts from the moment it is
+    /// made, so make it in an `async` block, or use [`Self::transmit_for`]. This
+    /// transmits until a line is entered, and for 30 seconds at most:
     ///
     /// ```no_run
     /// use std::time::Duration;
@@ -158,26 +161,35 @@ impl<T: Transport> Radio<T> {
     ///
     /// Returns the errors of [`Self::transmit_until`].
     pub async fn transmit_for(&mut self, band: Band, duration: Duration) -> Result<(), Error> {
-        self.transmit_until(band, tokio::time::sleep(duration))
-            .await
+        // The time begins when this is first polled, which is after `TX`.
+        let stop = async { tokio::time::sleep(duration).await };
+        self.transmit_until(band, stop).await
     }
 
-    /// Transmit one APRS beacon (`BE`).
+    /// Let the radio transmit one APRS beacon (`BE`).
     ///
     /// It has the callsign of [`Self::set_aprs_callsign`] and the position that
     /// [`Self::set_my_position_selection`] selects, and goes out on the data band
     /// of the TNC.
     ///
+    /// `Ok` means that the radio has taken the command. It also takes it when it
+    /// then transmits nothing: while its callsign is `NOCALL`, while the GPS
+    /// receiver has no position and is selected, and while TX Inhibit
+    /// ([`Setting::TxInhibit`], Menu 110) is on.
+    ///
     /// The radio refuses it ([`ProtocolError::NotAvailable`]) unless the TNC is in
-    /// APRS mode ([`Self::set_tnc_mode`]).
+    /// APRS mode ([`Self::set_tnc_mode`]), and while it transmits.
     ///
     /// # Errors
     ///
     /// Returns the [errors of every command](Self#errors).
     ///
-    /// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
+    /// [`Setting::TxInhibit`]: crate::Setting::TxInhibit
     pub async fn send_aprs_beacon(&mut self) -> Result<(), Error> {
         self.require_write_target().await?;
+        // The radio carries out the command after a change of the volume twice, also
+        // when another program made the change.
+        let _identity = self.command(&Command::Identify).await?;
         self.query(Command::SendAprsBeacon, |response| {
             matches!(response, Response::AprsBeaconAck).then_some(())
         })
@@ -187,11 +199,12 @@ impl<T: Transport> Radio<T> {
     /// Turn the TNC off, or turn on APRS mode on `data_band` (`TN`).
     ///
     /// The radio refuses it ([`ProtocolError::NotAvailable`]) while that band is in
-    /// DV, DR or AM or hidden, and while it transmits. To turn the TNC off, name a
-    /// band in FM or NFM.
+    /// DV, DR or AM or [hidden](Self::set_band_display), and while it transmits. To
+    /// turn the TNC off, name a band that is shown and in FM or NFM.
     ///
     /// This does not tune the band, not even with Menu 507 on. Call
-    /// [`Self::set_operating_mode`] and [`Self::set_frequency`] first.
+    /// [`Self::set_operating_mode`] and [`Self::set_frequency`] first. APRS mode
+    /// begins when [nobody tunes the radio](Self#while-others-use-the-radio).
     ///
     /// # What the radio transmits by itself
     ///
@@ -211,9 +224,27 @@ impl<T: Transport> Radio<T> {
     ///
     /// Returns the [errors of every command](Self#errors).
     ///
-    /// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
     /// [`Setting::TxInhibit`]: crate::Setting::TxInhibit
     pub async fn set_tnc_mode(
+        &mut self,
+        mode: SelectableTncMode,
+        data_band: Band,
+    ) -> Result<(), Error> {
+        let set = self.apply_tnc_mode(mode, data_band).await;
+        if mode == SelectableTncMode::Off
+            && matches!(
+                set,
+                Err(Error::Protocol(ProtocolError::ReadbackMismatch { .. }))
+            )
+        {
+            // The APRS or KISS mode of a hidden band goes on at the band that gets
+            // the TNC. It ends when the radio gets the command again.
+            return self.apply_tnc_mode(mode, data_band).await;
+        }
+        set
+    }
+
+    async fn apply_tnc_mode(
         &mut self,
         mode: SelectableTncMode,
         data_band: Band,
@@ -264,6 +295,7 @@ impl<T: Transport> Radio<T> {
     /// After `Ok`, the next method sends `RX` first if nothing else does.
     async fn key(&mut self, band: Band) -> Result<(), Error> {
         self.require_write_target().await?;
+        self.ready_at_rest().await?;
         let roles = self.get_band_control().await?;
         let display = self.get_band_display().await?;
         if roles.ptt != band {

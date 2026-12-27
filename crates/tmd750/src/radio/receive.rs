@@ -51,6 +51,15 @@ impl Wait {
         self
     }
 
+    /// The next `time` of this wait, or `None` when no more than that is left.
+    pub(super) fn part(&self, time: Duration) -> Option<Self> {
+        let timeout = self.started.elapsed() + time;
+        (timeout < self.timeout).then(|| Self {
+            timeout,
+            ..self.clone()
+        })
+    }
+
     fn remaining(&self) -> Duration {
         self.timeout.saturating_sub(self.started.elapsed())
     }
@@ -142,6 +151,33 @@ impl<T: Transport> Radio<T> {
     /// The last [`OUTPUT_LINES_KEPT`] are kept.
     pub fn take_output(&mut self) -> Option<PcOutput> {
         self.output.pop_front()
+    }
+
+    /// Take what has arrived so far, without waiting for more. Called before a
+    /// request, so that nothing of it is taken for the answer.
+    ///
+    /// What the radio sent by itself is kept for [`Self::next_output`], and the
+    /// rest is discarded. A line that is still coming in stays.
+    pub(super) async fn take_arrived(&mut self) {
+        // The runtime looks at the port when this task lets others run.
+        tokio::task::yield_now().await;
+        for _ in 0..OUTPUT_LINES_KEPT {
+            // After an error, the request or its answer fails, too.
+            let read = tokio::time::timeout(Duration::ZERO, self.receive_more()).await;
+            if !matches!(read, Ok(Ok(()))) {
+                break;
+            }
+        }
+        while let Some(line) = self.received_line() {
+            if line.is_empty() || self.keep_output(&line) {
+                continue;
+            }
+            if is_dv_data(&Response::from_bytes(&line)) {
+                self.keep(PcOutput::DvData(line));
+            } else {
+                discarded(&line);
+            }
+        }
     }
 
     /// Read the next line that is not certain to be one that the radio sent by

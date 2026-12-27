@@ -1,7 +1,7 @@
 //! What a band is tuned to (`FO`), and what a memory channel holds (`ME`).
 //!
 //! This stores the frequency of band A, with all that belongs to it, as channel
-//! 40:
+//! 40. The radio refuses that while the band is in DR mode.
 //!
 //! ```rust,no_run
 //! use kenwood_tmd750::types::{Band, MemoryChannelAddress};
@@ -38,8 +38,9 @@ pub struct CatChannelRecord {
     /// Where it transmits: at an offset, or on a frequency of its own (split).
     ///
     /// Only a memory channel can have a frequency of its own. A band in VFO mode
-    /// always has an offset, which counts when `shift` is not
-    /// [`ShiftDirection::Simplex`]. [`Self::set_transmit`] sets both.
+    /// always has an offset, which counts when `shift` is
+    /// [`ShiftDirection::Plus`] or [`ShiftDirection::Minus`].
+    /// [`Self::set_transmit`] sets both.
     pub transmit: TransmitSetting,
     /// The step for tuning.
     pub receive_step: StepSize,
@@ -224,6 +225,9 @@ impl fmt::Display for CatChannelRecord {
             }
             (TransmitSetting::Offset(_), ShiftDirection::Simplex) => {
                 formatter.write_str(", simplex")?;
+            }
+            (TransmitSetting::Offset(_), ShiftDirection::Minus7Point6MHz) => {
+                formatter.write_str(", offset -7.600000 MHz")?;
             }
             (TransmitSetting::Offset(offset), direction) => {
                 write!(formatter, ", offset {direction}{offset}")?;
@@ -529,6 +533,12 @@ mod tests {
         assert_eq!(
             record.to_string(),
             "145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz"
+        );
+        let mut european = record.clone();
+        european.shift = ShiftDirection::Minus7Point6MHz;
+        assert_eq!(
+            european.to_string(),
+            "145.190000 MHz FM, offset -7.600000 MHz, step 5 kHz"
         );
         record.tone_mode = ToneMode::Ctcss;
         record.reverse = true;

@@ -81,12 +81,13 @@ impl Transport for TestTransport {
         if self.release_per_write && self.released == 0 {
             return std::future::pending().await;
         }
-        let Some(mut chunk) = self.chunks.pop_front() else {
-            return std::future::pending().await;
-        };
+        // A read that is dropped until then loses nothing.
         if !self.read_delay.is_zero() {
             tokio::time::sleep(self.read_delay).await;
         }
+        let Some(mut chunk) = self.chunks.pop_front() else {
+            return std::future::pending().await;
+        };
         self.reads += 1;
         let count = chunk.len().min(buffer.len());
         for (target, source) in buffer.iter_mut().zip(&chunk) {
@@ -217,8 +218,9 @@ async fn any_number_of_stale_lines_is_discarded_before_the_deadline() -> TestRes
     Ok(())
 }
 
-/// Lines that have arrived by the deadline are read after it, but not for ever
-/// when more of them keep coming.
+/// Lines that have arrived before a command are taken before it is sent, and
+/// those that have arrived by the deadline after it, but neither for ever when
+/// more of them keep coming.
 #[tokio::test(start_paused = true)]
 async fn stale_lines_after_the_deadline_end_the_command() -> TestResult {
     let line = b"GP 1,0\r".to_vec();
@@ -226,7 +228,7 @@ async fn stale_lines_after_the_deadline_end_the_command() -> TestResult {
     radio.set_timeout(Duration::ZERO);
     let result = radio.get_frequency(Band::A).await;
     assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
-    assert_eq!(radio.transport.reads, OUTPUT_LINES_KEPT + 1);
+    assert_eq!(radio.transport.reads, OUTPUT_LINES_KEPT * 2 + 1);
     Ok(())
 }
 
@@ -345,7 +347,11 @@ async fn an_id_ends_a_line_whose_write_was_dropped() -> TestResult {
 
 #[tokio::test]
 async fn complete_rejection_replies_leave_the_cat_boundary_ready() -> TestResult {
-    let transport = TestTransport::replying([b"N\r".to_vec(), b"GW 0\r".to_vec()]);
+    let transport = TestTransport::replying([
+        b"N\r".to_vec(),
+        b"ID TM-D750\r".to_vec(),
+        b"GW 0\r".to_vec(),
+    ]);
     let mut radio = Radio::new(transport);
     let rejected = radio.get_operating_mode(Band::A).await;
     assert!(
@@ -358,7 +364,7 @@ async fn complete_rejection_replies_leave_the_cat_boundary_ready() -> TestResult
         "{rejected:?}"
     );
     assert_eq!(radio.get_dv_gateway_mode().await?, DvGatewayMode::Off);
-    assert_eq!(radio.transport.writes.len(), 2);
+    assert_eq!(radio.transport.writes.len(), 3);
 
     let transport = TestTransport::replying([
         b"?\r".to_vec(),

@@ -106,11 +106,14 @@ pub enum Error {
     /// - In D-STAR data mode, the port of Menu 985
     ///   ([`Setting::DvInterface`](crate::Setting::DvInterface)) takes no commands.
     /// - If a program was stopped while it read or wrote the memory, the radio
-    ///   answers nothing until it is turned off and on.
+    ///   answers nothing until it is turned off and on. The same can happen when
+    ///   someone [tunes the radio](crate::Radio#while-others-use-the-radio) in the
+    ///   moment in which it gets a command.
     #[error(
         "the radio does not answer at this port; check that it is on. In D-STAR data mode (F, \
          then FROM) the port of Menu 985 takes no commands. If a program was stopped while it \
-         read or wrote the memory, turn the radio off and on"
+         read or wrote the memory, or someone tuned the radio while it got a command, turn it \
+         off and on"
     )]
     Silent,
     /// This port of the radio is a D-STAR modem now and takes no commands.
@@ -193,6 +196,26 @@ pub enum Error {
     ChannelEmpty {
         /// The channel.
         channel: crate::types::ChannelSelector,
+    },
+    /// A band is on the memory channel and cannot follow a change of it, because
+    /// it is hidden or does not receive the new frequency. The channel stays as it
+    /// was.
+    ///
+    /// The radio would take the change, and stop answering at every port until it
+    /// is switched off. So take the band off the channel first:
+    /// [`Radio::set_band_display`](crate::Radio::set_band_display) shows both
+    /// bands, and [`Radio::set_tuning_mode`](crate::Radio::set_tuning_mode) puts
+    /// the band into VFO mode. In CALL mode a band is still on the channel that it
+    /// was on before.
+    #[error(
+        "band {band} is on channel {channel} and cannot follow the change, because it is hidden \
+         or does not receive the new frequency; show both bands and put it into VFO mode first"
+    )]
+    ChannelInUse {
+        /// The band.
+        band: crate::types::Band,
+        /// The channel.
+        channel: crate::types::MemoryChannelAddress,
     },
     /// The radio steps only its control band, and `band` is the other one.
     ///
@@ -536,7 +559,10 @@ pub enum ValidationError {
     /// A text does not name a channel of the type. Memory channels are `000` to
     /// `999`, `L00` to `L49`, `U00` to `U49` and `Pri`; weather channels are `A01`
     /// to `A10`.
-    #[error("memory address {text:?} is not 000-999, L00-L49, U00-U49 or Pri")]
+    #[error(
+        "{text:?} does not name the kind of channel that is needed: memory channels are 000-999, \
+         L00-L49, U00-U49 and Pri, weather channels A01-A10"
+    )]
     InvalidMemoryAddress {
         /// The text.
         text: String,
@@ -653,7 +679,8 @@ pub enum ProtocolError {
         command: CommandName,
     },
     /// The radio answered `N`: it does not take the command in its present state.
-    /// It transmits, scans, or is in a mode that does not have the setting.
+    /// It transmits, scans, does not show the band, or is in a mode that does not
+    /// have the setting.
     #[error("{command} answered N; it is unavailable in the radio's current state")]
     NotAvailable {
         /// The command.

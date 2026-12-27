@@ -472,7 +472,7 @@ async fn a_reading_that_could_end_a_transfer_follows_an_answer() -> TestResult {
     Ok(())
 }
 
-/// Only an `ID` is sent after a command that gets no answer.
+/// Only `ID` is sent after a command that gets no answer.
 #[tokio::test(start_paused = true)]
 async fn a_radio_that_does_not_answer_hears_no_more_readings() -> TestResult {
     // It returns before the frequency of band A, of band B, and before the tuning
@@ -499,7 +499,9 @@ async fn a_radio_that_does_not_answer_hears_no_more_readings() -> TestResult {
             "after {found}: {ended:?}"
         );
         assert!(live.next().await.is_none(), "it is over after {found}");
-        assert_eq!(bench.heard(), [silent, "ID"], "after {found}");
+        // Three follow the reading, and one looks whether the radio is there.
+        let heard = bench.heard();
+        assert_eq!(heard, [silent, "ID", "ID", "ID", "ID"], "after {found}");
     }
     Ok(())
 }

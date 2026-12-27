@@ -335,7 +335,9 @@ async fn a_failed_change_says_how_to_go_back() -> TestResult {
             ("VG 5", "VG 5"),
             ("VG", "VG 5"),
             ("VD 2", "N"),
+            ("ID", "ID TM-D750"),
             ("VD 2", "N"),
+            ("ID", "ID TM-D750"),
         ],
     );
     let changes = || {

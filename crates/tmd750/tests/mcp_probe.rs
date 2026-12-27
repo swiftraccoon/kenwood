@@ -209,6 +209,7 @@ async fn the_report_tells_a_radio_that_did_not_enter_from_one_that_may_have() ->
     let mut ignored = identified();
     ignored.expect_hang(ENTER);
     ignored.expect(b"ID\r", b"ID TM-D750\r");
+    ignored.pend_when_empty();
     let mut unexpected = identified();
     unexpected.expect(ENTER, b"N\r");
     for (mock, exit) in [

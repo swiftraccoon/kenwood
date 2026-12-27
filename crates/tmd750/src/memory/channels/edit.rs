@@ -196,6 +196,7 @@ fn check_shift(record: &StoredChannel) -> Result<(), ValidationError> {
             ShiftDirection::Simplex => receive,
             ShiftDirection::Plus => receive + offset.as_hz(),
             ShiftDirection::Minus => receive - offset.as_hz(),
+            ShiftDirection::Minus7Point6MHz => receive - 7_600_000,
         };
         let _frequency = Frequency::new(hz)?;
     }

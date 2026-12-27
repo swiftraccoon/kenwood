@@ -175,6 +175,18 @@ commands and settings on 1.02 and 1.03. The following checks used the emulator.
 - the end of KISS mode while packets waited: ten that had come 0.2 seconds
   before were all transmitted afterwards, and of five that had come at once only
   the first. Meanwhile the radio refused `TN` and `MD` with a value
+- what stops the radio from answering at every port until it is switched off:
+  `TX`, `TN 1` or an `ME` that erases a channel, up to 37 ms after a click of
+  the tuning dial or the key `[VFO]`, `[MR]` or `[CALL]`; an `ME` that changes
+  or erases the channel of a hidden band, or gives a band on it a frequency that
+  it does not receive. This library does not send them then. A click up to 16 ms
+  after `TX`, `TN 1`, an `RA` that switches the attenuator or an `ME` that
+  erases a channel does it as well
+- commands at one port while a program at another one sets the volume. The radio
+  carried out some of them twice. Some that came within 15 ms were carried out
+  only when the next command came, `RX` too, or not at all. A `TN 2` that was
+  the first command after a change of the volume stopped the program of the main
+  unit. This library sends another command right before it
 
 ## Not tried
 
@@ -206,9 +218,8 @@ TMD750_PORT=/dev/cu.usbmodem101 \
 ```
 
 These also change settings, channels and lists, and put them back. TX Inhibit
-(Menu
-110) is on meanwhile. The folder gets files with what the radio held before,
-     your Wi-Fi passwords included:
+(Menu 110) is on meanwhile. The folder gets files with what the radio held
+before, your Wi-Fi passwords included:
 
 ```sh
 TMD750_PORT=/dev/cu.usbmodem101 TMD750_BACKUPS=backups \

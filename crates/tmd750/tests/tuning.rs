@@ -25,7 +25,9 @@ use kenwood_tmd750::types::{
     StepDirection, StepSize, Stepped, ToneCode, TransmitSetting, Tuning, UrCallsign,
     WeatherChannel,
 };
-use kenwood_tmd750::{Band, CommandName, Error, ProtocolError, Radio, SelectableMode};
+use kenwood_tmd750::{
+    Band, CatLine, CommandName, Error, ProtocolError, Radio, Response, SelectableMode,
+};
 use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -33,10 +35,17 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// What band A is tuned to on 2 m.
 const TWO_METERS: &str = "0145190000,0000600000,2,2,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00";
 
-/// A radio that is identified and then answers like this.
+/// What is asked after an answer that does not confirm a command.
+const ID: (&str, &str) = ("ID", "ID TM-D750");
+
+/// No band is on a memory channel.
+const ON_NO_CHANNEL: [(&str, &str); 2] = [("VM 0", "VM 0,0"), ("VM 1", "VM 1,0")];
+
+/// A radio that is identified and then answers like this. It is asked for its
+/// `ID` after each `N`, which the script leaves out.
 async fn radio(script: &[(&str, &str)]) -> Result<Radio<MockTransport>, Error> {
     let mut mock = MockTransport::new();
-    for (command, reply) in [("ID", "ID TM-D750"), ("FV", "FV 1.03"), ("TY", "TY K,2,1")]
+    for (command, reply) in [ID, ("FV", "FV 1.03"), ("TY", "TY K,2,1")]
         .iter()
         .chain(script)
     {
@@ -44,6 +53,9 @@ async fn radio(script: &[(&str, &str)]) -> Result<Radio<MockTransport>, Error> {
             format!("{command}\r").into_bytes(),
             format!("{reply}\r").into_bytes(),
         );
+        if *reply == "N" {
+            mock.expect(b"ID\r", b"ID TM-D750\r");
+        }
     }
     let mut radio = Radio::new(mock);
     let _identity = radio.identify().await?;
@@ -90,6 +102,34 @@ async fn tuning_sets_the_whole_band_and_keeps_its_step() -> TestResult {
 }
 
 #[tokio::test]
+async fn tuning_replaces_a_record_that_cannot_be_read() -> TestResult {
+    let two_tones = "FO 0,0146940000,0000600000,5,5,0,1,1,0,0,0,2,12,20,050,2,CQCQCQ,0,42";
+    let after = "FO 0,0146940000,0000000000,2,2,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00";
+    let mut radio = radio(&[
+        ("FO 0", two_tones),
+        ("VM 0", "VM 0,0"),
+        ("FQ 0,0146940000", "FQ 0,0146940000"),
+        ("FO 0", two_tones),
+        (after, after),
+        ("FO 0", after),
+    ])
+    .await?;
+    let unreadable = radio.get_channel_record(Band::A).await;
+    assert!(
+        matches!(
+            unreadable,
+            Err(Error::Protocol(ProtocolError::FieldParse { .. }))
+        ),
+        "{unreadable:?}"
+    );
+    let tuning = Tuning::new(mhz("146.94")?, SelectableMode::Fm);
+    let tuned = radio.tune(Band::A, &tuning).await?;
+    assert_eq!(tuned, tuning.into());
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+#[tokio::test]
 async fn tuning_leaves_memory_mode_and_changes_a_step_that_does_not_fit() -> TestResult {
     // The radio rounds the first command, and the record sets the frequency.
     let before = "FO 1,0446000000,0005000000,9,9,0,0,0,0,0,0,1,08,08,000,0,CQCQCQ,0,00";
@@ -99,13 +139,18 @@ async fn tuning_leaves_memory_mode_and_changes_a_step_that_does_not_fit() -> Tes
         } else {
             446_002_500
         };
+        let frequency = format!("FQ 1,0{hz}");
+        let rounded = (&*frequency, "FQ 1,0446000000");
         let after =
             format!("FO 1,0{hz},0005000000,{digit},9,3,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00");
         let mut radio = radio(&[
             ("VM 1", "VM 1,1"),
             ("VM 1,0", "VM 1,0"),
             ("VM 1", "VM 1,0"),
-            (&format!("FQ 1,0{hz}"), "FQ 1,0446000000"),
+            rounded,
+            ID,
+            rounded,
+            ID,
             ("FO 1", before),
             (&after, &after),
             ("FO 1", &after),
@@ -204,7 +249,8 @@ async fn a_record_that_lands_one_step_too_high_is_sent_again() -> TestResult {
             format!("FO 0,{exact}"),
             format!("FO 0,{}", exact.replacen("0145200000", high, 1)),
         );
-        let mut radio = radio(&[(&write, &wrong), (&write, &write), ("FO 0", &write)]).await?;
+        let script = [(&*write, &*wrong), ID, (&write, &write), ("FO 0", &write)];
+        let mut radio = radio(&script).await?;
         assert_eq!(radio.set_channel_record(Band::A, &wanted).await?, wanted);
         radio.into_transport().assert_complete();
     }
@@ -224,7 +270,9 @@ async fn any_other_answer_to_a_record_is_an_error() -> TestResult {
     ] {
         let (fields, wrong) = (fields("0145200000", step, "08"), fields(hz, step, tone));
         let wanted = record(&fields).await?;
-        let mut radio = radio(&[(&format!("FO 0,{fields}"), &format!("FO 0,{wrong}"))]).await?;
+        let (write, answer) = (format!("FO 0,{fields}"), format!("FO 0,{wrong}"));
+        let otherwise = (&*write, &*answer);
+        let mut radio = radio(&[otherwise, ID, otherwise, ID]).await?;
         let result = radio.set_channel_record(Band::A, &wanted).await;
         assert!(
             matches!(
@@ -250,10 +298,17 @@ async fn a_record_is_compared_with_what_the_radio_reports_afterwards() -> TestRe
     let kept = format!("FO 0,{TWO_METERS}");
     let write = format!("FO 0,{fields}");
     let other = kept.replacen("CQCQCQ", "N0CALL", 1);
+    let filled = (&*write, &*kept);
     let mut radio = radio(&[
-        (&write, &kept),
+        filled,
+        ID,
+        filled,
+        ID,
         ("FO 0", &kept),
-        (&write, &kept),
+        filled,
+        ID,
+        filled,
+        ID,
         ("FO 0", &other),
     ])
     .await?;
@@ -314,10 +369,20 @@ async fn offset_tone_and_reverse_change_only_their_part_of_the_record() -> TestR
 
 #[tokio::test]
 async fn a_frequency_that_the_radio_changes_is_an_error_that_says_why() -> TestResult {
+    let by_the_step = ("FQ 0,0433920000", "FQ 0,0433900000");
+    let by_the_limits = ("FQ 0,0146520000", "FQ 0,0145000000");
     let mut radio = radio(&[
-        ("FQ 0,0433920000", "FQ 0,0433900000"),
+        ("VM 0", "VM 0,0"),
+        by_the_step,
+        ID,
+        by_the_step,
+        ID,
         ("SF 0", "SF 0,9"),
-        ("FQ 0,0146520000", "FQ 0,0145000000"),
+        ("VM 0", "VM 0,0"),
+        by_the_limits,
+        ID,
+        by_the_limits,
+        ID,
         ("SF 0", "SF 0,2"),
     ])
     .await?;
@@ -343,6 +408,23 @@ async fn a_frequency_that_the_radio_changes_is_an_error_that_says_why() -> TestR
              (Menu 100)",
         ]
     );
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+/// The radio also tunes a band in Memory or DR mode, which then goes on
+/// reporting that mode and refuses to change its step and its mode.
+#[tokio::test(start_paused = true)]
+async fn a_frequency_is_set_in_vfo_mode() -> TestResult {
+    let mut radio = radio(&[
+        ("VM 1", "VM 1,3"),
+        ("VM 1,0", "VM 1,0"),
+        ("VM 1", "VM 1,0"),
+        ("FQ 1,0446000000", "FQ 1,0446000000"),
+        ("FQ 1", "FQ 1,0446000000"),
+    ])
+    .await?;
+    radio.set_frequency(Band::B, mhz("446")?).await?;
     radio.into_transport().assert_complete();
     Ok(())
 }
@@ -676,8 +758,9 @@ async fn a_recall_goes_to_memory_mode_by_itself() -> TestResult {
         ("VM 0", "VM 0,1"),
         ("MR 0,A01", "MR 0,A01"),
         ("MR 0", "MR A01"),
+        ("ME 022", &format!("ME 022,{stored}")),
         ("VM 0", "VM 0,1"),
-        ("MR 0,Pri", "MR 0,Pri"),
+        ("MR 0,022", "MR 0,022"),
         ("MR 0", "MR 021"),
     ])
     .await?;
@@ -687,7 +770,7 @@ async fn a_recall_goes_to_memory_mode_by_itself() -> TestResult {
         .recall_channel(Band::A, WeatherChannel::new(1)?)
         .await?;
     let elsewhere = radio
-        .recall_channel(Band::A, MemoryChannelAddress::Priority)
+        .recall_channel(Band::A, MemoryChannelAddress::regular(22)?)
         .await;
     assert!(
         matches!(
@@ -696,7 +779,7 @@ async fn a_recall_goes_to_memory_mode_by_itself() -> TestResult {
                 command: CommandName::Mr,
                 ref requested,
                 ref observed,
-            })) if requested == "Pri" && observed == "021"
+            })) if requested == "022" && observed == "021"
         ),
         "{elsewhere:?}"
     );
@@ -708,35 +791,45 @@ async fn a_recall_goes_to_memory_mode_by_itself() -> TestResult {
 #[tokio::test]
 async fn a_recall_goes_to_the_range_of_the_channel_when_memory_mode_is_refused() -> TestResult {
     let stored = "ME 021,0145190000,0000600000,2,2,0,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00,0";
+    let rounded = ("FQ 0,0145190000", "FQ 0,0145175000");
     let mut radio = radio(&[
         ("ME 021", stored),
         ("VM 0", "VM 0,0"),
         ("VM 0,1", "N"),
         ("VM 0,1", "N"),
-        ("FQ 0,0145190000", "FQ 0,0145175000"),
+        rounded,
+        ID,
+        rounded,
+        ID,
         ("VM 0,1", "VM 0,1"),
         ("VM 0", "VM 0,1"),
         ("MR 0,021", "MR 0,021"),
         ("MR 0", "MR 021"),
-        ("VM 0", "VM 0,0"),
-        ("VM 0,1", "N"),
-        ("VM 0,1", "N"),
     ])
     .await?;
     radio
         .recall_channel(Band::A, MemoryChannelAddress::regular(21)?)
         .await?;
-    let priority = radio
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+/// The radio answers `N` for it in every tuning mode. The band does not go to
+/// Memory mode for that.
+#[tokio::test]
+async fn a_refused_priority_channel_leaves_the_band_in_its_tuning_mode() -> TestResult {
+    let mut radio = radio(&[("MR 0,Pri", "N"), ("MR 0,Pri", "N")]).await?;
+    let refused = radio
         .recall_channel(Band::A, MemoryChannelAddress::Priority)
         .await;
     assert!(
         matches!(
-            priority,
+            refused,
             Err(Error::Protocol(ProtocolError::NotAvailable {
-                command: CommandName::Vm
+                command: CommandName::Mr
             }))
         ),
-        "{priority:?}"
+        "{refused:?}"
     );
     radio.into_transport().assert_complete();
     Ok(())
@@ -809,17 +902,33 @@ async fn an_unreadable_channel_is_not_an_empty_one() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_channel_is_stored_from_a_tuning_and_erased() -> TestResult {
     let stored = "ME 040,0146940000,0000600000,2,2,0,1,0,0,0,0,0,2,12,08,000,0,CQCQCQ,0,00,0";
-    let mut radio = radio(&[
-        (stored, stored),
-        ("ME 040", stored),
-        ("ME 040,", "ME 040"),
-        ("ME 040", "N"),
-        ("ME 040,", "ME 040"),
-        ("ME 040", stored),
-    ])
+    let frequency = ("FQ 1", "FQ 1,0446000000");
+    // Nobody tunes the control band.
+    let at_rest = [("BC", "BC 1,0"), frequency];
+    let write = [&ON_NO_CHANNEL[..], &[(stored, stored), ("ME 040", stored)]].concat();
+    let erase = [
+        &at_rest[..],
+        &ON_NO_CHANNEL,
+        &at_rest,
+        &[("ME 040,", "ME 040")],
+    ]
+    .concat();
+    let mut first = erase.clone();
+    // The first time, it is seen twice at the same frequency.
+    first.insert(2, frequency);
+    let mut radio = radio(
+        &[
+            &write[..],
+            &first,
+            &[("ME 040", "N")],
+            &erase,
+            &[("ME 040", stored)],
+        ]
+        .concat(),
+    )
     .await?;
     let address = MemoryChannelAddress::regular(40)?;
     let tuning = Tuning::new(mhz("146.94")?, SelectableMode::Fm)
@@ -843,6 +952,161 @@ async fn a_channel_is_stored_from_a_tuning_and_erased() -> TestResult {
     Ok(())
 }
 
+/// The radio would take such a change and answer nothing more, so nothing is
+/// sent. In CALL mode a band goes back to the channel from before.
+#[tokio::test(start_paused = true)]
+async fn a_channel_is_not_changed_under_a_band_that_cannot_follow() -> TestResult {
+    let address = MemoryChannelAddress::regular(21)?;
+    let near = Tuning::new(mhz("145.5")?, SelectableMode::Fm);
+    let only_on_b = Tuning::new(mhz("300")?, SelectableMode::Fm);
+    let near_line = format!(
+        "ME 021,{}",
+        CatMemoryChannelRecord::from(near).to_wire_fields()
+    );
+    let lines = [near_line.as_str(), "ME 021,", "ME 021,x"].map(CatLine::new);
+    let frequency = ("FQ 1", "FQ 1,0446000000");
+    for mode in ["VM 0,1", "VM 0,2"] {
+        let on_it = [("VM 0", mode), ("MR 0", "MR 021")];
+        let hidden = [&on_it[..], &[("DL", "DL 1"), ("BC", "BC 1,1")]].concat();
+        let shown = [&on_it[..], &[("DL", "DL 0")]].concat();
+        let at_rest = [("BC", "BC 1,1"), frequency];
+        let mut radio = radio(
+            &[
+                &hidden[..],
+                &shown,
+                &at_rest,
+                &[frequency],
+                &hidden,
+                &hidden,
+                &at_rest,
+                &hidden,
+                &hidden,
+            ]
+            .concat(),
+        )
+        .await?;
+        let mut refused = vec![
+            radio.write_memory_channel(address, near).await.map(drop),
+            radio
+                .write_memory_channel(address, only_on_b)
+                .await
+                .map(drop),
+            radio.clear_memory_channel(address).await,
+        ];
+        for line in &lines {
+            let line = line.as_ref().map_err(ToString::to_string)?;
+            refused.push(radio.send_cat_line(line).await.map(drop));
+        }
+        for refused in refused {
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::ChannelInUse { band: Band::A, channel }) if channel == address
+                ),
+                "{mode}: {refused:?}"
+            );
+        }
+        radio.into_transport().assert_complete();
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_is_changed_when_no_band_is_in_the_way() -> TestResult {
+    let write = "ME 021,0145500000,0000600000,0,0,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00,0";
+    let line = CatLine::new(write)?;
+    let other_band = ("VM 1", "VM 1,3");
+    for (what, before) in [
+        (
+            "both bands follow",
+            &[
+                ("VM 0", "VM 0,1"),
+                ("MR 0", "MR 021"),
+                ("DL", "DL 0"),
+                ("VM 1", "VM 1,2"),
+                ("MR 1", "MR 021"),
+                ("DL", "DL 0"),
+            ][..],
+        ),
+        (
+            "the only band that is shown follows",
+            &[
+                ("VM 0", "VM 0,1"),
+                ("MR 0", "MR 021"),
+                ("DL", "DL 1"),
+                ("BC", "BC 0,0"),
+                other_band,
+            ],
+        ),
+        (
+            "on another channel",
+            &[("VM 0", "VM 0,1"), ("MR 0", "MR 022"), other_band],
+        ),
+        (
+            "on a weather channel",
+            &[("VM 0", "VM 0,1"), ("MR 0", "MR A01"), other_band],
+        ),
+        (
+            "on no channel before CALL mode",
+            &[("VM 0", "VM 0,2"), ("MR 0", "N"), other_band],
+        ),
+    ] {
+        let mut radio = radio(&[before, &[(write, write)]].concat()).await?;
+        let echoed = radio
+            .send_cat_line(&line)
+            .await
+            .map_err(|error| format!("{what}: {error}"))?;
+        assert!(
+            matches!(echoed, Response::MemoryChannel { .. }),
+            "{echoed:?}"
+        );
+        radio.into_transport().assert_complete();
+    }
+
+    // Nothing is asked before a line that changes no channel.
+    let mut radio = radio(&[("ME 021", write), ("MR 0", "MR 021")]).await?;
+    for line in ["ME 021", "MR 0"] {
+        let _reply = radio.send_cat_line(&CatLine::new(line)?).await?;
+    }
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+/// The first change ends a scan, which can stop on the very channel.
+#[tokio::test(start_paused = true)]
+async fn a_channel_is_looked_at_again_after_a_scan() -> TestResult {
+    let address = MemoryChannelAddress::regular(21)?;
+    let only_on_b = Tuning::new(mhz("300")?, SelectableMode::Fm);
+    let fields = CatMemoryChannelRecord::from(only_on_b).to_wire_fields();
+    let write = format!("ME 021,{fields}");
+    for (stopped_on, is_changed) in [("MR 022", true), ("MR 021", false)] {
+        let during = [
+            ("VM 0", "VM 0,1"),
+            ("MR 0", "MR 030"),
+            ("VM 1", "VM 1,0"),
+            (&write, "N"),
+        ];
+        let after = [("VM 0", "VM 0,1"), ("MR 0", stopped_on)];
+        let then = if is_changed {
+            &[("VM 1", "VM 1,0"), (&*write, &*write), ("ME 021", &write)][..]
+        } else {
+            &[("DL", "DL 0")]
+        };
+        let mut radio = radio(&[&during[..], &after, then].concat()).await?;
+        let changed = radio.write_memory_channel(address, only_on_b).await;
+        if is_changed {
+            let _stored = changed?;
+        } else {
+            assert!(
+                matches!(changed, Err(Error::ChannelInUse { band: Band::A, .. })),
+                "{changed:?}"
+            );
+        }
+        radio.into_transport().assert_complete();
+    }
+    Ok(())
+}
+
 /// The radio answers with what was sent, and keeps something else.
 #[tokio::test]
 async fn a_channel_is_compared_with_what_the_radio_keeps() -> TestResult {
@@ -862,13 +1126,17 @@ async fn a_channel_is_compared_with_what_the_radio_keeps() -> TestResult {
         let write = format!("ME {name},{own_frequency}");
         let read = format!("ME {name}");
         let other = kept.replacen("0145190000", "0145200000", 1);
-        let mut radio = radio(&[
-            (&write, &write),
-            (&read, &format!("ME {name},{kept}")),
-            (&write, &write),
-            (&read, &format!("ME {name},{other}")),
-        ])
-        .await?;
+        let mut script = Vec::new();
+        for kept in [kept, &other].map(|kept| format!("ME {name},{kept}")) {
+            script.extend(ON_NO_CHANNEL.map(|(line, reply)| (line.into(), reply.into())));
+            script.push((write.clone(), write.clone()));
+            script.push((read.clone(), kept));
+        }
+        let script: Vec<_> = script
+            .iter()
+            .map(|(line, reply)| (&**line, &**reply))
+            .collect();
+        let mut radio = radio(&script).await?;
         let stored = radio.write_memory_channel(address, wanted.clone()).await?;
         assert_eq!(stored.to_wire_fields(), kept, "{name}");
         let differing = radio.write_memory_channel(address, wanted.clone()).await;

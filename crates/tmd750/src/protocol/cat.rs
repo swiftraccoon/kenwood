@@ -36,6 +36,7 @@
 //! |---|---|
 //! | `AI`, `BL`, `FS`, `FT`, `FR`, `GM` | It answers `?`, whatever values follow |
 //! | `PS 0` | It answers `?`. No command switches it off |
+//! | `SD 1` | It answers `SD 1,0`. What the `0` says is not known |
 //! | `0E` | It answers `N`. The command ends a test mode, which `0G` begins |
 //! | `GE` | It does not answer |
 //! | `0G`, `US` | [`CatLine`] refuses them and says why |
@@ -104,6 +105,9 @@ pub enum Command {
         band: Band,
     },
     /// `FQ <band>,<hz>`: tune the VFO. The frequency always has ten digits.
+    ///
+    /// The radio also tunes a band in Memory or DR mode, which then goes on
+    /// reporting that mode.
     SetFrequency {
         /// Band to tune.
         band: Band,
@@ -214,8 +218,8 @@ pub enum Command {
     /// `UP <nnn>` or `DW <nnn>`: step the control band. The count always has three
     /// digits.
     ///
-    /// The radio goes so many steps in VFO and CALL mode, and one in Memory and DR
-    /// mode, whatever the count is.
+    /// The radio goes so many steps in VFO and CALL mode, and so many repeaters in
+    /// DR mode. In Memory mode it goes to the next channel, whatever the count is.
     Step {
         /// `UP` or `DW`.
         direction: StepDirection,
@@ -520,22 +524,78 @@ impl Command {
         )
     }
 
-    /// Whether to send the command once more after this refusal.
+    /// Whether to send the command once more after this reply.
     ///
     /// - A `?` can be the answer to something that stood at the port in front of
     ///   the command. A reading is sent again.
     /// - An `N` can mean that the radio was scanning. The first change ends the
-    ///   scan and is refused, and the second one is taken.
+    ///   scan and is refused, and the second one is taken. This is left to the
+    ///   caller for a change of a memory channel, because the scan can have ended
+    ///   on that channel.
+    /// - Another value than the one to set can be the late answer to an earlier
+    ///   reading. [`Self::EnterKiss`] is not sent again, because the port may take
+    ///   no commands any more.
     ///
-    /// [`Self::Receive`] is sent again after both, because the radio goes on
+    /// [`Self::Receive`] is sent again after `?` and `N`, because the radio goes on
     /// transmitting when it has not taken it.
-    pub(crate) const fn is_sent_again_after(&self, refusal: &Response) -> bool {
+    pub(crate) fn is_sent_again_after(&self, reply: &Response) -> bool {
         let ends_a_transmission = matches!(self, Self::Receive);
-        match refusal {
+        let changes_a_channel = matches!(
+            self,
+            Self::WriteMemoryChannel { .. } | Self::ClearMemoryChannel { .. }
+        );
+        let sets_a_value = self.sets_a_value() && !changes_a_channel;
+        match reply {
             Response::Rejected => !self.is_write() || ends_a_transmission,
-            Response::NotAvailable => self.sets_a_value() || ends_a_transmission,
-            _ => false,
+            Response::NotAvailable => sets_a_value || ends_a_transmission,
+            other => sets_a_value && !self.can_silence_the_port() && !self.is_confirmed_by(other),
         }
+    }
+
+    /// Whether the command does no more when the radio gets it twice, so that it
+    /// can be sent again when its answer was lost.
+    pub(crate) const fn may_be_repeated(&self) -> bool {
+        !self.is_write() || self.sets_a_value() || matches!(self, Self::Receive)
+    }
+
+    /// Whether the radio answers neither this command nor any after it, when it
+    /// gets it while someone tunes a band: `TX`, `TN 1`, an `RA` that switches the
+    /// attenuator and an `ME` that erases a channel, also as [`Self::Raw`].
+    pub(crate) fn needs_a_band_at_rest(&self) -> bool {
+        let line = self.encode();
+        let switches_the_attenuator = line.starts_with(b"RA ") && line.contains(&b',');
+        let erases_a_channel = line.starts_with(b"ME ") && line.ends_with(b",\r");
+        line.starts_with(b"TX")
+            || line.starts_with(b"TN 1")
+            || switches_the_attenuator
+            || erases_a_channel
+    }
+
+    /// Whether the port can stop answering because the radio has carried out the
+    /// command.
+    pub(crate) const fn can_silence_the_port(&self) -> bool {
+        matches!(self, Self::EnterKiss { .. } | Self::Reset { .. })
+    }
+
+    /// Whether `reply`, which [answers](Self::correlates) the command, says that
+    /// the radio has done just that. It does not when it refuses the command or
+    /// names another value than the one to set.
+    pub(crate) fn is_confirmed_by(&self, reply: &Response) -> bool {
+        match reply {
+            Response::Rejected | Response::NotAvailable => false,
+            reply => self.echo().is_none_or(|echo| echo == *reply),
+        }
+    }
+
+    /// The reply of a radio that takes the value that the command sets, or `None`
+    /// for a command that sets none.
+    fn echo(&self) -> Option<Response> {
+        if !self.sets_a_value() {
+            return None;
+        }
+        Response::from_bytes(&self.encode())
+            .ok()
+            .filter(|echo| self.correlates(echo))
     }
 
     /// Whether the command sets a value or goes to a channel, so that the radio is
@@ -2818,6 +2878,43 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_reply_with_another_value_does_not_confirm_a_change() -> TestResult {
+        let band = Band::A;
+        let set = Command::SetFrequency {
+            band,
+            frequency: Frequency::new(145_190_000)?,
+        };
+        let clear = Command::ClearMemoryChannel {
+            address: MemoryChannelAddress::regular(1)?,
+        };
+        let step = Command::Step {
+            direction: StepDirection::Up,
+            count: StepCount::new(17)?,
+        };
+        for (command, reply, is_confirmed) in [
+            (&set, "FQ 0,0145190000", true),
+            (&set, "FQ 0,0145185000", false),
+            (&set, "N", false),
+            (&set, "?", false),
+            (&clear, "ME 001", true),
+            (&clear, "N", false),
+            (&step, "UP", true),
+            (&Command::GetFrequency { band }, "FQ 0,0145185000", true),
+            (&Command::GetFrequency { band }, "N", false),
+            (&Command::Receive, "RX", true),
+        ] {
+            let reply = Response::from_bytes(reply.as_bytes())?;
+            assert!(command.correlates(&reply), "{command:?} {reply:?}");
+            assert_eq!(
+                command.is_confirmed_by(&reply),
+                is_confirmed,
+                "{command:?} {reply:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// A step would be taken twice, a second `TX` would transmit where a scan has
     /// stopped, and nobody knows what a line of the caller does.
     #[test]
@@ -2844,28 +2941,83 @@ mod tests {
         let raw = Command::Raw {
             line: CatLine::new("FQ 0,0145190000")?,
         };
-        for (command, after_question_mark, after_n) in [
-            (Command::GetFrequency { band }, true, false),
-            (set, false, true),
-            (recall, false, true),
-            (clear, false, true),
-            (Command::EnterKiss { data_band: band }, false, true),
-            (Command::Receive, true, true),
-            (step(StepDirection::Up), false, false),
-            (step(StepDirection::Down), false, false),
-            (Command::Transmit, false, false),
-            (Command::SendAprsBeacon, false, false),
-            (reset, false, false),
-            (raw, false, false),
+        let enter_kiss = Command::EnterKiss { data_band: band };
+        // After no answer, `?`, `N`, and an answer that names another value.
+        for (command, expected) in [
+            (Command::GetFrequency { band }, [true, true, false, false]),
+            (set, [true, false, true, true]),
+            (recall, [true, false, true, true]),
+            (clear, [true, false, false, false]),
+            (enter_kiss, [true, false, true, false]),
+            (Command::Receive, [true, true, true, false]),
+            (step(StepDirection::Up), [false; 4]),
+            (step(StepDirection::Down), [false; 4]),
+            (Command::Transmit, [false; 4]),
+            (Command::SendAprsBeacon, [false; 4]),
+            (reset, [false; 4]),
+            (raw, [false; 4]),
         ] {
-            let again = |refusal| command.is_sent_again_after(&refusal);
-            assert_eq!(
+            let again = |reply| command.is_sent_again_after(&reply);
+            let is_sent_again = [
+                command.may_be_repeated(),
                 again(Response::Rejected),
-                after_question_mark,
-                "{command:?}"
-            );
-            assert_eq!(again(Response::NotAvailable), after_n, "{command:?}");
-            assert!(!again(Response::ReceiveAck), "{command:?}");
+                again(Response::NotAvailable),
+                again(Response::ReceiveAck),
+            ];
+            assert_eq!(is_sent_again, expected, "{command:?}");
+        }
+        Ok(())
+    }
+
+    /// The radio stops answering when it gets one of them while someone turns the
+    /// tuning dial.
+    #[test]
+    fn four_commands_need_a_band_at_rest() -> TestResult {
+        let band = Band::A;
+        let address = MemoryChannelAddress::regular(1)?;
+        let channel = address.into();
+        let set_tnc_mode = |mode| Command::SetTncMode {
+            mode,
+            data_band: band,
+        };
+        let attenuate = Command::SetAttenuator {
+            band,
+            enabled: false,
+        };
+        for (command, needs_it) in [
+            (Command::Transmit, true),
+            (set_tnc_mode(SelectableTncMode::Aprs), true),
+            (attenuate, true),
+            (Command::ClearMemoryChannel { address }, true),
+            (Command::GetAttenuator { band }, false),
+            (set_tnc_mode(SelectableTncMode::Off), false),
+            (Command::EnterKiss { data_band: band }, false),
+            (Command::GetTncMode, false),
+            (Command::GetMemoryChannel { channel }, false),
+            (Command::SendAprsBeacon, false),
+            (Command::Receive, false),
+        ] {
+            assert_eq!(command.needs_a_band_at_rest(), needs_it, "{command:?}");
+        }
+        for (line, needs_it) in [
+            ("TN 1,0", true),
+            ("TN 1,1", true),
+            ("RA 1,1", true),
+            ("ME 021,", true),
+            ("RA 1", false),
+            ("TN 0,1", false),
+            ("TN", false),
+            ("ME 021", false),
+            ("DC 1,,", false),
+            (
+                "ME 021,0145500000,0000600000,0,0,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00,0",
+                false,
+            ),
+        ] {
+            let command = Command::Raw {
+                line: CatLine::new(line)?,
+            };
+            assert_eq!(command.needs_a_band_at_rest(), needs_it, "{line}");
         }
         Ok(())
     }

@@ -423,6 +423,7 @@ async fn a_radio_that_ignores_the_entry_has_not_entered_programming_mode() -> Te
         mock.expect(b"GW\r", b"GW 0\r");
         mock.expect_hang(b"0M PROGRAM\r");
         mock.expect(b"ID\r", b"ID TM-D750\r");
+        mock.pend_when_empty();
     };
     let request = reading(&pages);
     let (finished, _steps) = run("1.02", script, request, write_them(&pages), Stop::Never).await?;

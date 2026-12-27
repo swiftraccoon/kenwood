@@ -130,16 +130,17 @@ async fn output_without_a_gap_does_not_keep_a_command_forever() {
 #[tokio::test(start_paused = true)]
 async fn next_output_waits_for_what_the_radio_sends_by_itself() -> TestResult {
     let mut transport = MockTransport::new();
-    transport.expect(b"FQ 0\r", b"");
-    transport.queue_read(format!("{GGA}\r\nFQ 0,0145190000\r").into_bytes());
-    transport.queue_read_delayed(
-        format!("{PACKET}\r").into_bytes(),
-        Duration::from_secs(3600),
-    );
-    transport.queue_read(b"\r\r\nFQ 0,0145190000\r?\r19,4807.038,N\r".to_vec());
+    transport.expect(b"FQ 0\r", format!("{GGA}\r\nFQ 0,0145190000\r").as_bytes());
     let mut radio = Radio::new(transport);
     assert_eq!(radio.take_output(), None);
     let _frequency = radio.get_frequency(Band::A).await?;
+    radio.transport.queue_read_delayed(
+        format!("{PACKET}\r").into_bytes(),
+        Duration::from_secs(3600),
+    );
+    radio
+        .transport
+        .queue_read(b"\r\r\nFQ 0,0145190000\r?\r19,4807.038,N\r".to_vec());
     let first = radio.next_output().await?;
     assert!(
         matches!(&first, PcOutput::Sentence(Sentence::Gga(fix)) if fix.satellites() == Some(8)),

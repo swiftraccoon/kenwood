@@ -97,7 +97,7 @@ use crate::types::{Band, OperatingMode, SelectableTncMode, TncMode, TncState};
 
 /// How long the radio takes to hand the port over after it has answered the
 /// command.
-const PORT_CHANGE: Duration = Duration::from_millis(50);
+pub(super) const PORT_CHANGE: Duration = Duration::from_millis(50);
 
 /// How long to wait after the end of KISS mode. The radio does not hear a
 /// command that comes within about 3 ms.
@@ -503,8 +503,9 @@ impl<T: Transport> Radio<T> {
     /// After these four the radio takes commands, and its TNC is as it was. If the
     /// radio refuses that, too, the TNC is off, on `data_band`.
     ///
-    /// After any other of the [errors of a command](Self#errors) KISS mode may be
-    /// on, at this port or another one. Call [`end_kiss`](Self::end_kiss) first.
+    /// After any other of the [errors of a command](Self#errors), and when this
+    /// future is dropped, KISS mode may be on, at this port or another one. Call
+    /// [`end_kiss`](Self::end_kiss) next.
     pub async fn start_kiss_on_other_port(&mut self, data_band: Band) -> Result<(), Error> {
         self.require_write_target().await?;
         let before = self.get_tnc_mode().await?;
@@ -554,6 +555,11 @@ impl<T: Transport> Radio<T> {
     /// after it, nothing is sent.
     pub async fn end_kiss(&mut self) -> Result<(), Error> {
         self.require_normal_operation()?;
+        if self.unanswered.is_some() || self.protocol_state == ProtocolState::CatUncertain {
+            // KISS mode can be about to begin. The radio does not hear an end that
+            // comes before that.
+            sleep(PORT_CHANGE).await;
+        }
         self.protocol_state = ProtocolState::CatUncertain;
         let _tnc = self.end_kiss_here().await?;
         Ok(())

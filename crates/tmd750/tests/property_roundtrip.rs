@@ -156,6 +156,7 @@ fn arb_shift() -> impl Strategy<Value = ShiftDirection> {
         Just(ShiftDirection::Simplex),
         Just(ShiftDirection::Plus),
         Just(ShiftDirection::Minus),
+        Just(ShiftDirection::Minus7Point6MHz),
     ]
 }
 

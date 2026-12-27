@@ -85,6 +85,40 @@ pub(crate) async fn a_band_is_tuned_from_every_state<T: Transport>(
     Ok(())
 }
 
+/// From every tuning mode the frequency goes to the VFO, which then takes a
+/// step, a tuning step and a mode. The radio has a repeater for DR mode.
+pub(crate) async fn a_frequency_is_set_from_every_tuning_mode<T: Transport>(
+    radio: &mut Radio<T>,
+    findings: &mut Findings,
+) -> TestResult {
+    let to = Frequency::new(146_520_000)?;
+    for band in BANDS {
+        for mode in [
+            TuningMode::Vfo,
+            TuningMode::Memory,
+            TuningMode::Call,
+            TuningMode::DStarRepeater,
+        ] {
+            // This gives 144 MHz a step of 5 kHz and FM.
+            let start = fm(146_000_000)?.step(StepSize::Hz5000);
+            let _record = radio.tune(band, &start).await?;
+            radio.set_tuning_mode(band, mode).await?;
+            let what = format!("band {band}, {mode} mode");
+            let _done = findings.value(&what, radio.set_frequency(band, to).await);
+            findings.equal(&what, radio.get_tuning_mode(band).await, &TuningMode::Vfo);
+            findings.equal(&what, radio.get_frequency(band).await, &to);
+
+            let stepped = step(radio, band, StepDirection::Up, 1).await;
+            findings.equal(format!("{what}, a step"), stepped, &on(146_525_000)?);
+            let size = radio.set_step_size(band, StepSize::Hz12500).await;
+            let _done = findings.value(format!("{what}, a tuning step"), size);
+            let dv = radio.set_operating_mode(band, SelectableMode::Dv).await;
+            let _done = findings.value(format!("{what}, a mode"), dv);
+        }
+    }
+    Ok(())
+}
+
 /// A band keeps the step that it has in the range when it leads to the
 /// frequency.
 pub(crate) async fn a_tuned_band_keeps_a_step_that_fits<T: Transport>(

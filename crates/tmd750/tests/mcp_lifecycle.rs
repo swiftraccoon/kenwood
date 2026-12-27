@@ -20,14 +20,14 @@ use tokio_serial as _;
 use tracing as _;
 
 use std::fmt::Debug;
-use std::future::{Future, pending, poll_fn};
-use std::pin::pin;
-use std::task::Poll;
+use std::future::pending;
+use std::time::Duration;
 
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header, NAK};
 use kenwood_tmd750::radio::Radio;
 use kenwood_tmd750::{AckStage, Address, Error, McpError, Page, ProtocolError, Region};
 use kenwood_transport::{MockTransport, Transport, TransportError};
+use tokio::time::timeout;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -80,11 +80,10 @@ fn answer(page: Page, bytes: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Poll `future` once, and drop it.
+/// Let `future` run until it waits for the radio, and drop it.
 async fn drop_pending(future: impl Future) {
-    let mut future = pin!(future);
-    let result = poll_fn(|context| Poll::Ready(future.as_mut().poll(context))).await;
-    assert!(result.is_pending(), "the radio has not answered yet");
+    let result = timeout(Duration::from_millis(5), future).await;
+    assert!(result.is_err(), "the radio has not answered yet");
 }
 
 /// Neither a command nor a session is possible, and nothing is sent.

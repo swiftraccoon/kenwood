@@ -150,6 +150,8 @@ pub enum ShiftDirection {
     Plus = 1,
     /// Below it (`2`).
     Minus = 2,
+    /// 7.6 MHz below it, whatever the offset is (`3`). Only a TM-D750E offers it.
+    Minus7Point6MHz = 3,
 }
 
 impl ShiftDirection {
@@ -168,10 +170,11 @@ impl TryFrom<u8> for ShiftDirection {
             0 => Ok(Self::Simplex),
             1 => Ok(Self::Plus),
             2 => Ok(Self::Minus),
+            3 => Ok(Self::Minus7Point6MHz),
             _ => Err(ValidationError::SettingOutOfRange {
                 setting: SettingName::ShiftDirection,
                 value: u64::from(value),
-                max: 2,
+                max: 3,
             }),
         }
     }
@@ -183,6 +186,7 @@ impl fmt::Display for ShiftDirection {
             Self::Simplex => "simplex",
             Self::Plus => "+",
             Self::Minus => "-",
+            Self::Minus7Point6MHz => "-7.6 MHz",
         })
     }
 }
@@ -439,7 +443,8 @@ impl fmt::Display for ChannelSelector {
 /// The channel that a band in Memory mode is on (`MR`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CurrentMemorySelector {
-    /// A channel that commands also read and select.
+    /// A memory channel. Commands also read and select it, unless it is the
+    /// [priority channel](MemoryChannelAddress::Priority).
     Address(MemoryChannelAddress),
     /// A weather channel.
     Weather(WeatherChannel),
@@ -648,10 +653,10 @@ mod tests {
         }
         assert!(TuningMode::try_from(4).is_err());
         assert_eq!(TuningMode::DStarRepeater.to_string(), "DR");
-        for raw in 0..=2 {
+        for raw in 0..=3 {
             assert_eq!(ShiftDirection::try_from(raw)?.as_raw(), raw);
         }
-        assert!(ShiftDirection::try_from(3).is_err());
+        assert!(ShiftDirection::try_from(4).is_err());
         Ok(())
     }
 

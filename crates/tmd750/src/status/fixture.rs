@@ -224,8 +224,10 @@ fn unplugged() -> io::Error {
 
 impl Wire {
     fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        // These follow a command that is not answered soon.
+        let is_question = matches!(data, b"ID\r" | b"TY\r");
         assert!(
-            self.sent.is_empty() || !self.is_reply || data == b"ID\r",
+            self.sent.is_empty() || !self.is_reply || is_question,
             "a command was sent before the last reply was read"
         );
         let mut machine = self.bench.machine();

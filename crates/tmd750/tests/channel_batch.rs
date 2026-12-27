@@ -38,6 +38,18 @@ fn scripted_identity(mock: &mut MockTransport, firmware: &str) {
     mock.expect(b"TY\r", b"TY K,2,1\r");
 }
 
+/// Before each change of a channel, both bands are asked for theirs.
+fn scripted_vfo_mode(mock: &mut MockTransport) {
+    mock.expect(b"VM 0\r", b"VM 0,0\r");
+    mock.expect(b"VM 1\r", b"VM 1,0\r");
+}
+
+/// An `ID` finds out whether this was the only answer to `line`.
+fn scripted_refusal(mock: &mut MockTransport, line: &str) {
+    mock.expect(format!("{line}\r").as_bytes(), b"N\r");
+    mock.expect(b"ID\r", b"ID TM-D750\r");
+}
+
 /// A channel record taken from a scripted `FO 0` read.
 async fn record(radio: &mut Radio<MockTransport>) -> Result<CatMemoryChannelRecord, Error> {
     Ok(CatMemoryChannelRecord::from_channel(
@@ -57,18 +69,26 @@ fn read(mock: &mut MockTransport, page: Page, data: &[u8]) {
     mock.expect(&[ACK], &[ACK]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_batch_stores_and_clears_each_channel_in_order() -> TestResult {
     let mut mock = MockTransport::new();
     mock.expect(b"FO 0\r", format!("FO 0,{VFO}\r").as_bytes());
     scripted_identity(&mut mock, "1.02");
+    scripted_vfo_mode(&mut mock);
     mock.expect(
         format!("ME {STORED_995}\r").as_bytes(),
         format!("ME {STORED_995}\r").as_bytes(),
     );
     mock.expect(b"ME 995\r", format!("ME {STORED_995}\r").as_bytes());
+    // A channel is cleared while nobody tunes the radio.
+    mock.expect(b"BC\r", b"BC 0,0\r");
+    mock.expect(b"FQ 0\r", b"FQ 0,0145190000\r");
+    mock.expect(b"FQ 0\r", b"FQ 0,0145190000\r");
+    scripted_vfo_mode(&mut mock);
+    mock.expect(b"BC\r", b"BC 0,0\r");
+    mock.expect(b"FQ 0\r", b"FQ 0,0145190000\r");
     mock.expect(b"ME 996,\r", b"ME 996\r");
-    mock.expect(b"ME 996\r", b"N\r");
+    scripted_refusal(&mut mock, "ME 996");
     let mut radio = Radio::new(mock);
     let stored = record(&mut radio).await?;
     let first = MemoryChannelAddress::regular(995)?;
@@ -101,6 +121,7 @@ async fn a_batch_stops_at_its_first_failure_and_reports_what_finished() -> TestR
     let mut mock = MockTransport::new();
     mock.expect(b"FO 0\r", format!("FO 0,{VFO}\r").as_bytes());
     scripted_identity(&mut mock, "1.02");
+    scripted_vfo_mode(&mut mock);
     mock.expect(
         format!("ME {STORED_995}\r").as_bytes(),
         format!("ME {STORED_995}\r").as_bytes(),
@@ -108,7 +129,8 @@ async fn a_batch_stops_at_its_first_failure_and_reports_what_finished() -> TestR
     mock.expect(b"ME 995\r", format!("ME {STORED_995}\r").as_bytes());
     // The first one can be for a scan, which it ends.
     for _ in 0..2 {
-        mock.expect(format!("ME {STORED_996}\r").as_bytes(), b"N\r");
+        scripted_vfo_mode(&mut mock);
+        scripted_refusal(&mut mock, &format!("ME {STORED_996}"));
     }
     let mut radio = Radio::new(mock);
     let stored = record(&mut radio).await?;

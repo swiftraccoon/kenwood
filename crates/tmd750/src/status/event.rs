@@ -70,7 +70,8 @@ macro_rules! status_events {
                     to: $value,
                 },
             )+
-            /// The radio sent GPS data, a received packet or a waypoint.
+            /// The radio sent GPS data, a received packet, a waypoint or the data of a
+            /// D-STAR call.
             ///
             /// The radio does so only when it is set to; [`PcOutput`] says how.
             Output(PcOutput),
@@ -222,6 +223,7 @@ const fn shift_name(shift: ShiftDirection) -> &'static str {
         ShiftDirection::Simplex => "simplex",
         ShiftDirection::Plus => "plus",
         ShiftDirection::Minus => "minus",
+        ShiftDirection::Minus7Point6MHz => "minus 7.6 MHz",
     }
 }
 

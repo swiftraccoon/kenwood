@@ -82,7 +82,11 @@ fn add_frequency_fields(add: &mut Add<'_>) -> TestResult {
         add(&|record| record.receive_step = step);
         add(&|record| record.transmit_step = step);
     }
-    for shift in [ShiftDirection::Plus, ShiftDirection::Minus] {
+    for shift in [
+        ShiftDirection::Plus,
+        ShiftDirection::Minus,
+        ShiftDirection::Minus7Point6MHz,
+    ] {
         for reverse in [false, true] {
             add(&|record| (record.shift, record.reverse) = (shift, reverse));
         }
@@ -144,10 +148,12 @@ fn add_digital_fields(add: &mut Add<'_>) -> TestResult {
 }
 
 /// Whether a VFO takes the record. The 8.33 kHz step is for receiving in the
-/// air band.
+/// air band, and the shift of 7.6 MHz for a TM-D750E.
 fn fits_a_vfo(record: &CatChannelRecord) -> bool {
     let is_air_band = record.receive_frequency.as_hz() < 136_000_000;
-    (is_air_band || record.receive_step != StepSize::Hz8330) && record.cross_tone.as_raw() <= 3
+    (is_air_band || record.receive_step != StepSize::Hz8330)
+        && record.shift != ShiftDirection::Minus7Point6MHz
+        && record.cross_tone.as_raw() <= 3
 }
 
 /// Whether a memory channel takes the record.
