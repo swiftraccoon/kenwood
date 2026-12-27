@@ -44,7 +44,7 @@ impl BluetoothOpenCancellation {
         self.requested.load(Ordering::Acquire)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "native-bluetooth", target_os = "macos"))]
     pub(super) fn check(&self) -> Result<(), TransportError> {
         if self.is_cancelled() {
             Err(TransportError::BluetoothOpenInterrupted)

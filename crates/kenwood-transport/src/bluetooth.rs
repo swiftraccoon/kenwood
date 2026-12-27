@@ -3,12 +3,13 @@
 //! | Platform | Connection | What it needs |
 //! | --- | --- | --- |
 //! | macOS | `BluetoothTransport` | an address or a name, and a [`BluetoothService`] |
-//! | Linux | `RfcommTransport` | an address and a channel |
+//! | Linux | `RfcommTransport` | an address and a channel, for which it can ask the device |
 //!
-//! The other types exist on every platform. An open connection does not tell
-//! which device it is or what state that is in: ask the device.
+//! These two need the feature `native-bluetooth`. The other types exist on
+//! every platform and without it. An open connection does not tell which device
+//! it is or what state that is in: ask the device.
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "native-bluetooth", target_os = "macos"))]
 pub use inner::BluetoothTransport;
 pub use types::{
     BluetoothAddress, BluetoothDeviceName, BluetoothDeviceSelector, BluetoothOpenCancellation,
@@ -17,15 +18,17 @@ pub use types::{
 
 mod types;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(feature = "native-bluetooth", target_os = "linux"), test))]
+mod sdp;
+#[cfg(any(all(feature = "native-bluetooth", target_os = "linux"), test))]
 mod socket;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "native-bluetooth", target_os = "linux"))]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "native-bluetooth", target_os = "linux"))]
 pub use linux::RfcommTransport;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "native-bluetooth", target_os = "macos"))]
 #[expect(
     unsafe_code,
     reason = "The Objective-C shim is called to keep its constructor in the executable, to set flags of pipes and to pass on the pipe that the helper watches."
@@ -2600,6 +2603,7 @@ mod inner {
             assert!(shim.contains("KENWOOD_BT_HELPER_TEST_MODE"));
             assert!(shim.contains("signal(SIGINT, SIG_IGN)"));
             assert!(shim.contains("signal(SIGQUIT, SIG_IGN)"));
+            assert!(shim.contains("signal(SIGHUP, SIG_IGN)"));
             assert!(!shim.contains("signal(SIGTERM, SIG_IGN)"));
             assert!(shim.contains("strcmp(mode, \"paired\")"));
             assert!(!shim.contains("paired-v"));
@@ -3118,25 +3122,22 @@ mod inner {
             Ok(())
         }
 
+        /// Ctrl-C, Ctrl-\ and a closed window signal the helper together with
+        /// its parent, which may still need the connection.
         #[test]
-        fn interactive_sigint_does_not_kill_the_radio_helper() -> TestResult {
+        fn signals_of_the_terminal_do_not_end_the_helper() -> TestResult {
             let (mut child, mut stdin, mut stdout, parent_liveness) =
                 spawn_native_test_helper("echo-v1")?;
             let mut ready = [0_u8; HELPER_READY_MAGIC.len()];
             stdout.read_exact(&mut ready)?;
             assert_eq!(&ready, HELPER_READY_MAGIC);
 
-            let signal = Command::new("/bin/kill")
-                .args(["-INT", &child.id().to_string()])
-                .output()?;
-            assert!(
-                signal.status.success(),
-                "failed to signal helper: {signal:?}"
-            );
-            assert!(
-                child.try_wait()?.is_none(),
-                "the helper inherited the terminal's default SIGINT action"
-            );
+            for name in ["-INT", "-QUIT", "-HUP"] {
+                let signal = Command::new("/bin/kill")
+                    .args([name, &child.id().to_string()])
+                    .output()?;
+                assert!(signal.status.success(), "{name} was not sent: {signal:?}");
+            }
 
             let payload = b"still-connected";
             stdin.write_all(payload)?;

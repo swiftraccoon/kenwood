@@ -22,6 +22,8 @@ cargo nextest run -p kenwood-transport --no-default-features --features native-b
   corrupts every stream.
 - A finished write means what the documentation of its type says, and nothing
   more. Never describe it as delivery, or as a command that was accepted.
+- `Lent` passes every method of `Transport` on. Add a new method there, too, or
+  its default hides the one of the connection.
 - Unsafe code is only in the macOS module `inner` of `src/bluetooth.rs`, for the
   C interface of the shim. `lint.sh` checks that path, so unsafe code anywhere
   else fails, in `src/bluetooth/types.rs` too. Every block has a `SAFETY`
@@ -37,6 +39,8 @@ cargo nextest run -p kenwood-transport --no-default-features --features native-b
   included into the shim and run in the helper under
   `KENWOOD_BT_HELPER_TEST_MODE`. They never call `IOBluetooth`.
 - Check Bluetooth on macOS and on Linux; the two backends share only the types
-  of `src/bluetooth/types.rs`. Other platforms compile these types alone.
+  of `src/bluetooth/types.rs`. Other platforms compile these types alone, and so
+  does every build without `native-bluetooth`: a model crate names a paired
+  radio with them on every platform.
 - How to script a `MockTransport` is in the root `AGENTS.md`, section
   `Test code`.

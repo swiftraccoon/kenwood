@@ -4,14 +4,15 @@ use std::future::Future;
 use std::num::NonZeroU32;
 
 pub use error::TransportError;
+pub use loan::{Lent, Loan, lend};
 pub use mock::MockTransport;
 #[cfg(feature = "serial")]
 pub use serial::SerialTransport;
 pub use stream::{StreamAdapter, StreamRecoveryError};
 
-#[cfg(feature = "native-bluetooth")]
 pub mod bluetooth;
 pub mod error;
+pub mod loan;
 pub mod mock;
 #[cfg(feature = "serial")]
 pub mod serial;

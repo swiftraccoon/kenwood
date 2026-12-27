@@ -505,7 +505,9 @@ fn transport_err_to_io(err: TransportError) -> io::Error {
         error @ (TransportError::BluetoothClose { .. }
         | TransportError::BluetoothOpen { .. }
         | TransportError::BluetoothOpenWithCleanup { .. }) => io::Error::other(error),
-        e @ TransportError::ReopenUnsupported => io::Error::new(io::ErrorKind::Unsupported, e),
+        error @ (TransportError::ReopenUnsupported | TransportError::BluetoothUnsupported) => {
+            io::Error::new(io::ErrorKind::Unsupported, error)
+        }
     }
 }
 
@@ -1029,6 +1031,17 @@ mod tests {
                 cleanup: BluetoothCloseFailure::ChannelUnconfirmed,
             })
         ));
+    }
+
+    #[test]
+    fn what_a_transport_does_not_have_is_unsupported() {
+        for missing in [
+            TransportError::ReopenUnsupported,
+            TransportError::BluetoothUnsupported,
+        ] {
+            let error = transport_err_to_io(missing);
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+        }
     }
 
     #[test]

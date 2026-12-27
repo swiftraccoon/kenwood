@@ -128,6 +128,10 @@ pub enum TransportError {
     /// A Bluetooth connection on Linux could not be opened.
     #[error("RFCOMM connection failed: {0}")]
     RfcommConnect(#[source] std::io::Error),
+    /// The program was built without Bluetooth, or for a system on which this crate
+    /// has none.
+    #[error("this program has no Bluetooth connections")]
+    BluetoothUnsupported,
 
     /// A serial port could not be opened, or refused a setting.
     #[error("failed to open serial port at {path}")]

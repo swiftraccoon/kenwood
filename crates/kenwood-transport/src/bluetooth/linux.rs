@@ -3,18 +3,30 @@
 use std::io;
 use std::time::Duration;
 
+use bluer::l2cap::{self, SeqPacket};
 use bluer::rfcomm::{SocketAddr, Stream};
+use bluer::{Address, AddressType};
 use tokio::io::AsyncReadExt;
 
 use super::socket::{closed, write_frame};
-use super::{BluetoothAddress, RfcommChannel};
+use super::{BluetoothAddress, RfcommChannel, sdp};
 use crate::{Transport, TransportError};
+
+/// How long connecting to a device, or asking for its services, may take.
+const BUDGET: Duration = Duration::from_secs(20);
+
+/// The L2CAP channel on which a device answers questions about its services.
+const SERVICE_DISCOVERY: u16 = 1;
+
+/// More than the longest packet of an answer: a header of five bytes, and as
+/// many as a length of two bytes can tell.
+const PACKET_ROOM: usize = 0x1_0010;
 
 /// A Bluetooth connection on Linux, to one channel of one device.
 ///
 /// It uses a socket of the kernel, so no `/dev/rfcomm0` is needed. Pair the
-/// device first. You must know the channel, because this type does not ask the
-/// device for its services.
+/// device first. [`serial_port_channel`](Self::serial_port_channel) asks it for
+/// the channel of its serial port.
 ///
 /// A finished write means that the socket has taken all bytes. A write that
 /// fails or is dropped closes the socket, because the device can have a part of
@@ -71,6 +83,34 @@ impl RfcommTransport {
         Ok(link)
     }
 
+    /// Ask a device for the channel of its service Serial Port (UUID 0x1101).
+    ///
+    /// The channel can change, for example with the firmware of the device, so ask
+    /// before each connection. This takes up to 20 seconds, on a connection of its
+    /// own that is closed afterwards. Dropping the future ends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::RfcommConnect`] with the error of the socket.
+    /// [`io::ErrorKind::TimedOut`] means that the 20 seconds have passed,
+    /// [`io::ErrorKind::NotFound`] that the device has no such service, or several,
+    /// and [`io::ErrorKind::InvalidData`] that its answer cannot be read.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime with I/O and time.
+    pub async fn serial_port_channel(
+        address: &BluetoothAddress,
+    ) -> Result<RfcommChannel, TransportError> {
+        let device = device(address)?;
+        within_budget(async {
+            let services = services(device).await?;
+            let channels = sdp::channels(&services).ok_or_else(unreadable)?;
+            only_channel(&channels)
+        })
+        .await
+    }
+
     /// Return the address of the device.
     #[must_use]
     pub const fn address(&self) -> &BluetoothAddress {
@@ -78,16 +118,69 @@ impl RfcommTransport {
     }
 
     fn peer(&self) -> Result<SocketAddr, TransportError> {
-        let address = self
-            .address
-            .as_str()
-            .replace('-', ":")
-            .parse()
-            .map_err(|error| {
-                TransportError::RfcommConnect(io::Error::new(io::ErrorKind::InvalidInput, error))
-            })?;
-        Ok(SocketAddr::new(address, self.channel.get()))
+        Ok(SocketAddr::new(device(&self.address)?, self.channel.get()))
     }
+}
+
+/// `address` as the sockets take it.
+fn device(address: &BluetoothAddress) -> Result<Address, TransportError> {
+    let address = address.as_str().replace('-', ":").parse();
+    address.map_err(|error| {
+        TransportError::RfcommConnect(io::Error::new(io::ErrorKind::InvalidInput, error))
+    })
+}
+
+/// The list with the protocols of every serial port of a device.
+async fn services(device: Address) -> io::Result<Vec<u8>> {
+    let address = l2cap::SocketAddr::new(device, AddressType::BrEdr, SERVICE_DISCOVERY);
+    let socket = SeqPacket::connect(address).await?;
+    wait_for_connection(|| socket.as_ref().conn_info().map(drop)).await?;
+    let mut packet = vec![0; PACKET_ROOM];
+    let mut list = Vec::new();
+    let mut continuation = Vec::new();
+    for number in 1..=u16::MAX {
+        let _length = socket.send(&sdp::question(number, &continuation)).await?;
+        let length = socket.recv(&mut packet).await?;
+        let received = packet.get(..length).unwrap_or_default();
+        let part = sdp::part(received, number).ok_or_else(unreadable)?;
+        list.extend(part.list);
+        if part.continuation.is_empty() {
+            return Ok(list);
+        }
+        continuation = part.continuation;
+    }
+    Err(unreadable())
+}
+
+/// The channel, if there is exactly one.
+fn only_channel(channels: &[RfcommChannel]) -> io::Result<RfcommChannel> {
+    let reason = match channels {
+        [channel] => return Ok(*channel),
+        [] => "the device has no service Serial Port".to_owned(),
+        several => {
+            let several: Vec<String> = several.iter().map(ToString::to_string).collect();
+            format!(
+                "the device has several serial ports, on the channels {}",
+                several.join(", ")
+            )
+        }
+    };
+    Err(io::Error::new(io::ErrorKind::NotFound, reason))
+}
+
+fn unreadable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the list of services of the device cannot be read",
+    )
+}
+
+/// Wait for `work` for at most [`BUDGET`].
+async fn within_budget<T>(work: impl Future<Output = io::Result<T>>) -> Result<T, TransportError> {
+    tokio::time::timeout(BUDGET, work)
+        .await
+        .unwrap_or_else(|_elapsed| Err(io::ErrorKind::TimedOut.into()))
+        .map_err(TransportError::RfcommConnect)
 }
 
 impl Transport for RfcommTransport {
@@ -121,12 +214,9 @@ impl Transport for RfcommTransport {
             wait_for_connection(|| stream.as_ref().conn_info().map(drop)).await?;
             Ok(stream)
         };
-        self.stream = Some(
-            tokio::time::timeout(Duration::from_secs(20), pending)
-                .await
-                .map_err(|_| TransportError::RfcommConnect(io::ErrorKind::TimedOut.into()))?
-                .map_err(TransportError::RfcommConnect)?,
-        );
+        // On the heap. The compiler limits how deep futures can be nested, and a
+        // program waits for this one deep inside its own.
+        self.stream = Some(Box::pin(within_budget(pending)).await?);
         Ok(())
     }
 }
@@ -191,6 +281,24 @@ mod tests {
             "socket error lost: {result:?}"
         );
         assert!(start.elapsed().is_zero(), "delayed a terminal failure");
+    }
+
+    #[test]
+    fn the_serial_port_has_to_be_the_only_one() -> Result<(), Box<dyn std::error::Error>> {
+        let [first, second] = [RfcommChannel::new(3)?, RfcommChannel::new(27)?];
+        assert_eq!(only_channel(&[second])?, second, "one serial port");
+        for (channels, expected) in [
+            (vec![], "no service Serial Port"),
+            (vec![first, second], "on the channels 3, 27"),
+        ] {
+            let result = only_channel(&channels);
+            assert!(
+                matches!(&result, Err(error) if error.kind() == io::ErrorKind::NotFound
+                    && error.to_string().contains(expected)),
+                "{channels:?}: {result:?}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

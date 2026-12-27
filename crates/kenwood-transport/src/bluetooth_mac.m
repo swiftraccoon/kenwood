@@ -1022,13 +1022,14 @@ static void bluetooth_helper_constructor(void) {
     // A dead parent should yield EPIPE rather than terminating in a signal
     // while the helper is unwinding its channel.
     signal(SIGPIPE, SIG_IGN);
-    // Interactive clients own Ctrl-C/Ctrl-\ and may use them to leave a
-    // monitor without ending the radio connection. The helper shares the
-    // parent's foreground process group, so it must not inherit the default
-    // terminal-signal actions. Parent-liveness EOF and explicit TERM/KILL
-    // cleanup remain authoritative.
+    // Ctrl-C, Ctrl-\ and a closed terminal window also signal the helper,
+    // which shares the parent's foreground process group. The parent decides
+    // what they mean: it may leave a monitor and keep the connection, or end
+    // its work at the radio in order first. The helper ends with the parent,
+    // at the EOF of its liveness pipe, or by TERM or KILL.
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
 
     const char *liveness_env = getenv(BT_HELPER_LIVENESS_FD_ENV);
     if (!liveness_env || !liveness_env[0]) _exit(85);

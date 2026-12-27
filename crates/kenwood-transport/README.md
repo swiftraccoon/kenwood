@@ -93,8 +93,9 @@ port.close().await?;
 ## Connect over Bluetooth
 
 Pair the device with the computer first. On Linux, `RfcommTransport::connect`
-takes its address and a channel. On macOS, opening blocks its thread, and one
-program can hold one connection:
+takes its address and a channel, which `RfcommTransport::serial_port_channel`
+finds. On macOS, opening blocks its thread, and one program can hold one
+connection:
 
 ```rust,no_run
 # #[cfg(all(feature = "native-bluetooth", target_os = "macos"))]
@@ -140,6 +141,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+Something that takes a connection may keep it, or drop it when it fails. `lend`
+gives it one that you can take back at any time.
 
 ## Limits
 
