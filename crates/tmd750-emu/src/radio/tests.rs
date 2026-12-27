@@ -78,6 +78,30 @@ async fn each_port_gets_its_own_bytes() -> TestResult {
     Ok(())
 }
 
+/// The radio gets a line when it is written, also when the program has not read
+/// the answer to the one before.
+#[tokio::test(start_paused = true)]
+async fn a_line_arrives_when_it_is_written() -> TestResult {
+    let radio = EmulatedRadio::power_on(&image())?;
+    let mut connection = radio.connect(Port::PanelUsb).await?;
+    // Between two ticks.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    connection.write(b"?\r").await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    connection.write(b"?\r").await?;
+    let mut answers = Vec::new();
+    while answers.len() < 8 {
+        let mut piece = [0; 8];
+        let length = connection.read(&mut piece).await?;
+        answers.extend(piece.iter().take(length).copied());
+    }
+    let [_, first, _, _, _, second, ..] = *answers.as_slice() else {
+        return Err("two answers".into());
+    };
+    assert_eq!(second.wrapping_sub(first), 5, "ticks of 10 ms in between");
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_port_has_one_connection_at_a_time() -> TestResult {
     let radio = EmulatedRadio::power_on(&image())?;

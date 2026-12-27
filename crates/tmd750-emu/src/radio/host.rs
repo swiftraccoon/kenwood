@@ -15,11 +15,12 @@ use crate::error::EmuError;
 /// Name of the operation panel's USB port.
 const PANEL_USB_PATH: &str = "tmd750-emu/panel-usb";
 
-/// A computer with an [`EmulatedRadio`] at its USB port, which is paired with the
-/// radio, too.
+/// A computer with an [`EmulatedRadio`] at its USB port, which is paired with
+/// the radio, too.
 ///
-/// This is a [`ControlHost`]. `kenwood_tmd750::TmD750::find_with` finds the radio at
-/// the USB port, which is listed while the radio runs and has finished its start.
+/// This is a [`ControlHost`]. `kenwood_tmd750::TmD750::find_with` finds the
+/// radio at the USB port, which is listed while the radio runs and has finished
+/// its start.
 ///
 /// Every [`Endpoint::Bluetooth`] is this radio, whatever its address, for
 /// `kenwood_tmd750::TmD750::with_host`:
@@ -112,9 +113,9 @@ impl ControlHost for EmulatedHost {
     /// # Errors
     /// Returns [`TransportError::Open`] for a port and
     /// [`TransportError::RfcommConnect`] over Bluetooth. The kind of the error is
-    /// [`io::ErrorKind::ResourceBusy`] when there is a connection already. While the
-    /// radio starts it is [`io::ErrorKind::NotFound`] for the port, as for every
-    /// other port, and [`io::ErrorKind::HostUnreachable`] over Bluetooth.
+    /// [`io::ErrorKind::ResourceBusy`] when there is a connection already. While
+    /// the radio starts it is [`io::ErrorKind::NotFound`] for the port, as for
+    /// every other port, and [`io::ErrorKind::HostUnreachable`] over Bluetooth.
     fn open(
         &mut self,
         endpoint: &Endpoint,

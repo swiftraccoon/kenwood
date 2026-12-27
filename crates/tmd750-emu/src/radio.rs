@@ -11,9 +11,9 @@
 //! for and nothing more:
 //!
 //! - The operation panel keeps the clock and the start-up pictures, has a
-//!   volume and a squelch knob for each band and three keys, and carries the
-//!   bytes of its USB port and of Bluetooth. It answers the main unit after one
-//!   millisecond.
+//!   tuning dial, a volume and a squelch knob for each band, and three keys,
+//!   and carries the bytes of its USB port and of Bluetooth. It answers the
+//!   main unit after one millisecond.
 //! - Its GPS receiver reports the sentences that
 //!   [`receive_gps_sentence`](EmulatedRadio::receive_gps_sentence) gives it.
 //! - The radio-frequency board names itself and reports every transmit
@@ -22,8 +22,11 @@
 //!   [`receive_packet`](EmulatedRadio::receive_packet) gives it, and sends
 //!   those of the main unit, which
 //!   [`take_sent_packets`](EmulatedRadio::take_sent_packets) gives out. It
-//!   finds the channel free at all times. It takes every other command and does
-//!   nothing with it.
+//!   finds the channel free at all times. While the radio transmits in DV or
+//!   DR, it hands over silence as the voice. A D-STAR call that a computer
+//!   sends in Terminal Mode is played without a sound, and the main unit gets
+//!   its header and its text. Every other command is taken, and nothing is done
+//!   with it.
 //!
 //! There is no signal other than these packets, no microSD card, no sound and
 //! no display, and the USB port of the main unit is missing. An answer from
@@ -40,10 +43,10 @@
 //! # Faults
 //!
 //! This radio loses no byte and stores everything at once, unless it is told
-//! otherwise. [`add_fault`](EmulatedRadio::add_fault) loses, damages or delays a
-//! message between a computer and the main unit, and
-//! [`set_erase_time`](EmulatedRadio::set_erase_time) makes the flash memory take
-//! its time. Both show what a program does then.
+//! otherwise. [`add_fault`](EmulatedRadio::add_fault) loses, damages or delays
+//! a message between a computer and the main unit, and
+//! [`set_erase_time`](EmulatedRadio::set_erase_time) makes the flash memory
+//! take its time. Both show what a program does then.
 //!
 //! # Example
 //!
@@ -65,7 +68,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use kenwood_tmd750::types::{Band, SquelchLevel, VolumeLevel};
+use kenwood_tmd750::types::{Band, SquelchLevel, StepCount, StepDirection, VolumeLevel};
 use tokio::time::Instant;
 
 pub use connection::Connection;
@@ -375,6 +378,22 @@ impl EmulatedRadio {
         self.with(move |unit| {
             unit.run(now, None)?;
             unit.turn(knob, band.into(), level);
+            Ok(())
+        })
+    }
+
+    /// Turn the tuning dial by some clicks, all at once.
+    ///
+    /// The control band goes one tuning step further with each click, or one
+    /// channel or repeater.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn turn_dial(&self, direction: StepDirection, clicks: StepCount) -> Result<()> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.turn_dial(direction, clicks);
             Ok(())
         })
     }

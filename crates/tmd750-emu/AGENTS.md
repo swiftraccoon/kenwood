@@ -57,3 +57,7 @@
   to a setting or to programming mode. When a test fails, find out whether the
   library, the firmware or the emulator causes it before you change what the
   test expects.
+- `tests/radio_firmware/dstar.rs` runs a station of `dstar-station` with a
+  reflector on 127.0.0.1. It uses no other address. The packets between them
+  need real time, which the clock of a test does not follow: every test there
+  runs in `in_time`, which also ends one that hangs.

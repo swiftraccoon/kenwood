@@ -3,13 +3,17 @@
 use std::time::Duration;
 
 use kenwood_tmd750::types::{
-    BandControl, BeaconMethod, DvGatewayMode, SMeterReading, SelectableTncMode, TncMode,
+    AprsCallsign, BandControl, BeaconMethod, DvGatewayMode, MyPositionSelection, SMeterReading,
+    SelectableTncMode, TncMode,
 };
+use kenwood_tmd750::{Band, Radio, Setting};
 use kenwood_transport::Transport;
-use tmd750_emu::radio::Port;
+use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
 use crate::checks::commands::{self, BANDS};
-use crate::support::{Findings, TestResult, new_radio, received, run_on, switch_on};
+use crate::support::{
+    Failure, Findings, TestResult, change_settings, connect, new_radio, received, run_on, switch_on,
+};
 
 run_on!(new_radio() => commands::{
     each_band_takes_every_value,
@@ -18,6 +22,7 @@ run_on!(new_radio() => commands::{
     steps_are_as_large_as_the_step_size,
     the_clock_is_set_and_goes_on,
     the_packet_mode_changes,
+    the_packet_mode_of_a_hidden_band_ends,
     weather_channels_are_read_and_recalled,
 });
 
@@ -120,4 +125,40 @@ async fn a_beacon_needs_aprs_mode() -> TestResult {
         }
     }
     findings.conclude()
+}
+
+/// The radio acknowledges the command also when it transmits nothing.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_beacon_needs_a_callsign_and_a_position() -> TestResult {
+    async fn beacons(
+        radio: &mut Radio<Connection>,
+        emulated: &EmulatedRadio,
+    ) -> Result<usize, Failure> {
+        radio.send_aprs_beacon().await?;
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        Ok(emulated.take_sent_packets()?.len())
+    }
+
+    for (inhibit, expected) in [("Off", 1), ("On", 0)] {
+        let emulated = switch_on()?;
+        let changes = [
+            Setting::MyPosition.to("My Position 1")?,
+            Setting::TxInhibit.to(inhibit)?.allow_transmit(),
+        ];
+        change_settings(&emulated, changes).await?;
+        let mut radio = connect(&emulated, Port::PanelUsb).await?;
+        radio.set_beacon_method(BeaconMethod::Manual).await?;
+        radio.set_tnc_mode(SelectableTncMode::Aprs, Band::A).await?;
+        assert_eq!(beacons(&mut radio, &emulated).await?, 0, "NOCALL");
+        let callsign = AprsCallsign::new("N0CALL-7")?;
+        radio.set_aprs_callsign(&callsign).await?;
+        let sent = beacons(&mut radio, &emulated).await?;
+        assert_eq!(sent, expected, "TX Inhibit {inhibit}");
+        radio
+            .set_my_position_selection(MyPositionSelection::GPS)
+            .await?;
+        assert_eq!(beacons(&mut radio, &emulated).await?, 0, "no position");
+    }
+    Ok(())
 }

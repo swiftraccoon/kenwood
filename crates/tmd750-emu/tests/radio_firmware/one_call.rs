@@ -30,8 +30,8 @@ const MAIN_UNIT: &str = "main unit";
 
 /// A computer that is connected to a radio by both of its USB ports.
 ///
-/// The emulated radio has no USB port of the main unit. Its Bluetooth stands in for
-/// it: to the firmware it is another port that takes commands.
+/// The emulated radio has no USB port of the main unit. Its Bluetooth stands in
+/// for it: to the firmware it is another port that takes commands.
 #[derive(Debug, Clone)]
 pub(crate) struct BothPorts {
     computer: EmulatedHost,
@@ -95,8 +95,8 @@ impl ControlHost for BothPorts {
     }
 }
 
-/// Makes a test of each check that changes the radio and changes it back. Nothing
-/// else is different then.
+/// Makes a test of each check that changes the radio and changes it back.
+/// Nothing else is different then.
 macro_rules! leaves_no_trace {
     ($($check:ident),+ $(,)?) => { $(
         #[tokio::test(start_paused = true)]
@@ -132,8 +132,8 @@ async fn every_part_is_put_back() -> TestResult {
     findings.conclude()
 }
 
-/// The next call waits for a radio that starts again because of what a program did
-/// over the connection of [`TmD750::connect`].
+/// The next call waits for a radio that starts again because of what a program
+/// did over the connection of [`TmD750::connect`].
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_call_waits_after_a_session_of_the_program() -> TestResult {
@@ -164,8 +164,8 @@ async fn the_radio_becomes_a_modem_and_a_radio_again() -> TestResult {
     Ok(())
 }
 
-/// Turn Terminal Mode on with the modem at the panel's port, use both ports, and turn
-/// it off.
+/// Turn Terminal Mode on with the modem at the panel's port, use both ports,
+/// and turn it off.
 pub(crate) async fn use_terminal_mode<H: ControlHost>(radio: &mut TmD750<H>) -> TestResult {
     let files = tempfile::tempdir()?;
     let file = |name: &str| files.path().join(name);
@@ -231,8 +231,8 @@ async fn the_position_is_read_at_the_other_port() -> TestResult {
     Ok(())
 }
 
-/// The radio sends the data of its receiver only for the time of a call, also when
-/// that is dropped.
+/// The radio sends the data of its receiver only for the time of a call, also
+/// when that is dropped.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_dropped_call_ends_the_gps_data() -> TestResult {
@@ -263,8 +263,8 @@ const LISTS: [MemoryPart; 4] = [
 /// A frequency that is not the one of a new radio.
 const TUNED: u32 = 146_520_000;
 
-/// The recorded voice messages are not in a backup, and their list stays with them.
-/// The D-STAR data mode is no matter of a restore either.
+/// The recorded voice messages are not in a backup, and their list stays with
+/// them. The D-STAR data mode is no matter of a restore either.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_restore_leaves_the_voice_messages_and_the_data_mode() -> TestResult {
@@ -294,8 +294,8 @@ async fn a_restore_leaves_the_voice_messages_and_the_data_mode() -> TestResult {
     Ok(())
 }
 
-/// What a standard backup leaves out, where it is, and whether a partial reset erases
-/// it. A full reset erases all of it, and a VFO reset nothing.
+/// What a standard backup leaves out, where it is, and whether a partial reset
+/// erases it. A full reset erases all of it, and a VFO reset nothing.
 fn lists_in_a_reset() -> [(&'static str, Vec<Region>, bool); 5] {
     let aprs = [regions::APRS_STATIONS, regions::APRS_MESSAGES].concat();
     let mut calls = regions::RX_HISTORY.to_vec();

@@ -1,13 +1,16 @@
 //! Tuning, steps and recalled channels, from every state that a band can be in.
 
+use std::time::Duration;
+
 use kenwood_tmd750::memory::vfo::{VfoBand, VfoMemory};
 use kenwood_tmd750::protocol::line::CatLine;
 use kenwood_tmd750::types::{
     Band, BandControl, CatMemoryChannelRecord, ChannelTransmit, CurrentMemorySelector, Frequency,
     MemoryChannelAddress, OffsetFrequency, Profile, StepCount, StepDirection, StepSize, TuningMode,
 };
-use kenwood_tmd750::{Channels, Error, Radio, Response, Setting};
+use kenwood_tmd750::{Channels, Error, ProtocolError, Radio, Response, Setting};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
+use tokio::time::sleep;
 
 use crate::checks::commands::BANDS;
 use crate::checks::lists::set_repeaters;
@@ -33,10 +36,12 @@ run_on!(new_radio() => tuning::{
 run_on!(new_radio() => steps::{
     steps_count_and_go_round,
     steps_go_on_in_the_next_segment,
+    a_channel_in_use_changes_only_with_its_band,
 });
 
 run_on!(radio_with_repeaters() => tuning::{
     a_band_is_tuned_from_every_state,
+    a_frequency_is_set_from_every_tuning_mode,
 });
 
 run_on!(radio_with_repeaters() => steps::{
@@ -46,7 +51,7 @@ run_on!(radio_with_repeaters() => steps::{
 });
 
 /// A radio whose DR mode has repeaters on these frequencies, in this order.
-async fn with_repeaters(frequencies: &[u32]) -> Result<EmulatedRadio, Failure> {
+pub(crate) async fn with_repeaters(frequencies: &[u32]) -> Result<EmulatedRadio, Failure> {
     let emulated = switch_on()?;
     let before = read_memory(&emulated).await?;
     let mut memory = before.clone();
@@ -56,12 +61,12 @@ async fn with_repeaters(frequencies: &[u32]) -> Result<EmulatedRadio, Failure> {
 }
 
 /// A radio at its USB port, whose DR mode has the [`REPEATERS`].
-async fn radio_with_repeaters() -> Result<Radio<Connection>, Failure> {
+pub(crate) async fn radio_with_repeaters() -> Result<Radio<Connection>, Failure> {
     connect(&with_repeaters(&REPEATERS).await?, Port::PanelUsb).await
 }
 
-/// On a new radio, and on one that also has limits of the program scan and a priority
-/// channel.
+/// On a new radio, and on one that also has limits of the program scan and a
+/// priority channel.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn steps_in_memory_mode_go_from_channel_to_channel() -> TestResult {
@@ -86,6 +91,55 @@ async fn steps_in_memory_mode_go_from_channel_to_channel() -> TestResult {
     let priority = Some(PRIORITY);
     steps::steps_in_memory_mode_go_from_channel_to_channel(&mut radio, priority, &mut findings)
         .await?;
+    findings.conclude()
+}
+
+/// Someone turns the tuning dial, and the library sees where the control band
+/// is then.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn the_dial_tunes_the_control_band() -> TestResult {
+    let emulated = switch_on()?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let mut findings = Findings::default();
+    for (number, hz) in [(21, 145_100_000), (22, 145_200_000), (23, 145_300_000)] {
+        let channel = MemoryChannelAddress::regular(number)?;
+        let _kept = radio.write_memory_channel(channel, fm(hz)?).await?;
+    }
+    for band in BANDS {
+        let roles = BandControl {
+            control: band,
+            ptt: band,
+        };
+        radio.set_band_control(roles).await?;
+        let _record = radio.tune(band, &fm(145_000_000)?).await?;
+        for (direction, clicks, hz) in [
+            (StepDirection::Up, 1, 145_005_000),
+            (StepDirection::Up, 3, 145_020_000),
+            (StepDirection::Down, 2, 145_010_000),
+        ] {
+            emulated.turn_dial(direction, StepCount::new(clicks)?)?;
+            sleep(Duration::from_millis(100)).await;
+            let what = format!("band {band}, {direction} {clicks}");
+            let frequency = radio.get_frequency(band).await;
+            findings.equal(what, frequency, &Frequency::new(hz)?);
+        }
+        let first = MemoryChannelAddress::regular(21)?;
+        radio.recall_channel(band, first).await?;
+        for (direction, number) in [
+            (StepDirection::Up, 22),
+            (StepDirection::Up, 23),
+            (StepDirection::Down, 22),
+        ] {
+            emulated.turn_dial(direction, StepCount::ONE)?;
+            sleep(Duration::from_millis(100)).await;
+            let what = format!("band {band}, {direction} to channel {number}");
+            let channel = MemoryChannelAddress::regular(number)?;
+            let current = radio.get_current_channel(band).await;
+            let expected = Some(CurrentMemorySelector::Address(channel));
+            findings.equal(what, current, &expected);
+        }
+    }
     findings.conclude()
 }
 
@@ -134,6 +188,34 @@ async fn only_a_channel_transmits_on_a_frequency_of_its_own() -> TestResult {
     radio.recall_channel(Band::A, channel).await?;
     let _band = findings.value("the channel", radio.transmit(Band::A).await);
     radio.receive().await?;
+    findings.conclude()
+}
+
+/// Another program can store a record that has no meaning: here with a tone and
+/// CTCSS at once, and with an offset of 50 MHz.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_record_that_cannot_be_read_is_replaced() -> TestResult {
+    let mut radio = new_radio().await?;
+    let mut findings = Findings::default();
+    for band in BANDS {
+        for fields in [
+            "0146940000,0000600000,2,2,0,1,1,0,0,0,2,12,20,050,2,CQCQCQ,0,00",
+            "0146940000,0050000000,2,2,0,0,0,0,0,0,1,08,08,000,0,CQCQCQ,0,00",
+        ] {
+            let line = format!("FO {},{fields}", u8::from(band));
+            let _reply = radio.send_cat_line(&CatLine::new(&line)?).await;
+            let unreadable = radio.get_channel_record(band).await;
+            findings.holds(
+                matches!(
+                    unreadable,
+                    Err(Error::Protocol(ProtocolError::FieldParse { .. }))
+                ),
+                format!("{line}: {unreadable:?}"),
+            );
+            check_tune(&mut radio, band, fm(146_520_000)?, &line, &mut findings).await;
+        }
+    }
     findings.conclude()
 }
 

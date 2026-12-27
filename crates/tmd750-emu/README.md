@@ -62,9 +62,9 @@ works without this feature.
 | Part | In the emulator |
 | --- | --- |
 | Main unit | its own program, unchanged, on an emulated processor with timers, interrupts, serial ports and flash memory |
-| Operation panel | a stand-in with a clock, start-up pictures, volume and squelch knobs, three keys, a GPS receiver, a USB port and Bluetooth |
+| Operation panel | a stand-in with a clock, start-up pictures, a tuning dial, volume and squelch knobs, three keys, a GPS receiver, a USB port and Bluetooth |
 | Radio-frequency board | a stand-in that reports every transmit frequency as locked |
-| Signal processor | a stand-in that takes every command, and carries packets |
+| Signal processor | a stand-in that takes every command, carries packets, gives silence as the voice of a D-STAR call, and plays one from a computer without a sound |
 | Sound, display, microSD card, USB port of the main unit, other signals | nothing |
 
 An answer therefore shows what the program of the main unit does, not what a
@@ -173,10 +173,12 @@ and squelch as soon as the port appears.
 
 - The deck tests compare `kenwood-tmd750` with firmware 1.02 and 1.03 for
   commands, every setting in every profile, memory channels, lists, start-up
-  pictures, packets, GPS sentences, resets and programming mode. One test
-  installs firmware 1.03 with the panel's program, boots v1.03 with pristine
-  `/etc`, applies the p19 upper tree after systemd starts, and checks that the
-  WLAN restart starts Dropbear and accepts an SSH key.
+  pictures, packets, GPS sentences, resets and programming mode. They pass calls
+  on between the radio and a reflector on the same computer with
+  `dstar-station`.
+- One test installs firmware 1.03 with the panel's program, boots v1.03 with
+  pristine `/etc`, applies the p19 upper tree after systemd starts, and checks
+  that the WLAN restart starts Dropbear and accepts an SSH key.
 - The API is experimental.
 
 Part of the [kenwood](https://github.com/swiftraccoon/kenwood) workspace.

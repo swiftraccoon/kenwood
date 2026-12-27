@@ -1,8 +1,11 @@
 //! A stand-in for the operation panel: the clock, the start-up pictures, the
-//! volume and squelch knobs, the switches that the main unit asks for, and the
-//! ports that carry a computer's bytes to the main unit and back.
+//! tuning dial, the volume and squelch knobs, the switches that the main unit
+//! asks for, and the ports that carry a computer's bytes to the main unit and
+//! back.
 
 use std::collections::VecDeque;
+
+use kenwood_tmd750::types::{StepCount, StepDirection};
 
 use super::Port;
 use super::calendar::Calendar;
@@ -25,6 +28,8 @@ mod part {
     pub(super) const KNOBS: u16 = 0x91;
     /// Bluetooth.
     pub(super) const BLUETOOTH: u16 = 0xA1;
+    /// The DV gateway.
+    pub(super) const GATEWAY: u16 = 0xA3;
 }
 
 /// Parts of the main unit, as the messages name them.
@@ -72,6 +77,9 @@ mod from_unit {
     pub(super) const BLUETOOTH_OFF: u32 = 0x0A10_0201;
     /// It sends bytes to the computer at the Bluetooth port.
     pub(super) const TO_BLUETOOTH: u32 = 0x0A10_4801;
+    /// It sends the settings of the DV gateway. Before the panel has taken them,
+    /// it passes no call of the radio on to the modem.
+    pub(super) const GATEWAY: u32 = 0x0A30_0001;
     /// It switches the GPS receiver on or off.
     pub(super) const GPS: u32 = 0x10F0_0001;
 }
@@ -93,8 +101,11 @@ mod to_unit {
     pub(super) const KNOB_TURNED: u32 = 0x0110_2602;
     /// Someone pressed a key, or let it go.
     pub(super) const KEY: u32 = 0x0110_2002;
+    /// Someone turned the tuning dial.
+    pub(super) const DIAL: u32 = 0x0110_2202;
     pub(super) const BLUETOOTH_ON: u32 = 0x0A10_0103;
     pub(super) const BLUETOOTH_OFF: u32 = 0x0A10_0203;
+    pub(super) const GATEWAY_TAKEN: u32 = 0x0A30_0003;
     /// A sentence of the GPS receiver.
     pub(super) const GPS_SENTENCE: u32 = 0x10F0_0802;
     /// A new minute has begun.
@@ -425,6 +436,16 @@ impl Panel {
         )
     }
 
+    /// What the panel reports when the tuning dial is turned by some clicks.
+    pub(super) fn dial(direction: StepDirection, clicks: StepCount) -> Message {
+        Message::new(
+            part::KNOBS,
+            unit_part::OPERATION,
+            to_unit::DIAL,
+            &[u8::from(direction == StepDirection::Up), clicks.get(), 0, 0],
+        )
+    }
+
     /// Turn a knob of band A (0) or band B (1) to a level. Gives what the panel
     /// reports.
     pub(super) fn turn(&mut self, knob: Knob, band: u8, level: u8) -> Vec<Message> {
@@ -538,6 +559,12 @@ impl Panel {
                 to_unit::BLUETOOTH_OFF,
                 &[0; 4],
             )),
+            from_unit::GATEWAY => Some(Message::new(
+                part::GATEWAY,
+                message.source,
+                to_unit::GATEWAY_TAKEN,
+                &[0],
+            )),
             from_unit::TO_USB => {
                 self.pass_on(Port::PanelUsb, data);
                 None
@@ -618,6 +645,7 @@ pub(super) fn port_bytes(data: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
     use crate::radio::time::COUNTS_PER_SECOND;
+    use kenwood_tmd750::ValidationError;
 
     fn ask(panel: &mut Panel, kind: u32, data: &[u8]) -> Option<Message> {
         panel.answer(&Message::new(0x05, 0x81, kind, data), 0)
@@ -712,6 +740,22 @@ mod tests {
     }
 
     #[test]
+    fn the_dial_reports_its_direction_and_its_clicks() -> Result<(), ValidationError> {
+        let reports = [
+            Panel::dial(StepDirection::Up, StepCount::ONE),
+            Panel::dial(StepDirection::Down, StepCount::new(5)?),
+        ];
+        assert_eq!(
+            contents(&reports),
+            [
+                (0x020E, 0x0110_2202, &[1, 1, 0, 0][..]),
+                (0x020E, 0x0110_2202, &[0, 5, 0, 0]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_starting_unit_gets_the_positions_of_the_knobs() {
         let mut panel = Panel::new(Vec::new());
         let turned = panel.turn(Knob::Squelch, 1, 9);
@@ -763,7 +807,7 @@ mod tests {
     #[test]
     fn requests_with_an_answer_get_one() -> Result<(), &'static str> {
         let mut panel = Panel::new(Vec::new());
-        let cases: [(u32, &[u8], u32, &[u8]); 5] = [
+        let cases: [(u32, &[u8], u32, &[u8]); 6] = [
             (from_unit::ALIVE, &[], to_unit::ALIVE, &[0, 0, 1, 0]),
             (
                 from_unit::SETTINGS,
@@ -784,6 +828,7 @@ mod tests {
                 to_unit::BLUETOOTH_OFF,
                 &[0; 4],
             ),
+            (from_unit::GATEWAY, &[0; 108], to_unit::GATEWAY_TAKEN, &[0]),
         ];
         for (kind, data, answer_kind, answer_data) in cases {
             let answer = ask(&mut panel, kind, data).ok_or("no answer")?;

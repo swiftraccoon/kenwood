@@ -5,6 +5,7 @@
 //! branch, and more for each access to a device. While the program only waits,
 //! the clock jumps to the next event.
 
+use dstar_gateway_core::{DstarHeader, ENCODED_LEN as HEADER_BYTES, VoiceFrame};
 use unicorn_engine::unicorn_const::{Arch, HookType, Mode, Permission, uc_error};
 use unicorn_engine::{ArmCpuModel, RegisterARM, Unicorn};
 
@@ -13,8 +14,8 @@ use super::devices::{DEVICES, DEVICES_BYTES, Devices, Event};
 use super::flash::FLASH_BYTES;
 use super::interrupts::Interrupt;
 use super::signal_processor::{
-    COMMAND_WORD, Command, INCOMING, OUTGOING, REPORT_COUNTS, REPORT_WORD, RING_BYTES, ROOM,
-    SignalProcessor,
+    CALL_TO_SEND, COMMAND_WORD, Command, HEADER_TO_PLAY, INCOMING, OUTGOING, Order, Playback,
+    REPORT_COUNTS, REPORT_WORD, RING_BYTES, ROOM, SignalProcessor, VOICE_TO_PLAY,
 };
 use crate::error::{EmuError, Result};
 use crate::link::Message;
@@ -478,10 +479,29 @@ impl Machine {
                 Event::ReportDue => self.report()?,
                 Event::ChannelFree => self.devices_mut().begin_transmission(),
                 Event::PacketSent => self.devices_mut().finish_packet(),
+                Event::CallPart => {
+                    let part = self.devices_mut().continue_call();
+                    self.hand_over(part)?;
+                }
+                Event::Played => {
+                    let part = self
+                        .devices_mut()
+                        .signal_processor(SignalProcessor::finish_playback);
+                    self.hand_over(part)?;
+                }
                 Event::Converted => self.devices_mut().finish_conversion(),
             }
         }
         self.devices_mut().raise_due_interrupts();
+        Ok(())
+    }
+
+    /// Write what the signal processor hands over with a report into the shared
+    /// memory: an address, and the bytes for it.
+    fn hand_over(&mut self, part: Option<(u32, Vec<u8>)>) -> Result<()> {
+        if let Some((address, bytes)) = part {
+            self.processor.mem_write(address.into(), &bytes)?;
+        }
         Ok(())
     }
 
@@ -494,16 +514,40 @@ impl Machine {
         self.processor
             .mem_write(COMMAND_WORD.into(), &taken.to_le_bytes())?;
         self.devices_mut().raise(Interrupt::CommandTaken);
-        if let Some(place) = SignalProcessor::packet_to_send(command) {
-            let mut packet = Vec::new();
-            for (offset, length) in place.pieces() {
-                let address = OUTGOING + u32::from(offset);
-                let piece = self
-                    .processor
-                    .mem_read_as_vec(address.into(), length.into())?;
-                packet.extend(piece);
+        match Order::of(command) {
+            Some(Order::SendPacket(place)) => {
+                let mut packet = Vec::new();
+                for (offset, length) in place.pieces() {
+                    let address = OUTGOING + u32::from(offset);
+                    let piece = self
+                        .processor
+                        .mem_read_as_vec(address.into(), length.into())?;
+                    packet.extend(piece);
+                }
+                self.devices_mut().send_packet(packet);
             }
-            self.devices_mut().send_packet(packet);
+            Some(Order::BeginCall) => {
+                let mut header = [0; HEADER_BYTES];
+                self.processor.mem_read(CALL_TO_SEND.into(), &mut header)?;
+                self.devices_mut().begin_call(DstarHeader::decode(&header));
+            }
+            Some(Order::EndCall) => self
+                .devices_mut()
+                .signal_processor(SignalProcessor::end_call),
+            Some(Order::PlayHeader(band)) => {
+                let mut header = [0; HEADER_BYTES];
+                self.processor
+                    .mem_read(HEADER_TO_PLAY.into(), &mut header)?;
+                self.devices_mut().play(band, Playback::Header(header));
+            }
+            Some(Order::PlayVoice(band)) => {
+                let mut frame = [0; 12];
+                self.processor.mem_read(VOICE_TO_PLAY.into(), &mut frame)?;
+                let frame = VoiceFrame::from_bytes(frame);
+                self.devices_mut().play(band, Playback::Voice(frame));
+            }
+            Some(Order::PlayEnd(band)) => self.devices_mut().play(band, Playback::End),
+            None => {}
         }
         Ok(())
     }
@@ -609,6 +653,7 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radio::signal_processor::HEARD_HEADER;
     use crate::radio::time::{COUNTS_PER_MILLISECOND, COUNTS_PER_SECOND};
 
     /// UART 1, the line to the panel.
@@ -787,6 +832,37 @@ mod tests {
         assert_eq!(sent, Vec::<Vec<u8>>::new(), "it is on the air");
         machine.run(167 * COUNTS_PER_MILLISECOND)?;
         assert_eq!(machine.take_sent_packets(), [b"across"], "it is out");
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_to_play_is_taken_from_the_shared_memory() -> Result<()> {
+        let mut machine = machine(&WAITING)?;
+        let header = [b'A'; HEADER_BYTES];
+        machine
+            .processor
+            .mem_write(HEADER_TO_PLAY.into(), &header)?;
+        for (part, expected) in [
+            (0, &[0x84, 0xA4, 1, 1, 0][..]),
+            (1, &[0x84, 0xAE, 2, 0]),
+            (2, &[0x84, 0xA1, 3, 0]),
+        ] {
+            let command = [0x84, 0x21, 1, 1, part];
+            machine.processor.mem_write(COMMAND_WORD.into(), &command)?;
+            let (register, signal) = CHIP_SIGNAL;
+            let _starts = machine.devices_mut().write(register, 4, signal);
+            machine.run(machine.now() + 21 * COUNTS_PER_MILLISECOND)?;
+            let report = machine
+                .processor
+                .mem_read_as_vec(REPORT_WORD.into(), expected.len())?;
+            assert_eq!(report, expected, "part {part} has been played");
+            // The unit takes the report.
+            machine.processor.mem_write(REPORT_WORD.into(), &[0])?;
+        }
+        let received = machine
+            .processor
+            .mem_read_as_vec(HEARD_HEADER.into(), HEADER_BYTES)?;
+        assert_eq!(received, header, "band A has the header");
         Ok(())
     }
 

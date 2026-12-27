@@ -38,7 +38,8 @@ async fn read(emulated: &EmulatedRadio, regions: &[Region]) -> Result<Configurat
     Ok(memory)
 }
 
-/// Write what differs, turn the radio off and on, and read the same parts again.
+/// Write what differs, turn the radio off and on, and read the same parts
+/// again.
 async fn write(
     emulated: EmulatedRadio,
     before: &Configuration,
@@ -154,9 +155,9 @@ async fn exchange(port: &mut Connection, bytes: &[u8], last: u8) -> Result<Vec<u
     Ok(answer)
 }
 
-/// Put what the radio takes from a file into its memory, and let it start again,
-/// as an import does. The emulated radio has no memory card, so programming mode
-/// does it.
+/// Put what the radio takes from a file into its memory, and let it start
+/// again, as an import does. The emulated radio has no memory card, so
+/// programming mode does it.
 async fn import(emulated: &EmulatedRadio, file: &D750File) -> TestResult {
     let mut port = emulated.connect(Port::PanelUsb).await?;
     let _entered = exchange(&mut port, b"0M PROGRAM\r", b'\r').await?;
@@ -251,7 +252,8 @@ async fn in_dr_mode(emulated: &EmulatedRadio) -> Result<(u32, ShiftDirection), F
     Ok((record.receive_frequency.as_hz(), record.shift))
 }
 
-/// What band A receives on in DR mode, at first and after each of three steps up.
+/// What band A receives on in DR mode, at first and after each of three steps
+/// up.
 async fn stepped_in_dr_mode(emulated: &EmulatedRadio) -> Result<Vec<u32>, Failure> {
     let mut port = emulated.connect(Port::PanelUsb).await?;
     let entered = exchange(&mut port, b"VM 0,3\r", b'\r').await?;
@@ -298,8 +300,8 @@ async fn entries_from_the_constructors_are_kept_and_used_in_dr_mode() -> TestRes
     for list in [&hotspots, &repeaters] {
         assert_eq!(&RepeaterList::read(&stored, list.kind())?, list);
     }
-    // DR mode passes over the repeater that is not for D-STAR, but not over one that is
-    // locked out.
+    // DR mode passes over the repeater that is not for D-STAR, but not over one
+    // that is locked out.
     let tuned = in_dr_mode(&emulated).await?;
     assert_eq!(tuned, (145_670_000, ShiftDirection::Simplex));
 

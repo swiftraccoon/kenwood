@@ -1,12 +1,23 @@
 //! A stand-in for the signal processor. It takes every command and does nothing
-//! with it, except for packets: it hands those over that the radio receives,
-//! and sends those that the main unit gives it. Its own program does not run.
+//! with it, except for packets and D-STAR calls. It hands over the packets that
+//! the radio receives, and sends those that the main unit gives it. During a
+//! D-STAR call of the radio it hands over the header and the voice, which is
+//! silence. A D-STAR call from a computer it plays without a sound: it hands
+//! over the header and the texts that it finds, and asks for one frame after
+//! the other. Its own program does not run.
 //!
 //! The two processors exchange commands and reports in a memory that they
-//! share. Packets lie in two rings in the memory of the main unit, one for each
-//! direction.
+//! share, and there lie the parts of a call too. Packets lie in two rings in
+//! the memory of the main unit, one for each direction.
 
 use std::collections::VecDeque;
+
+use dstar_gateway_core::slowdata::filler;
+use dstar_gateway_core::{
+    AMBE_SILENCE, DSTAR_SYNC_BYTES, DstarHeader, ENCODED_LEN as HEADER_BYTES, FrameSequence,
+    SlowData, SlowDataCollector, SlowDataTextMessage, VoiceFrame,
+};
+use kenwood_tmd750::types::Band;
 
 use super::time::{COUNTS_PER_MILLISECOND, COUNTS_PER_SECOND};
 
@@ -21,6 +32,23 @@ const UNREAD: u32 = 0x80;
 /// Shared memory half word with the bytes that are free in the ring for packets
 /// to send.
 pub(super) const ROOM: u32 = 0x8000_0754;
+/// Shared memory with the header of the call that the unit wants to begin. It
+/// has no checksum yet.
+pub(super) const CALL_TO_SEND: u32 = 0x8000_0644;
+/// Shared memory for the header that the signal processor hands over.
+const HEADER: u32 = 0x8000_0758;
+/// Shared memory for the voice frame that the signal processor hands over.
+const VOICE: u32 = 0x8000_0781;
+/// Shared memory with the header of a call from a computer, as that sent it.
+pub(super) const HEADER_TO_PLAY: u32 = 0x8000_0D38;
+/// Shared memory with the next voice frame of that call.
+pub(super) const VOICE_TO_PLAY: u32 = 0x8000_0D61;
+/// Shared memory for a header that band A has received.
+pub(super) const HEARD_HEADER: u32 = 0x8000_0C10;
+/// Shared memory for a text that band A has received.
+const HEARD_TEXT: u32 = 0x8000_0C39;
+/// From the shared memory of band A to that of band B.
+const BAND_BYTES: u32 = 0x400;
 /// The ring for packets to send.
 pub(super) const OUTGOING: u32 = 0xC3D8_0000;
 /// The ring for packets that were received.
@@ -35,6 +63,8 @@ pub(super) type Command = [u8; 8];
 pub(super) const CHANNEL_COUNTS: u64 = 100 * COUNTS_PER_MILLISECOND;
 /// From a report that the unit has not taken until the next attempt.
 pub(super) const REPORT_COUNTS: u64 = COUNTS_PER_MILLISECOND / 20;
+/// From one part of a D-STAR call to the next: as long as the voice of a frame.
+pub(super) const FRAME_COUNTS: u64 = 20 * COUNTS_PER_MILLISECOND;
 /// Bits per second on the air.
 const BIT_RATE: u64 = 1_200;
 /// Bytes that a packet has on the air besides its own: two flags and the
@@ -58,6 +88,53 @@ impl Place {
     }
 }
 
+/// What the unit orders with a command. These are all orders that this stand-in
+/// carries out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Order {
+    /// Send the packet at this place.
+    SendPacket(Place),
+    /// Begin a D-STAR call with the header at [`CALL_TO_SEND`].
+    BeginCall,
+    /// End that call.
+    EndCall,
+    /// Play the header at [`HEADER_TO_PLAY`] in this band. With it begins a call
+    /// from a computer.
+    PlayHeader(Band),
+    /// Play the voice frame at [`VOICE_TO_PLAY`].
+    PlayVoice(Band),
+    /// Play the end of that call.
+    PlayEnd(Band),
+}
+
+impl Order {
+    /// The order in a command, if there is one.
+    pub(super) fn of(command: Command) -> Option<Self> {
+        let [kind, code, _count, length, data @ ..] = command;
+        match (SignalProcessor::taken(kind.into()), code, length, data) {
+            (2, 0x04, 1, [1, ..]) => Some(Self::BeginCall),
+            (2, 0x11, 4, [s0, s1, l0, l1]) => Some(Self::SendPacket(Place {
+                start: u16::from_le_bytes([s0, s1]) % RING_BYTES,
+                length: u16::from_le_bytes([l0, l1]).min(RING_BYTES),
+            })),
+            (2, 0x22, 0, _) => Some(Self::EndCall),
+            (4, 0x21, 1, [part, ..]) => Self::play(Band::A, part),
+            (5, 0x21, 1, [part, ..]) => Self::play(Band::B, part),
+            _ => None,
+        }
+    }
+
+    /// The order to play this part of a call from a computer.
+    const fn play(band: Band, part: u8) -> Option<Self> {
+        match part {
+            0 => Some(Self::PlayHeader(band)),
+            1 => Some(Self::PlayVoice(band)),
+            2 => Some(Self::PlayEnd(band)),
+            _ => None,
+        }
+    }
+}
+
 /// What the signal processor reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Report {
@@ -69,6 +146,28 @@ enum Report {
     Sending(bool),
     /// A packet was received.
     Received(Place),
+    /// The header of the D-STAR call is there.
+    Header,
+    /// The next voice frame of the D-STAR call is there.
+    Voice,
+    /// The D-STAR call has ended.
+    CallEnded,
+    /// The header of a call from a computer has been played, and is there.
+    HeaderPlayed(Band),
+    /// A text in the call that is played is there.
+    TextPlayed(Band),
+    /// A voice frame has been played, and the next part can come.
+    VoicePlayed(Band),
+    /// The end has been played.
+    EndPlayed(Band),
+}
+
+/// Kind of the messages about the receiver of a band.
+const fn receiver(band: Band) -> u8 {
+    match band {
+        Band::A => 4,
+        Band::B => 5,
+    }
 }
 
 impl Report {
@@ -81,7 +180,56 @@ impl Report {
             Self::Received(Place { start, length }) => {
                 (3, 0x91, [start, length].map(u16::to_le_bytes).concat())
             }
+            Self::Header => (2, 0xA3, vec![0]),
+            Self::Voice => (2, 0xA3, vec![1]),
+            Self::CallEnded => (2, 0xA2, Vec::new()),
+            Self::HeaderPlayed(band) => (receiver(band), 0xA4, vec![0]),
+            Self::TextPlayed(band) => (receiver(band), 0xA4, vec![3]),
+            Self::VoicePlayed(band) => (receiver(band), 0xAE, Vec::new()),
+            Self::EndPlayed(band) => (receiver(band), 0xA1, Vec::new()),
         }
+    }
+}
+
+/// What comes next in a D-STAR call of the radio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallPart {
+    Header(DstarHeader),
+    Voice(FrameSequence),
+    End,
+}
+
+/// Part of a D-STAR call from a computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Playback {
+    /// The header, as the computer sent it.
+    Header([u8; HEADER_BYTES]),
+    Voice(VoiceFrame),
+    End,
+}
+
+/// Reads the texts in the voice frames of a call.
+#[derive(Debug, Default)]
+struct TextReader {
+    slow_data: SlowDataCollector,
+    /// Number of the next frame, as soon as one with the mark of number 0 has
+    /// come.
+    next: Option<FrameSequence>,
+}
+
+impl TextReader {
+    /// Read the next frame, and give the text that it completes.
+    fn read(&mut self, frame: VoiceFrame) -> Option<SlowDataTextMessage> {
+        let number = match frame.slow_data {
+            DSTAR_SYNC_BYTES => FrameSequence::ZERO,
+            _ => self.next?,
+        };
+        self.next = Some(number.next());
+        let found = self.slow_data.push(number, frame.slow_data);
+        found.into_iter().find_map(|found| match found {
+            Ok(SlowData::Text(text)) => Some(text),
+            _ => None,
+        })
     }
 }
 
@@ -100,6 +248,12 @@ pub(super) struct SignalProcessor {
     sent: Vec<Vec<u8>>,
     /// Where the next packet that is received goes.
     next_place: u16,
+    /// What comes next in the D-STAR call, while there is one.
+    call: Option<CallPart>,
+    /// The part of a call from a computer that is played now, and its band.
+    playback: Option<(Band, Playback)>,
+    /// The texts in that call.
+    texts: TextReader,
 }
 
 /// Time that a packet takes on the air.
@@ -117,20 +271,6 @@ impl SignalProcessor {
     /// The word of a command after the signal processor has taken it.
     pub(super) const fn taken(command: u32) -> u32 {
         command & !UNREAD
-    }
-
-    /// The packet that the unit wants to send, if this is what a command asks
-    /// for.
-    pub(super) fn packet_to_send(command: Command) -> Option<Place> {
-        const PACKET: u32 = 2;
-        const SEND: u8 = 0x11;
-        let [kind, SEND, _count, 4, s0, s1, l0, l1] = command else {
-            return None;
-        };
-        (Self::taken(kind.into()) == PACKET).then(|| Place {
-            start: u16::from_le_bytes([s0, s1]) % RING_BYTES,
-            length: u16::from_le_bytes([l0, l1]).min(RING_BYTES),
-        })
     }
 
     /// Start, and report that.
@@ -199,10 +339,91 @@ impl SignalProcessor {
         self.reports.push_back(Report::Received(place));
         Some(place)
     }
+
+    /// Begin a D-STAR call of the radio.
+    pub(super) const fn begin_call(&mut self, header: DstarHeader) {
+        self.call = Some(CallPart::Header(header));
+    }
+
+    /// Let the next part of the D-STAR call be its end. Without a call this does
+    /// nothing.
+    pub(super) const fn end_call(&mut self) {
+        if self.call.is_some() {
+            self.call = Some(CallPart::End);
+        }
+    }
+
+    /// Whether the D-STAR call has another part.
+    pub(super) const fn has_call(&self) -> bool {
+        self.call.is_some()
+    }
+
+    /// Report the next part of the D-STAR call. Gives its bytes, with their
+    /// address in the shared memory. The end has none.
+    pub(super) fn continue_call(&mut self) -> Option<(u32, Vec<u8>)> {
+        match self.call.take()? {
+            CallPart::Header(header) => {
+                self.call = Some(CallPart::Voice(FrameSequence::ZERO));
+                self.reports.push_back(Report::Header);
+                Some((HEADER, header.encode().to_vec()))
+            }
+            CallPart::Voice(number) => {
+                let frame = VoiceFrame {
+                    ambe: AMBE_SILENCE,
+                    slow_data: filler(number),
+                };
+                self.call = Some(CallPart::Voice(number.next()));
+                self.reports.push_back(Report::Voice);
+                Some((VOICE, frame.to_bytes().to_vec()))
+            }
+            CallPart::End => {
+                self.reports.push_back(Report::CallEnded);
+                None
+            }
+        }
+    }
+
+    /// Play a part of a D-STAR call from a computer in this band. It takes the
+    /// place of one that is not finished.
+    pub(super) const fn play(&mut self, band: Band, part: Playback) {
+        self.playback = Some((band, part));
+    }
+
+    /// Report that the part has been played. Gives the header or the text that
+    /// the band has received with it, and the address for that in the shared
+    /// memory.
+    pub(super) fn finish_playback(&mut self) -> Option<(u32, Vec<u8>)> {
+        let (band, part) = self.playback.take()?;
+        let place = |address| match band {
+            Band::A => address,
+            Band::B => address + BAND_BYTES,
+        };
+        match part {
+            Playback::Header(header) => {
+                self.texts = TextReader::default();
+                self.reports.push_back(Report::HeaderPlayed(band));
+                Some((place(HEARD_HEADER), header.to_vec()))
+            }
+            Playback::Voice(frame) => {
+                let text = self.texts.read(frame);
+                if text.is_some() {
+                    self.reports.push_back(Report::TextPlayed(band));
+                }
+                self.reports.push_back(Report::VoicePlayed(band));
+                text.map(|text| (place(HEARD_TEXT), text.as_bytes().to_vec()))
+            }
+            Playback::End => {
+                self.reports.push_back(Report::EndPlayed(band));
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use dstar_gateway_core::SlowDataBlock;
+
     use super::*;
 
     #[test]
@@ -231,7 +452,10 @@ mod tests {
 
     #[test]
     fn one_command_sends_a_packet() {
-        let packet = |command| SignalProcessor::packet_to_send(command).map(Place::pieces);
+        let packet = |command| match Order::of(command) {
+            Some(Order::SendPacket(place)) => Some(place.pieces()),
+            _ => None,
+        };
         let send = [0x82, 0x11, 9, 4, 0xF0, 0x0F, 0x20, 0x00];
         assert_eq!(packet(send), Some([(0x0FF0, 0x10), (0, 0x10)]), "around");
         for (index, value) in [(0, 0x81), (1, 0x10), (3, 3)] {
@@ -282,6 +506,138 @@ mod tests {
         ] {
             let pieces = processor.receive(length).map(Place::pieces);
             assert_eq!(pieces, Some(expected), "{what}");
+        }
+    }
+
+    #[test]
+    fn two_commands_begin_and_end_a_call() {
+        let order = |kind, code, length| Order::of([kind, code, 9, length, 1, 0, 0, 0]);
+        assert_eq!(order(0x82, 0x04, 1), Some(Order::BeginCall), "begin");
+        assert_eq!(order(0x82, 0x22, 0), Some(Order::EndCall), "end");
+        for (kind, code, length) in [(0x81, 0x04, 1), (0x82, 0x01, 1), (0x81, 0x22, 0)] {
+            assert_eq!(order(kind, code, length), None, "{kind:#x} {code:#x}");
+        }
+    }
+
+    #[test]
+    fn a_call_is_handed_over_until_its_end() {
+        let mut processor = SignalProcessor::default();
+        processor.end_call();
+        assert!(!processor.has_call(), "there was none to end");
+        assert_eq!(processor.continue_call(), None, "and none to go on");
+
+        let header = DstarHeader::decode(&[b'A'; 41]);
+        processor.begin_call(header);
+        let part = processor.continue_call();
+        assert_eq!(part, Some((HEADER, header.encode().to_vec())), "the header");
+        // The first of 21 frames has a mark in place of slow data.
+        for slow_data in [[0x55, 0x2D, 0x16], [0x16, 0x29, 0xF5]] {
+            let frame = [&AMBE_SILENCE[..], &slow_data].concat();
+            assert_eq!(processor.continue_call(), Some((VOICE, frame)), "silence");
+        }
+        processor.end_call();
+        assert!(processor.has_call(), "the end is still to come");
+        assert_eq!(processor.continue_call(), None, "the end has no bytes");
+        assert!(!processor.has_call(), "that was the last part");
+
+        let reports: Vec<_> = std::iter::from_fn(|| processor.next_report()).collect();
+        let expected: [&[u8]; 4] = [
+            &[0x82, 0xA3, 1, 1, 0],
+            &[0x82, 0xA3, 2, 1, 1],
+            &[0x82, 0xA3, 3, 1, 1],
+            &[0x82, 0xA2, 4, 0],
+        ];
+        assert_eq!(reports, expected, "the header, two frames and the end");
+    }
+
+    #[test]
+    fn one_command_plays_a_part_of_a_call() {
+        let order = |kind, length, part| Order::of([kind, 0x21, 9, length, part, 0, 0, 0]);
+        for (part, order_a, order_b) in [
+            (0, Order::PlayHeader(Band::A), Order::PlayHeader(Band::B)),
+            (1, Order::PlayVoice(Band::A), Order::PlayVoice(Band::B)),
+            (2, Order::PlayEnd(Band::A), Order::PlayEnd(Band::B)),
+        ] {
+            assert_eq!(order(0x84, 1, part), Some(order_a), "in band A");
+            assert_eq!(order(0x85, 1, part), Some(order_b), "in band B");
+        }
+        for (kind, length, part) in [(0x84, 1, 3), (0x84, 0, 1), (0x82, 1, 1), (0x86, 1, 1)] {
+            assert_eq!(order(kind, length, part), None, "{kind:#x} {length} {part}");
+        }
+    }
+
+    const TEXT: [u8; 20] = *b"HELLO FROM W1AW     ";
+
+    /// Eight voice frames with [`TEXT`].
+    fn frames_with_text() -> Vec<Playback> {
+        let text = SlowDataTextMessage::from_wire_bytes(TEXT);
+        let parts = text.blocks().map(SlowDataBlock::fragments);
+        let frames = parts.as_flattened().iter().map(|&slow_data| {
+            Playback::Voice(VoiceFrame {
+                ambe: AMBE_SILENCE,
+                slow_data,
+            })
+        });
+        frames.collect()
+    }
+
+    /// Play these parts, and give what the band has received with them.
+    fn played(
+        processor: &mut SignalProcessor,
+        band: Band,
+        parts: &[&[Playback]],
+    ) -> Vec<(u32, Vec<u8>)> {
+        let finished = parts.concat().into_iter().map(|part| {
+            processor.play(band, part);
+            processor.finish_playback()
+        });
+        finished.flatten().collect()
+    }
+
+    #[test]
+    fn a_call_from_a_computer_is_played_to_its_end() {
+        for (band, kind, header_place, text_place) in [
+            (Band::A, 0x84, 0x8000_0C10, 0x8000_0C39),
+            (Band::B, 0x85, 0x8000_1010, 0x8000_1039),
+        ] {
+            let mut processor = SignalProcessor::default();
+            assert_eq!(processor.finish_playback(), None, "nothing to play");
+            assert!(!processor.has_reports(), "nothing to report");
+
+            let header = [b'A'; HEADER_BYTES];
+            let begin = [
+                Playback::Header(header),
+                Playback::Voice(VoiceFrame::silence()),
+            ];
+            let parts: [&[_]; 3] = [&begin, &frames_with_text(), &[Playback::End]];
+            let received = played(&mut processor, band, &parts);
+            let expected = [(header_place, header.to_vec()), (text_place, TEXT.to_vec())];
+            assert_eq!(received, expected, "the header and the text");
+
+            let reports: Vec<_> = std::iter::from_fn(|| processor.next_report()).collect();
+            let mut expected = vec![vec![kind, 0xA4, 1, 1, 0]];
+            expected.extend((2..=9).map(|count| vec![kind, 0xAE, count, 0]));
+            expected.push(vec![kind, 0xA4, 10, 1, 3]);
+            expected.push(vec![kind, 0xAE, 11, 0]);
+            expected.push(vec![kind, 0xA1, 12, 0]);
+            assert_eq!(reports, expected, "header, frames, text, frame, end");
+        }
+    }
+
+    #[test]
+    fn a_text_belongs_to_one_call() {
+        let header = [Playback::Header([0; HEADER_BYTES])];
+        let mark = [Playback::Voice(VoiceFrame::silence())];
+        let frames = frames_with_text();
+        let (first, second) = frames.split_at(4);
+        for (parts, texts, what) in [
+            (&[&header[..], &mark, first, second][..], 1, "whole"),
+            (&[&header, &frames, &mark, &frames], 1, "joined later"),
+            (&[&header, &mark, first, &header, &mark, second], 0, "two"),
+        ] {
+            let received = played(&mut SignalProcessor::default(), Band::A, parts);
+            let found = received.iter().filter(|(place, _)| *place == HEARD_TEXT);
+            assert_eq!(found.count(), texts, "{what}");
         }
     }
 }

@@ -38,8 +38,9 @@ fn page_at(address: u32) -> Result<Page, Failure> {
     Ok(regions::writable_page_for(Address::new(address)?).ok_or("no such page")?)
 }
 
-/// Bytes for a page. Those of two numbers in a row differ in every place. None of
-/// them is a request, so that the radio does nothing when it takes one for that.
+/// Bytes for a page. Those of two numbers in a row differ in every place. None
+/// of them is a request, so that the radio does nothing when it takes one for
+/// that.
 fn pattern(number: u8) -> Vec<u8> {
     (0..=u8::MAX)
         .map(|place| 0x80 | (place % 127).wrapping_add(number))
@@ -75,8 +76,8 @@ fn changed_bits(direction: Direction, header: [u8; HEADER_LEN]) -> Vec<Fault> {
         .collect()
 }
 
-/// What can happen while a page is read. Only a byte of the page itself does not
-/// change here, because nobody would notice that.
+/// What can happen while a page is read. Only a byte of the page itself does
+/// not change here, because nobody would notice that.
 fn reading_faults(page: Page) -> Vec<Fault> {
     let short = [90, 250, 390, 410, 590, 610, 750];
     let long = [850, 950];
@@ -496,8 +497,8 @@ async fn saving_and_showing_may_take_seconds() -> TestResult {
 async fn a_session_ends_whatever_happens_to_a_message() -> TestResult {
     let delays = [90, 190, 210, 390, 410, 610];
     let mut requests = late(delays, ToRadio);
-    // From the fourth byte to the fourteenth the radio takes what follows for a part of
-    // the damaged message.
+    // From the fourth byte to the fourteenth the radio takes what follows for a
+    // part of the damaged message.
     requests.extend([0, 3, 4, 9, 14, 15, 24].map(Fault::line_byte_lost));
     requests.push(Fault::lost(ToRadio));
     requests.push(Fault::byte_changed(ToRadio, 0, OTHER));
@@ -560,7 +561,8 @@ async fn a_session_begins_although_the_reply_is_lost_or_late() -> TestResult {
 }
 
 /// A radio that starts as a cross-band repeater or for remote control answers
-/// commands, but does not enter programming mode. One byte of its memory says so.
+/// commands, but does not enter programming mode. One byte of its memory says
+/// so.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_radio_that_does_not_enter_programming_mode_is_told() -> TestResult {

@@ -2,6 +2,11 @@
 use ax25_codec as _;
 #[cfg(feature = "unicorn")]
 use checked_newtype as _;
+use dstar_gateway as _;
+#[cfg(feature = "unicorn")]
+use dstar_gateway_core as _;
+use dstar_gateway_server as _;
+use dstar_station as _;
 use durable_file as _;
 use flate2 as _;
 #[cfg(feature = "unicorn")]
@@ -10,6 +15,7 @@ use kenwood_tmd750 as _;
 use kenwood_transport as _;
 use kiss_link as _;
 use kiss_tnc as _;
+use mmdvm as _;
 use nmea_codec as _;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use rustix as _;

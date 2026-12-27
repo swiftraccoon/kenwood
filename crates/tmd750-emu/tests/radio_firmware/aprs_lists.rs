@@ -175,8 +175,8 @@ fn message(message: &AprsMessage) -> String {
     parts.join(", ")
 }
 
-/// A packet, and the station that the list has after it. `None` is a packet that
-/// makes no entry.
+/// A packet, and the station that the list has after it. `None` is a packet
+/// that makes no entry.
 type Heard = (&'static str, Option<&'static str>);
 
 /// Every kind of packet, each from another station.
@@ -534,7 +534,8 @@ const STATION_RECORDS: u32 = 0x1_5100;
 const MESSAGE_ORDER: u32 = 0x1_5080;
 const MESSAGE_RECORDS: u32 = 0x1_C000;
 
-/// The record of a message to `W1AW` that somebody has just written at the radio.
+/// The record of a message to `W1AW` that somebody has just written at the
+/// radio.
 fn written_message() -> Result<[u8; APRS_MESSAGE_RECORD_SIZE], Failure> {
     let mut record = [0; APRS_MESSAGE_RECORD_SIZE];
     for (offset, bytes) in [

@@ -33,24 +33,25 @@ use crate::support::{
 };
 
 /// Band A has both roles.
-const ON_BAND_A: BandControl = BandControl {
+pub(crate) const ON_BAND_A: BandControl = BandControl {
     control: Band::A,
     ptt: Band::A,
 };
 
 /// A short transmission.
-const SHORT: Duration = Duration::from_millis(250);
+pub(crate) const SHORT: Duration = Duration::from_millis(250);
 
 /// Tune band A up by one step.
-async fn step_up<T: Transport>(radio: &mut Radio<T>) -> Result<Frequency, Error> {
+pub(crate) async fn step_up<T: Transport>(radio: &mut Radio<T>) -> Result<Frequency, Error> {
     let at = radio
         .step(Band::A, StepDirection::Up, StepCount::ONE)
         .await?;
     Ok(at.frequency)
 }
 
-/// Whether the radio transmits. Then it refuses even the squelch level that it has.
-async fn transmits<T: Transport>(radio: &mut Radio<T>) -> Result<bool, Error> {
+/// Whether the radio transmits. Then it refuses even the squelch level that it
+/// has.
+pub(crate) async fn transmits<T: Transport>(radio: &mut Radio<T>) -> Result<bool, Error> {
     let level = radio.get_squelch(Band::A).await?;
     match radio.set_squelch(Band::A, level).await {
         Ok(()) => Ok(false),
@@ -135,8 +136,8 @@ async fn a_line_of_another_program_changes_no_answer() -> TestResult {
 }
 
 /// The radio keeps a part of a line, in front of the first line of the next
-/// program. The `?` for the two goes to the port that used a known command last, or
-/// nowhere if there is none.
+/// program. The `?` for the two goes to the port that used a known command
+/// last, or nowhere if there is none.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn what_a_stopped_program_has_left_disturbs_nobody() -> TestResult {
@@ -250,7 +251,8 @@ impl Transport for SlowLink {
     }
 }
 
-/// After a change of the volume the radio answers the next command twice.
+/// After a change of the volume the radio answers the next command twice. When
+/// every line is late, the answers to earlier commands are, too.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn the_volume_is_set_over_a_slow_link() -> TestResult {
@@ -273,14 +275,18 @@ async fn the_volume_is_set_over_a_slow_link() -> TestResult {
             let _done = findings.value(&what, radio.set_volume(Band::A, level).await);
             findings.equal(&what, radio.get_volume(Band::A).await, &level);
         }
+        let what = format!("pauses of {pause} ms");
         let level = radio.get_squelch(Band::A).await;
-        findings.equal("the squelch", level, &SquelchLevel::new(5)?);
+        findings.equal(&what, level, &SquelchLevel::new(5)?);
+        let frequency = radio.get_frequency(Band::A).await?;
+        let next = Frequency::new(frequency.as_hz() + 5_000)?;
+        findings.equal(&what, step_up(&mut radio).await, &next);
     }
     findings.conclude()
 }
 
-/// After some of the lines that it refuses, too, the radio answers a later command
-/// twice, once for each of them.
+/// After some of the lines that it refuses, too, the radio answers a later
+/// command twice, once for each of them.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn refused_lines_shift_no_answers() -> TestResult {
@@ -311,12 +317,13 @@ async fn refused_lines_shift_no_answers() -> TestResult {
 }
 
 /// A dropped call loses its own answer and no other one, and what it has set is
-/// set.
+/// set. One that is dropped at once has set nothing.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_dropped_call_loses_only_its_own_answer() -> TestResult {
     let mut radio = connect(&switch_on()?, Port::PanelUsb).await?;
     let frequency = radio.get_frequency(Band::A).await?;
+    let before = radio.get_squelch(Band::A).await?;
     let mut findings = Findings::default();
     let mut dropped = 0;
     for (level, milliseconds) in (6..).zip([0, 1, 2, 3, 4, 5, 10]) {
@@ -326,7 +333,8 @@ async fn a_dropped_call_loses_only_its_own_answer() -> TestResult {
         findings.equal(&what, radio.get_frequency(Band::A).await, &frequency);
         let level = SquelchLevel::new(level)?;
         let setting = tokio::time::timeout(limit, radio.set_squelch(Band::A, level)).await;
-        findings.equal(&what, radio.get_squelch(Band::A).await, &level);
+        let kept = if limit.is_zero() { before } else { level };
+        findings.equal(&what, radio.get_squelch(Band::A).await, &kept);
         dropped += usize::from(reading.is_err()) + usize::from(setting.is_err());
     }
     findings.holds(dropped >= 6, format!("only {dropped} calls were dropped"));
@@ -363,8 +371,8 @@ async fn start_scan(emulated: &EmulatedRadio) -> TestResult {
     Ok(())
 }
 
-/// Whether band A goes from one frequency to the next, or to the CALL channel and
-/// back.
+/// Whether band A goes from one frequency to the next, or to the CALL channel
+/// and back.
 async fn scans(radio: &mut Radio<Connection>) -> Result<bool, Error> {
     let before = radio.get_frequency(Band::A).await?;
     for _ in 0..5 {
@@ -441,9 +449,9 @@ async fn a_change_ends_a_scan() -> TestResult {
     findings.conclude()
 }
 
-/// A scan of frequencies, of channels or of a CALL channel ends when the band is
-/// tuned or goes to a channel, whenever this comes between two hops. A step only
-/// ends the scan.
+/// A scan of frequencies, of channels or of a CALL channel ends when the band
+/// is tuned or goes to a channel, whenever this comes between two hops. A step
+/// only ends the scan.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_band_is_tuned_during_every_scan() -> TestResult {
@@ -679,8 +687,8 @@ pub(crate) async fn store_a_repeater(emulated: &EmulatedRadio) -> TestResult {
     Ok(())
 }
 
-/// In DV and DR the radio transmits only with a callsign, and answers `RX` only
-/// after some seconds here.
+/// In DV and DR the radio transmits only with a callsign, and answers `RX` when
+/// its signal processor has ended the call.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_transmission_in_dv_or_dr_ends() -> TestResult {
@@ -711,7 +719,7 @@ async fn a_transmission_in_dv_or_dr_ends() -> TestResult {
             let took = started.elapsed();
             if has_callsign {
                 let _done = findings.value(&what, sent);
-                findings.holds(took > Duration::from_secs(5), format!("{what}: {took:?}"));
+                findings.holds(took < Duration::from_secs(1), format!("{what}: {took:?}"));
             } else {
                 findings.holds(is_refused(&sent), format!("{what}: {sent:?}"));
             }
@@ -722,7 +730,7 @@ async fn a_transmission_in_dv_or_dr_ends() -> TestResult {
 }
 
 /// Turn Terminal Mode on at the panel's USB port, in programming mode.
-async fn terminal_mode() -> Result<EmulatedRadio, Failure> {
+pub(crate) async fn terminal_mode() -> Result<EmulatedRadio, Failure> {
     let emulated = switch_on()?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
@@ -815,8 +823,8 @@ impl ControlHost for OpenPort {
     }
 }
 
-/// While a program reads the memory at one port, the radio answers nothing at the
-/// other one. What the library sends there to find out why does no harm.
+/// While a program reads the memory at one port, the radio answers nothing at
+/// the other one. What the library sends there to find out why does no harm.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_silent_port_is_explained_and_disturbs_no_session() -> TestResult {

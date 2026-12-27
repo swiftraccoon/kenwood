@@ -1,8 +1,8 @@
-//! The calls of [`TmD750`] over Bluetooth, most of them without a USB cable, and what
-//! they refuse there.
+//! The calls of [`TmD750`] over Bluetooth, most of them without a USB cable,
+//! and what they refuse there.
 //!
-//! The emulated radio is connected over Bluetooth at once, and answers at once. A real
-//! one lets a program wait, which [`Paired`] adds.
+//! The emulated radio is connected over Bluetooth at once, and answers at once.
+//! A real one lets a program wait, which [`Paired`] adds.
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -35,7 +35,8 @@ const RETURNS: Duration = Duration::from_secs(17);
 const ANSWERS: Duration = Duration::from_secs(21);
 /// How long after the end of a connection it answers on the next one.
 const PAUSE: Duration = Duration::from_millis(5_500);
-/// How long after a restart of the radio a computer can hold on to its connection.
+/// How long after a restart of the radio a computer can hold on to its
+/// connection.
 const NOTICED: Duration = Duration::from_secs(20);
 
 /// What the next connection over Bluetooth has to wait for.
@@ -49,7 +50,7 @@ struct Past {
 
 /// A connection. Over Bluetooth, its first answer comes late.
 #[derive(Debug)]
-struct HeldBack {
+pub(crate) struct HeldBack {
     port: Numbered,
     /// When the first answer comes. `None` when it was read.
     first_answer: Option<Instant>,
@@ -110,7 +111,7 @@ impl Drop for HeldBack {
 
 /// What connects the computer with the radio besides Bluetooth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cable {
+pub(crate) enum Cable {
     None,
     /// A USB cable at the operation panel.
     Panel,
@@ -118,16 +119,19 @@ enum Cable {
 
 /// A computer that is paired with a radio.
 #[derive(Debug, Clone)]
-struct Paired {
+pub(crate) struct Paired {
     computer: EmulatedHost,
     cable: Cable,
     past: Arc<Mutex<Past>>,
 }
 
 impl Paired {
-    /// The one-call API over Bluetooth, once the radio has started. Its Menu 930 is on
-    /// then, as on every radio that is connected in this way.
-    async fn with(emulated: &EmulatedRadio, cable: Cable) -> Result<TmD750<Self>, Failure> {
+    /// The one-call API over Bluetooth, once the radio has started. Its Menu 930 is
+    /// on then, as on every radio that is connected in this way.
+    pub(crate) async fn with(
+        emulated: &EmulatedRadio,
+        cable: Cable,
+    ) -> Result<TmD750<Self>, Failure> {
         change_settings(emulated, [Setting::Bluetooth.to("On")?]).await?;
         let computer = Self {
             computer: emulated.host(),
@@ -298,7 +302,8 @@ async fn turning_bluetooth_off_has_to_be_allowed() -> TestResult {
     Ok(())
 }
 
-/// A partial and a full reset erase the paired devices, and with them this connection.
+/// A partial and a full reset erase the paired devices, and with them this
+/// connection.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_reset_that_unpairs_the_computer_is_refused() -> TestResult {
@@ -368,7 +373,8 @@ async fn the_radio_becomes_a_modem_and_a_radio_again() -> TestResult {
     Ok(())
 }
 
-/// Without a cable the modem could only be at Bluetooth, which then takes no commands.
+/// Without a cable the modem could only be at Bluetooth, which then takes no
+/// commands.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn terminal_mode_does_not_take_the_connection() -> TestResult {

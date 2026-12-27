@@ -29,8 +29,8 @@ fn stored(record: &CatChannelRecord) -> Result<StoredChannel, Failure> {
     Ok(StoredChannel::from_cat_record(&record)?)
 }
 
-/// Read the pages with the VFO memory of PM Off in a programming session of their
-/// own.
+/// Read the pages with the VFO memory of PM Off in a programming session of
+/// their own.
 async fn read_vfo_pages(emulated: &EmulatedRadio) -> Result<Configuration, Failure> {
     let mut radio = find_radio(emulated).await?;
     let regions = VfoMemory::regions(Profile::PmOff);
@@ -53,8 +53,8 @@ async fn recall(
     Ok(())
 }
 
-/// Enter a frequency by command. The radio may round it, which the library reports
-/// as an error, so the record of the band says what became of it.
+/// Enter a frequency by command. The radio may round it, which the library
+/// reports as an error, so the record of the band says what became of it.
 async fn enter(
     radio: &mut Radio<Connection>,
     band: Band,
@@ -64,8 +64,8 @@ async fn enter(
     Ok(radio.get_channel_record(band).await?)
 }
 
-/// The library and the command `ME` store the same records in the same channels,
-/// and clear the same channels.
+/// The library and the command `ME` store the same records in the same
+/// channels, and clear the same channels.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_channel_is_stored_as_the_command_stores_it() -> TestResult {
@@ -287,8 +287,8 @@ const fn ranges(band: Band) -> &'static [(u32, u32)] {
     }
 }
 
-/// A radio and the VFO memory that the library has read from it. Both are tuned,
-/// and have to agree.
+/// A radio and the VFO memory that the library has read from it. Both are
+/// tuned, and have to agree.
 struct Compared {
     radio: Radio<Connection>,
     vfo: VfoMemory,
@@ -296,8 +296,8 @@ struct Compared {
 }
 
 impl Compared {
-    /// Give a band a whole record. For DV and AM the command `FO` leaves the bit for
-    /// narrow FM as the VFO band had it.
+    /// Give a band a whole record. For DV and AM the command `FO` leaves the bit
+    /// for narrow FM as the VFO band had it.
     async fn set(&mut self, band: Band, record: &CatChannelRecord) -> TestResult {
         let returned = self.radio.set_channel_record(band, record).await;
         self.findings.equal(record, returned, record);
@@ -324,8 +324,8 @@ impl Compared {
     }
 }
 
-/// Enter frequencies with every step, and with every mode and shift, in all ranges
-/// of a band.
+/// Enter frequencies with every step, and with every mode and shift, in all
+/// ranges of a band.
 async fn compare_entered_frequencies(band: Band, auto_offset: bool) -> TestResult {
     let emulated = switch_on()?;
     if !auto_offset {
@@ -425,9 +425,9 @@ async fn band_b_is_tuned_as_by_command_without_auto_offset() -> TestResult {
     compare_entered_frequencies(Band::B, false).await
 }
 
-/// Narrow FM from the command `FO` stays when band B is tuned, and narrow FM from
-/// the command `MD` ends. `MD` with FM ends the one from `FO` too, and with
-/// another mode it does not.
+/// Narrow FM from the command `FO` stays when band B is tuned, and narrow FM
+/// from the command `MD` ends. `MD` with FM ends the one from `FO` too, and
+/// with another mode it does not.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn narrow_fm_on_band_b_depends_on_the_command_that_selected_it() -> TestResult {
@@ -470,8 +470,8 @@ async fn a_tuned_vfo_has_the_bytes_that_the_radio_stores() -> TestResult {
     let emulated = switch_on()?;
     let memory = read_memory(&emulated).await?;
     let mut vfo = VfoMemory::read(&memory, Profile::PmOff)?;
-    // The first two VFO bands are in FM and have a segment in DV, the last one is in
-    // DV and has a segment in FM.
+    // The first two VFO bands are in FM and have a segment in DV, the last one is
+    // in DV and has a segment in FM.
     for (vfo_band, hz, mode) in [
         (VfoBand::B144, 150_000_000, OperatingMode::Dv),
         (VfoBand::B144, 146_000_000, OperatingMode::Fm),
@@ -519,8 +519,8 @@ async fn a_tuned_vfo_has_the_bytes_that_the_radio_stores() -> TestResult {
     findings.conclude()
 }
 
-/// Tuning a band in the memory leaves it on its channel, until it is switched to
-/// VFO mode by command or by the library.
+/// Tuning a band in the memory leaves it on its channel, until it is switched
+/// to VFO mode by command or by the library.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_tuned_band_uses_the_frequency_in_vfo_mode() -> TestResult {
@@ -597,8 +597,8 @@ async fn used(
     Ok((mode, radio.get_frequency(band).await?))
 }
 
-/// A band in CALL mode takes the CALL channel of the VFO band that its VFO is tuned
-/// to in the memory. Where there is none, it goes to VFO mode.
+/// A band in CALL mode takes the CALL channel of the VFO band that its VFO is
+/// tuned to in the memory. Where there is none, it goes to VFO mode.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_tuned_band_in_call_mode_takes_the_call_channel_of_the_vfo_band() -> TestResult {
@@ -741,8 +741,8 @@ async fn the_memory_selects_the_repeater_of_dr_mode() -> TestResult {
     findings.conclude()
 }
 
-/// The radio takes the first repeater of the list when the selected slot has none,
-/// and when it has an analog one.
+/// The radio takes the first repeater of the list when the selected slot has
+/// none, and when it has an analog one.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn dr_mode_falls_back_to_the_first_repeater() -> TestResult {
@@ -827,8 +827,8 @@ async fn check_selections(
     Ok(())
 }
 
-/// A copy of the profile in use has its settings and its frequencies, but keeps its
-/// own name.
+/// A copy of the profile in use has its settings and its frequencies, but keeps
+/// its own name.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_copied_profile_is_used_like_the_first() -> TestResult {

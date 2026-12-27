@@ -249,8 +249,8 @@ async fn lines_and_changes_are_events_of_a_watched_radio() -> TestResult {
     Ok(())
 }
 
-/// The radio passes on what the GPS receiver says, also when that cannot be read.
-/// Neither commands nor a watched radio stop at it.
+/// The radio passes on what the GPS receiver says, also when that cannot be
+/// read. Neither commands nor a watched radio stop at it.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_sentence_that_cannot_be_read_ends_nothing() -> TestResult {

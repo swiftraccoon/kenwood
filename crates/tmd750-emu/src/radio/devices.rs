@@ -3,13 +3,16 @@
 
 use std::collections::BTreeMap;
 
+use dstar_gateway_core::DstarHeader;
+use kenwood_tmd750::types::Band;
+
 use super::clock::Clock;
 use super::dma::{DmaController, Request, Transfer};
 use super::flash::Flash;
 use super::interrupts::{Interrupt, InterruptController};
 use super::pins::{Pin, Pins};
 use super::serial::{self, SerialPort};
-use super::signal_processor::{CHANNEL_COUNTS, SignalProcessor};
+use super::signal_processor::{CHANNEL_COUNTS, FRAME_COUNTS, Playback, SignalProcessor};
 use super::stand_ins::{RadioBoard, converter_answer};
 use super::time::COUNTS_PER_MILLISECOND;
 use super::timer::{CompareTimer, LongTimer};
@@ -97,6 +100,10 @@ pub(super) enum Event {
     ChannelFree,
     /// A packet has been sent.
     PacketSent,
+    /// The next part of the radio's D-STAR call is there.
+    CallPart,
+    /// A part of a D-STAR call from a computer has been played.
+    Played,
     /// The converter has exchanged its words.
     Converted,
 }
@@ -199,6 +206,13 @@ impl Devices {
         self.clock.stop_soon();
     }
 
+    /// Schedule an event, unless the same one will happen already.
+    fn schedule_once(&mut self, counts: u64, event: Event) {
+        if !self.events.iter().any(|(_at, other)| *other == event) {
+            self.schedule(counts, event);
+        }
+    }
+
     /// The next event that is due, if any.
     pub(super) fn take_due_event(&mut self) -> Option<Event> {
         let now = self.clock.now();
@@ -216,9 +230,8 @@ impl Devices {
     /// Let the signal processor report after this time, if there is something to
     /// report and no report is due before.
     pub(super) fn report_after(&mut self, counts: u64) {
-        let mut due = self.events.iter().map(|(_at, event)| *event);
-        if self.signal_processor.has_reports() && !due.any(|event| event == Event::ReportDue) {
-            self.schedule(counts, Event::ReportDue);
+        if self.signal_processor.has_reports() {
+            self.schedule_once(counts, Event::ReportDue);
         }
     }
 
@@ -241,6 +254,29 @@ impl Devices {
         if let Some(counts) = self.signal_processor(SignalProcessor::finish) {
             self.schedule(counts, Event::PacketSent);
         }
+    }
+
+    /// Let the signal processor begin a D-STAR call of the radio.
+    pub(super) fn begin_call(&mut self, header: DstarHeader) {
+        self.signal_processor.begin_call(header);
+        self.schedule_once(FRAME_COUNTS, Event::CallPart);
+    }
+
+    /// Let the signal processor report the next part of the D-STAR call. Gives
+    /// the bytes that go into the shared memory with it, and their address.
+    pub(super) fn continue_call(&mut self) -> Option<(u32, Vec<u8>)> {
+        let part = self.signal_processor(SignalProcessor::continue_call);
+        if self.signal_processor.has_call() {
+            self.schedule(FRAME_COUNTS, Event::CallPart);
+        }
+        part
+    }
+
+    /// Let the signal processor play a part of a D-STAR call from a computer in
+    /// this band.
+    pub(super) fn play(&mut self, band: Band, part: Playback) {
+        self.signal_processor.play(band, part);
+        self.schedule_once(FRAME_COUNTS, Event::Played);
     }
 
     fn raise_timer_interrupts(&mut self) {
@@ -630,6 +666,46 @@ mod tests {
             devices.finish_packet();
         }
         assert_eq!(next(&mut devices), taken, "the transmission ends");
+        assert_eq!(devices.next_event(), None, "nothing is left");
+    }
+
+    #[test]
+    fn a_call_goes_on_until_its_end() {
+        let part = Some((FRAME_COUNTS, Event::CallPart));
+        let report = Some((0, Event::ReportDue));
+        let mut devices = devices();
+        // The second call takes the place of the first.
+        for _call in 0..2 {
+            devices.begin_call(DstarHeader::decode(&[0; 41]));
+        }
+        for expected in ["the header", "a frame", "another frame"] {
+            assert_eq!(next(&mut devices), part, "20 ms later");
+            assert!(devices.continue_call().is_some(), "{expected}");
+            assert_eq!(next(&mut devices), report, "{expected}");
+            assert!(devices.signal_processor.next_report().is_some(), "taken");
+        }
+        devices.signal_processor(SignalProcessor::end_call);
+        assert_eq!(next(&mut devices), part, "the end takes as long");
+        assert_eq!(devices.continue_call(), None, "the end has no bytes");
+        assert_eq!(next(&mut devices), report, "the end");
+        assert!(devices.signal_processor.next_report().is_some(), "taken");
+        assert_eq!(devices.next_event(), None, "nothing is left");
+    }
+
+    #[test]
+    fn a_part_of_a_call_is_played_for_as_long_as_a_frame() {
+        let mut devices = devices();
+        // The second part takes the place of the first.
+        for part in [Playback::End, Playback::Header([0; 41])] {
+            devices.play(Band::A, part);
+        }
+        let played = Some((FRAME_COUNTS, Event::Played));
+        assert_eq!(next(&mut devices), played, "20 ms later");
+        let received = devices.signal_processor(SignalProcessor::finish_playback);
+        assert!(received.is_some(), "the header");
+        let report = Some((0, Event::ReportDue));
+        assert_eq!(next(&mut devices), report, "it is told");
+        assert!(devices.signal_processor.next_report().is_some(), "taken");
         assert_eq!(devices.next_event(), None, "nothing is left");
     }
 

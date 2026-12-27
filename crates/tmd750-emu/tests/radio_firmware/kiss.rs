@@ -445,6 +445,34 @@ async fn another_program_has_the_packets_while_this_one_sends_commands() -> Test
     Ok(())
 }
 
+/// After calls that were dropped, `end_kiss` makes this port take commands,
+/// whichever port has the packets.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn commands_go_on_after_dropped_calls() -> TestResult {
+    let mut findings = Findings::default();
+    for kiss_port in ["USB (Panel)", "Bluetooth"] {
+        let emulated = radio_with(kiss_port).await?;
+        let mut radio = connect(&emulated, Port::PanelUsb).await?;
+        for ms in (0..=60).step_by(2).chain((64..=240).step_by(16)) {
+            let what = format!("{kiss_port}, dropped after {ms} ms");
+            let limit = Duration::from_millis(ms);
+            let start = radio.start_kiss_on_other_port(Band::A);
+            let _dropped = tokio::time::timeout(limit, start).await;
+            let _dropped = tokio::time::timeout(limit, radio.end_kiss()).await;
+            let _ended = findings.value(&what, radio.end_kiss().await);
+            let set = radio.set_tnc_mode(SelectableTncMode::Off, Band::A).await;
+            let _done = findings.value(&what, set);
+            let off = TncState {
+                mode: TncMode::Off,
+                data_band: Band::A,
+            };
+            findings.equal(&what, radio.get_tnc_mode().await, &off);
+        }
+    }
+    findings.conclude()
+}
+
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn kiss_mode_needs_fm() -> TestResult {
@@ -518,8 +546,8 @@ async fn kiss_mode_is_ended_from_every_state() -> TestResult {
     Ok(())
 }
 
-/// When another port has used a command last, the `?` for the bytes that end KISS
-/// mode goes there, and the first question at this port has no answer.
+/// When another port has used a command last, the `?` for the bytes that end
+/// KISS mode goes there, and the first question at this port has no answer.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn kiss_mode_is_ended_while_another_port_has_the_commands() -> TestResult {
@@ -545,8 +573,8 @@ async fn kiss_mode_is_ended_while_another_port_has_the_commands() -> TestResult 
     Ok(())
 }
 
-/// DV, DR and AM on the data band turn the TNC off, APRS and KISS mode alike, and
-/// the radio does not turn it on there. FM does not turn it on again.
+/// DV, DR and AM on the data band turn the TNC off, APRS and KISS mode alike,
+/// and the radio does not turn it on there. FM does not turn it on again.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn other_modes_of_the_data_band_turn_the_tnc_off() -> TestResult {
@@ -595,7 +623,8 @@ async fn other_modes_of_the_data_band_turn_the_tnc_off() -> TestResult {
 }
 
 /// In APRS mode the radio acknowledges a message for its callsign that has a
-/// number, also when it sends beacons only on command. TX Inhibit prevents that.
+/// number, also when it sends beacons only on command. TX Inhibit prevents
+/// that.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_message_is_acknowledged_in_aprs_mode() -> TestResult {

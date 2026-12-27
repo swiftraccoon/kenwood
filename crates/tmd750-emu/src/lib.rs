@@ -8,11 +8,19 @@
 #[cfg(test)]
 use ax25_codec as _;
 #[cfg(test)]
+use dstar_gateway as _;
+#[cfg(test)]
+use dstar_gateway_server as _;
+#[cfg(test)]
+use dstar_station as _;
+#[cfg(test)]
 use flate2 as _;
 #[cfg(test)]
 use kiss_link as _;
 #[cfg(test)]
 use kiss_tnc as _;
+#[cfg(test)]
+use mmdvm as _;
 #[cfg(test)]
 use nmea_codec as _;
 #[cfg(all(test, not(feature = "unicorn")))]

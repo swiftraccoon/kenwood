@@ -3,6 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+use kenwood_tmd750::types::{StepCount, StepDirection};
+
 use super::Port;
 use super::faults::{Direction, Fault, Passage};
 use super::machine::Machine;
@@ -239,6 +241,11 @@ impl Unit {
         for message in self.panel.turn(knob, band, level) {
             self.machine.send(&message);
         }
+    }
+
+    /// Turn the tuning dial by some clicks.
+    pub(super) fn turn_dial(&mut self, direction: StepDirection, clicks: StepCount) {
+        self.machine.send(&Panel::dial(direction, clicks));
     }
 
     /// Press a key of the panel, or let it go.

@@ -53,8 +53,9 @@ impl Connection {
         self.port
     }
 
-    /// Let the radio catch up with the clock, or stop where it answers.
-    fn follow(&mut self) -> io::Result<()> {
+    /// Let the radio catch up with the clock, or stop where it answers at the
+    /// port `until_answer_at`.
+    fn follow(&mut self, until_answer_at: Option<Port>) -> io::Result<()> {
         if !self.is_open {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -65,7 +66,7 @@ impl Connection {
         let received = self
             .radio
             .with(move |unit| {
-                unit.run(now, Some(port))?;
+                unit.run(now, until_answer_at)?;
                 Ok(unit.panel().fetch(port, start))
             })
             .map_err(io::Error::other)?;
@@ -110,7 +111,8 @@ impl Transport for Connection {
     /// again, or when the connection was closed.
     fn write(&mut self, data: &[u8]) -> impl Future<Output = Result<(), TransportError>> {
         poll_fn(move |_context| {
-            Poll::Ready(self.follow().map_err(TransportError::Write).map(|()| {
+            // The bytes arrive now, and not when an answer came that nobody has read.
+            Poll::Ready(self.follow(None).map_err(TransportError::Write).map(|()| {
                 let (port, bytes) = (self.port, data.to_vec());
                 self.radio.hand_over(move |unit| unit.send(port, &bytes));
             }))
@@ -128,7 +130,7 @@ impl Transport for Connection {
             return Ok(0);
         }
         while self.waiting.is_empty() {
-            self.follow().map_err(TransportError::Read)?;
+            self.follow(Some(self.port)).map_err(TransportError::Read)?;
             if self.waiting.is_empty() {
                 tokio::time::sleep(POLL_INTERVAL).await;
             }

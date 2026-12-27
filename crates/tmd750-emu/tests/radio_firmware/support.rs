@@ -75,8 +75,8 @@ pub(crate) fn packet(information: impl Into<Vec<u8>>) -> Result<Vec<u8>, Failure
     Ok(Ax25Packet::from_text(&text)?.to_bytes())
 }
 
-/// The emulated radio, for a connection over Bluetooth. It has no address, so any is
-/// right.
+/// The emulated radio, for a connection over Bluetooth. It has no address, so
+/// any is right.
 pub(crate) fn paired() -> Result<Endpoint, Failure> {
     Ok(Endpoint::Bluetooth {
         address: "00:11:22:33:44:55".parse()?,
@@ -84,8 +84,9 @@ pub(crate) fn paired() -> Result<Endpoint, Failure> {
     })
 }
 
-/// A port of a radio that has a serial number, by which [`TmD750`] knows that two
-/// ports are of the same radio. The emulated radio has none, so this answers for it.
+/// A port of a radio that has a serial number, by which [`TmD750`] knows that
+/// two ports are of the same radio. The emulated radio has none, so this
+/// answers for it.
 #[derive(Debug)]
 pub(crate) struct Numbered {
     port: Connection,
