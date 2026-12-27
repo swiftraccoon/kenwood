@@ -859,7 +859,10 @@ fn dstar_refuses_cat_foreign_modems_and_unconfirmed_mode_changes() -> TestResult
             "dstar_foreign",
             "The answer of another modem does not count.",
         ),
-        ("dstar_other_version", "modem description does not match"),
+        (
+            "dstar_other_version",
+            "the D-STAR configuration is for another modem",
+        ),
         ("dstar_idle", "the modem is in mode idle"),
     ] {
         let (ok, stdout, stderr) = run_with_script("terminal_mode_dstar_start.txt", scenario)?;
