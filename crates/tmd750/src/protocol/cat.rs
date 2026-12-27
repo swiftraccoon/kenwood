@@ -522,10 +522,10 @@ impl Command {
 
     /// Whether to send the command once more after this refusal.
     ///
-    /// - A `?` can be the answer to something that stood at the port in front of the
-    ///   command. A reading is sent again.
-    /// - An `N` can mean that the radio was scanning. The first change ends the scan
-    ///   and is refused, and the second one is taken.
+    /// - A `?` can be the answer to something that stood at the port in front of
+    ///   the command. A reading is sent again.
+    /// - An `N` can mean that the radio was scanning. The first change ends the
+    ///   scan and is refused, and the second one is taken.
     ///
     /// [`Self::Receive`] is sent again after both, because the radio goes on
     /// transmitting when it has not taken it.

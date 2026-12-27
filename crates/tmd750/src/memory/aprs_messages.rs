@@ -17,10 +17,10 @@
 //! 800 does.
 //!
 //! The list has the messages to the radio, to one of its groups and to all, and
-//! those that somebody wrote at the radio. It has no acknowledgements and none of
-//! the automatic answers of the radio. When it is full, a new message takes the
-//! place of the oldest, but the radio refuses it while the oldest is a message to
-//! the radio that nobody has read.
+//! those that somebody wrote at the radio. It has no acknowledgements and none
+//! of the automatic answers of the radio. When it is full, a new message takes
+//! the place of the oldest, but the radio refuses it while the oldest is a
+//! message to the radio that nobody has read.
 //!
 //! # Stored format
 //!
@@ -67,8 +67,8 @@ pub const APRS_MESSAGE_RECORD_SIZE: usize = 128;
 
 const ORDER: Region = APRS_MESSAGES[0];
 const RECORDS: Region = APRS_MESSAGES[1];
-/// Where a slot has the kind of a received message, and what is left to do for a
-/// sent one.
+/// Where a slot has the kind of a received message, and what is left to do for
+/// a sent one.
 const KIND: usize = 18;
 
 /// Whether a message came in or went out, and what became of it.
@@ -136,8 +136,9 @@ impl fmt::Display for MessageKind {
 
 /// A message that the radio received or sent.
 ///
-/// Reading a list never fails because of a message: a field with bytes that make
-/// no sense is `None` or has no name, and [`Self::to_bytes`] has the bytes.
+/// Reading a list never fails because of a message: a field with bytes that
+/// make no sense is `None` or has no name, and [`Self::to_bytes`] has the
+/// bytes.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AprsMessage {
     record: [u8; APRS_MESSAGE_RECORD_SIZE],
@@ -345,8 +346,8 @@ impl AprsMessages {
         self.write_records(memory, &present)
     }
 
-    /// Do with the messages in the list of `restored` what [`Self::store`] does, for
-    /// a radio that holds `current`: none of them is sent again.
+    /// Do with the messages in the list of `restored` what [`Self::store`] does,
+    /// for a radio that holds `current`: none of them is sent again.
     pub(super) fn stop_sending(
         restored: &mut Configuration,
         current: &Configuration,

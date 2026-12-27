@@ -1,9 +1,9 @@
-//! Put the settings, memory channels and lists of a saved file back into the radio,
-//! after saving what it holds now in a new file.
+//! Put the settings, memory channels and lists of a saved file back into the
+//! radio, after saving what it holds now in a new file.
 //!
-//! The file can come from the example `backup`, from the radio (Menu 800) or from the
-//! program MCP-D750. The radio stops receiving meanwhile, and starts again afterwards.
-//! Ctrl-C ends the program in order.
+//! The file can come from the example `backup`, from the radio (Menu 800) or
+//! from the program MCP-D750. The radio stops receiving meanwhile, and starts
+//! again afterwards. Ctrl-C ends the program in order.
 //!
 //! Put `radio.d750` back:
 //! `cargo run -p kenwood-tmd750 --example restore -- before.d750 radio.d750`

@@ -21,12 +21,12 @@ impl<T: Transport> Radio<T> {
     /// The radio gives no reply. Both USB ports disappear at once and are back
     /// within seconds, and `Ok` means that this connection has ended that way. A
     /// computer can take many seconds to notice that a radio has left a Bluetooth
-    /// connection, so this sends an `ID` there when nothing has come. `Ok` then means
-    /// that the radio did not answer that either.
+    /// connection, so this sends an `ID` there when nothing has come. `Ok` then
+    /// means that the radio did not answer that either.
     ///
     /// Close the connection, open a new one when the radio is back, and call
-    /// [`Self::identify`] to see that it has started. A partial and a full reset make
-    /// the radio forget the devices that are paired with it.
+    /// [`Self::identify`] to see that it has started. A partial and a full reset
+    /// make the radio forget the devices that are paired with it.
     ///
     /// Only [`ResetKind::Vfo`] was tried on a radio, over USB.
     ///

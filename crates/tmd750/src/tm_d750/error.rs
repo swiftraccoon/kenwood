@@ -10,9 +10,11 @@ use crate::settings::{Change, ChangeReport, Difference};
 pub use failure::Failure;
 use failure::with_causes;
 pub use find::FindError;
+pub use terminal::TerminalError;
 
 mod failure;
 mod find;
+mod terminal;
 #[cfg(test)]
 mod tests;
 
@@ -33,9 +35,9 @@ pub enum Written {
 
 /// A call that failed, and where that leaves the radio.
 ///
-/// Its text says what failed and why, whether anything was changed, which settings
-/// are in doubt, where the backup is and what to do next. The methods say it to a
-/// program.
+/// Its text says what failed and why, whether anything was changed, which
+/// settings are in doubt, where the backup is and what to do next. The methods
+/// say it to a program.
 ///
 /// ```text
 /// the radio did not confirm the last change; Menu 921 Beep Volume holds its old or
@@ -110,12 +112,12 @@ impl TmD750Error {
     }
 
     /// The settings that hold either their old or their new value
-    /// ([`Difference::before`] and [`Difference::after`]), because the radio did not
-    /// confirm the last change.
+    /// ([`Difference::before`] and [`Difference::after`]), because the radio did
+    /// not confirm the last change.
     ///
     /// Read the settings to find out, or put the old values of all changes back
-    /// with [`Self::undo`]. Channels and lists that are in doubt are not named here;
-    /// [`Self::written`] is then [`Written::Partly`] as well.
+    /// with [`Self::undo`]. Channels and lists that are in doubt are not named
+    /// here; [`Self::written`] is then [`Written::Partly`] as well.
     #[must_use]
     pub fn uncertain(&self) -> &[Difference] {
         &self.0.uncertain
@@ -138,11 +140,12 @@ impl TmD750Error {
         self.0.undo.clone()
     }
 
-    /// Whether the radio may still be in programming mode, where it answers nothing.
-    /// Turn it off and on before the next call.
+    /// Whether the radio may still be in programming mode, where it answers
+    /// nothing. Turn it off and on before the next call.
     ///
-    /// The next call finds out whether that was done. It waits for the radio for up to
-    /// 30 seconds, and fails with [`Failure::InProgrammingMode`] if it stays silent.
+    /// The next call finds out whether that was done. It waits for the radio for up
+    /// to 30 seconds, and fails with [`Failure::InProgrammingMode`] if it stays
+    /// silent.
     #[must_use]
     pub fn needs_power_cycle(&self) -> bool {
         matches!(self.failure(), Failure::InProgrammingMode)
@@ -151,8 +154,8 @@ impl TmD750Error {
                 .is_some_and(|session| session.exit.needs_power_cycle())
     }
 
-    /// How far the programming session got, when the call began one. An error that is
-    /// the [`failure`](Self::failure) itself is left out of it.
+    /// How far the programming session got, when the call began one. An error that
+    /// is the [`failure`](Self::failure) itself is left out of it.
     #[must_use]
     pub const fn session(&self) -> Option<&SessionReport> {
         self.0.session.as_ref()

@@ -3,7 +3,8 @@ use crate::memory::configuration::fixture;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// What a standard backup reads, with these channels stored and all others empty.
+/// What a standard backup reads, with these channels stored and all others
+/// empty.
 fn stored(slots: &[u16]) -> Result<Configuration, Box<dyn std::error::Error>> {
     let mut memory = fixture::standard(0)?;
     for slot in CHANNELS {
@@ -63,8 +64,8 @@ fn a_page_with_a_stored_and_a_cleared_channel_goes_before_the_marks() -> TestRes
 fn everything_else_is_written_in_address_order_before_the_marks() -> TestResult {
     let before = stored(&[5])?;
     let mut after = stored(&[])?;
-    // A setting, the name of a CALL channel, the name of a group and a setting of PM
-    // Off.
+    // A setting, the name of a CALL channel, the name of a group and a setting of
+    // PM Off.
     for address in [0x40, 0x1_4700, 0x1_4800, 0x5_0002] {
         after.put(address, &[1])?;
     }

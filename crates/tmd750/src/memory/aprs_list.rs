@@ -17,8 +17,8 @@ const UNUSED: u8 = 0xFF;
 /// A row of a stored order that names no entry: its number is above 99, or an
 /// earlier row has it.
 ///
-/// The radio writes no such row. When it is turned on, it empties a station list
-/// that has a number above 99.
+/// The radio writes no such row. When it is turned on, it empties a station
+/// list that has a number above 99.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnreadableRow {
     /// The row, counted from 0.
@@ -161,8 +161,8 @@ pub(super) fn text(field: &[u8]) -> String {
     text.replace(char::is_control, "\u{FFFD}")
 }
 
-/// The text of a field, or `None` for an empty one, which can begin with `0xFF`,
-/// too.
+/// The text of a field, or `None` for an empty one, which can begin with
+/// `0xFF`, too.
 pub(super) fn name(field: &[u8]) -> Option<String> {
     let written = field.first() != Some(&0xFF);
     let name = written.then(|| text(field))?;

@@ -547,10 +547,10 @@ settings! {
 
     /// Whether band B offers this frequency range. Off masks it: the radio skips
     /// the range when it changes the band, and its memory and CALL channels cannot
-    /// be recalled there. Commands still reach them. At least one range of the
-    /// band has to stay on. The ranges of a TM-D750A are 108 to 136, 136 to 174,
-    /// 174 to 216, 216 to 410, 410 to 470 and 470 to 524 MHz. At the radio this is
-    /// the band mask: turn the radio off, then hold BAND SEL of band B and the power
+    /// be recalled there. Commands still reach them. At least one range of the band
+    /// has to stay on. The ranges of a TM-D750A are 108 to 136, 136 to 174, 174 to
+    /// 216, 216 to 410, 410 to 470 and 470 to 524 MHz. At the radio this is the
+    /// band mask: turn the radio off, then hold BAND SEL of band B and the power
     /// key for about 10 seconds.
     BandBShow118 "Band B 118 MHz" (own BAND_B_118),
     BandBShow144 "Band B 144 MHz" (own BAND_B_144),

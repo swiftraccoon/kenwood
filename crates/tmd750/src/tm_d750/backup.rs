@@ -207,8 +207,8 @@ fn settings_of(
     Ok(Settings::new(saved)?)
 }
 
-/// To write `replacements` over `held`, which is saved at `path` first. When there
-/// are none, no file is written either.
+/// To write `replacements` over `held`, which is saved at `path` first. When
+/// there are none, no file is written either.
 pub(super) fn writes(
     path: PathBuf,
     held: &Configuration,
@@ -221,8 +221,8 @@ pub(super) fn writes(
     })
 }
 
-/// The backup of `configuration`, to be saved at `path`: a file like that of the
-/// radio, unless only that of the program has room for it.
+/// The backup of `configuration`, to be saved at `path`: a file like that of
+/// the radio, unless only that of the program has room for it.
 fn backup_of(path: PathBuf, configuration: &Configuration) -> Result<BackupFile, FileError> {
     let mut parts = configuration.parts().into_iter();
     let layout = if parts.all(|part| D750Layout::Radio.has_room_for(part)) {

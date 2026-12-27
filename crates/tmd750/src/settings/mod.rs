@@ -30,12 +30,12 @@
 //!
 //! # Values
 //!
-//! A [`Value`] is written the way the radio shows it: `On`, `Level 3`, `10 sec`,
-//! `N0CALL-9`. [`Setting::to`] takes the same words and makes a [`Change`] of
-//! them. It is not strict about capitals, spaces and units, and it refuses what
-//! the setting does not accept with a message that says what it does. A name, a
-//! message or an address is stored as it is given; [`Setting::accepts`] tells
-//! which characters it can have.
+//! A [`Value`] is written the way the radio shows it: `On`, `Level 3`,
+//! `10 sec`, `N0CALL-9`. [`Setting::to`] takes the same words and makes a
+//! [`Change`] of them. It is not strict about capitals, spaces and units, and
+//! it refuses what the setting does not accept with a message that says what it
+//! does. A name, a message or an address is stored as it is given;
+//! [`Setting::accepts`] tells which characters it can have.
 //!
 //! ```
 //! use kenwood_tmd750::Setting;
@@ -54,40 +54,41 @@
 //! # Profiles
 //!
 //! The radio holds most settings six times: once for each of the programmable
-//! memory (PM) profiles PM1 to PM5, and once for use without a profile, PM Off. A
-//! change goes to the [`Profile`](crate::Profile) in use, unless
-//! [`Change::in_profile`] names another. [`Setting::is_per_profile`] is false for
-//! the few settings that hold one value for the whole radio.
+//! memory (PM) profiles PM1 to PM5, and once for use without a profile, PM Off.
+//! A change goes to the [`Profile`](crate::Profile) in use, unless
+//! [`Change::in_profile`] names another. [`Setting::is_per_profile`] is false
+//! for the few settings that hold one value for the whole radio.
 //!
 //! # What a change cannot do
 //!
 //! Everything here is checked before anything is written:
 //!
-//! - Some settings exclude one another, and [`PlanError::Rule`] says what has to
-//!   hold. Priority Scan and the weather alert cannot both be on, for example.
-//!   Such a condition counts when one of its settings is changed; a radio that
-//!   breaks it already can be changed elsewhere.
+//! - Some settings exclude one another, and [`PlanError::Rule`] says what has
+//!   to hold. Priority Scan and the weather alert cannot both be on, for
+//!   example. Such a condition counts when one of its settings is changed; a
+//!   radio that breaks it already can be changed elsewhere.
 //! - A value with which the radio can transmit without anyone pressing PTT, or
-//!   call for help, is refused unless [`Change::allow_transmit`] accepts it. The
-//!   documentation of a [`Setting`] names these values.
+//!   call for help, is refused unless [`Change::allow_transmit`] accepts it.
+//!   The documentation of a [`Setting`] names these values.
 //! - USB Function Mass Storage and Terminal Mode can take the port that the
-//!   computer uses away from commands. So can DV Data Mode when Menu 985 names that
-//!   port, and Bluetooth Off for a computer that uses Bluetooth. They are refused
-//!   unless [`Change::allow_disconnect`] accepts them. [`Settings::port_taken_by`]
-//!   tells whether a port takes commands with these settings.
+//!   computer uses away from commands. So can DV Data Mode when Menu 985 names
+//!   that port, and Bluetooth Off for a computer that uses Bluetooth. They are
+//!   refused unless [`Change::allow_disconnect`] accepts them.
+//!   [`Settings::port_taken_by`] tells whether a port takes commands with these
+//!   settings.
 //!
 //! # Other connections
 //!
-//! [`TmD750`](crate::TmD750) reaches every setting. A connection of your own reaches
-//! those that [have a command](Setting::has_command) with
+//! [`TmD750`](crate::TmD750) reaches every setting. A connection of your own
+//! reaches those that [have a command](Setting::has_command) with
 //! [`Radio::get_setting`](crate::Radio::get_setting) and
 //! [`Radio::set_settings`](crate::Radio::set_settings). For the others, read
 //! [`Settings::pages`] in a programming session, work out the changes with
 //! [`Settings::plan`], and give [`Plan::replacements`] to
 //! [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages).
 //! When the settings come from an earlier session or a file, give it
-//! [`Plan::guarded_replacements`] instead: it then refuses the plan if the radio
-//! was changed since in a way that matters.
+//! [`Plan::guarded_replacements`] instead: it then refuses the plan if the
+//! radio was changed since in a way that matters.
 //!
 //! # What is not a setting
 //!

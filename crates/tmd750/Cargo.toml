@@ -31,7 +31,7 @@ kenwood-transport = { path = "../kenwood-transport", default-features = false, f
 # KISS mode: the link that sends and receives the packets, and its frames.
 kiss-link = { path = "../kiss-link" }
 kiss-tnc = { path = "../kiss-tnc" }
-# Bounded MMDVM GET_VERSION probing on the modem link after Terminal entry.
+# Terminal Mode: asking the radio for the version of its modem.
 mmdvm = { path = "../mmdvm", default-features = false, features = ["probe"] }
 # The data of the GPS receiver and the waypoints that the radio sends.
 nmea-codec = { path = "../nmea-codec" }
@@ -41,6 +41,8 @@ tokio-serial = "5.5.0"
 tracing = "0.1.44"
 
 [dev-dependencies]
+# The station that the example `reflector` becomes.
+dstar-station = { path = "../dstar-station" }
 # Typed access to the committed manifest for the registry agreement test.
 mcp-d75-extract = { path = "../mcp-d75-extract" }
 # Property-based round trips of the value types, CAT echoes and codecs.

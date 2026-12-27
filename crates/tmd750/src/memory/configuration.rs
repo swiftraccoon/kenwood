@@ -404,8 +404,8 @@ impl Configuration {
     /// # }
     /// ```
     ///
-    /// If `from` is in use ([`Settings::active_profile`]), this is what `PM.IN` does
-    /// at the radio: it stores the present settings as one of PM 1 to PM 5.
+    /// If `from` is in use ([`Settings::active_profile`]), this is what `PM.IN`
+    /// does at the radio: it stores the present settings as one of PM 1 to PM 5.
     ///
     /// The copy has all settings of which each profile has its own, the function
     /// keys, and what the bands use ([`VfoMemory`](super::vfo::VfoMemory),
@@ -518,9 +518,10 @@ impl Configuration {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::replacements`], [`ConfigurationError::NotRead`]
-    /// for a missing guard and [`ConfigurationError::NotWritable`] for a guard
-    /// that [`writable_page_for`] does not return.
+    /// Returns the errors of [`Self::replacements`],
+    /// [`ConfigurationError::NotRead`] for a missing guard and
+    /// [`ConfigurationError::NotWritable`] for a guard that [`writable_page_for`]
+    /// does not return.
     pub fn guarded_replacements(
         &self,
         changed: &Self,

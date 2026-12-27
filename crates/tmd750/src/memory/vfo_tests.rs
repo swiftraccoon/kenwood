@@ -83,8 +83,8 @@ fn record_at(hz: u32) -> [u8; 40] {
     with_frequency(VFO_A_BYTES, hz)
 }
 
-/// A standard backup of `0x42` with this VFO memory in `profile`. Both bands are
-/// in VFO mode, and band A was on channel 005 before.
+/// A standard backup of `0x42` with this VFO memory in `profile`. Both bands
+/// are in VFO mode, and band A was on channel 005 before.
 fn bench(profile: Profile) -> Result<Configuration, Box<dyn std::error::Error>> {
     let mut memory = standard(0x42)?;
     let base = profile.offset();
@@ -243,8 +243,8 @@ fn pm_offs_memory_decodes_to_what_fo_reported() -> TestResult {
     Ok(())
 }
 
-/// The state bytes as the radio stores them: the CALL flag counts before the mode,
-/// which then is the one from which the band went to its CALL channel.
+/// The state bytes as the radio stores them: the CALL flag counts before the
+/// mode, which then is the one from which the band went to its CALL channel.
 #[test]
 fn the_mode_of_a_band_is_read_from_its_state() -> TestResult {
     let mut memory = bench(Profile::PmOff)?;
@@ -599,8 +599,8 @@ fn band_b_segments_follow_the_stored_table() -> TestResult {
     Ok(())
 }
 
-/// The radio takes the four low bits of a step, and band B keeps its own step and
-/// mode where a segment has none.
+/// The radio takes the four low bits of a step, and band B keeps its own step
+/// and mode where a segment has none.
 #[test]
 fn a_segment_without_a_step_or_a_mode_changes_nothing() -> TestResult {
     let mut before = bench(Profile::PmOff)?;
@@ -631,8 +631,8 @@ fn a_segment_without_a_step_or_a_mode_changes_nothing() -> TestResult {
     Ok(())
 }
 
-/// Each band's record in use after `FQ` set the frequency on firmware 1.02, read
-/// from the next standard backup, from the bench memory.
+/// Each band's record in use after `FQ` set the frequency on firmware 1.02,
+/// read from the next standard backup, from the bench memory.
 #[test]
 fn frequency_tuning_reproduces_what_fq_stored() -> TestResult {
     let memory = bench_vfo()?;
@@ -775,8 +775,8 @@ fn band_b_takes_the_mode_of_the_segment() -> TestResult {
 }
 
 /// What the radio makes of each value of the byte with the mode, when band B is
-/// tuned within a segment in FM and in DV: tried with the command `FQ` on firmware
-/// 1.03.
+/// tuned within a segment in FM and in DV: tried with the command `FQ` on
+/// firmware 1.03.
 #[test]
 fn a_segment_in_fm_gives_narrow_fm_with_the_bit() -> TestResult {
     let before = bench(Profile::PmOff)?;

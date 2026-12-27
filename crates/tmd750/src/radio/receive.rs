@@ -15,12 +15,12 @@ use crate::protocol::cat::{LINE_TERMINATOR, Response};
 /// over and only a part of it has arrived.
 const LINE_CONTINUATION_TIME: Duration = Duration::from_millis(100);
 
-/// How many bytes such pieces may have together. Every reply is shorter, and D-STAR
-/// data can come without an end.
+/// How many bytes such pieces may have together. Every reply is shorter, and
+/// D-STAR data can come without an end.
 const LATE_BYTES: usize = 128;
 
-/// How many bytes stay when so much D-STAR data has come without a line end that
-/// it is cut. The beginning of a reply can be in them.
+/// How many bytes stay when so much D-STAR data has come without a line end
+/// that it is cut. The beginning of a reply can be in them.
 const KEPT_AT_A_CUT: usize = 256;
 
 /// The wait for the reply to one request.
@@ -77,7 +77,8 @@ impl Wait {
 
 impl<T: Transport> Radio<T> {
     /// Wait for the next line that the radio sends by itself: the data of its GPS
-    /// receiver, a packet that it received, a waypoint, or the data of a D-STAR call.
+    /// receiver, a packet that it received, a waypoint, or the data of a D-STAR
+    /// call.
     ///
     /// [`PcOutput`] says how to turn each of them on. The lines that came while a
     /// command waited for its reply are returned first. There is no time limit; for
@@ -101,9 +102,9 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Transport`] when the connection fails, which ends it. When a
-    /// command before was not answered, this returns the [error of a
-    /// command](Self#errors).
+    /// Returns [`Error::Transport`] when the connection fails, which ends it. When
+    /// a command before was not answered, this returns the
+    /// [error of a command](Self#errors).
     pub async fn next_output(&mut self) -> Result<PcOutput, Error> {
         if self.release_owed || self.output.is_empty() {
             self.ready().await?;
@@ -255,8 +256,8 @@ impl<T: Transport> Radio<T> {
     }
 }
 
-/// Whether a line is D-STAR data, because it does not begin like the reply to any
-/// command. `read` is what [`Response::from_bytes`] makes of it.
+/// Whether a line is D-STAR data, because it does not begin like the reply to
+/// any command. `read` is what [`Response::from_bytes`] makes of it.
 pub(super) const fn is_dv_data(read: &Result<Response, ProtocolError>) -> bool {
     matches!(
         read,

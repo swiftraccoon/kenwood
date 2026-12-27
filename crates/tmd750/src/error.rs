@@ -65,7 +65,8 @@ pub(crate) use debug_is_message;
 
 /// Why a method of [`Radio`](crate::Radio) failed.
 ///
-/// [`Radio`](crate::Radio#errors) lists after which errors the connection goes on.
+/// [`Radio`](crate::Radio#errors) lists after which errors the connection goes
+/// on.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -171,8 +172,8 @@ pub enum Error {
         /// The frequency.
         frequency: crate::types::Frequency,
     },
-    /// A band in VFO mode was to transmit on a frequency of its own. The radio takes
-    /// the number for an offset there, so nothing was sent.
+    /// A band in VFO mode was to transmit on a frequency of its own. The radio
+    /// takes the number for an offset there, so nothing was sent.
     ///
     /// A memory channel can have such a frequency. Store one with
     /// [`Radio::write_memory_channel`](crate::Radio::write_memory_channel), and go
@@ -207,8 +208,8 @@ pub enum Error {
         /// The control band.
         control: crate::types::Band,
     },
-    /// The radio transmits only on its PTT band, and `band` is the other one. It was
-    /// not told to transmit.
+    /// The radio transmits only on its PTT band, and `band` is the other one. It
+    /// was not told to transmit.
     ///
     /// [`Radio::set_band_control`](crate::Radio::set_band_control) makes `band` the
     /// PTT band.
@@ -226,8 +227,8 @@ pub enum Error {
     /// not told to transmit.
     ///
     /// Show both bands with
-    /// [`Radio::set_band_display`](crate::Radio::set_band_display), or make the band
-    /// that is shown the PTT band with
+    /// [`Radio::set_band_display`](crate::Radio::set_band_display), or make the
+    /// band that is shown the PTT band with
     /// [`Radio::set_band_control`](crate::Radio::set_band_control).
     #[error(
         "single band display hides the PTT band (band {ptt}); show both bands, or make the other \
@@ -651,8 +652,8 @@ pub enum ProtocolError {
         /// The command.
         command: CommandName,
     },
-    /// The radio answered `N`: it does not take the command in its present state. It
-    /// transmits, scans, or is in a mode that does not have the setting.
+    /// The radio answered `N`: it does not take the command in its present state.
+    /// It transmits, scans, or is in a mode that does not have the setting.
     #[error("{command} answered N; it is unavailable in the radio's current state")]
     NotAvailable {
         /// The command.

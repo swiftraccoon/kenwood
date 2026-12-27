@@ -42,8 +42,8 @@ async fn it_connects_anew_without_looking_for_a_port() -> TestResult {
 }
 
 /// The radio holds back its first reply until 30 seconds after the end of the
-/// session at the latest, here with 25 of them left. The next connection gets 10
-/// seconds in any case.
+/// session at the latest, here with 25 of them left. The next connection gets
+/// 10 seconds in any case.
 #[tokio::test(start_paused = true)]
 async fn the_first_reply_may_come_late() -> TestResult {
     let second = Duration::from_secs(1);
@@ -100,8 +100,8 @@ fn a_program_without_bluetooth_does_not_try_again() {
     }
 }
 
-/// Connecting can take 20 seconds, and so can the first reply. Neither holds up a
-/// stop.
+/// Connecting can take 20 seconds, and so can the first reply. Neither holds up
+/// a stop.
 #[tokio::test(start_paused = true)]
 async fn a_stop_ends_the_connecting_and_the_first_reply() -> TestResult {
     for never_opens in [true, false] {
@@ -125,21 +125,6 @@ async fn a_stop_ends_the_connecting_and_the_first_reply() -> TestResult {
         assert!(report.released(), "{report:?}");
         let expected: &[&[&[u8]]] = if never_opens { &[] } else { &[&[b"ID\r"]] };
         host.assert_wire(expected)?;
-    }
-    Ok(())
-}
-
-/// Without a wait before it, the radio is asked once.
-#[tokio::test(start_paused = true)]
-async fn an_observation_waits_for_the_first_reply_of_a_new_connection() -> TestResult {
-    for (delay, is_in_time) in [(9, true), (11, false)] {
-        let mut script = slow_script(Duration::from_secs(delay));
-        script.expect(b"GW\r", b"GW 0\r");
-        let mut host = FakeHost::new([script]);
-        let any = Expectation::default();
-        let stop = AtomicBool::new(false);
-        let report = observe_control(&mut host, &radio()?, DEFAULT_BAUD, any, &stop).await;
-        assert_eq!(report.succeeded(), is_in_time, "{delay}: {report:?}");
     }
     Ok(())
 }

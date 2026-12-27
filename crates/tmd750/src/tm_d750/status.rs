@@ -43,9 +43,10 @@ impl<H: ControlHost> TmD750<H> {
     /// [`LiveStatus`] before the next call on this `TmD750`, which has to open a
     /// connection itself.
     ///
-    /// Data from D-STAR calls comes in at the port of [`Setting::DvInterface`] (Menu
-    /// 985), and in D-STAR data mode the radio transmits what a program sends to that
-    /// port, commands too. Set that menu to a port that no program uses for commands.
+    /// Data from D-STAR calls comes in at the port of [`Setting::DvInterface`]
+    /// (Menu 985), and in D-STAR data mode the radio transmits what a program sends
+    /// to that port, commands too. Set that menu to a port that no program uses for
+    /// commands.
     ///
     /// ```no_run
     /// use kenwood_tmd750::TmD750;
@@ -78,8 +79,8 @@ impl<H: ControlHost> TmD750<H> {
 
     /// Read where the radio is, or `None` while its GPS receiver has no fix.
     ///
-    /// This uses commands, and the radio stays in operation. For the time of the call
-    /// it sends the data of its receiver to the port that Menu 982
+    /// This uses commands, and the radio stays in operation. For the time of the
+    /// call it sends the data of its receiver to the port that Menu 982
     /// ([`Setting::GpsOutputInterface`]) names. This tries the connection in use
     /// first, and then the other USB ports of the radio that are connected. No data
     /// within five seconds means that it is the wrong one.
@@ -100,8 +101,8 @@ impl<H: ControlHost> TmD750<H> {
     ///
     /// Returns [`TmD750Error`]. Its cause is [`Error::GpsOff`] when the receiver is
     /// off, and [`Error::NoGpsData`] when the menu names a port that this does not
-    /// reach. When the connection fails during the call, the radio can go on sending;
-    /// [`Setting::GpsPcOutput`] turns that off.
+    /// reach. When the connection fails during the call, the radio can go on
+    /// sending; [`Setting::GpsPcOutput`] turns that off.
     ///
     /// [`Setting::GpsOutputInterface`]: crate::Setting::GpsOutputInterface
     /// [`Setting::GpsPcOutput`]: crate::Setting::GpsPcOutput

@@ -78,8 +78,8 @@ async fn vfos_take_every_record<T: Transport>(
     Ok(())
 }
 
-/// The lowest, the highest and some other volumes, with time after each. The squelch
-/// is closed.
+/// The lowest, the highest and some other volumes, with time after each. The
+/// squelch is closed.
 async fn volumes_are_set<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -94,7 +94,8 @@ async fn volumes_are_set<T: Transport>(
     Ok(())
 }
 
-/// Set the clock several times, and then to the time that it would show without that.
+/// Set the clock several times, and then to the time that it would show without
+/// that.
 async fn the_clock_goes_on_afterwards<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,

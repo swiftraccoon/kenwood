@@ -6,8 +6,8 @@ use super::*;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Record = [u8; APRS_STATION_RECORD_SIZE];
 
-/// The record of a station that sent a status text without any text, with `parts`
-/// at their offsets.
+/// The record of a station that sent a status text without any text, with
+/// `parts` at their offsets.
 fn record(parts: &[(usize, &[u8])]) -> Result<Record, Box<dyn std::error::Error>> {
     let mut record = [0; APRS_STATION_RECORD_SIZE];
     let nothing: [(usize, &[u8]); 7] = [

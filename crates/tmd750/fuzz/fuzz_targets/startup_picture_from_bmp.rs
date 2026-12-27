@@ -1,6 +1,6 @@
 #![no_main]
-//! Checks that a start-up picture is the same after a round trip through a file,
-//! whatever form of BMP file it came from.
+//! Checks that a start-up picture is the same after a round trip through a
+//! file, whatever form of BMP file it came from.
 
 use kenwood_tmd750::StartupPicture;
 use libfuzzer_sys::fuzz_target;

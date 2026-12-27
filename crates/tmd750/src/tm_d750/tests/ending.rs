@@ -119,7 +119,8 @@ async fn a_call_that_is_dropped_in_the_last_wait_is_waited_for() -> TestResult {
     Ok(())
 }
 
-/// The task of a dropped call ends with its runtime, in the middle of a session.
+/// The task of a dropped call ends with its runtime, in the middle of a
+/// session.
 #[test]
 fn a_session_that_ends_with_its_runtime_leaves_the_radio_stuck() -> TestResult {
     let runtime = || {

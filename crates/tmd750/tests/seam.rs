@@ -3,6 +3,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
 use kenwood_card as _;
@@ -24,7 +25,8 @@ use std::path::{Path, PathBuf};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Shared workspace crates whose types are imported canonically, never re-exported.
+/// Shared workspace crates whose types are imported canonically, never
+/// re-exported.
 const SHARED_CRATES: [&str; 6] = [
     "durable_file",
     "kenwood_card",

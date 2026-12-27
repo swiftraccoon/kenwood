@@ -2,8 +2,8 @@
 
 use super::*;
 
-/// The status is read and followed with commands. The radio is not disturbed, and
-/// the port is closed again.
+/// The status is read and followed with commands. The radio is not disturbed,
+/// and the port is closed again.
 #[tokio::test(start_paused = true)]
 async fn the_status_is_read_and_followed() -> TestResult {
     let mut radio = fresh()?;
@@ -90,8 +90,8 @@ async fn a_position_that_goes_elsewhere_is_an_error() -> TestResult {
     Ok(())
 }
 
-/// The radio sends the data of its receiver only for the time of a call. The next
-/// call waits until a dropped one has ended that.
+/// The radio sends the data of its receiver only for the time of a call. The
+/// next call waits until a dropped one has ended that.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_call_ends_the_gps_data() -> TestResult {
     let mut radio = fresh()?;

@@ -1,4 +1,5 @@
-//! What goes wrong while settings are read and written, and what the error says.
+//! What goes wrong while settings are read and written, and what the error
+//! says.
 
 use super::*;
 
@@ -196,8 +197,8 @@ async fn a_command_that_fails_later_keeps_what_was_made() -> TestResult {
     Ok(())
 }
 
-/// A connection that does not close properly is dropped, and what was done on it
-/// is done.
+/// A connection that does not close properly is dropped, and what was done on
+/// it is done.
 #[tokio::test]
 async fn a_failure_to_close_is_none_of_the_call() -> TestResult {
     let folder = Folder::new()?;

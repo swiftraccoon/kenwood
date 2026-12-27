@@ -1,7 +1,7 @@
 //! Store what band A is tuned to as a memory channel with a name.
 //!
-//! Everything that the radio holds is saved in a new file before. The radio stops
-//! receiving meanwhile, and starts again afterwards.
+//! Everything that the radio holds is saved in a new file before. The radio
+//! stops receiving meanwhile, and starts again afterwards.
 //!
 //! Store channel 040:
 //! `cargo run -p kenwood-tmd750 --example channel -- before.d750 40 "Club repeater"`

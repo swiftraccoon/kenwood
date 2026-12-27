@@ -42,8 +42,8 @@ pub(crate) async fn check_tune<T: Transport>(
     findings.equal(&what, radio.get_tuning_mode(band).await, &TuningMode::Vfo);
 }
 
-/// From every tuning mode, and from every range with other steps. The radio has a
-/// repeater for DR mode.
+/// From every tuning mode, and from every range with other steps. The radio has
+/// a repeater for DR mode.
 pub(crate) async fn a_band_is_tuned_from_every_state<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -85,7 +85,8 @@ pub(crate) async fn a_band_is_tuned_from_every_state<T: Transport>(
     Ok(())
 }
 
-/// A band keeps the step that it has in the range when it leads to the frequency.
+/// A band keeps the step that it has in the range when it leads to the
+/// frequency.
 pub(crate) async fn a_tuned_band_keeps_a_step_that_fits<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -132,8 +133,8 @@ fn tones() -> Result<[ChannelTone; 8], Failure> {
     ])
 }
 
-/// Each of them changes its part of the record in VFO mode, and nothing else. In
-/// Memory and CALL mode the radio refuses them.
+/// Each of them changes its part of the record in VFO mode, and nothing else.
+/// In Memory and CALL mode the radio refuses them.
 pub(crate) async fn offset_tone_and_reverse_are_set_in_vfo_mode<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -325,9 +326,9 @@ pub(crate) async fn band_b_can_be_at_524_mhz<T: Transport>(
     Ok(())
 }
 
-/// What the library refuses by itself, the radio refuses too: frequencies that a
-/// band does not receive, and a step of 8.33 kHz above the air band. Every range
-/// ends at an even number of megahertz.
+/// What the library refuses by itself, the radio refuses too: frequencies that
+/// a band does not receive, and a step of 8.33 kHz above the air band. Every
+/// range ends at an even number of megahertz.
 pub(crate) async fn a_band_receives_what_the_library_says<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,

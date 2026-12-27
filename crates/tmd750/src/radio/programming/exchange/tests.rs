@@ -1,6 +1,6 @@
-//! Tests of the exchanges of a session, for each request and answer that can get
-//! lost, late or damaged. What the radio does in the scripts is what firmware 1.02
-//! and 1.03 do in an emulator.
+//! Tests of the exchanges of a session, for each request and answer that can
+//! get lost, late or damaged. What the radio does in the scripts is what
+//! firmware 1.02 and 1.03 do in an emulator.
 
 use std::io;
 use std::time::Duration;
@@ -21,8 +21,8 @@ const PAGE: Page = Page::const_new(512, 256);
 /// The bytes that a name in a script stands for.
 ///
 /// `R` asks for the page. `old`, `new` and `mixed` are the answers with what it
-/// can hold, and `W` writes the new bytes. With a digit behind them, all of these
-/// are about the first or the second half of the page.
+/// can hold, and `W` writes the new bytes. With a digit behind them, all of
+/// these are about the first or the second half of the page.
 fn bytes(name: &str) -> Vec<u8> {
     let (kind, half) = match name.strip_suffix(['1', '2']) {
         Some(kind) if name.ends_with('1') => (kind, Page::const_new(512, 128)),
@@ -62,8 +62,8 @@ fn bytes(name: &str) -> Vec<u8> {
     }
 }
 
-/// What the page holds: its `old` bytes, the `new` ones, or new ones of which one is
-/// wrong.
+/// What the page holds: its `old` bytes, the `new` ones, or new ones of which
+/// one is wrong.
 fn contents(kind: &str) -> Vec<u8> {
     let bytes = 0..=u8::MAX;
     match kind {
@@ -112,8 +112,8 @@ async fn read(steps: &[Step]) -> Result<(Result<Vec<u8>, Error>, Duration, bool)
     Ok((result, time, ready))
 }
 
-/// Read the page once for each of `cases`: what happens, the steps, and how many
-/// milliseconds it takes.
+/// Read the page once for each of `cases`: what happens, the steps, and how
+/// many milliseconds it takes.
 async fn the_page_comes(cases: &[(&str, &[Step], u64)]) -> TestResult {
     for (what, steps, milliseconds) in cases {
         let (result, time, ready) = read(steps).await?;

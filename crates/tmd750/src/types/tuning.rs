@@ -313,9 +313,9 @@ impl fmt::Display for MemoryChannelAddress {
 /// One of the ten weather channels, 1 to 10, which a TM-D750A for the USA and
 /// Canada has.
 ///
-/// [`Radio::recall_channel`](crate::Radio::recall_channel) sets a band to one, and
-/// a step from the last memory channel leads to them. A command has `A01` to `A10`
-/// for them.
+/// [`Radio::recall_channel`](crate::Radio::recall_channel) sets a band to one,
+/// and a step from the last memory channel leads to them. A command has `A01`
+/// to `A10` for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WeatherChannel(u8);
 
@@ -379,7 +379,8 @@ impl fmt::Display for WeatherChannel {
     }
 }
 
-/// A channel that commands read and go to: a memory channel or a weather channel.
+/// A channel that commands read and go to: a memory channel or a weather
+/// channel.
 ///
 /// [`Radio::recall_channel`](crate::Radio::recall_channel) and
 /// [`Radio::get_memory_channel`](crate::Radio::get_memory_channel) take a

@@ -249,7 +249,8 @@ impl fmt::Debug for AccessPoint {
 /// The Wi-Fi networks that the radio knows (Menu 711). The default is an empty
 /// list.
 ///
-/// Slots are counted from 0. A slot is empty, holds a network, or cannot be read.
+/// Slots are counted from 0. A slot is empty, holds a network, or cannot be
+/// read.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AccessPointList {
     slots: [Slot; ACCESS_POINT_LIST_ENTRIES],

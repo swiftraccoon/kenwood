@@ -12,15 +12,16 @@ use crate::types::SerialInformation;
 /// The other USB ports of the radio, to be tried one after the other.
 pub(super) struct OtherPorts {
     ports: vec::IntoIter<Endpoint>,
-    /// What the radio says about itself. Only a port that says the same is one of it.
+    /// What the radio says about itself. Only a port that says the same is one of
+    /// it.
     radio: Option<SerialInformation>,
     /// Why the first port that did not open failed.
     failure: Option<Failure>,
 }
 
 impl<H: ControlHost> TmD750<H> {
-    /// The USB ports besides the connection in use that can be those of this radio, that
-    /// of `first` before the other one.
+    /// The USB ports besides the connection in use that can be those of this radio,
+    /// that of `first` before the other one.
     ///
     /// Ports of the same kind belong to several radios, and are left out.
     pub(super) fn other_ports(&mut self, first: Interface) -> Vec<Endpoint> {
@@ -34,8 +35,8 @@ impl<H: ControlHost> TmD750<H> {
         found.cloned().map(Endpoint::from).collect()
     }
 
-    /// Open the other USB ports of the radio, so that no other program can send anything
-    /// there meanwhile. Nothing is sent on them here either.
+    /// Open the other USB ports of the radio, so that no other program can send
+    /// anything there meanwhile. Nothing is sent on them here either.
     ///
     /// None is opened when it can belong to another radio.
     pub(super) async fn hold_other_ports(&mut self) -> Result<Vec<H::Connection>, Failure> {
@@ -72,8 +73,8 @@ impl<H: ControlHost> TmD750<H> {
         closed
     }
 
-    /// The other USB ports of the radio that answers on `radio`, that of `first` before the
-    /// other one.
+    /// The other USB ports of the radio that answers on `radio`, that of `first`
+    /// before the other one.
     pub(super) async fn others_of(
         &mut self,
         radio: &mut Radio<H::Connection>,
@@ -92,15 +93,15 @@ impl<H: ControlHost> TmD750<H> {
         }
     }
 
-    /// Open the next of `others` at which the same radio answers. Close the connection
-    /// before.
+    /// Open the next of `others` at which the same radio answers. Close the
+    /// connection before.
     ///
     /// `None` when there is none.
     ///
     /// # Errors
     ///
-    /// Fails when the call was stopped, and at the end with the reason why the first port
-    /// that did not open failed.
+    /// Fails when the call was stopped, and at the end with the reason why the
+    /// first port that did not open failed.
     pub(super) async fn open_next(
         &mut self,
         others: &mut OtherPorts,
@@ -122,7 +123,8 @@ impl<H: ControlHost> TmD750<H> {
         others.failure.take().map_or(Ok(None), Err)
     }
 
-    /// Open `port` for commands. `None` when another radio than `expected` is there.
+    /// Open `port` for commands. `None` when another radio than `expected` is
+    /// there.
     async fn open_if(
         &mut self,
         expected: &SerialInformation,

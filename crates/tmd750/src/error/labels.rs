@@ -288,8 +288,6 @@ labels! {
         WeatherChannel => "weather channel",
         /// The number of a frequency range of band B with a step size of its own.
         StepSegment => "step segment",
-        /// The number of a callsign MY for Terminal Mode.
-        TerminalMyCallsignIndex => "Terminal MY callsign index",
         /// The transmit power.
         PowerLevel => "power level",
         /// The squelch level.

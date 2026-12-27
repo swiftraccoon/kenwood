@@ -2,24 +2,23 @@
 //!
 //! After a programming session the radio starts again. [`verify_readiness`]
 //! waits for it, and [`await_settled`] waits before the next session until the
-//! panel's USB port is steady. [`observe_control`] asks once which radio is
-//! there:
+//! panel's USB port is steady:
 //!
 //! ```rust,no_run
 //! use std::sync::atomic::AtomicBool;
 //!
-//! use kenwood_tmd750::radio::readiness::{Expectation, SystemControlHost, observe_control};
-//! use kenwood_tmd750::transport::{DEFAULT_BAUD, Endpoint};
+//! use kenwood_tmd750::Identity;
+//! use kenwood_tmd750::radio::readiness::{SystemControlHost, await_settled, verify_readiness};
+//! use kenwood_tmd750::transport::{DEFAULT_BAUD, Endpoint, SerialCandidate};
 //!
-//! async fn look(place: &Endpoint) {
+//! /// Wait until the next programming session can begin, and return its USB port.
+//! async fn next_session(port: &Endpoint, radio: &Identity) -> Option<SerialCandidate> {
 //!     let mut host = SystemControlHost::new();
 //!     let stop = AtomicBool::new(false);
-//!     let any = Expectation::default();
-//!     let report = observe_control(&mut host, place, DEFAULT_BAUD, any, &stop).await;
-//!     match report.observed() {
-//!         Some((radio, gateway)) => println!("{radio}, DV Gateway Mode: {gateway}"),
-//!         None => println!("{:?}", report.outcome),
-//!     }
+//!     let answer = verify_readiness(&mut host, port, DEFAULT_BAUD, radio, None, &stop).await;
+//!     let port = answer.endpoint()?.serial()?;
+//!     let report = await_settled(&mut host, port, &stop).await;
+//!     report.settled().then_some(report.endpoint)
 //! }
 //! ```
 //!
@@ -29,17 +28,17 @@
 //! # After a programming session
 //!
 //! On firmware 1.02 and 1.03 the radio answers commands over USB again 10 to 13
-//! seconds after the end of the session, and 13 to 16 seconds after one that changed
-//! DV Gateway Mode (Menu 650).
+//! seconds after the end of the session, and 13 to 16 seconds after one that
+//! changed DV Gateway Mode (Menu 650).
 //!
 //! - The main unit's USB port goes away and is back at about that time.
 //! - The panel's USB port can be back within a few seconds. It then gives no
 //!   answers until the radio is ready, and can go away once more a few seconds
 //!   after the first answer. A programming session on a connection from before
 //!   that fails with the error `ENXIO` of the operating system.
-//! - Over Bluetooth, a connection can take until about 27 seconds after the end of
-//!   the session, and the radio can hold the first answer back for some seconds
-//!   more.
+//! - Over Bluetooth, a connection can take until about 27 seconds after the end
+//!   of the session, and the radio can hold the first answer back for some
+//!   seconds more.
 //!
 //! The times of this module are chosen for this.
 
@@ -57,8 +56,8 @@ use crate::types::DvGatewayMode;
 
 pub use host::{CloseFailure, ControlHost, ControlStage, SystemControlHost, close_within};
 pub use report::{
-    ConnectionAttempt, Enumeration, ObservationReport, ReadinessAttempt, ReadinessEnding,
-    ReadinessError, ReadinessOutcome, ReadinessReport, SettleOutcome, SettleReport,
+    ConnectionAttempt, Enumeration, ReadinessAttempt, ReadinessEnding, ReadinessError,
+    ReadinessOutcome, ReadinessReport, SettleOutcome, SettleReport,
 };
 pub use settle::{await_continuous_enumeration, await_settled};
 
@@ -74,18 +73,20 @@ pub const SETTLE: Duration = Duration::from_secs(2);
 pub const BLUETOOTH_SETTLE: Duration = Duration::from_secs(5);
 /// How often [`verify_readiness`] looks for the port while that is away.
 pub const ENUMERATION_INTERVAL: Duration = Duration::from_millis(250);
-/// How long [`verify_readiness`] tries after the first wait. Over Bluetooth, its last
-/// attempt begins within this time and can end about 40 seconds later.
+/// How long [`verify_readiness`] tries after the first wait. Over Bluetooth,
+/// its last attempt begins within this time and can end about 40 seconds later.
 pub const READINESS_BUDGET: Duration = Duration::from_secs(60);
-/// How long [`verify_readiness`] waits between closing a connection and opening the
-/// next. An attempt without an answer over USB takes 3.5 seconds with this wait.
+/// How long [`verify_readiness`] waits between closing a connection and opening
+/// the next. An attempt without an answer over USB takes 3.5 seconds with this
+/// wait.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long sending a command over USB may take, and then its reply.
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// How long closing a connection may take.
 pub const CLOSE_BUDGET: Duration = Duration::from_secs(2);
 /// The longest time that one attempt of [`verify_readiness`] over USB can take:
-/// `ID`, `FV` and `TY`, and closing the port. With less time left, no attempt begins.
+/// `ID`, `FV` and `TY`, and closing the port. With less time left, no attempt
+/// begins.
 pub const ATTEMPT_ALLOWANCE: Duration = EXCHANGE_TIMEOUT
     .saturating_mul(6)
     .saturating_add(CLOSE_BUDGET);
@@ -113,62 +114,21 @@ pub(crate) const fn settle_time(endpoint: &Endpoint) -> Duration {
     }
 }
 
-/// What [`observe_control`] has to find.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Expectation<'a> {
-    /// The radio. With `None`, any is right.
-    pub identity: Option<&'a Identity>,
-    /// DV Gateway Mode. With `None`, any is right.
-    pub gateway: Option<DvGatewayMode>,
-}
-
-/// Ask which radio is at `endpoint`, and for its DV Gateway Mode.
-///
-/// It connects once, without waiting for a port, sends `ID`, `FV`, `TY` and `GW`,
-/// and closes the connection. Set `cancelled` to stop it. Do not drop the future: the
-/// connection would not be closed properly.
-pub async fn observe_control<C: ControlHost>(
-    host: &mut C,
-    endpoint: &Endpoint,
-    baud: NonZeroU32,
-    expected: Expectation<'_>,
-    cancelled: &AtomicBool,
-) -> ObservationReport {
-    if cancelled.load(Ordering::Relaxed) {
-        return ObservationReport {
-            endpoint: endpoint.clone(),
-            connection: None,
-            outcome: ReadinessOutcome::Cancelled,
-        };
-    }
-    let query = Query {
-        expected,
-        gateway: true,
-        wait: None,
-    };
-    let (connection, outcome) = run_connection(host, endpoint, baud, query, cancelled).await;
-    ObservationReport {
-        endpoint: endpoint.clone(),
-        connection: Some(connection),
-        outcome,
-    }
-}
-
 /// Wait until the radio answers after a programming session.
 ///
 /// Call this when the radio has acknowledged the end of the session and the
-/// connection is closed. It waits until the port at `endpoint` is back, opens it
-/// and asks which radio it is; over Bluetooth it connects anew. With a `gateway`,
-/// the radio also has to report that DV Gateway Mode.
-/// [`ReadinessReport::endpoint`] is where the radio answered, because the path of a
-/// port can be another one than before.
+/// connection is closed. It waits until the port at `endpoint` is back, opens
+/// it and asks which radio it is; over Bluetooth it connects anew. With a
+/// `gateway`, the radio also has to report that DV Gateway Mode.
+/// [`ReadinessReport::endpoint`] is where the radio answered, because the path
+/// of a port can be another one than before.
 ///
 /// While the radio starts, the port can be there and not open, give no answer,
-/// or go away again. After every such failure it closes the connection and tries
-/// again for up to [`READINESS_BUDGET`]. The answer of another radio or another DV
-/// Gateway Mode ends it at once, and so does a failure of the host to list the
-/// ports or to finish its work on a connection. Set `cancelled` to stop it; the
-/// connection is closed first.
+/// or go away again. After every such failure it closes the connection and
+/// tries again for up to [`READINESS_BUDGET`]. The answer of another radio or
+/// another DV Gateway Mode ends it at once, and so does a failure of the host
+/// to list the ports or to finish its work on a connection. Set `cancelled` to
+/// stop it; the connection is closed first.
 ///
 /// It sends `ID`, `FV` and `TY`, and `GW` with a `gateway`, and changes
 /// nothing.
@@ -202,6 +162,15 @@ pub(crate) struct Answer<'a> {
     pub(crate) expected: Expectation<'a>,
 }
 
+/// What the radio has to report.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Expectation<'a> {
+    /// Which radio it is. With `None`, any is right.
+    pub(crate) identity: Option<&'a Identity>,
+    /// Its DV Gateway Mode. With `None`, it is not asked for.
+    pub(crate) gateway: Option<DvGatewayMode>,
+}
+
 /// [`verify_readiness`] with other times, for any radio when none is expected.
 pub(crate) async fn await_answer<C: ControlHost>(
     host: &mut C,
@@ -231,8 +200,8 @@ pub(crate) async fn await_answer<C: ControlHost>(
     let deadline = started.saturating_add(budget);
     let query = Query {
         expected,
-        gateway: expected.gateway.is_some(),
-        wait: Some(Wait { began, deadline }),
+        began,
+        deadline,
     };
     let allowance = query.allowance(endpoint);
     report.ending = loop {
@@ -280,8 +249,9 @@ const fn can_dispatch(now: Duration, deadline: Duration, allowance: Duration) ->
     deadline.saturating_sub(now).as_nanos() >= allowance.as_nanos()
 }
 
-/// Wait until the port is back, from `started` for at most `budget`. `None` when
-/// it is not; `attempt` then has the reason. A paired radio has no port to wait for.
+/// Wait until the port is back, from `started` for at most `budget`. `None`
+/// when it is not; `attempt` then has the reason. A paired radio has no port to
+/// wait for.
 async fn await_endpoint<C: ControlHost>(
     host: &mut C,
     endpoint: &Endpoint,
@@ -339,30 +309,24 @@ fn relevant_candidates(
         .collect()
 }
 
-/// What to ask on one connection.
+/// What to ask on a connection, and the wait that it is a part of.
 #[derive(Clone, Copy)]
 struct Query<'a> {
     expected: Expectation<'a>,
-    /// Whether to send `GW` when the radio is the right one.
-    gateway: bool,
-    /// The wait that this connection is a part of.
-    wait: Option<Wait>,
-}
-
-/// When a wait for a radio that starts began, and when it ends.
-#[derive(Clone, Copy)]
-struct Wait {
+    /// When the wait began.
     began: Duration,
+    /// When it ends.
     deadline: Duration,
 }
 
 impl Query<'_> {
-    /// The time that has to be left before the end of the wait for asking and closing.
-    /// Over Bluetooth, where the radio alone can take half a minute, this is none.
+    /// The time that has to be left before the end of the wait for asking and
+    /// closing. Over Bluetooth, where the radio alone can take half a minute, this
+    /// is none.
     const fn allowance(&self, endpoint: &Endpoint) -> Duration {
         if endpoint.uses_bluetooth() {
             Duration::ZERO
-        } else if self.gateway {
+        } else if self.expected.gateway.is_some() {
             GATEWAY_ATTEMPT_ALLOWANCE
         } else {
             ATTEMPT_ALLOWANCE
@@ -404,22 +368,18 @@ async fn run_connection<C: ControlHost>(
     };
     connection.opened = true;
     let mut radio = Radio::new(transport);
-    if !endpoint.uses_bluetooth() {
-        radio.set_timeout(EXCHANGE_TIMEOUT);
-    } else if let Some(wait) = query.wait {
-        let since_exit = host.now().saturating_sub(wait.began);
+    if endpoint.uses_bluetooth() {
+        let since_exit = host.now().saturating_sub(query.began);
         radio.set_next_reply_timeout(bluetooth_first_reply_timeout_after_exit(since_exit));
-    }
-    let allowance = query.allowance(endpoint);
-    let outcome = if query
-        .wait
-        .is_some_and(|wait| !can_dispatch(host.now(), wait.deadline, allowance))
-    {
-        ReadinessOutcome::Failed(ReadinessError::BudgetExhausted)
     } else {
-        let queries = run_queries(&mut radio, query, cancelled, &mut connection);
+        radio.set_timeout(EXCHANGE_TIMEOUT);
+    }
+    let outcome = if can_dispatch(host.now(), query.deadline, query.allowance(endpoint)) {
+        let queries = run_queries(&mut radio, query.expected, cancelled, &mut connection);
         let asked = unless_cancelled(queries, cancelled).await;
         asked.unwrap_or(ReadinessOutcome::Cancelled)
+    } else {
+        ReadinessOutcome::Failed(ReadinessError::BudgetExhausted)
     };
     let close = host.close(radio.into_transport()).await;
     let closed = close.is_ok();
@@ -436,10 +396,10 @@ async fn run_connection<C: ControlHost>(
     (connection, outcome)
 }
 
-/// Ask which radio it is, and for DV Gateway Mode if that is wanted.
+/// Ask which radio it is, and for DV Gateway Mode if one is expected.
 async fn run_queries<T: Transport>(
     radio: &mut Radio<T>,
-    query: Query<'_>,
+    expected: Expectation<'_>,
     cancelled: &AtomicBool,
     connection: &mut ConnectionAttempt,
 ) -> ReadinessOutcome {
@@ -451,39 +411,27 @@ async fn run_queries<T: Transport>(
         Err(error) => return ReadinessOutcome::Failed(ReadinessError::Cat(error)),
     };
     connection.identity = Some(identity.clone());
-    if let Some(expected) = query.expected.identity
-        && *expected != identity
+    if let Some(wanted) = expected.identity
+        && *wanted != identity
     {
         return ReadinessOutcome::Failed(ReadinessError::IdentityMismatch {
-            expected: expected.clone(),
+            expected: wanted.clone(),
             actual: identity,
         });
     }
-    if query.gateway {
-        read_gateway(radio, query.expected.gateway, cancelled, connection).await
-    } else {
-        ReadinessOutcome::Matched
-    }
-}
-
-/// Send `GW` and compare the answer with `required`.
-async fn read_gateway<T: Transport>(
-    radio: &mut Radio<T>,
-    required: Option<DvGatewayMode>,
-    cancelled: &AtomicBool,
-    connection: &mut ConnectionAttempt,
-) -> ReadinessOutcome {
+    let Some(required) = expected.gateway else {
+        return ReadinessOutcome::Matched;
+    };
     if cancelled.load(Ordering::Relaxed) {
         return ReadinessOutcome::Cancelled;
     }
     match radio.get_dv_gateway_mode().await {
         Ok(actual) => {
             connection.gateway = Some(actual);
-            match required {
-                Some(required) if required != actual => {
-                    ReadinessOutcome::Failed(ReadinessError::GatewayMismatch { required, actual })
-                }
-                _ => ReadinessOutcome::Matched,
+            if actual == required {
+                ReadinessOutcome::Matched
+            } else {
+                ReadinessOutcome::Failed(ReadinessError::GatewayMismatch { required, actual })
             }
         }
         Err(error) => ReadinessOutcome::Failed(ReadinessError::Cat(error)),

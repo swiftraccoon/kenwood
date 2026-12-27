@@ -33,11 +33,11 @@
 //! port of the main unit, the USB port of the panel, or Bluetooth. All other
 //! ports go on to take commands.
 //!
-//! [`TmD750::enter_kiss`] finds the right one of the ports that are connected. On a
-//! connection of your own, call [`Radio::enter_kiss`].
+//! [`TmD750::enter_kiss`] finds the right one of the ports that are connected.
+//! On a connection of your own, call [`Radio::enter_kiss`].
 //!
-//! To give the packets to another program, and go on with commands here, connect
-//! that program to the port of Menu 984, and call
+//! To give the packets to another program, and go on with commands here,
+//! connect that program to the port of Menu 984, and call
 //! [`Radio::start_kiss_on_other_port`] on a connection to another one.
 //!
 //! No command reads or sets Menu 984. Set it at the radio, or like this, which
@@ -121,8 +121,8 @@ const QUIET: Duration = Duration::from_millis(50);
 /// The longest wait for that.
 const QUIET_LIMIT: Duration = Duration::from_secs(2);
 
-/// Asks a D-STAR modem for its version. Each of its messages begins with the first
-/// byte, its length, and what it is.
+/// Asks a D-STAR modem for its version. Each of its messages begins with the
+/// first byte, its length, and what it is.
 const MODEM_VERSION_REQUEST: [u8; 3] = [0xE0, 0x03, 0x00];
 
 /// How long a modem may take to answer that.
@@ -466,8 +466,8 @@ impl<T: Transport> Radio<T> {
     /// commands at this one.
     ///
     /// This is for a program that uses any modem in KISS mode and does not know the
-    /// commands of this radio, such as `kissattach` on Linux. Connect it to the port
-    /// that Menu 984 names. It has the packets on `data_band` after this call:
+    /// commands of this radio, such as `kissattach` on Linux. Connect it to the
+    /// port that Menu 984 names. It has the packets on `data_band` after this call:
     ///
     /// ```no_run
     /// use kenwood_tmd750::types::SelectableTncMode;
@@ -484,8 +484,8 @@ impl<T: Transport> Radio<T> {
     /// ```
     ///
     /// KISS mode stays on when this connection is closed, and when the radio is
-    /// switched off and on. The radio keeps `data_band` as Menu 506. If KISS mode is
-    /// already on for another port and this band, nothing changes.
+    /// switched off and on. The radio keeps `data_band` as Menu 506. If KISS mode
+    /// is already on for another port and this band, nothing changes.
     ///
     /// When a program at that port was stopped in the middle of a packet, the radio
     /// takes the packets of the next program for the gaps between two. This call
@@ -497,13 +497,14 @@ impl<T: Transport> Radio<T> {
     /// - [`Error::KissOnThisPort`]: Menu 984 names this port. KISS mode has ended
     ///   again.
     /// - [`Error::KissNeedsFm`], [`ProtocolError::NotAvailable`] and
-    ///   [`Error::UnsupportedWriteTarget`], as for [`enter_kiss`](Self::enter_kiss).
+    ///   [`Error::UnsupportedWriteTarget`], as for
+    ///   [`enter_kiss`](Self::enter_kiss).
     ///
     /// After these four the radio takes commands, and its TNC is as it was. If the
     /// radio refuses that, too, the TNC is off, on `data_band`.
     ///
-    /// After any other of the [errors of a command](Self#errors) KISS mode may be on,
-    /// at this port or another one. Call [`end_kiss`](Self::end_kiss) first.
+    /// After any other of the [errors of a command](Self#errors) KISS mode may be
+    /// on, at this port or another one. Call [`end_kiss`](Self::end_kiss) first.
     pub async fn start_kiss_on_other_port(&mut self, data_band: Band) -> Result<(), Error> {
         self.require_write_target().await?;
         let before = self.get_tnc_mode().await?;
@@ -566,8 +567,8 @@ impl<T: Transport> Radio<T> {
     /// - The `?` for that can go to another port, so that nothing comes here. This
     ///   asks again then.
     /// - In KISS mode the radio answers nothing, but perhaps a packet comes. This
-    ///   ends KISS mode when the second `ID` has no answer either, which takes three
-    ///   to five seconds.
+    ///   ends KISS mode when the second `ID` has no answer either, which takes
+    ///   three to five seconds.
     ///
     /// ```no_run
     /// use kenwood_tmd750::Radio;
@@ -590,8 +591,8 @@ impl<T: Transport> Radio<T> {
     /// # Errors
     ///
     /// Returns [`Error::ModemOnThisPort`] when a D-STAR modem answers there, and
-    /// [`Error::Silent`] when nothing does, which takes about seven seconds. See also
-    /// the [errors of every command](Self#errors).
+    /// [`Error::Silent`] when nothing does, which takes about seven seconds. See
+    /// also the [errors of every command](Self#errors).
     pub async fn identify_or_end_kiss(&mut self) -> Result<Identity, Error> {
         const ENDS: [&[u8]; 4] = [&[], &[], &END, &END_AFTER_A_PART];
         for end in ENDS {
@@ -747,8 +748,8 @@ impl<T: Transport> Radio<T> {
     /// End KISS mode, which can still be on at another port, and put the TNC back
     /// to `mode` on the data band from before.
     ///
-    /// The radio refuses a band that is in DV, DR or AM or hidden, and any band while
-    /// it transmits. Then only KISS mode ends.
+    /// The radio refuses a band that is in DV, DR or AM or hidden, and any band
+    /// while it transmits. Then only KISS mode ends.
     async fn put_tnc_back(
         &mut self,
         mode: SelectableTncMode,

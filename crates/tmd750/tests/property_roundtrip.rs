@@ -6,6 +6,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
 use kenwood_card as _;
@@ -571,8 +572,8 @@ fn arb_page_patch_case() -> impl Strategy<Value = (Page, Vec<BytePatch>, Vec<u8>
 }
 
 /// One writable value inside `field`'s registered domain: a listed option or
-/// allowed value when the registry lists them, a callsign with or without SSID for
-/// the APRS callsign, otherwise the codec's range.
+/// allowed value when the registry lists them, a callsign with or without SSID
+/// for the APRS callsign, otherwise the codec's range.
 fn arb_field_value(field: &'static MenuField) -> BoxedStrategy<DecodedFieldValue> {
     if field.descriptor.name == "aprs.MyCallsign" {
         return "[A-Z0-9]{1,6}(-([1-9]|1[0-5]))?"

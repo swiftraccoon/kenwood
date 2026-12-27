@@ -2,8 +2,8 @@
 //!
 //! The suite `hardware` runs these checks with a connected radio, and the suite
 //! `radio_firmware` of `tmd750-emu` with the radio's firmware in an emulator. A
-//! check says in its documentation what the radio must hold before. It leaves the
-//! radio changed: the caller puts everything back.
+//! check says in its documentation what the radio must hold before. It leaves
+//! the radio changed: the caller puts everything back.
 //!
 //! Nothing here transmits, with one exception that says so.
 
@@ -24,8 +24,8 @@ pub(crate) type Failure = Box<dyn std::error::Error + Send + Sync>;
 /// What a check returns.
 pub(crate) type TestResult = Result<(), Failure>;
 
-/// What the checks found. They go through all their cases, so that one run shows
-/// every difference.
+/// What the checks found. They go through all their cases, so that one run
+/// shows every difference.
 #[derive(Debug, Default)]
 pub(crate) struct Findings {
     checks: usize,

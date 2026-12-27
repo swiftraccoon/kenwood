@@ -256,10 +256,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 No write is tried again or taken back by itself. If a call fails, its error says
 whether anything was written, which settings are in doubt, where the backup is
-and what to do next. While a call has stopped the radio, no other program may use
-it, not even over Bluetooth: what it sends can end the transfer. When both USB
-ports of the radio are connected, the call keeps the other one open meanwhile,
-and does not begin if another program has it.
+and what to do next. While a call has stopped the radio, no other program may
+use it, not even over Bluetooth: what it sends can end the transfer. When both
+USB ports of the radio are connected, the call keeps the other one open
+meanwhile, and does not begin if another program has it.
 
 ## Limits
 

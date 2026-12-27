@@ -44,7 +44,8 @@ pub enum MemoryPart {
     AccessPoints,
     /// The devices that are paired over Bluetooth ([`PairedDeviceList`]).
     PairedDevices,
-    /// The stored GPS positions ([`PositionMemory`](super::position::PositionMemory)).
+    /// The stored GPS positions
+    /// ([`PositionMemory`](super::position::PositionMemory)).
     PositionMemory,
     /// The start-up picture of a profile ([`StartupPicture`]). Only the longer
     /// file of the official program has room for it

@@ -10,16 +10,17 @@ use tokio::time::{Instant, sleep_until};
 
 /// A request and the answers to it, all by their names.
 ///
-/// The answers are divided by spaces, and each begins with the milliseconds after
-/// which it comes: `20:page 25:06`. A request with a `*` behind its name may come
-/// any number of times.
+/// The answers are divided by spaces, and each begins with the milliseconds
+/// after which it comes: `20:page 25:06`. A request with a `*` behind its name
+/// may come any number of times.
 pub(super) type Step = (&'static str, &'static str);
 
-/// A connection to a radio that expects the requests of a script, in their order.
+/// A connection to a radio that expects the requests of a script, in their
+/// order.
 ///
 /// Another request is an error that says which one was expected. The answers
-/// arrive by their time, also when a later request is answered before. An answer
-/// without a byte ends the connection.
+/// arrive by their time, also when a later request is answered before. An
+/// answer without a byte ends the connection.
 #[derive(Debug)]
 pub(super) struct Script {
     /// The bytes that belong to a name.

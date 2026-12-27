@@ -42,8 +42,9 @@
 //! | 30 | 2 | unknown |
 //!
 //! Numbers are little-endian. A slot that was never used has nine NUL bytes and
-//! then `0xFF`. When the radio sorts or clears positions, it changes only the slot
-//! numbers: the position stays in its slot until another one takes that slot.
+//! then `0xFF`. When the radio sorts or clears positions, it changes only the
+//! slot numbers: the position stays in its slot until another one takes that
+//! slot.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -380,8 +381,8 @@ impl fmt::Debug for StoredPosition {
 
 /// The stored positions, and the target point of each profile.
 ///
-/// A number has a position, has none, or has one that cannot be read. The default
-/// has no position and no target point.
+/// A number has a position, has none, or has one that cannot be read. The
+/// default has no position and no target point.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PositionMemory {
     /// The slot of each number.

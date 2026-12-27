@@ -12,10 +12,10 @@
 //! }
 //! ```
 //!
-//! The text of a position in the Mic-E format can have a code for the model of the
-//! radio around it. The station list shows the name that belongs to the code, and
-//! the text without the code. These tables add up to five codes for each of three
-//! families of radios. An entry applies to a text of this form:
+//! The text of a position in the Mic-E format can have a code for the model of
+//! the radio around it. The station list shows the name that belongs to the
+//! code, and the text without the code. These tables add up to five codes for
+//! each of three families of radios. An entry applies to a text of this form:
 //!
 //! | Family | First character | At the end |
 //! |---|---|---|
@@ -23,8 +23,8 @@
 //! | Kenwood's mobile radios | `]` | the code |
 //! | Yaesu's radios | a grave accent | `_` and the code |
 //!
-//! The codes that the firmware knows itself come first: an entry with the code `^`
-//! of the TH-D74 among the handheld radios has no effect.
+//! The codes that the firmware knows itself come first: an entry with the code
+//! `^` of the TH-D74 among the handheld radios has no effect.
 //!
 //! # Stored format
 //!

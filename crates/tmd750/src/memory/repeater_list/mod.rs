@@ -1,5 +1,5 @@
-//! The D-STAR repeater list (Menu 210), the hotspot list (Menu 230), and the names of
-//! the world regions, countries and groups of the repeaters.
+//! The D-STAR repeater list (Menu 210), the hotspot list (Menu 230), and the
+//! names of the world regions, countries and groups of the repeaters.
 //!
 //! ```
 //! use kenwood_tmd750::memory::repeater_list::{
@@ -23,21 +23,23 @@
 //! }
 //! ```
 //!
-//! [`card`](super::card) reads a list file of the microSD card into the memory, and
-//! writes one.
+//! [`card`](super::card) reads a list file of the microSD card into the memory,
+//! and writes one.
 //!
-//! A record keeps its slot when others come, go or are moved. The radio remembers the
-//! repeater that it uses in DR mode by its slot.
+//! A record keeps its slot when others come, go or are moved. The radio
+//! remembers the repeater that it uses in DR mode by its slot.
 //!
 //! # Damaged lists
 //!
-//! Reading a list never fails because of a record. [`RepeaterList::read`] returns the
-//! records that it can read, and [`RepeaterList::unreadable`] names the others and says
-//! what is wrong with the order. Records that the order misses come last.
+//! Reading a list never fails because of a record. [`RepeaterList::read`]
+//! returns the records that it can read, and [`RepeaterList::unreadable`] names
+//! the others and says what is wrong with the order. Records that the order
+//! misses come last.
 //!
-//! The radio takes the list for empty when the order leads to a slot that the list does
-//! not have, or to one for a second time. A step up or down in DR mode then stays on the
-//! same repeater. [`RepeaterList::mend_order`] gives the list a whole order again.
+//! The radio takes the list for empty when the order leads to a slot that the
+//! list does not have, or to one for a second time. A step up or down in DR
+//! mode then stays on the same repeater. [`RepeaterList::mend_order`] gives the
+//! list a whole order again.
 //!
 //! # Stored format of the lists
 //!
@@ -73,8 +75,9 @@
 //! | 76 | 2 | the slot of the record before it |
 //! | 78 | 2 | the slot of the record after it |
 //!
-//! Numbers are little-endian, and `0xFFFF` stands for no slot. The radio follows the
-//! slots after each record from the stored first one on, and passes over empty ones.
+//! Numbers are little-endian, and `0xFFFF` stands for no slot. The radio
+//! follows the slots after each record from the stored first one on, and passes
+//! over empty ones.
 //!
 //! # Stored format of the names and voice codes
 //!
@@ -213,8 +216,8 @@ impl fmt::Display for RepeaterSlot {
 
 /// The repeaters or the hotspots, in the order in which the radio shows them.
 ///
-/// Two lists are equal when they have the same records in the same slots and in the
-/// same order, and the same [is wrong](Self::unreadable) with both.
+/// Two lists are equal when they have the same records in the same slots and in
+/// the same order, and the same [is wrong](Self::unreadable) with both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeaterList {
     kind: RepeaterListKind,
@@ -309,9 +312,9 @@ impl RepeaterList {
         records.map(move |(index, record)| (RepeaterSlot { kind, index }, record))
     }
 
-    /// What is wrong with the list that was read: [`RepeaterListError::Record`] for a
-    /// record that cannot be read, [`RepeaterListError::NotInOrder`] for one that the
-    /// order misses, and [`RepeaterListError::BrokenOrder`].
+    /// What is wrong with the list that was read: [`RepeaterListError::Record`] for
+    /// a record that cannot be read, [`RepeaterListError::NotInOrder`] for one that
+    /// the order misses, and [`RepeaterListError::BrokenOrder`].
     pub fn unreadable(&self) -> impl Iterator<Item = RepeaterListError> {
         let kind = self.kind;
         let records = self.records.unreadable();
@@ -408,8 +411,8 @@ impl RepeaterList {
     /// Take the present order for the one to store.
     ///
     /// This mends the order of a list with [`RepeaterListError::BrokenOrder`] or
-    /// [`RepeaterListError::NotInOrder`], so that the radio shows every record again.
-    /// Whatever adds, removes or moves a record does the same.
+    /// [`RepeaterListError::NotInOrder`], so that the radio shows every record
+    /// again. Whatever adds, removes or moves a record does the same.
     pub fn mend_order(&mut self) {
         self.records.mend_order();
     }
@@ -422,8 +425,8 @@ impl RepeaterList {
     /// Lock out every repeater of `area`, or let the DR scan stop at them again.
     /// Returns how many repeaters there are.
     ///
-    /// The radio stores no lockout for a group. It sets that of each repeater in it,
-    /// as this function does.
+    /// The radio stores no lockout for a group. It sets that of each repeater in
+    /// it, as this function does.
     pub fn set_locked_out(&mut self, area: RepeaterArea, locked_out: bool) -> usize {
         let records = self.records.iter_mut().map(|(_, record)| record);
         let inside = records.filter(|record| record.place().is_some_and(|it| area.contains(it)));
@@ -434,14 +437,14 @@ impl RepeaterList {
 
     /// Store the list in place of the one that `memory` holds.
     ///
-    /// An unchanged list alters no byte. A changed one alters the changed records, the
-    /// slot numbers beside a record that came, went or was moved, and slot numbers that
-    /// were wrong.
+    /// An unchanged list alters no byte. A changed one alters the changed records,
+    /// the slot numbers beside a record that came, went or was moved, and slot
+    /// numbers that were wrong.
     ///
     /// # Errors
     ///
-    /// Returns [`NotRead`] when `memory` does not hold the list; it then stays as it
-    /// was.
+    /// Returns [`NotRead`] when `memory` does not hold the list; it then stays as
+    /// it was.
     pub fn store(&self, memory: &mut Configuration) -> Result<(), NotRead> {
         if Self::read(memory, self.kind)? == *self {
             return Ok(());
@@ -635,8 +638,8 @@ pub enum RepeaterListError {
         /// The slot of the record.
         slot: RepeaterSlot,
     },
-    /// The stored order leads to a slot that the list does not have, or to one for a
-    /// second time. The radio then takes the list for empty.
+    /// The stored order leads to a slot that the list does not have, or to one for
+    /// a second time. The radio then takes the list for empty.
     #[error("the order of the {kind} list breaks off at slot {index}")]
     BrokenOrder {
         /// The list.

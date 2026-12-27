@@ -17,9 +17,9 @@ const RECORD: &str = "996,0223500000,0001600000,8,8,1,0,0,1,0,0,0,2,20,20,050,0,
 const STORED_RECORD: [u8; 40] =
     *b"\xE0\x56\x52\x0D\x00\x6A\x18\x00\x88\x18\x22\x14\x14\x32\x0EW1AW/XYZDIRECT\0\0DIRECT\0\0\x07";
 
-/// The bytes of a DV channel that uses the repeater W1AW B and its gateway, with a
-/// transmit frequency of its own, reverse and unknown bits. `ME` cannot store
-/// it.
+/// The bytes of a DV channel that uses the repeater W1AW B and its gateway,
+/// with a transmit frequency of its own, reverse and unknown bits. `ME` cannot
+/// store it.
 const REPEATER_RECORD: [u8; 40] =
     *b"\xE0\x56\x52\x0D\x60\xE3\x5F\x0D\x88\x1B\x2C\x14\x14\x32\x06W1AW/XYZW1AW   BW1AW   G\x07";
 
@@ -40,8 +40,8 @@ fn stored() -> Result<StoredChannel, Box<dyn std::error::Error>> {
     Ok(StoredChannel::from_cat_record(&record()?)?)
 }
 
-/// The channels without groups and lockouts: two limits for Program Scan and the
-/// priority channel.
+/// The channels without groups and lockouts: two limits for Program Scan and
+/// the priority channel.
 fn without_lockout() -> Result<[MemoryChannelAddress; 3], ValidationError> {
     Ok([
         MemoryChannelAddress::program_scan_lower(0)?,
@@ -383,7 +383,8 @@ fn an_edit_can_program_a_repeater_and_change_it_to_a_split() -> TestResult {
     Ok(())
 }
 
-/// The bit for narrow FM, which is on in the source, is off in a channel in DR mode.
+/// The bit for narrow FM, which is on in the source, is off in a channel in DR
+/// mode.
 #[test]
 fn an_edit_stores_a_dstar_channel_with_its_repeater() -> TestResult {
     let mut channels = Channels::read(&empty_channels()?)?;

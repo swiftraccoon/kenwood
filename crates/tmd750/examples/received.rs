@@ -1,8 +1,8 @@
-//! Print the APRS stations, the APRS messages and the D-STAR calls that the radio has
-//! received. Nothing is changed.
+//! Print the APRS stations, the APRS messages and the D-STAR calls that the
+//! radio has received. Nothing is changed.
 //!
-//! The radio stops receiving while its memory is read, and starts again afterwards. The
-//! example `erase_received` erases these lists.
+//! The radio stops receiving while its memory is read, and starts again
+//! afterwards. The example `erase_received` erases these lists.
 //!
 //! Run: `cargo run -p kenwood-tmd750 --example received`
 
@@ -19,14 +19,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     radio.stop_when(tokio::signal::ctrl_c());
     let lists = MemoryPart::ReceivedLists.regions();
     let memory = radio.read_memory(&lists).await?;
-    for station in AprsStations::read(&memory)?.iter() {
-        println!("Station {}: {}", station.name(), station.text());
+
+    let stations = AprsStations::read(&memory)?;
+    println!("{} APRS stations", stations.len());
+    for station in stations.iter() {
+        println!("  {}: {}", station.name(), station.text());
     }
-    for message in AprsMessages::read(&memory)?.iter() {
-        println!("Message {}: {}", message.callsign(), message.text());
+    let messages = AprsMessages::read(&memory)?;
+    println!("{} APRS messages", messages.len());
+    for message in messages.iter() {
+        println!("  {}: {}", message.callsign(), message.text());
     }
-    for call in RxHistory::read(&memory)?.iter() {
-        println!("D-STAR {}: {}", call.my_callsign(), call.message());
+    let calls = RxHistory::read(&memory)?;
+    println!("{} D-STAR calls", calls.len());
+    for call in calls.iter() {
+        println!("  {}: {}", call.my_callsign(), call.message());
     }
     Ok(())
 }

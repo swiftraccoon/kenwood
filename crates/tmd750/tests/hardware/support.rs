@@ -42,7 +42,8 @@ pub(crate) fn connected() -> Result<TmD750, Failure> {
     Ok(TmD750::at(&port)?)
 }
 
-/// A radio that has the settings and channels of a new one for the time of a test.
+/// A radio that has the settings and channels of a new one for the time of a
+/// test.
 pub(crate) struct LikeNew {
     /// The radio.
     pub(crate) tm_d750: TmD750,
@@ -99,11 +100,12 @@ impl LikeNew {
     }
 }
 
-/// Run `checks` on the connected radio with the settings and channels of a new one,
-/// and put back what it held. `parts` is what else the checks change.
+/// Run `checks` on the connected radio with the settings and channels of a new
+/// one, and put back what it held. `parts` is what else the checks change.
 ///
-/// The radio keeps its profile, the function of its USB port, Bluetooth on or off, its
-/// networks, paired devices and lists. TX Inhibit (Menu 110) is on in every profile.
+/// The radio keeps its profile, the function of its USB port, Bluetooth on or
+/// off, its networks, paired devices and lists. TX Inhibit (Menu 110) is on in
+/// every profile.
 pub(crate) async fn on_a_radio_like_new(
     name: &str,
     parts: &[MemoryPart],
@@ -136,8 +138,8 @@ pub(crate) async fn on_a_radio_like_new(
 }
 
 /// Give the radio the settings of a new one, and as channels only the priority
-/// channel on [`PRIORITY`]. DR mode gets the [`REPEATERS`], with the first of them
-/// selected. This returns what the radio held.
+/// channel on [`PRIORITY`]. DR mode gets the [`REPEATERS`], with the first of
+/// them selected. This returns what the radio held.
 fn like_new(memory: &mut Configuration) -> Result<Configuration, Failure> {
     let before = memory.clone();
     memory.change_settings(factory_defaults()?)?;
@@ -164,8 +166,8 @@ fn like_new(memory: &mut Configuration) -> Result<Configuration, Failure> {
     Ok(before)
 }
 
-/// The factory defaults of the settings, and TX Inhibit on. A value with which the
-/// radio transmits by itself is left out.
+/// The factory defaults of the settings, and TX Inhibit on. A value with which
+/// the radio transmits by itself is left out.
 fn factory_defaults() -> Result<Vec<Change>, Failure> {
     let mut changes = Vec::new();
     for setting in Setting::ALL.iter().copied() {
@@ -192,8 +194,8 @@ fn factory_defaults() -> Result<Vec<Change>, Failure> {
 }
 
 /// Runs checks that use one connection, each after
-/// [`prepare`](crate::checks::tasks::prepare). When one cannot go on, the next one
-/// starts, as long as the radio answers.
+/// [`prepare`](crate::checks::tasks::prepare). When one cannot go on, the next
+/// one starts, as long as the radio answers.
 macro_rules! check_commands {
     ($radio:ident, $findings:ident, [$($check:path),+ $(,)?]) => { $(
         println!("  {}", stringify!($check));
@@ -203,8 +205,8 @@ macro_rules! check_commands {
     )+ };
 }
 
-/// Runs checks of the calls that do a whole task. When one cannot go on, the next one
-/// starts, as long as the radio answers.
+/// Runs checks of the calls that do a whole task. When one cannot go on, the
+/// next one starts, as long as the radio answers.
 macro_rules! check_tasks {
     ($radio:ident, $findings:ident, [$($check:path),+ $(,)?]) => { $(
         println!("  {}", stringify!($check));

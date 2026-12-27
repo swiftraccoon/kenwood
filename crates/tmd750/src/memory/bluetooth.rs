@@ -13,8 +13,8 @@
 //! }
 //! ```
 //!
-//! Menus 931 to 934 pair and connect the devices. A standard backup does not hold
-//! the list. The file that the radio saves with Menu 800 does.
+//! Menus 931 to 934 pair and connect the devices. A standard backup does not
+//! hold the list. The file that the radio saves with Menu 800 does.
 //!
 //! The newest device is the first. What the radio needs to connect to a device
 //! again is in another place, which this list does not change.
@@ -31,12 +31,13 @@
 //! | 28 | 4 | class of the device, little-endian |
 //! | 32 | 4 | unknown |
 //!
-//! A slot is empty when the six bytes of its address are `0xFF`; the radio fills
-//! all of it with `0xFF`. The radio reads the slots up to the first empty one. The
-//! bytes `0x51368..0x51400` after the slots have no known meaning and are kept.
+//! A slot is empty when the six bytes of its address are `0xFF`; the radio
+//! fills all of it with `0xFF`. The radio reads the slots up to the first empty
+//! one. The bytes `0x51368..0x51400` after the slots have no known meaning and
+//! are kept.
 //!
-//! With firmware 1.02, the ten bytes after the address of a paired computer were
-//! `00 00 30 01 0e 00 00 00 00 00`.
+//! With firmware 1.02, the ten bytes after the address of a paired computer
+//! were `00 00 30 01 0e 00 00 00 00 00`.
 
 use std::fmt;
 use std::ops::Range;

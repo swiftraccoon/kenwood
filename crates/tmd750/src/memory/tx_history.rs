@@ -1,5 +1,5 @@
-//! What the radio sent in D-STAR: the last 20 calls ([`TxHistory`]) and the last
-//! five reflectors that it was linked to ([`LinkHistory`]).
+//! What the radio sent in D-STAR: the last 20 calls ([`TxHistory`]) and the
+//! last five reflectors that it was linked to ([`LinkHistory`]).
 //!
 //! ```
 //! use kenwood_tmd750::memory::Configuration;
@@ -41,8 +41,8 @@
 //!
 //! The radio keeps the last of several calls in a row to one station in one
 //! mode. It puts any other call into the first empty slot, or in place of the
-//! oldest one when none is empty. When somebody deletes a call at the radio, the
-//! slots after it move up, and the last one gets `0xFF` in every byte.
+//! oldest one when none is empty. When somebody deletes a call at the radio,
+//! the slots after it move up, and the last one gets `0xFF` in every byte.
 //!
 //! # Stored format of the reflectors
 //!
@@ -75,8 +75,8 @@ const COMMANDS: Region = Region::const_new(LINK_HISTORY.start(), LINK_HISTORY.st
 
 /// A D-STAR call that the radio sent.
 ///
-/// Reading a list never fails because of a call: a field with bytes that make no
-/// sense is `None`, and [`Self::to_bytes`] has the bytes.
+/// Reading a list never fails because of a call: a field with bytes that make
+/// no sense is `None`, and [`Self::to_bytes`] has the bytes.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SentCall {
     record: [u8; TX_HISTORY_RECORD_SIZE],

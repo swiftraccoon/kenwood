@@ -1,6 +1,7 @@
 #![no_main]
-//! Checks that every field of a stored APRS station and of a stored APRS message
-//! can be read from any bytes, within its limits, and that a record keeps them.
+//! Checks that every field of a stored APRS station and of a stored APRS
+//! message can be read from any bytes, within its limits, and that a record
+//! keeps them.
 
 use kenwood_tmd750::memory::aprs_messages::AprsMessage;
 use kenwood_tmd750::memory::aprs_stations::AprsStation;

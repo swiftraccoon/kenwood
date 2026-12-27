@@ -19,8 +19,8 @@
 //! and the radio does not report a lost part. So a page of 256 bytes is written
 //! in two halves.
 //!
-//! The protocol also has an answer to `R` with `Z` and one byte, for a page whose
-//! bytes are all equal. Firmware 1.02 does not send it, but
+//! The protocol also has an answer to `R` with `Z` and one byte, for a page
+//! whose bytes are all equal. Firmware 1.02 does not send it, but
 //! [`McpSession`](crate::radio::McpSession) takes it.
 
 use std::collections::BTreeMap;

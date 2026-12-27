@@ -1,6 +1,6 @@
 //! A radio in programming mode that does what firmware 1.02 and 1.03 do in an
-//! emulator, behind a connection that loses, cuts and delays messages. The tests
-//! go through every pair of these faults.
+//! emulator, behind a connection that loses, cuts and delays messages. The
+//! tests go through every pair of these faults.
 
 use std::collections::VecDeque;
 use std::future::ready;
@@ -326,11 +326,11 @@ async fn entered(
     Ok(radio)
 }
 
-/// Change the page and end the session. Return what went wrong while the page was
-/// changed.
+/// Change the page and end the session. Return what went wrong while the page
+/// was changed.
 ///
-/// Whatever that is, it has to be true: this compares each error, the journal and
-/// the state of the session with what the radio has.
+/// Whatever that is, it has to be true: this compares each error, the journal
+/// and the state of the session with what the radio has.
 async fn change(radio: &mut Radio<Model>) -> Result<Option<Error>, Box<dyn std::error::Error>> {
     let change = PageReplacement::new(PAGE, &old(), &new())?;
     let mut session = radio.mcp_session()?;
@@ -416,8 +416,8 @@ async fn a_change_without_faults_takes_seven_messages() -> TestResult {
     Ok(())
 }
 
-/// Only a write that did not arrive stops a change, and the session always ends in
-/// order.
+/// Only a write that did not arrive stops a change, and the session always ends
+/// in order.
 #[tokio::test(start_paused = true)]
 async fn one_fault_is_never_taken_for_something_else() -> TestResult {
     for fault in FAULTS {

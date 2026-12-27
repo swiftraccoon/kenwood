@@ -13,8 +13,8 @@ use crate::support::on_a_radio_like_new;
 const SHORT: Duration = Duration::from_millis(300);
 
 /// Transmit for [`SHORT`] in FM, with low power, on the frequency that
-/// `TMD750_TRANSMIT` names in MHz. Nobody else may use it, and the operator has to be
-/// allowed to.
+/// `TMD750_TRANSMIT` names in MHz. Nobody else may use it, and the operator has
+/// to be allowed to.
 #[tokio::test]
 #[ignore = "transmits with a connected TM-D750 when TMD750_TRANSMIT names a frequency"]
 async fn a_short_transmission_begins_and_ends() -> TestResult {

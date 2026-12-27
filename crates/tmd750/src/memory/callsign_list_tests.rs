@@ -40,8 +40,8 @@ fn linked(entry: &CallsignEntry, before: Option<u16>, after: Option<u16>) -> Fix
     Ok(stored)
 }
 
-/// A memory with these entries in their slots, and these first and last slots. The
-/// other slots are empty, and every other byte is `5A`.
+/// A memory with these entries in their slots, and these first and last slots.
+/// The other slots are empty, and every other byte is `5A`.
 fn memory(
     entries: &[(u16, [u8; 64])],
     first: Option<u16>,

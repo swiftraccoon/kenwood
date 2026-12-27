@@ -1,8 +1,10 @@
-//! Tests of what can be done with a connection before, during and after programming
-//! mode, above all when a call was dropped before the radio had answered.
+//! Tests of what can be done with a connection before, during and after
+//! programming mode, above all when a call was dropped before the radio had
+//! answered.
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
 use kenwood_card as _;
@@ -158,7 +160,8 @@ async fn an_unexpected_reply_to_the_entry_leaves_the_connection_unusable() -> Te
     Ok(())
 }
 
-/// The entry, a read and the exit, each dropped while the request is on its way.
+/// The entry, a read and the exit, each dropped while the request is on its
+/// way.
 #[tokio::test]
 async fn a_request_that_was_dropped_while_it_was_sent_blocks_the_connection() -> TestResult {
     let region = Region::new(8, 48)?;

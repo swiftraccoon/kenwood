@@ -68,8 +68,8 @@ async fn an_interrupted_call_leaves_the_radio_in_order() -> TestResult {
     .await
 }
 
-/// Terminal Mode needs both USB ports. The commands use the one of the operation
-/// panel, and without the other one nothing is changed.
+/// Terminal Mode needs both USB ports. The commands use the one of the
+/// operation panel, and without the other one nothing is changed.
 async fn the_radio_becomes_a_modem(
     tm_d750: &mut TmD750,
     folder: &Path,
@@ -105,8 +105,8 @@ async fn the_radio_becomes_a_modem(
     Ok(())
 }
 
-/// The parts include the list of the paired devices, which the radio may need for this
-/// connection.
+/// The parts include the list of the paired devices, which the radio may need
+/// for this connection.
 async fn parts_are_put_back(
     tm_d750: &mut TmD750,
     folder: &Path,

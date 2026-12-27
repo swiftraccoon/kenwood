@@ -1,8 +1,9 @@
-//! Tests of the way in which a session writes pages: what it sends in which order,
-//! and what stops it.
+//! Tests of the way in which a session writes pages: what it sends in which
+//! order, and what stops it.
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
 use kenwood_card as _;
@@ -288,7 +289,8 @@ async fn one_page_with_other_bytes_stops_a_change_before_it_begins() -> TestResu
     Ok(())
 }
 
-/// The first page is written, the second one half, and the third one not at all.
+/// The first page is written, the second one half, and the third one not at
+/// all.
 #[tokio::test]
 async fn an_interrupted_change_is_finished_or_taken_back() -> TestResult {
     let changes = [change(512)?, change(768)?, change(1024)?];
@@ -484,8 +486,8 @@ async fn a_page_that_was_not_saved_is_not_written() -> TestResult {
     Ok(())
 }
 
-/// The last byte of the page stays another one, also after the second half was sent
-/// once more.
+/// The last byte of the page stays another one, also after the second half was
+/// sent once more.
 #[tokio::test]
 async fn a_page_that_holds_other_bytes_than_were_written_is_an_error() -> TestResult {
     let change = change(512)?;

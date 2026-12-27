@@ -1,18 +1,18 @@
 //! How a command is sent and answered.
 //!
-//! The radio answers the commands of a port one after the other. Three things make
-//! it uncertain which of them an answer belongs to:
+//! The radio answers the commands of a port one after the other. Three things
+//! make it uncertain which of them an answer belongs to:
 //!
-//! - The `?` for a line that the radio does not know goes to the port that used a
-//!   known command last. So a `?` can come for the line of another program.
-//! - What a stopped program has left at the port stands in front of the next line,
-//!   and the radio refuses the two together.
-//! - After a change of the volume, and after some of the lines that it refuses, the
-//!   radio answers the next command twice.
+//! - The `?` for a line that the radio does not know goes to the port that used
+//!   a known command last. So a `?` can come for the line of another program.
+//! - What a stopped program has left at the port stands in front of the next
+//!   line, and the radio refuses the two together.
+//! - After a change of the volume, and after some of the lines that it refuses,
+//!   the radio answers the next command twice.
 //!
-//! In these cases an `ID` follows the command. It changes nothing, and the radio
-//! always answers it. Everything that comes before that answer belongs to the
-//! command or to something earlier.
+//! In these cases an `ID` follows the command. It changes nothing, and the
+//! radio always answers it. Everything that comes before that answer belongs to
+//! the command or to something earlier.
 
 use std::time::Duration;
 
@@ -30,17 +30,18 @@ use crate::types::RadioModel;
 
 /// The time from an `N` until a change is sent again.
 ///
-/// The first one has ended a scan, if there was one. The radio refuses changes for
-/// up to 20 ms after that. This was tried with firmware 1.02 and 1.03 in an
+/// The first one has ended a scan, if there was one. The radio refuses changes
+/// for up to 20 ms after that. This was tried with firmware 1.02 and 1.03 in an
 /// emulator.
 const SCAN_END: Duration = Duration::from_millis(50);
 
-/// A command whose reply was not read, because the future that waited for it was
-/// dropped.
+/// A command whose reply was not read, because the future that waited for it
+/// was dropped.
 #[derive(Debug, Clone)]
 pub(super) struct Unanswered {
     command: Command,
-    /// The wait for the reply, or `None` when the command was not completely written.
+    /// The wait for the reply, or `None` when the command was not completely
+    /// written.
     wait: Option<Wait>,
 }
 
@@ -69,8 +70,8 @@ impl Awaited<'_> {
     /// The reply at the end of `line`, and the D-STAR data in front of it that came
     /// without a line end.
     ///
-    /// A reply without a space, such as `RX`, is not looked for: a text can end with
-    /// such letters.
+    /// A reply without a space, such as `RX`, is not looked for: a text can end
+    /// with such letters.
     fn reply_after_data<'a>(&self, line: &'a [u8]) -> Option<(&'a [u8], Response)> {
         (1..line.len()).rev().find_map(|start| {
             let (data, end) = line.split_at(start);
@@ -147,8 +148,8 @@ impl<T: Transport> Radio<T> {
         })
     }
 
-    /// Send `RX` at once, also after a command that was not answered, and return its
-    /// reply.
+    /// Send `RX` at once, also after a command that was not answered, and return
+    /// its reply.
     pub(crate) async fn release_command(&mut self) -> Result<Response, Error> {
         self.require_normal_operation()?;
         self.exchange(&Command::Receive).await

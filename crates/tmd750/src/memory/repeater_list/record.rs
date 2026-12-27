@@ -55,8 +55,9 @@ const EMPTY_SLOT: [u8; REPEATER_RECORD_SIZE] = [
     0xFB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF,
 ];
 
-/// A record without a callsign and a frequency, in the form that the radio gives to
-/// one from a list file: no texts, position and place, UTC, digital, for all models.
+/// A record without a callsign and a frequency, in the form that the radio
+/// gives to one from a list file: no texts, position and place, UTC, digital,
+/// for all models.
 const NEW_RECORD: [u8; REPEATER_RECORD_SIZE] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
@@ -278,8 +279,8 @@ impl RepeaterRecord {
     /// # Errors
     ///
     /// Returns [`RepeaterListError::OffsetTooLarge`] when the offset is above
-    /// [`RepeaterFrequency::max_offset`], and leaves the record as it was. To change
-    /// both, set the offset to [`RepeaterOffset::ZERO`] first.
+    /// [`RepeaterFrequency::max_offset`], and leaves the record as it was. To
+    /// change both, set the offset to [`RepeaterOffset::ZERO`] first.
     pub fn set_frequency(&mut self, frequency: RepeaterFrequency) -> Result<(), RepeaterListError> {
         check_offset(frequency, self.offset())?;
         self.put(FREQUENCY, &frequency.as_hz().to_le_bytes());
@@ -493,7 +494,8 @@ fn check_offset(
     }
 }
 
-/// The value of a field that [`RepeaterRecord::from_bytes`] or a setter has checked.
+/// The value of a field that [`RepeaterRecord::from_bytes`] or a setter has
+/// checked.
 fn checked<T>(field: Result<T, RepeaterListError>) -> T {
     field.unwrap_or_else(|_| unreachable!("a record holds nothing that was not checked"))
 }

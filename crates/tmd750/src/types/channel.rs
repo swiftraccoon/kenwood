@@ -182,8 +182,8 @@ impl CatChannelRecord {
 /// URCALL is `CQCQCQ`, and the tones and codes that are not in use are 88.5 Hz
 /// and D023.
 ///
-/// Without a step in the tuning it is [`StepSize::for_frequency`], or 1 kHz for a
-/// frequency between all steps.
+/// Without a step in the tuning it is [`StepSize::for_frequency`], or 1 kHz for
+/// a frequency between all steps.
 impl From<Tuning> for CatChannelRecord {
     fn from(tuning: Tuning) -> Self {
         let step = tuning

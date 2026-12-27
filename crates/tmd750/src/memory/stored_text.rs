@@ -9,8 +9,8 @@ mod tests;
 /// The byte that introduces a character from U+0101 to U+01FF.
 const LEAD_BYTE: u8 = 0x01;
 
-/// A name or memo in the form in which the lists of the radio store it: up to `N`
-/// bytes, filled with NUL.
+/// A name or memo in the form in which the lists of the radio store it: up to
+/// `N` bytes, filled with NUL.
 ///
 /// ```
 /// use kenwood_tmd750::memory::StoredText;
@@ -88,8 +88,8 @@ impl<const N: usize> StoredText<N> {
         Self(bytes)
     }
 
-    /// As much of `text` as fits, in whole characters. A NUL ends it. `None` when it has a
-    /// character before its end that cannot be stored.
+    /// As much of `text` as fits, in whole characters. A NUL ends it. `None` when
+    /// it has a character before its end that cannot be stored.
     pub(crate) fn cut(text: &str) -> Option<Self> {
         let mut stored = [0; N];
         let mut length = 0;
@@ -209,8 +209,8 @@ pub(crate) fn encode_text(text: &str) -> Option<Vec<u8>> {
     Some(stored)
 }
 
-/// The text in stored bytes up to the first NUL, whatever follows that, or `None`
-/// if they are none.
+/// The text in stored bytes up to the first NUL, whatever follows that, or
+/// `None` if they are none.
 pub(crate) fn decode_start(bytes: &[u8]) -> Option<String> {
     bytes.split(|&byte| byte == 0).next().and_then(decode)
 }

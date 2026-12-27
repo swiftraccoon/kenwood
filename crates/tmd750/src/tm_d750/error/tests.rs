@@ -351,8 +351,8 @@ fn an_error_of_a_session_becomes_a_failure() -> TestResult {
         assert!(kept.is_some(), "the report has it");
     }
 
-    // The radio answers until the end of such a session. So the reason is the error,
-    // without the numbers of the pages.
+    // The radio answers until the end of such a session. So the reason is the
+    // error, without the numbers of the pages.
     let not_writable = McpError::PageNotWritable { address, len: 256 };
     let reason = not_writable.to_string();
     let (failure, kept) = Failure::of_session(interrupted(not_writable), ended);

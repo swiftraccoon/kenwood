@@ -132,8 +132,8 @@ fn the_order_is_that_of_the_menu() {
     );
 }
 
-/// The settings `Name1`, `Name2` and so on are a list, which the memory holds in
-/// the order of its numbers.
+/// The settings `Name1`, `Name2` and so on are a list, which the memory holds
+/// in the order of its numbers.
 #[test]
 fn numbered_settings_are_stored_in_order() {
     // The address of each entry, by the name and the part of the setting.
@@ -333,7 +333,8 @@ fn every_value_shown_can_be_typed() {
     }
 }
 
-/// The radio has a list of characters for each text. These tell the lists apart.
+/// The radio has a list of characters for each text. These tell the lists
+/// apart.
 #[test]
 fn a_text_takes_the_characters_of_its_list() {
     let signs = ["ę", "é", "{", ",", ".", "@"];

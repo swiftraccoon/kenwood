@@ -2,8 +2,8 @@
 //! through it: what the radio shows as `FROM` and `TO`.
 //!
 //! In DR mode a band takes its frequency, its shift and the callsigns of the
-//! repeater from an entry of the repeater list or of the hotspot list. No command
-//! chooses the entry, so it is chosen here, in the memory:
+//! repeater from an entry of the repeater list or of the hotspot list. No
+//! command chooses the entry, so it is chosen here, in the memory:
 //!
 //! ```no_run
 //! use kenwood_tmd750::TmD750;
@@ -58,13 +58,13 @@
 //! | `0x50430` | 40 | the DR record of band A, a [`StoredChannel`] |
 //! | `0x50460` | 40 | the DR record of band B |
 //!
-//! Slots are little-endian numbers. [`StoredChannel::tone`] of the DR record says
-//! which list is in use; a tone in its place stands for the repeater list. The
-//! record has the destination as its URCALL, and the route. When the band goes to
-//! DR mode, the radio takes everything else from the entry of the list, whatever is
-//! in the record. In DR mode the record in use is a copy of the DR record
-//! ([`vfo`](super::vfo) says where it is), and the radio reads the destination and
-//! the route from that copy.
+//! Slots are little-endian numbers. [`StoredChannel::tone`] of the DR record
+//! says which list is in use; a tone in its place stands for the repeater list.
+//! The record has the destination as its URCALL, and the route. When the band
+//! goes to DR mode, the radio takes everything else from the entry of the list,
+//! whatever is in the record. In DR mode the record in use is a copy of the DR
+//! record ([`vfo`](super::vfo) says where it is), and the radio reads the
+//! destination and the route from that copy.
 
 use super::repeater_list::{
     RepeaterList, RepeaterListKind, RepeaterMode, RepeaterRecord, RepeaterShift, RepeaterSlot,
@@ -101,7 +101,8 @@ pub enum DrRoute {
     DirectInput(StoredCallsign),
 }
 
-/// What a band uses in DR mode: an entry of a list, whom it calls, and the route.
+/// What a band uses in DR mode: an entry of a list, whom it calls, and the
+/// route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DrSelection {
     /// The repeater or hotspot: where its record is in its list.
@@ -126,8 +127,8 @@ impl DrSelection {
         }
     }
 
-    /// The same as [`Self::new`] for the repeater or hotspot with this callsign. The
-    /// eighth character is the module, so the repeater W1AW B is `W1AW   B`.
+    /// The same as [`Self::new`] for the repeater or hotspot with this callsign.
+    /// The eighth character is the module, so the repeater W1AW B is `W1AW   B`.
     ///
     /// # Errors
     ///
@@ -279,9 +280,9 @@ impl DrSelection {
     ///   list,
     /// - [`DrError::NoEntry`] for a slot without a repeater, and
     ///   [`DrError::Analog`] for one with an analog repeater,
-    /// - [`DrError::NotReceived`] for a repeater on a frequency that `band` does not
-    ///   receive, and [`DrError::Entry`] for one with a frequency or an offset that
-    ///   the radio does not have,
+    /// - [`DrError::NotReceived`] for a repeater on a frequency that `band` does
+    ///   not receive, and [`DrError::Entry`] for one with a frequency or an offset
+    ///   that the radio does not have,
     /// - [`DrError::NoGateway`] for [`DrRoute::InterZone`] and a repeater without a
     ///   gateway,
     /// - [`DrError::NoCallsign`] for [`DrRoute::IntraZone`] or
@@ -364,8 +365,8 @@ impl DrSelection {
         }
     }
 
-    /// Put into `record` what the radio takes from `listed`, the destination and the
-    /// route.
+    /// Put into `record` what the radio takes from `listed`, the destination and
+    /// the route.
     fn fill(&self, record: &mut StoredChannel, listed: &Listed) -> Result<(), DrError> {
         let entry = self.entry;
         let unusable = |source| DrError::Entry { entry, source };
@@ -495,8 +496,8 @@ pub enum DrError {
         /// The callsign that was looked for.
         callsign: StoredCallsign,
     },
-    /// Several entries of the list have the callsign. [`DrSelection::new`] takes one
-    /// of them by its slot.
+    /// Several entries of the list have the callsign. [`DrSelection::new`] takes
+    /// one of them by its slot.
     #[error("{callsign} is in {first} and in {second}; choose one of them by its slot")]
     ListedTwice {
         /// The callsign that was looked for.

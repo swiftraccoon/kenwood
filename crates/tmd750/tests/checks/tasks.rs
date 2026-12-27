@@ -1,5 +1,5 @@
-//! What a user does with the radio, by one call each. Every check puts its files into a
-//! folder of its own.
+//! What a user does with the radio, by one call each. Every check puts its
+//! files into a folder of its own.
 
 use std::path::Path;
 use std::time::Duration;
@@ -104,8 +104,8 @@ pub(crate) async fn a_change_is_an_event<H: ControlHost>(
     Ok(())
 }
 
-/// The receiver sends its data to this interface for the time of the call. It can have
-/// no fix yet.
+/// The receiver sends its data to this interface for the time of the call. It
+/// can have no fix yet.
 pub(crate) async fn the_position_is_read<H: ControlHost>(
     tm_d750: &mut TmD750<H>,
     folder: &Path,
@@ -151,7 +151,8 @@ pub(crate) async fn kiss_mode_begins_and_ends<H: ControlHost>(
     Ok(())
 }
 
-/// Every point of the picture is read as it was written, and the file has the old one.
+/// Every point of the picture is read as it was written, and the file has the
+/// old one.
 pub(crate) async fn a_startup_picture_is_changed<H: ControlHost>(
     tm_d750: &mut TmD750<H>,
     folder: &Path,

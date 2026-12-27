@@ -1,4 +1,5 @@
-//! Tests of the lines that the radio sends by itself, among the replies to commands.
+//! Tests of the lines that the radio sends by itself, among the replies to
+//! commands.
 
 use kenwood_transport::MockTransport;
 use nmea_codec::Sentence;
@@ -18,8 +19,8 @@ fn kept(radio: &mut Radio<MockTransport>) -> Vec<String> {
         .collect()
 }
 
-/// A sentence every second and packets in between do not disturb the commands, and
-/// not one of them is lost.
+/// A sentence every second and packets in between do not disturb the commands,
+/// and not one of them is lost.
 #[tokio::test(start_paused = true)]
 async fn commands_and_output_share_a_connection() -> TestResult {
     let mut transport = MockTransport::new();
@@ -40,7 +41,8 @@ async fn commands_and_output_share_a_connection() -> TestResult {
     Ok(())
 }
 
-/// The radio repeats some replies. What it sends by itself at that moment is kept.
+/// The radio repeats some replies. What it sends by itself at that moment is
+/// kept.
 #[tokio::test(start_paused = true)]
 async fn a_discarded_repetition_takes_no_output_with_it() -> TestResult {
     let mut transport = MockTransport::new();
@@ -76,7 +78,8 @@ async fn the_newest_lines_are_kept() -> TestResult {
     Ok(())
 }
 
-/// Output that never stops does not keep a command waiting for longer than its time.
+/// Output that never stops does not keep a command waiting for longer than its
+/// time.
 #[tokio::test(start_paused = true)]
 async fn output_does_not_extend_the_wait_for_a_reply() {
     let mut transport = MockTransport::new();
@@ -237,8 +240,8 @@ async fn a_lost_connection_ends_the_wait_for_output() -> TestResult {
     Ok(())
 }
 
-/// Output in front of the answer does not hold up programming mode, which nothing
-/// but switching the radio off and on would end.
+/// Output in front of the answer does not hold up programming mode, which
+/// nothing but switching the radio off and on would end.
 #[tokio::test]
 async fn programming_mode_begins_behind_output() -> TestResult {
     let mut transport = MockTransport::new();

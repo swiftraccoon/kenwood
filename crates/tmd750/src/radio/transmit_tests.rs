@@ -189,10 +189,11 @@ async fn receive_follows_a_transmit_whose_answer_is_unknown() -> TestResult {
     Ok(())
 }
 
-/// In DV mode the radio answers `RX` only when it has sent the end of the call.
+/// In DV and DR the radio waits for the end of the call before it answers `RX`,
+/// and for seven seconds at most.
 #[tokio::test(start_paused = true)]
 async fn the_answer_to_receive_has_more_time_than_others() -> TestResult {
-    for (delay, answered) in [(5900, true), (6100, false)] {
+    for (delay, answered) in [(7900, true), (8100, false)] {
         let mut radio = identified(&[&ROLES[..], &[TX, ("RX", "")]].concat()).await?;
         radio.set_timeout(Duration::from_millis(100));
         radio.transmit(Band::A).await?;
@@ -219,8 +220,8 @@ async fn the_answer_to_receive_has_more_time_than_others() -> TestResult {
     Ok(())
 }
 
-/// Only this error says that the radio may transmit, and then the next method tries
-/// to end that before anything else.
+/// Only this error says that the radio may transmit, and then the next method
+/// tries to end that before anything else.
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_receive_is_sent_again_by_the_next_method() -> TestResult {
     for answer in ["TX 0\r", ""] {
@@ -269,7 +270,8 @@ async fn a_refused_receive_is_sent_again_once() -> TestResult {
     Ok(())
 }
 
-/// Transmit until something that never happens, and drop the future after `after`.
+/// Transmit until something that never happens, and drop the future after
+/// `after`.
 async fn drop_a_transmission(
     transmit: (&str, &str),
     after: Duration,

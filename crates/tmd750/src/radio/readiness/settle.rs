@@ -13,8 +13,8 @@ use crate::transport::{SerialCandidate, UsbRole};
 /// Wait until the panel's USB port has stayed for [`SETTLE_QUIET`].
 ///
 /// Do this before a programming session on that port. For every other port it
-/// returns [`SettleOutcome::NotRequired`] at once. A connection to a paired radio
-/// has no port and needs no such wait either.
+/// returns [`SettleOutcome::NotRequired`] at once. A connection to a paired
+/// radio has no port and needs no such wait either.
 pub async fn await_settled<C: ControlHost>(
     host: &mut C,
     endpoint: &SerialCandidate,
@@ -36,9 +36,9 @@ pub async fn await_settled<C: ControlHost>(
 /// [`SETTLE_QUIET`].
 ///
 /// It looks for the port every [`SETTLE_POLL_INTERVAL`] for at most
-/// [`SETTLE_BUDGET`], and opens nothing. When the port is away or comes back under
-/// another path, the time begins anew. `cancelled` is read each time before it
-/// looks.
+/// [`SETTLE_BUDGET`], and opens nothing. When the port is away or comes back
+/// under another path, the time begins anew. `cancelled` is read each time
+/// before it looks.
 pub async fn await_continuous_enumeration<C: ControlHost>(
     host: &mut C,
     endpoint: &SerialCandidate,

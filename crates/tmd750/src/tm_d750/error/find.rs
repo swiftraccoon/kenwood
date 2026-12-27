@@ -60,8 +60,8 @@ pub enum FindError {
          with `bluetoothctl devices Paired`, and give it to TmD750::bluetooth_at"
     )]
     NoPairedList,
-    /// On this system the library connects over Bluetooth only by a serial port, such
-    /// as the one that Windows gives a paired radio.
+    /// On this system the library connects over Bluetooth only by a serial port,
+    /// such as the one that Windows gives a paired radio.
     #[error(
         "this library connects to a paired radio only on macOS and Linux; on Windows the radio has \
          a COM port: look up the outgoing one in the Bluetooth settings, and give its name to \

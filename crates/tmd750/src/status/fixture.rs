@@ -1,5 +1,5 @@
-//! A simulated radio for tests, which answers readings from a list. A test changes
-//! the list as an operator changes the radio.
+//! A simulated radio for tests, which answers readings from a list. A test
+//! changes the list as an operator changes the radio.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -15,8 +15,8 @@ use super::LiveStatus;
 use crate::error::Error;
 use crate::radio::Radio;
 
-/// Every reading with its reply. Band A is on a VFO and has the PTT; band B is on
-/// a memory channel in DV and has the controls.
+/// Every reading with its reply. Band A is on a VFO and has the PTT; band B is
+/// on a memory channel in DV and has the controls.
 pub(crate) const READINGS: [(&str, &str); 29] = [
     ("ID", "ID TM-D750"),
     ("FV", "FV 1.02"),
@@ -161,8 +161,8 @@ impl Bench {
         machine.piece = piece;
     }
 
-    /// Let the radio send `line` by itself when `delay` has passed, which is no sooner
-    /// than the line before it.
+    /// Let the radio send `line` by itself when `delay` has passed, which is no
+    /// sooner than the line before it.
     pub(crate) fn send_after(&self, delay: Duration, line: &str) {
         let line = (Instant::now() + delay, format!("{line}\r\n"));
         self.machine().unprompted.push_back(line);

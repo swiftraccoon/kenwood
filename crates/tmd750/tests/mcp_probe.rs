@@ -1,8 +1,9 @@
-//! Tests of the probe, which tries out programming mode: what it sends, and what its
-//! report says when it is stopped or fails.
+//! Tests of the probe, which tries out programming mode: what it sends, and
+//! what its report says when it is stopped or fails.
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
 use kenwood_card as _;
@@ -232,8 +233,8 @@ async fn the_report_tells_a_radio_that_did_not_enter_from_one_that_may_have() ->
     Ok(())
 }
 
-/// A radio that is silent after the exit has left programming mode. One that goes on
-/// waiting for a request has not.
+/// A radio that is silent after the exit has left programming mode. One that
+/// goes on waiting for a request has not.
 #[tokio::test(start_paused = true)]
 async fn the_report_says_whether_the_radio_took_the_exit() -> TestResult {
     let [global, profile] = parts()?;

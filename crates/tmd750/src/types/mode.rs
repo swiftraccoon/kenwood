@@ -169,8 +169,10 @@ impl From<SelectableMode> for OperatingMode {
 
 /// DV Gateway Mode (Menu 650), as the radio reports it (`GW`).
 ///
-/// No command changes it. [`terminal`](crate::radio::terminal) switches
-/// Terminal Mode on and off in programming mode.
+/// No command changes it. It is a setting,
+/// [`Setting::DvGatewayMode`](crate::Setting::DvGatewayMode), and
+/// [`TmD750::start_terminal`](crate::TmD750::start_terminal) turns Terminal
+/// Mode on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DvGatewayMode {
     /// Off (`0`).

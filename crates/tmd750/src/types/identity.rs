@@ -76,8 +76,8 @@ pub enum Market {
 /// ```
 ///
 /// The three methods return `None` for a text of another form. Only `K,2,1` has
-/// been read from a radio; other types were tried with the firmware running in an
-/// emulator.
+/// been read from a radio; other types were tried with the firmware running in
+/// an emulator.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RadioType(String);
 

@@ -82,6 +82,55 @@ fn a_profile_other_than_the_one_in_use_is_read_by_name() -> TestResult {
 }
 
 #[test]
+fn the_gateway_mode_is_that_of_the_profile_in_use() -> TestResult {
+    let settings = factory()?;
+    for (word, mode) in [
+        ("Off", DvGatewayMode::Off),
+        ("Direct Mode", DvGatewayMode::Direct),
+        ("Terminal Mode", DvGatewayMode::Terminal),
+    ] {
+        let change = Setting::DvGatewayMode.to(word)?.in_profile(Profile::Pm2);
+        let set = stored(settings.configuration(), &[change])?;
+        assert_eq!(
+            Settings::new(set.clone())?.dv_gateway_mode(),
+            DvGatewayMode::Off,
+            "PM2 is not in use"
+        );
+        let recalled = stored(&set, &[Setting::ActiveProfile.to("PM2")?])?;
+        assert_eq!(Settings::new(recalled)?.dv_gateway_mode(), mode);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_gateway_callsign_is_the_one_that_menu_651_selects() -> TestResult {
+    let new = factory()?;
+    assert_eq!(new.dv_gateway_callsign(), None, "a new radio has none");
+    let own = [
+        Setting::DvGatewayMyCallsign1,
+        Setting::DvGatewayMyCallsign2,
+        Setting::DvGatewayMyCallsign3,
+        Setting::DvGatewayMyCallsign4,
+        Setting::DvGatewayMyCallsign5,
+        Setting::DvGatewayMyCallsign6,
+    ];
+    for (number, own) in (1..).zip(own) {
+        let selected = |number: u8| Setting::DvGatewayMyCallsign.to(format!("Callsign {number}"));
+        let with = |changes: &[Change]| {
+            let memory = stored(new.configuration(), changes)?;
+            Ok::<_, Box<dyn std::error::Error>>(Settings::new(memory)?.dv_gateway_callsign())
+        };
+        let callsign = own.to("N0CALL B")?;
+        assert_eq!(with(&[selected(number)?])?, None, "{own} is empty");
+        let found = with(&[selected(number)?, callsign.clone()])?;
+        assert_eq!(found.ok_or("no callsign")?, "N0CALL B", "{own}");
+        let other = with(&[selected(number % 6 + 1)?, callsign])?;
+        assert_eq!(other, None, "{own} is not the selected one");
+    }
+    Ok(())
+}
+
+#[test]
 fn the_pages_are_those_that_hold_settings() -> TestResult {
     let pages = Settings::pages();
     assert!(

@@ -44,9 +44,10 @@ pub enum Reenumeration {
 /// Look for `original`, the port from before, in a new list that has each port
 /// once.
 ///
-/// It is the port with the same path and the same USB ids. When there is none, it
-/// is the only port with the same USB ids, provided that these are of a TM-D750.
-/// Every other port is left out of account, also one that has the old path now.
+/// It is the port with the same path and the same USB ids. When there is none,
+/// it is the only port with the same USB ids, provided that these are of a
+/// TM-D750. Every other port is left out of account, also one that has the old
+/// path now.
 #[must_use]
 pub fn select_pinned(original: &SerialCandidate, candidates: &[SerialCandidate]) -> Reenumeration {
     let same_ids: Vec<&SerialCandidate> = candidates

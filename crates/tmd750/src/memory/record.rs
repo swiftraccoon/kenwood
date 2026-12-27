@@ -19,7 +19,8 @@ pub(super) fn put(record: &mut [u8], start: usize, value: &[u8]) {
         .copy_from_slice(value);
 }
 
-/// The time in six bytes: the year since 2000, month, day, hour, minute, second.
+/// The time in six bytes: the year since 2000, month, day, hour, minute,
+/// second.
 pub(super) fn clock(time: [u8; 6]) -> Result<RealTimeClock, ValidationError> {
     let [year, month, day, hour, minute, second] = time;
     RealTimeClock::new(ClockComponents {

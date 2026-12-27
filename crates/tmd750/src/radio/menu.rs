@@ -1,8 +1,9 @@
 //! Menu fields in a programming session.
 //!
 //! [`McpSession::read_regions`] reads the values of fields, given the
-//! [region](ScopedMenuField::region) of each. [`MenuUpdatePlan`] turns new values
-//! into the pages that [`McpSession::compare_exchange_menu_update`] writes.
+//! [region](ScopedMenuField::region) of each. [`MenuUpdatePlan`] turns new
+//! values into the pages that [`McpSession::compare_exchange_menu_update`]
+//! writes.
 //!
 //! [`McpSession::read_regions`]: super::McpSession::read_regions
 //! [`McpSession::compare_exchange_menu_update`]: super::McpSession::compare_exchange_menu_update

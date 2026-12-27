@@ -1,6 +1,7 @@
 #![no_main]
-//! Reads the D-STAR lists from any bytes: storing an unchanged list alters no byte, a
-//! changed one is read back as it was stored, and a list goes through its file.
+//! Reads the D-STAR lists from any bytes: storing an unchanged list alters no
+//! byte, a changed one is read back as it was stored, and a list goes through
+//! its file.
 
 use kenwood_tmd750::memory::callsign_list::CallsignList;
 use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind, RepeaterNames};

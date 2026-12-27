@@ -526,8 +526,8 @@ async fn to_end_kiss_mode_changes_nothing_when_it_is_off() -> TestResult {
     .await
 }
 
-/// The `?` for that line goes to the port that was used last. Then the radio is not
-/// in the middle of a frame, and more delimiters would only harm.
+/// The `?` for that line goes to the port that was used last. Then the radio is
+/// not in the middle of a frame, and more delimiters would only harm.
 #[tokio::test(start_paused = true)]
 async fn to_end_kiss_mode_when_it_is_off_may_be_refused_at_another_port() -> TestResult {
     ends_kiss(|mock| {
@@ -566,8 +566,9 @@ async fn a_session_ends_after_its_port_has_changed() -> TestResult {
     Ok(())
 }
 
-/// The first exchange on a new connection. Each command of `script` has what comes
-/// from the radio after it, and the two after the script are answered as usual.
+/// The first exchange on a new connection. Each command of `script` has what
+/// comes from the radio after it, and the two after the script are answered as
+/// usual.
 async fn first_exchange(
     script: &[(&[u8], &[u8])],
 ) -> Result<(Radio<MockTransport>, Result<Identity, Error>), Box<dyn std::error::Error>> {
@@ -610,8 +611,8 @@ async fn a_new_connection_ends_the_kiss_mode_that_was_left_on() -> TestResult {
     Ok(())
 }
 
-/// What a stopped program has left at the port is refused together with the first
-/// `ID`, here or at the port that was used last.
+/// What a stopped program has left at the port is refused together with the
+/// first `ID`, here or at the port that was used last.
 #[tokio::test(start_paused = true)]
 async fn a_new_connection_asks_again_before_it_ends_kiss_mode() -> TestResult {
     for refusal in [&b"?\r"[..], b"N\r", b""] {

@@ -18,8 +18,8 @@ fn reasons(skipped: &[SkippedLine]) -> Vec<(usize, SkipReason)> {
     lines.map(|line| (line.number, line.reason)).collect()
 }
 
-/// Reads `line` in a file between two good lines, and returns the entry that it gives
-/// and the reason why the radio skips it.
+/// Reads `line` in a file between two good lines, and returns the entry that it
+/// gives and the reason why the radio skips it.
 fn read_between<N: HostKey>(
     line: &str,
     [first, last]: [&str; 2],
@@ -231,7 +231,8 @@ fn writing_a_file_mends_its_lines() -> TestResult {
     );
     assert_eq!(ReflectorHosts::read(&written), (hosts, Vec::new()));
 
-    // The radio takes the first line that has a callsign, so the shorter one is first.
+    // The radio takes the first line that has a callsign, so the shorter one is
+    // first.
     let file = b"KW1AW 192.0.2.1\nW1AWX\t192.0.2.2\nAA1AA\t192.0.2.3 \nW1AW\t192.0.2.4";
     let (hosts, skipped) = RepeaterHosts::read(file);
     assert_eq!(skipped.len(), 3);

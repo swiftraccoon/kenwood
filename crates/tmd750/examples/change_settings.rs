@@ -1,8 +1,9 @@
 //! Change one or more settings of the radio, each by its name or menu number.
 //!
-//! The radio stops receiving meanwhile, and starts again afterwards. Its settings,
-//! memory channels and lists are saved in a new file before, except when each setting has
-//! a command of its own. Ctrl-C ends the program in order.
+//! The radio stops receiving meanwhile, and starts again afterwards. Its
+//! settings, memory channels and lists are saved in a new file before, except
+//! when each setting has a command of its own. Ctrl-C ends the program in
+//! order.
 //!
 //! The example `settings` shows the names and values. Change two settings:
 //! `cargo run -p kenwood-tmd750 --example change_settings -- before.d750 "Beep Volume=Level 3" 920=On`

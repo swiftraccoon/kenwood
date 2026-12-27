@@ -10,8 +10,8 @@ use std::fmt::Display;
 use kenwood_tmd750::memory::ChannelsError;
 use kenwood_tmd750::{Channels, Configuration, D750File};
 
-/// Print a line for each channel. In place of a channel that cannot be read, the line
-/// says what is wrong with it.
+/// Print a line for each channel. In place of a channel that cannot be read,
+/// the line says what is wrong with it.
 fn list(channels: impl Iterator<Item = Result<impl Display, ChannelsError>>) {
     for channel in channels {
         match channel {

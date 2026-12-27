@@ -1,4 +1,5 @@
-//! The list files of the microSD card: the repeaters, the hotspots and the callsigns.
+//! The list files of the microSD card: the repeaters, the hotspots and the
+//! callsigns.
 //!
 //! ```no_run
 //! use kenwood_card::repeater_list::RepeaterList;
@@ -16,8 +17,8 @@
 //! }
 //! ```
 //!
-//! The crate `kenwood-card` reads and writes the files. The radio exports and imports
-//! them in the menu:
+//! The crate `kenwood-card` reads and writes the files. The radio exports and
+//! imports them in the menu:
 //!
 //! | List | Export, import | Into a file | Into the memory |
 //! |---|---|---|---|
@@ -27,36 +28,38 @@
 //!
 //! # From the memory into a file
 //!
-//! A file has the bytes that the radio writes for the same list. On firmware 1.02, type
-//! `K,2,1`, this was so for a list of 1,455 repeaters. Every other kind of row was
-//! compared with those of firmware 1.02 and 1.03 running in an emulator. One differs: the
-//! radio can write a NUL behind a text that ends with `ā`, and the functions here do not.
+//! A file has the bytes that the radio writes for the same list. On firmware
+//! 1.02, type `K,2,1`, this was so for a list of 1,455 repeaters. Every other
+//! kind of row was compared with those of firmware 1.02 and 1.03 running in an
+//! emulator. One differs: the radio can write a NUL behind a text that ends
+//! with `ā`, and the functions here do not.
 //!
-//! The radio writes the minutes of a position in hundredths, so a file lacks the last two
-//! digits that the memory has.
+//! The radio writes the minutes of a position in hundredths, so a file lacks
+//! the last two digits that the memory has.
 //!
 //! # From a file into the memory
 //!
-//! An import takes the whole list out and puts the rows of the file in, from the first
-//! slot on. It stores a row as the radio does:
+//! An import takes the whole list out and puts the rows of the file in, from
+//! the first slot on. It stores a row as the radio does:
 //!
 //! - A name that is too long is cut.
 //! - A frequency or offset is rounded to the nearest step of 5 or 6.25 kHz.
 //! - Minutes are cut to hundredths, and a time zone to quarters of an hour.
-//! - Both tones and `Aux 3` are left out, and so are all `Aux` cells of a hotspot.
+//! - Both tones and `Aux 3` are left out, and so are all `Aux` cells of a
+//!   hotspot.
 //! - A row with another wrong cell is skipped.
 //!
 //! The radio does more than the functions here:
 //!
 //! - It empties the histories of [received](super::rx_history) and
 //!   [sent](super::tx_history) calls with every import.
-//! - For a character that it does not have, such as a Japanese one, it stores wrong ones.
-//!   The functions skip the row.
-//! - It takes any text for a voice code (`Aux 1` and `Aux 2`), a callsign that is too long
-//!   or only spaces, degrees that are no number, and a time zone beyond 14 hours. The
-//!   functions skip a row with one of these.
-//! - It keeps the spaces at the end of a callsign, and can leave half a character at the
-//!   end of a cut name.
+//! - For a character that it does not have, such as a Japanese one, it stores
+//!   wrong ones. The functions skip the row.
+//! - It takes any text for a voice code (`Aux 1` and `Aux 2`), a callsign that
+//!   is too long or only spaces, degrees that are no number, and a time zone
+//!   beyond 14 hours. The functions skip a row with one of these.
+//! - It keeps the spaces at the end of a callsign, and can leave half a
+//!   character at the end of a cut name.
 
 use std::collections::HashSet;
 
@@ -84,8 +87,8 @@ use crate::types::{
 #[path = "card_tests.rs"]
 mod tests;
 
-/// The ten-thousandths in a hundredth of a minute, the last digit that the radio has in
-/// a file.
+/// The ten-thousandths in a hundredth of a minute, the last digit that the
+/// radio has in a file.
 const HUNDREDTH: u32 = 100;
 
 /// What the import of a list file has done.
@@ -95,22 +98,24 @@ const HUNDREDTH: u32 = 100;
 pub struct ListImport {
     /// How many rows are in the memory now.
     pub stored: usize,
-    /// How many rows are for the radios of another part of the world. The radio leaves
-    /// them out too. Only a list of repeaters has some.
+    /// How many rows are for the radios of another part of the world. The radio
+    /// leaves them out too. Only a list of repeaters has some.
     pub for_other_radios: usize,
-    /// The rows that the radio cannot store, each with the first cell that is wrong.
+    /// The rows that the radio cannot store, each with the first cell that is
+    /// wrong.
     pub skipped: Vec<Unrecognized>,
 }
 
 impl Configuration {
-    /// Put the repeaters of a list file in the place of the repeater list, as the radio
-    /// does with Menu 812.
+    /// Put the repeaters of a list file in the place of the repeater list, as the
+    /// radio does with Menu 812.
     ///
-    /// The names and voice codes of the world regions, countries and groups are those of
-    /// the file then: the first stored row with the number of a place gives them. Rows for
-    /// other radios than those of the [part of the world](Market) for which this radio was
-    /// made are left out. That is the Americas for a [`RadioType`] that begins with `K`,
-    /// Europe for `E`, and the rest for every other one.
+    /// The names and voice codes of the world regions, countries and groups are
+    /// those of the file then: the first stored row with the number of a place
+    /// gives them. Rows for other radios than those of the
+    /// [part of the world](Market) for which this radio was made are left out. That
+    /// is the Americas for a [`RadioType`] that begins with `K`, Europe for `E`,
+    /// and the rest for every other one.
     ///
     /// ```no_run
     /// use kenwood_card::repeater_list::RepeaterList;
@@ -125,11 +130,12 @@ impl Configuration {
     ///
     /// # Errors
     ///
-    /// Leaves the memory as it was. Returns [`RepeaterImportError::NotRead`] when the
-    /// [repeater list](RepeaterList::regions) or the
+    /// Leaves the memory as it was. Returns [`RepeaterImportError::NotRead`] when
+    /// the [repeater list](RepeaterList::regions) or the
     /// [names](RepeaterNames::regions) were not read from the radio, and
-    /// [`RepeaterImportError::TooManyRows`] for more repeaters than the list has room
-    /// for. [`select`](kenwood_card::Table::select) picks some of the rows of a file.
+    /// [`RepeaterImportError::TooManyRows`] for more repeaters than the list has
+    /// room for. [`select`](kenwood_card::Table::select) picks some of the rows of
+    /// a file.
     pub fn import_repeaters(
         &mut self,
         file: &card::RepeaterList,
@@ -164,8 +170,8 @@ impl Configuration {
         Ok(import)
     }
 
-    /// Put the hotspots of a list file in the place of the hotspot list, as the radio
-    /// does with Menu 814.
+    /// Put the hotspots of a list file in the place of the hotspot list, as the
+    /// radio does with Menu 814.
     ///
     /// ```no_run
     /// use kenwood_card::repeater_list::HotspotList;
@@ -180,8 +186,8 @@ impl Configuration {
     ///
     /// # Errors
     ///
-    /// Returns [`NotRead`] when the [hotspot list](RepeaterList::regions) was not read
-    /// from the radio, and leaves the memory as it was.
+    /// Returns [`NotRead`] when the [hotspot list](RepeaterList::regions) was not
+    /// read from the radio, and leaves the memory as it was.
     pub fn import_hotspots(&mut self, file: &card::HotspotList) -> Result<ListImport, NotRead> {
         let (records, import) = import_rows(file.rows(), RepeaterRecord::from_hotspot_row);
         RepeaterList::from_records(RepeaterListKind::Hotspot, records)
@@ -190,8 +196,8 @@ impl Configuration {
         Ok(import)
     }
 
-    /// Put the callsigns of a list file in the place of the callsign list, as the radio
-    /// does with Menu 813.
+    /// Put the callsigns of a list file in the place of the callsign list, as the
+    /// radio does with Menu 813.
     ///
     /// A callsign that has two rows is in the list twice then.
     ///
@@ -208,8 +214,8 @@ impl Configuration {
     ///
     /// # Errors
     ///
-    /// Returns [`NotRead`] when the [callsign list](CallsignList::regions) was not read
-    /// from the radio, and leaves the memory as it was.
+    /// Returns [`NotRead`] when the [callsign list](CallsignList::regions) was not
+    /// read from the radio, and leaves the memory as it was.
     pub fn import_callsigns(
         &mut self,
         file: &card_callsigns::CallsignList,
@@ -237,7 +243,8 @@ fn import_rows<R, T>(
     (records, import)
 }
 
-/// The part of the world whose rows of a list of repeaters a radio of this type takes.
+/// The part of the world whose rows of a list of repeaters a radio of this type
+/// takes.
 fn list_market(radio_type: &RadioType) -> Market {
     match radio_type.market() {
         Some(types::Market::K) => Market::Americas,
@@ -247,8 +254,8 @@ fn list_market(radio_type: &RadioType) -> Market {
 }
 
 impl CallsignList {
-    /// The list as a file for the microSD card, which the radio imports with Menu 813.
-    /// It is the file that the radio exports with Menu 803.
+    /// The list as a file for the microSD card, which the radio imports with
+    /// Menu 813. It is the file that the radio exports with Menu 803.
     ///
     /// ```
     /// use kenwood_tmd750::memory::Configuration;
@@ -261,8 +268,8 @@ impl CallsignList {
     ///
     /// # Errors
     ///
-    /// Returns [`CallsignListError::Entry`] for the first entry that cannot be read. To
-    /// write the others, [remove](Self::remove) it.
+    /// Returns [`CallsignListError::Entry`] for the first entry that cannot be
+    /// read. To write the others, [remove](Self::remove) it.
     pub fn to_card(&self) -> Result<card_callsigns::CallsignList, CallsignListError> {
         let mut unreadable = self.unreadable();
         let entry = unreadable.find(|error| matches!(error, CallsignListError::Entry { .. }));
@@ -294,8 +301,8 @@ impl CallsignEntry {
     ///
     /// # Errors
     ///
-    /// Returns [`CellError`] for a text with a character that the radio does not have,
-    /// and for a callsign that is no [`DstarCallsign`].
+    /// Returns [`CellError`] for a text with a character that the radio does not
+    /// have, and for a callsign that is no [`DstarCallsign`].
     pub fn from_card_row(row: &CallsignRow) -> Result<Self, CellError> {
         Ok(Self::new(
             stored_text::<CALLSIGN_NAME_SIZE>("Name", &row.name.cell())?,
@@ -306,8 +313,8 @@ impl CallsignEntry {
 }
 
 impl RepeaterList {
-    /// The hotspot list as a file for the microSD card, which the radio imports with
-    /// Menu 814. It is the file that the radio exports with Menu 804.
+    /// The hotspot list as a file for the microSD card, which the radio imports
+    /// with Menu 814. It is the file that the radio exports with Menu 804.
     ///
     /// ```
     /// use kenwood_tmd750::memory::Configuration;
@@ -322,8 +329,8 @@ impl RepeaterList {
     /// # Errors
     ///
     /// Returns [`RepeaterListError::OtherList`] for the repeater list, and
-    /// [`RepeaterListError::Record`] for the first hotspot that cannot be read. To write
-    /// the others, [remove](Self::remove) it.
+    /// [`RepeaterListError::Record`] for the first hotspot that cannot be read. To
+    /// write the others, [remove](Self::remove) it.
     pub fn to_hotspot_list(&self) -> Result<card::HotspotList, RepeaterListError> {
         let rows = self.rows(RepeaterListKind::Hotspot, |record| {
             Ok(record.to_hotspot_row())
@@ -332,8 +339,8 @@ impl RepeaterList {
             .unwrap_or_else(|_| unreachable!("a file has as many rows as the list has slots")))
     }
 
-    /// The repeater list as a file for the microSD card, which the radio imports with
-    /// Menu 812. It is the file that the radio exports with Menu 802.
+    /// The repeater list as a file for the microSD card, which the radio imports
+    /// with Menu 812. It is the file that the radio exports with Menu 802.
     ///
     /// `names` has the names and voice codes of the places of the repeaters.
     ///
@@ -353,8 +360,8 @@ impl RepeaterList {
     /// # Errors
     ///
     /// Returns [`RepeaterListError::OtherList`] for the hotspot list, and
-    /// [`RepeaterListError::Record`] for the first repeater that cannot be read or has
-    /// no [place](RepeaterRecord::place). The radio itself writes no file then.
+    /// [`RepeaterListError::Record`] for the first repeater that cannot be read or
+    /// has no [place](RepeaterRecord::place). The radio itself writes no file then.
     pub fn to_repeater_list(
         &self,
         names: &RepeaterNames,
@@ -403,9 +410,9 @@ impl RepeaterRecord {
 
     /// The row of this record in a repeater list.
     ///
-    /// `names` has the names of its world region, country and group, and the voice codes
-    /// for `Aux 1` and `Aux 2`. The numbers `Wn`, `Cn` and `Gn` are one more than those of
-    /// [`Self::place`].
+    /// `names` has the names of its world region, country and group, and the voice
+    /// codes for `Aux 1` and `Aux 2`. The numbers `Wn`, `Cn` and `Gn` are one more
+    /// than those of [`Self::place`].
     ///
     /// # Errors
     ///
@@ -456,8 +463,8 @@ impl RepeaterRecord {
     /// The repeater of a row of a repeater list.
     ///
     /// Names, frequency, offset, position and time zone are cut and rounded as the
-    /// [module](crate::memory::card) says. The place has the numbers of the row, and the
-    /// [`RepeaterNames`] of a radio say what it calls that place.
+    /// [module](crate::memory::card) says. The place has the numbers of the row,
+    /// and the [`RepeaterNames`] of a radio say what it calls that place.
     ///
     /// # Errors
     ///
@@ -666,7 +673,8 @@ fn cell_text(text: &str) -> CardText {
     CardText::new(text).unwrap_or_else(|_| unreachable!("the memory holds no text with a tab"))
 }
 
-/// The cell for a value of a record, which holds no other values than the column.
+/// The cell for a value of a record, which holds no other values than the
+/// column.
 fn known<T: FieldValue>(value: Result<T, ValueError>) -> Field<T> {
     value.map_or_else(
         |error| unreachable!("a record holds {}", error.expected),

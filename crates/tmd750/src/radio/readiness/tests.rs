@@ -148,7 +148,6 @@ struct FakeHost {
     fail_host: bool,
     waits: usize,
     cancel_on_wait: Option<(usize, Arc<AtomicBool>)>,
-    stages: Vec<ControlStage>,
 }
 
 impl FakeHost {
@@ -183,7 +182,6 @@ impl FakeHost {
             fail_host: false,
             waits: 0,
             cancel_on_wait: None,
-            stages: Vec::new(),
         }
     }
 
@@ -334,10 +332,6 @@ impl ControlHost for FakeHost {
         }
         Ok(())
     }
-
-    fn stage(&mut self, stage: ControlStage) {
-        self.stages.push(stage);
-    }
 }
 
 fn endpoint() -> SerialCandidate {
@@ -409,20 +403,14 @@ async fn readiness(
     Ok(verify_readiness(host, &place(), DEFAULT_BAUD, &expected, None, cancelled).await)
 }
 
+/// The same, for a radio with DV Gateway Mode Off.
 async fn gateway_readiness(
     host: &mut FakeHost,
-    gateway: DvGatewayMode,
+    cancelled: &AtomicBool,
 ) -> Result<ReadinessReport, Box<dyn std::error::Error>> {
     let expected = identity()?;
-    Ok(verify_readiness(
-        host,
-        &place(),
-        DEFAULT_BAUD,
-        &expected,
-        Some(gateway),
-        &AtomicBool::new(false),
-    )
-    .await)
+    let off = Some(DvGatewayMode::Off);
+    Ok(verify_readiness(host, &place(), DEFAULT_BAUD, &expected, off, cancelled).await)
 }
 
 const IDENTITY_WRITES: &[&[u8]] = &[b"ID\r", b"FV\r", b"TY\r"];
@@ -463,7 +451,8 @@ async fn silent_id_then_matching_identity_retries_only_after_release_and_reselec
 
 #[tokio::test(start_paused = true)]
 async fn repeated_silence_ends_with_the_budget() -> TestResult {
-    // The clock of the host moves only in its waits, so that this many attempts fit.
+    // The clock of the host moves only in its waits, so that this many attempts
+    // fit.
     let usable = READINESS_BUDGET.saturating_sub(ATTEMPT_ALLOWANCE);
     let attempts = usize::try_from(usable.as_secs() / RETRY_INTERVAL.as_secs())? + 1;
     let mut host = FakeHost::new((0..=attempts).map(|_| silent_script()));
@@ -744,189 +733,47 @@ async fn attempt_and_cleanup_time_consume_the_shared_retry_budget() -> TestResul
     Ok(())
 }
 
-#[tokio::test]
-async fn observation_reads_identity_then_gateway_on_one_closed_connection() -> TestResult {
-    let mut host = FakeHost::new([gateway_script(b"GW 0\r")]);
-    let expected = identity()?;
-    let report = observe_control(
-        &mut host,
-        &place(),
-        DEFAULT_BAUD,
-        Expectation {
-            identity: Some(&expected),
-            gateway: Some(DvGatewayMode::Off),
-        },
-        &AtomicBool::new(false),
-    )
-    .await;
-    assert!(report.succeeded(), "{report:?}");
-    assert_eq!(report.observed(), Some((&expected, DvGatewayMode::Off)));
-    assert_eq!(host.enumerations, 0, "an observation never enumerates");
-    assert_eq!(host.waits, 0, "an observation never waits");
-    host.assert_wire(&[GATEWAY_WRITES])?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn observation_without_expectations_records_whatever_it_reads() -> TestResult {
-    let mut host = FakeHost::new([gateway_script(b"GW 2\r")]);
-    let report = observe_control(
-        &mut host,
-        &place(),
-        DEFAULT_BAUD,
-        Expectation::default(),
-        &AtomicBool::new(false),
-    )
-    .await;
-    assert!(report.succeeded());
-    assert_eq!(
-        report.observed().map(|(_, gateway)| gateway),
-        Some(DvGatewayMode::Terminal)
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn other_gateway_states_are_recorded_but_never_accepted_as_the_required_one() -> TestResult {
-    for (reply, mode) in [
-        (b"GW 2\r".as_slice(), DvGatewayMode::Terminal),
-        (b"GW 1\r", DvGatewayMode::Direct),
-        (b"GW 255\r", DvGatewayMode::from(255)),
-    ] {
-        let mut host = FakeHost::new([gateway_script(reply)]);
-        let report = observe_control(
-            &mut host,
-            &place(),
-            DEFAULT_BAUD,
-            Expectation {
-                identity: None,
-                gateway: Some(DvGatewayMode::Off),
-            },
-            &AtomicBool::new(false),
-        )
-        .await;
-        assert!(matches!(
-            report.outcome,
-            ReadinessOutcome::Failed(ReadinessError::GatewayMismatch {
-                required: DvGatewayMode::Off,
-                actual
-            }) if actual == mode
-        ));
-        assert_eq!(
-            report
-                .connection
-                .as_ref()
-                .and_then(|connection| connection.gateway),
-            Some(mode)
-        );
-        assert!(report.observed().is_none());
-        host.assert_wire(&[GATEWAY_WRITES])?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn failed_gateway_replies_close_without_retry() -> TestResult {
+#[tokio::test(start_paused = true)]
+async fn a_strange_or_missing_gateway_reply_is_asked_for_again() -> TestResult {
+    let mut silent = ready_script();
+    silent.expect_hang(b"GW\r");
+    let mut scripts = vec![silent];
     for reply in [b"GW invalid\r".as_slice(), b"N\r", b"MD 0,0\r"] {
-        let mut host = FakeHost::new([gateway_script(reply)]);
-        let report = observe_control(
-            &mut host,
-            &place(),
-            DEFAULT_BAUD,
-            Expectation::default(),
-            &AtomicBool::new(false),
-        )
-        .await;
-        assert!(matches!(
-            report.outcome,
-            ReadinessOutcome::Failed(ReadinessError::Cat(_))
-        ));
-        assert!(
-            report
-                .connection
-                .as_ref()
-                .is_some_and(|connection| connection.gateway.is_none() && connection.released())
-        );
-        host.assert_wire(&[GATEWAY_WRITES])?;
+        scripts.push(gateway_script(reply));
     }
-    let mut script = ready_script();
-    script.expect_hang(b"GW\r");
-    let mut host = FakeHost::new([script]);
-    let report = observe_control(
-        &mut host,
-        &place(),
-        DEFAULT_BAUD,
-        Expectation::default(),
-        &AtomicBool::new(false),
-    )
-    .await;
-    assert!(matches!(
-        report.outcome,
-        ReadinessOutcome::Failed(ReadinessError::Cat(Error::Timeout { .. }))
-    ));
-    host.assert_wire(&[GATEWAY_WRITES])?;
+    for script in scripts {
+        let mut host = FakeHost::new([script, gateway_script(b"GW 0\r")]);
+        let report = gateway_readiness(&mut host, &AtomicBool::new(false)).await?;
+        assert!(report.succeeded(), "{report:?}");
+        let failed = report.attempts.first().ok_or("no first attempt")?;
+        let failed = failed.connection.as_ref().ok_or("no first connection")?;
+        assert_eq!(failed.gateway, None);
+        assert!(failed.released(), "{failed:?}");
+        host.assert_wire(&[GATEWAY_WRITES, GATEWAY_WRITES])?;
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn identity_mismatch_or_failure_never_sends_the_gateway_query() -> TestResult {
-    let expected = identity()?;
+async fn another_radio_is_not_asked_for_its_gateway() -> TestResult {
     for (firmware, radio_type) in [
         (b"FV 1.03\r".as_slice(), b"TY K,2,1\r".as_slice()),
         (b"FV 1.02\r", b"TY J,2,1\r"),
     ] {
         let mut host = FakeHost::new([identity_script(firmware, radio_type)]);
-        let report = observe_control(
-            &mut host,
-            &place(),
-            DEFAULT_BAUD,
-            Expectation {
-                identity: Some(&expected),
-                gateway: Some(DvGatewayMode::Off),
-            },
-            &AtomicBool::new(false),
-        )
-        .await;
-        assert!(matches!(
-            report.outcome,
-            ReadinessOutcome::Failed(ReadinessError::IdentityMismatch { .. })
-        ));
+        let report = gateway_readiness(&mut host, &AtomicBool::new(false)).await?;
+        let error = report.last_error();
+        assert!(
+            matches!(error, Some(ReadinessError::IdentityMismatch { .. })),
+            "{error:?}"
+        );
         host.assert_wire(&[IDENTITY_WRITES])?;
     }
-    let mut script = MockTransport::new();
-    script.expect(b"ID\r", b"ID OTHER\r");
-    let mut host = FakeHost::new([script]);
-    let report = observe_control(
-        &mut host,
-        &place(),
-        DEFAULT_BAUD,
-        Expectation::default(),
-        &AtomicBool::new(false),
-    )
-    .await;
-    assert!(matches!(
-        report.outcome,
-        ReadinessOutcome::Failed(ReadinessError::Cat(_))
-    ));
-    host.assert_wire(&[&[b"ID\r"]])?;
     Ok(())
 }
 
 #[tokio::test]
-async fn observation_cancellation_stops_at_the_next_query_and_still_closes() -> TestResult {
-    let mut unopened = FakeHost::new([MockTransport::new()]);
-    let report = observe_control(
-        &mut unopened,
-        &place(),
-        DEFAULT_BAUD,
-        Expectation::default(),
-        &AtomicBool::new(true),
-    )
-    .await;
-    assert!(matches!(report.outcome, ReadinessOutcome::Cancelled));
-    assert!(report.connection.is_none());
-    assert!(report.released());
-    unopened.assert_wire(&[])?;
+async fn cancellation_before_or_during_the_gateway_query_still_closes() -> TestResult {
     for (trigger, writes) in [
         (b"TY\r".as_slice(), IDENTITY_WRITES),
         (b"GW\r", GATEWAY_WRITES),
@@ -934,62 +781,26 @@ async fn observation_cancellation_stops_at_the_next_query_and_still_closes() -> 
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut host = FakeHost::new([gateway_script(b"GW 0\r")]);
         host.first()?.cancel_on_write = Some((trigger.to_vec(), Arc::clone(&cancelled)));
-        let report = observe_control(
-            &mut host,
-            &place(),
-            DEFAULT_BAUD,
-            Expectation::default(),
-            &cancelled,
-        )
-        .await;
-        assert!(
-            matches!(report.outcome, ReadinessOutcome::Cancelled),
-            "{trigger:?}"
-        );
-        assert!(report.observed().is_none());
-        assert!(report.released());
+        let report = gateway_readiness(&mut host, &cancelled).await?;
+        assert_eq!(report.ending, ReadinessEnding::Cancelled, "{trigger:?}");
+        assert!(report.released(), "{report:?}");
         host.assert_wire(&[writes])?;
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn a_failed_close_replaces_a_match_but_never_an_earlier_failure() -> TestResult {
-    for (reply, mismatch) in [(b"GW 0\r".as_slice(), false), (b"GW 2\r", true)] {
-        let mut host = FakeHost::new([gateway_script(reply)]);
-        host.first()?.fault = Fault::Close;
-        let report = observe_control(
-            &mut host,
-            &place(),
-            DEFAULT_BAUD,
-            Expectation {
-                identity: None,
-                gateway: Some(DvGatewayMode::Off),
-            },
-            &AtomicBool::new(false),
-        )
-        .await;
-        if mismatch {
-            assert!(matches!(
-                report.outcome,
-                ReadinessOutcome::Failed(ReadinessError::GatewayMismatch { .. })
-            ));
-        } else {
-            assert!(matches!(
-                report.outcome,
-                ReadinessOutcome::Failed(ReadinessError::Close)
-            ));
-        }
-        assert!(!report.released());
-        assert!(matches!(
-            report
-                .connection
-                .as_ref()
-                .and_then(|connection| connection.close.as_ref()),
-            Some(Err(CloseFailure::Transport(_)))
-        ));
-        host.assert_wire(&[GATEWAY_WRITES])?;
-    }
+async fn a_failed_close_does_not_hide_an_earlier_failure() -> TestResult {
+    let mut host = FakeHost::new([gateway_script(b"GW 2\r")]);
+    host.first()?.fault = Fault::Close;
+    let report = gateway_readiness(&mut host, &AtomicBool::new(false)).await?;
+    let error = report.last_error();
+    assert!(
+        matches!(error, Some(ReadinessError::GatewayMismatch { .. })),
+        "{error:?}"
+    );
+    assert!(!report.released(), "{report:?}");
+    host.assert_wire(&[GATEWAY_WRITES])?;
     Ok(())
 }
 
@@ -1067,7 +878,7 @@ fn the_attempt_allowances_cover_their_exchanges_and_the_close() {
 #[tokio::test]
 async fn a_required_gateway_is_read_on_the_connection_whose_identity_matched() -> TestResult {
     let mut host = FakeHost::new([silent_script(), gateway_script(b"GW 0\r")]);
-    let report = gateway_readiness(&mut host, DvGatewayMode::Off).await?;
+    let report = gateway_readiness(&mut host, &AtomicBool::new(false)).await?;
     assert!(report.succeeded(), "{report:?}");
     host.assert_wire(&[&[b"ID\r"], GATEWAY_WRITES])?;
     let matched = report
@@ -1082,7 +893,7 @@ async fn a_required_gateway_is_read_on_the_connection_whose_identity_matched() -
 #[tokio::test]
 async fn a_required_gateway_mismatch_ends_readiness_without_another_open() -> TestResult {
     let mut host = FakeHost::new([gateway_script(b"GW 2\r")]);
-    let report = gateway_readiness(&mut host, DvGatewayMode::Off).await?;
+    let report = gateway_readiness(&mut host, &AtomicBool::new(false)).await?;
     assert_eq!(report.ending, ReadinessEnding::Failed);
     assert!(
         matches!(
@@ -1109,7 +920,7 @@ async fn a_required_gateway_reserves_its_larger_attempt_allowance() -> TestResul
     );
     let mut host = FakeHost::new([gateway_script(b"GW 0\r")]);
     host.enumeration_cost = cost;
-    let report = gateway_readiness(&mut host, DvGatewayMode::Off).await?;
+    let report = gateway_readiness(&mut host, &AtomicBool::new(false)).await?;
     assert!(
         matches!(
             report.attempts.first().map(|attempt| &attempt.outcome),

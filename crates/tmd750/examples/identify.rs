@@ -1,5 +1,5 @@
-//! Print which radio this is: its model, firmware and type, its serial number and its
-//! clock. Nothing is changed.
+//! Print which radio this is: its model, firmware and type, its serial number
+//! and its clock. Nothing is changed.
 //!
 //! Run: `cargo run -p kenwood-tmd750 --example identify`
 

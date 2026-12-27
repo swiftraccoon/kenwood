@@ -1,6 +1,7 @@
 //! Terminal Mode in one call.
 
-use mmdvm::probe::probe_version;
+use kenwood_transport::Transport;
+use mmdvm::probe::{ProbeError, probe_version};
 
 use super::*;
 use crate::radio::readiness::{READINESS_BUDGET, SETTLE_QUIET};
@@ -8,10 +9,10 @@ use crate::settings::ChangeReport;
 use crate::tm_d750::simulator::MAIN_UNIT_IS_BACK;
 use crate::types::DvGatewayMode;
 
+mod run;
+
 /// What the modem says it is.
-pub(super) async fn version(
-    modem: &mut <Computer as ControlHost>::Connection,
-) -> Result<String, Box<dyn std::error::Error>> {
+pub(super) async fn version(modem: &mut impl Transport) -> Result<String, ProbeError> {
     let version = probe_version(modem, Duration::from_secs(1)).await?;
     Ok(version.description().to_owned())
 }

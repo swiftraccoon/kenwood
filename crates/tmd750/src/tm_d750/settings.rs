@@ -78,8 +78,8 @@ impl<H: ControlHost> TmD750<H> {
     ///
     /// A change that takes the connection in use away from commands
     /// ([`Settings::port_taken_by`]) needs [`Change::allow_disconnect`]. The call
-    /// then returns when the change is written, while the radio starts again. Give it
-    /// half a minute before you connect to another of its ports. Over Bluetooth,
+    /// then returns when the change is written, while the radio starts again. Give
+    /// it half a minute before you connect to another of its ports. Over Bluetooth,
     /// turning Bluetooth off uses programming mode, because the radio confirms it
     /// there before the connection ends.
     ///

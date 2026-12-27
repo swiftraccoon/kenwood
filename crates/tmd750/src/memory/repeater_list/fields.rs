@@ -15,15 +15,15 @@ const WIDE_OFFSETS_FROM_HZ: u32 = 500_000_000;
 /// The highest stored number of a time zone, UTC+14:00.
 const MAX_QUARTER_HOURS: u8 = 112;
 
-/// Whether the radio can store a frequency or an offset as it is: it has steps of
-/// 5 and of 6.25 kHz.
+/// Whether the radio can store a frequency or an offset as it is: it has steps
+/// of 5 and of 6.25 kHz.
 const fn is_on_a_step(hertz: u32) -> bool {
     hertz.is_multiple_of(5_000) || hertz.is_multiple_of(6_250)
 }
 
 /// The step that is nearest to `hertz`, as the radio rounds a frequency or an
-/// offset in a list file. Of two that are equally near it takes one of 5 kHz, and
-/// the lower one.
+/// offset in a list file. Of two that are equally near it takes one of 5 kHz,
+/// and the lower one.
 pub(in crate::memory) fn nearest_step(hertz: u32) -> u32 {
     let around = [5_000, 6_250].map(|step| {
         let below = hertz - hertz % step;
@@ -126,8 +126,8 @@ impl fmt::Display for RepeaterFrequency {
     }
 }
 
-/// How far from its frequency a repeater listens: 0 to 99.995 MHz, a multiple of
-/// 5 or of 6.25 kHz.
+/// How far from its frequency a repeater listens: 0 to 99.995 MHz, a multiple
+/// of 5 or of 6.25 kHz.
 ///
 /// Below 500 MHz a repeater can have at most 59.995 MHz, which
 /// [`RepeaterFrequency::max_offset`] tells.
@@ -273,8 +273,9 @@ pub struct RepeaterPosition {
 /// Which radios take the repeater from a list file, with the names of the three
 /// columns.
 ///
-/// A radio looks at the column of the [part of the world](kenwood_card::repeater_list::Market)
-/// for which it was made. In the memory of a radio the three say nothing more.
+/// A radio looks at the column of the
+/// [part of the world](kenwood_card::repeater_list::Market) for which it was
+/// made. In the memory of a radio the three say nothing more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct RepeaterModels {
     /// The column `TH-D74A`: the radios for the Americas.
@@ -421,8 +422,8 @@ table_index!(RegionIndex, u8, 6, "world region");
 table_index!(CountryIndex, u8, 150, "country");
 table_index!(GroupIndex, u16, 300, "group");
 
-/// Where the radio lists a repeater: Menu 210 asks for a world region, then for a
-/// country, then for a group, and shows the repeaters of the group.
+/// Where the radio lists a repeater: Menu 210 asks for a world region, then for
+/// a country, then for a group, and shows the repeaters of the group.
 ///
 /// [`RepeaterNames`](super::RepeaterNames) has the names, and finds a place by
 /// them.
@@ -436,8 +437,8 @@ pub struct RepeaterPlace {
     pub group: GroupIndex,
 }
 
-/// A part of the repeater list: the repeaters that the radio shows below one line of
-/// Menu 210.
+/// A part of the repeater list: the repeaters that the radio shows below one
+/// line of Menu 210.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RepeaterArea {
     /// The repeaters of a world region.

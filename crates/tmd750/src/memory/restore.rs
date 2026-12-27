@@ -22,26 +22,26 @@
 //!
 //! # What is restored
 //!
-//! What a standard backup reads: the settings of all six profiles, the channels,
-//! the lists and the state of the bands. A [`MemoryPart`] is restored besides
-//! when it is asked for.
+//! What a standard backup reads: the settings of all six profiles, the
+//! channels, the lists and the state of the bands. A [`MemoryPart`] is restored
+//! besides when it is asked for.
 //!
-//! A restore never makes the radio send an APRS message. One that was being sent
-//! when the configuration was saved ([`MessageState::Sending`]) keeps the state
-//! that it has in the radio, and becomes [`MessageState::NotAcknowledged`] when
-//! the list there does not have it.
+//! A restore never makes the radio send an APRS message. One that was being
+//! sent when the configuration was saved ([`MessageState::Sending`]) keeps the
+//! state that it has in the radio, and becomes
+//! [`MessageState::NotAcknowledged`] when the list there does not have it.
 //!
-//! The settings of the operating modes ([`MenuWritePolicy::OperatingMode`]) keep
-//! the value that the radio has, unless [`OperatingModes::Restore`] asks for
-//! them. They decide which profile is in use, what the radio transmits by
+//! The settings of the operating modes ([`MenuWritePolicy::OperatingMode`])
+//! keep the value that the radio has, unless [`OperatingModes::Restore`] asks
+//! for them. They decide which profile is in use, what the radio transmits by
 //! itself, how it connects to other devices and when it turns itself off.
 //!
 //! These always stay as they are in the radio:
 //!
 //! - The list of the recorded voice messages. The recordings are not part of a
 //!   backup, so the list of another day would not fit them.
-//! - The D-STAR data mode, which the keys `[F]` and `[FROM]` turn on and off. In
-//!   it the radio transmits what a computer writes to the port of Menu 985.
+//! - The D-STAR data mode, which the keys `[F]` and `[FROM]` turn on and off.
+//!   In it the radio transmits what a computer writes to the port of Menu 985.
 //! - Whether the radio starts as a cross-band repeater or for wireless remote
 //!   control. It does not enter programming mode then.
 //!

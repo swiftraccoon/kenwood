@@ -38,8 +38,8 @@ async fn every_profile_keeps_its_settings() -> TestResult {
     .await
 }
 
-/// Whether the radio stays as it is in use: silent, in its profile, and connected. A
-/// profile that is not in use can have every value.
+/// Whether the radio stays as it is in use: silent, in its profile, and
+/// connected. A profile that is not in use can have every value.
 fn is_tried(change: &Change, in_use: Profile) -> bool {
     let keeps_the_radio = !matches!(
         change.setting(),

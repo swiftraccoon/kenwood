@@ -143,8 +143,8 @@ fn add_digital_fields(add: &mut Add<'_>) -> TestResult {
     Ok(())
 }
 
-/// Whether a VFO takes the record. The 8.33 kHz step is for receiving in the air
-/// band.
+/// Whether a VFO takes the record. The 8.33 kHz step is for receiving in the
+/// air band.
 fn fits_a_vfo(record: &CatChannelRecord) -> bool {
     let is_air_band = record.receive_frequency.as_hz() < 136_000_000;
     (is_air_band || record.receive_step != StepSize::Hz8330) && record.cross_tone.as_raw() <= 3
@@ -155,8 +155,8 @@ const fn fits_a_channel(record: &CatChannelRecord) -> bool {
     record.cross_tone.as_raw() <= 8
 }
 
-/// A band takes every record of [`variants`], and both ends of each frequency range
-/// that it receives. The band starts in VFO mode.
+/// A band takes every record of [`variants`], and both ends of each frequency
+/// range that it receives. The band starts in VFO mode.
 pub(crate) async fn a_vfo_takes_every_record<T: Transport>(
     radio: &mut Radio<T>,
     band: Band,
@@ -227,8 +227,8 @@ struct Written {
 /// The channels that [`channels_hold_every_record`] stored, by number.
 pub(crate) struct Stored(BTreeMap<u16, Written>);
 
-/// Records for memory channels: every range, different frequencies for receiving
-/// and transmitting, and as many variants as there is room for.
+/// Records for memory channels: every range, different frequencies for
+/// receiving and transmitting, and as many variants as there is room for.
 fn channel_records() -> Result<Vec<CatMemoryChannelRecord>, Failure> {
     let mut records = Vec::new();
     for hz in RANGES.into_iter().flatten() {
@@ -257,8 +257,8 @@ fn channel_records() -> Result<Vec<CatMemoryChannelRecord>, Failure> {
     Ok(channels.collect())
 }
 
-/// What a channel holds before [`store`] writes to it: every third the plain record,
-/// and the others nothing.
+/// What a channel holds before [`store`] writes to it: every third the plain
+/// record, and the others nothing.
 fn before(number: u16) -> Result<Option<CatMemoryChannelRecord>, Failure> {
     if number.is_multiple_of(3) {
         let record = CatMemoryChannelRecord::from_channel(plain(146_520_000)?, false);
@@ -297,8 +297,8 @@ async fn store<T: Transport>(
     Ok(stored)
 }
 
-/// Recall channels on a band, and compare what it shows: all that differ in their
-/// frequencies, and a part of the others.
+/// Recall channels on a band, and compare what it shows: all that differ in
+/// their frequencies, and a part of the others.
 async fn recall<T: Transport>(
     radio: &mut Radio<T>,
     band: Band,
@@ -323,8 +323,8 @@ async fn recall<T: Transport>(
     Ok(())
 }
 
-/// The regular channels take every record, both bands recall them, and three are
-/// cleared again. [`Stored::compare`] checks the memory after that.
+/// The regular channels take every record, both bands recall them, and three
+/// are cleared again. [`Stored::compare`] checks the memory after that.
 pub(crate) async fn channels_hold_every_record<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -344,8 +344,8 @@ pub(crate) async fn channels_hold_every_record<T: Transport>(
 }
 
 impl Stored {
-    /// Compare the channels in the memory with those that the library stores for the
-    /// same records.
+    /// Compare the channels in the memory with those that the library stores for
+    /// the same records.
     pub(crate) fn compare(&self, memory: &Configuration, findings: &mut Findings) -> TestResult {
         let channels = Channels::read(memory)?;
         let mut own = channels.clone();
@@ -367,8 +367,8 @@ impl Stored {
     }
 }
 
-/// The channels that hold the ends of a program scan are written by command. The
-/// priority channel is not.
+/// The channels that hold the ends of a program scan are written by command.
+/// The priority channel is not.
 pub(crate) async fn program_scan_channels_are_written<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,

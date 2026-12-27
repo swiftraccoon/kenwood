@@ -1,9 +1,9 @@
 //! A programming session for one call, on a task of its own.
 //!
 //! The task owns the open connection. A call that is dropped halfway so leaves
-//! nothing in programming mode: the task sees that nobody waits for it, ends the
-//! session in order and closes the port. The position is read on a task, too,
-//! which ends what the radio sends for it.
+//! nothing in programming mode: the task sees that nobody waits for it, ends
+//! the session in order and closes the port. The position is read on a task,
+//! too, which ends what the radio sends for it.
 
 use std::any::Any;
 use std::io;
@@ -25,7 +25,7 @@ use crate::radio::session::{
     Access, Attendant, Finished, Request, SessionExit, SessionReport, Writes, read_then_write,
 };
 use crate::radio::{Identity, Radio};
-use crate::settings::{Change, Setting, Settings};
+use crate::settings::{Change, Settings};
 use crate::types::{DvGatewayMode, Page};
 
 /// What a call has made of the memory, beside what is to be written.
@@ -136,24 +136,12 @@ const fn written(report: &SessionReport) -> Written {
     }
 }
 
-/// DV Gateway Mode of these settings.
-fn gateway_of(settings: &Settings) -> Option<DvGatewayMode> {
-    let value = settings.get(Setting::DvGatewayMode);
-    [
-        ("Off", DvGatewayMode::Off),
-        ("Direct Mode", DvGatewayMode::Direct),
-        ("Terminal Mode", DvGatewayMode::Terminal),
-    ]
-    .into_iter()
-    .find_map(|(name, mode)| (value == name).then_some(mode))
-}
-
 impl<H: ControlHost> TmD750<H> {
-    /// Run one programming session, and return what `prepare` made and the file that
-    /// was saved, when the radio answers commands again.
+    /// Run one programming session, and return what `prepare` made and the file
+    /// that was saved, when the radio answers commands again.
     ///
-    /// It does not wait for the radio when the session was stopped, or when the port
-    /// takes no commands any more with the new settings
+    /// It does not wait for the radio when the session was stopped, or when the
+    /// port takes no commands any more with the new settings
     /// ([`Settings::port_taken_by`]).
     ///
     /// # Panics
@@ -198,8 +186,8 @@ impl<H: ControlHost> TmD750<H> {
             .await
     }
 
-    /// Read the position over `radio`, and give that back. When this call is dropped,
-    /// the radio still stops sending the data of its receiver.
+    /// Read the position over `radio`, and give that back. When this call is
+    /// dropped, the radio still stops sending the data of its receiver.
     pub(super) async fn position_over(
         &mut self,
         mut radio: Radio<H::Connection>,
@@ -219,8 +207,8 @@ impl<H: ControlHost> TmD750<H> {
         })
     }
 
-    /// Run `task` to its end, also when this call is dropped, and return what it sends
-    /// to `result`. The next call waits for it.
+    /// Run `task` to its end, also when this call is dropped, and return what it
+    /// sends to `result`. The next call waits for it.
     ///
     /// `None` when the runtime has ended the task.
     ///
@@ -285,7 +273,11 @@ impl<H: ControlHost> TmD750<H> {
             let gateway = match written {
                 Written::Nothing => report.gateway,
                 Written::Partly => None,
-                Written::Everything => after.as_ref().and_then(gateway_of),
+                // How the radio starts with a value without a name is not known.
+                Written::Everything => after
+                    .as_ref()
+                    .map(Settings::dv_gateway_mode)
+                    .filter(|mode| !matches!(mode, DvGatewayMode::Unnamed(_))),
             };
             self.await_restart(report.identity.clone(), gateway).await
         };
@@ -322,8 +314,8 @@ impl<H: ControlHost> TmD750<H> {
         .into())
     }
 
-    /// Whether the radio took commands with the settings `before` on the connection in
-    /// use, and takes none there with those `after`.
+    /// Whether the radio took commands with the settings `before` on the connection
+    /// in use, and takes none there with those `after`.
     fn is_taken(&self, before: Option<&Settings>, after: Option<&Settings>) -> bool {
         let taken = |settings: Option<&Settings>| {
             settings.and_then(|settings| settings.port_taken_by(self.endpoint.interface()?))

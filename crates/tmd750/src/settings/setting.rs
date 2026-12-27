@@ -152,7 +152,8 @@ impl Setting {
     }
 }
 
-/// The words of `text` in lower case. Anything but a letter or a digit ends one.
+/// The words of `text` in lower case. Anything but a letter or a digit ends
+/// one.
 fn words_of(text: &str) -> impl Iterator<Item = String> {
     text.split(|character: char| !character.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -220,8 +221,8 @@ debug_is_message!(UnknownSetting);
 
 /// Text that names no single setting.
 ///
-/// Its message lists the settings that may have been meant, or says how else the
-/// menu with that number is reached.
+/// Its message lists the settings that may have been meant, or says how else
+/// the menu with that number is reached.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UnknownSetting {
     menu: Option<Menu>,

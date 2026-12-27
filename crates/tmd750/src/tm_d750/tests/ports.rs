@@ -145,8 +145,8 @@ async fn a_port_with_another_name_after_the_restart_is_kept() -> TestResult {
     Ok(())
 }
 
-/// Every mode of Menu 650 leaves a port that takes commands, as long as Menu 986
-/// names another one.
+/// Every mode of Menu 650 leaves a port that takes commands, as long as Menu
+/// 986 names another one.
 #[tokio::test(start_paused = true)]
 async fn settings_are_written_in_every_gateway_mode() -> TestResult {
     let folder = Folder::new()?;

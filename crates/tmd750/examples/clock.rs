@@ -1,7 +1,9 @@
 //! Set the clock of the radio from that of the computer.
 //!
-//! The argument is how far the local time is ahead of UTC, in hours and minutes, such
-//! as `-0400` or `+0530`. Without it the clock gets UTC.
+//! The argument is how far the local time is ahead of UTC, in hours and
+//! minutes, such as `-0400` or `+0530`. Without it the clock gets UTC. The
+//! radio counts the seconds of the current minute by itself, so they are right
+//! from the next full minute on.
 //!
 //! Run: `cargo run -p kenwood-tmd750 --example clock -- $(date +%z)`
 

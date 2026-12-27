@@ -111,8 +111,8 @@ async fn what_comes_around_the_answer_to_the_id_is_discarded() -> TestResult {
     Ok(())
 }
 
-/// While the radio scans, it refuses the first change and ends the scan. For up to
-/// 20 ms after that it refuses others, too.
+/// While the radio scans, it refuses the first change and ends the scan. For up
+/// to 20 ms after that it refuses others, too.
 #[tokio::test(start_paused = true)]
 async fn a_change_that_is_not_available_is_sent_again_once() -> TestResult {
     let mut radio = identified(&[
@@ -199,7 +199,8 @@ async fn an_id_takes_the_second_answer_after_a_change_of_the_volume() -> TestRes
     Ok(())
 }
 
-/// What a stopped program has left at the port stands in front of the first `ID`.
+/// What a stopped program has left at the port stands in front of the first
+/// `ID`.
 #[tokio::test(start_paused = true)]
 async fn identify_asks_again_after_a_refusal() -> TestResult {
     for refusal in ["?\r", "N\r"] {
@@ -265,8 +266,9 @@ async fn identify_brings_the_connection_back_after_a_timeout() -> TestResult {
     Ok(())
 }
 
-/// A connection where nothing answers is found out soon. A radio that has answered
-/// gets more time, because it can be busy with a program at another port.
+/// A connection where nothing answers is found out soon. A radio that has
+/// answered gets more time, because it can be busy with a program at another
+/// port.
 #[tokio::test(start_paused = true)]
 async fn a_reply_has_less_time_while_the_radio_is_silent() -> TestResult {
     let mut radio = connected(&[&[("ID", "")], IDENTITY, &[("GW", ""), ("ID", "")]].concat());
@@ -311,8 +313,8 @@ async fn the_limit_of_the_caller_holds_for_the_first_reply_too() -> TestResult {
     Ok(())
 }
 
-/// The reply comes after `delay`. The future that waits for it is dropped before
-/// that.
+/// The reply comes after `delay`. The future that waits for it is dropped
+/// before that.
 async fn drop_a_reading(
     delay: Duration,
     script: Script<'_>,
@@ -403,8 +405,8 @@ async fn identify_after_a_dropped_method_does_not_wait_for_its_reply() -> TestRe
     Ok(())
 }
 
-/// D-STAR data comes in at the port that takes the commands, with or without a line
-/// end.
+/// D-STAR data comes in at the port that takes the commands, with or without a
+/// line end.
 #[tokio::test(start_paused = true)]
 async fn dstar_data_around_a_reply_is_kept_for_the_caller() -> TestResult {
     let cases: [(&[u8], &[&[u8]]); 5] = [

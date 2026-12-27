@@ -217,8 +217,8 @@ async fn any_number_of_stale_lines_is_discarded_before_the_deadline() -> TestRes
     Ok(())
 }
 
-/// Lines that have arrived by the deadline are read after it, but not for ever when
-/// more of them keep coming.
+/// Lines that have arrived by the deadline are read after it, but not for ever
+/// when more of them keep coming.
 #[tokio::test(start_paused = true)]
 async fn stale_lines_after_the_deadline_end_the_command() -> TestResult {
     let line = b"GP 1,0\r".to_vec();

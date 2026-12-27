@@ -25,16 +25,17 @@
 //!
 //! # What an import at the radio does
 //!
-//! With Menu 810 the radio puts the bytes of a file in place of its settings, its
-//! channels and its lists. It takes all of them, those too that nobody read from a
-//! radio. After the import of a file that [`D750File::from_configuration`] made
-//! from a standard backup, the settings and channels of the backup are in the
-//! radio, but the position memory, the paired Bluetooth devices and the Wi-Fi
-//! networks are lost.
+//! With Menu 810 the radio puts the bytes of a file in place of its settings,
+//! its channels and its lists. It takes all of them, those too that nobody read
+//! from a radio. After the import of a file that
+//! [`D750File::from_configuration`] made from a standard backup, the settings
+//! and channels of the backup are in the radio, but the position memory, the
+//! paired Bluetooth devices and the Wi-Fi networks are lost.
 //!
-//! [`Configuration::missing_for_import`] lists what a file would lack. A file is
-//! safe to import when that is empty, which takes what [`card_import`] lists. The
-//! radio keeps its histories and its start-up pictures, whatever the file holds.
+//! [`Configuration::missing_for_import`] lists what a file would lack. A file
+//! is safe to import when that is empty, which takes what [`card_import`]
+//! lists. The radio keeps its histories and its start-up pictures, whatever the
+//! file holds.
 //!
 //! No file that was made here has been imported with Menu 810. The firmware was
 //! tried in an emulator: programming mode put the bytes of such files into its
@@ -350,8 +351,8 @@ fn type_code(radio_type: &RadioType) -> Result<u8, FileError> {
     }
 }
 
-/// The bytes that tell a radio how to start, each with its address and its value
-/// in a radio that starts as usual. No standard backup reads them.
+/// The bytes that tell a radio how to start, each with its address and its
+/// value in a radio that starts as usual. No standard backup reads them.
 fn start_bytes() -> impl Iterator<Item = (usize, u8)> {
     let profiles = Profile::ALL.map(|profile| (0x5_0000 + profile.offset() as usize, 0));
     [(6, 0), (7, 0xFF)].into_iter().chain(profiles)

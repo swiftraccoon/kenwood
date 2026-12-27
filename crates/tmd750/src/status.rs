@@ -2,9 +2,9 @@
 //!
 //! [`Status`] holds what an operator sees on the panel: the frequency, mode,
 //! channel and signal of both bands, their power, squelch and volume, and the
-//! state of the TNC, VOX, DV Gateway, GPS and Bluetooth. [`TmD750::watch`] reads
-//! it and then reports each [`StatusEvent`], whether the change was made at the
-//! radio, over another connection or by this program:
+//! state of the TNC, VOX, DV Gateway, GPS and Bluetooth. [`TmD750::watch`]
+//! reads it and then reports each [`StatusEvent`], whether the change was made
+//! at the radio, over another connection or by this program:
 //!
 //! ```no_run
 //! use kenwood_tmd750::{StatusEvent, TmD750};
@@ -32,32 +32,32 @@
 //! # What it can and cannot show
 //!
 //! The radio does not report changes by itself. A [`LiveStatus`] asks for the
-//! values again and again, with commands that leave the radio in operation: for the
-//! frequency, mode, channel, squelch state and signal of both bands in every round,
-//! and for the other values in turn. What changes and changes back between two
-//! readings is not seen.
+//! values again and again, with commands that leave the radio in operation: for
+//! the frequency, mode, channel, squelch state and signal of both bands in
+//! every round, and for the other values in turn. What changes and changes back
+//! between two readings is not seen.
 //!
 //! No command tells whether the radio is transmitting, or whose D-STAR call it
 //! receives.
 //!
 //! # What to look out for
 //!
-//! - Stop following before another program reads or writes the radio in programming
-//!   mode, as [`TmD750::read_settings`] and [`TmD750::back_up`] do, even if it uses
-//!   another port of the radio. A reading that arrives just as programming mode
-//!   begins can take the answer that the other program waits for. That program fails
-//!   then, and the radio can stay in programming mode. Once it has begun, the radio
-//!   answers no reading and [`LiveStatus::next`] ends with a timeout. The few
-//!   readings that would end the transfer are sent only right after the answer to
-//!   another one.
-//! - The radio takes every reading for a sign of use. While they go on, it does not
-//!   turn itself off (Auto Power Off, Menu 991).
+//! - Stop following before another program reads or writes the radio in
+//!   programming mode, as [`TmD750::read_settings`] and [`TmD750::back_up`] do,
+//!   even if it uses another port of the radio. A reading that arrives just as
+//!   programming mode begins can take the answer that the other program waits
+//!   for. That program fails then, and the radio can stay in programming mode.
+//!   Once it has begun, the radio answers no reading and [`LiveStatus::next`]
+//!   ends with a timeout. The few readings that would end the transfer are sent
+//!   only right after the answer to another one.
+//! - The radio takes every reading for a sign of use. While they go on, it does
+//!   not turn itself off (Auto Power Off, Menu 991).
 //! - What other stations send as data in D-STAR calls comes in at the port that
-//!   Menu 985 names ([`Setting::DvInterface`]), and a line of it can look like a
-//!   reply. Let that menu name a port that no program uses for commands.
+//!   Menu 985 names ([`Setting::DvInterface`]), and a line of it can look like
+//!   a reply. Let that menu name a port that no program uses for commands.
 //!
-//! The first two were tried with firmware 1.02 and 1.03 running in an emulator, not
-//! on a radio. The third was not tried.
+//! The first two were tried with firmware 1.02 and 1.03 running in an emulator,
+//! not on a radio. The third was not tried.
 //!
 //! [`Setting::DvInterface`]: crate::Setting::DvInterface
 //! [`TmD750::back_up`]: crate::TmD750::back_up
@@ -89,9 +89,10 @@ mod tests;
 
 /// What the radio is doing, as far as its commands tell.
 ///
-/// [`TmD750::read_status`](crate::TmD750::read_status) and [`Radio::read_status`]
-/// read it, one value after the other, so that two values can be from slightly
-/// different moments. Its `Display` is the whole status in a few lines of text.
+/// [`TmD750::read_status`](crate::TmD750::read_status) and
+/// [`Radio::read_status`] read it, one value after the other, so that two
+/// values can be from slightly different moments. Its `Display` is the whole
+/// status in a few lines of text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     a: BandStatus,

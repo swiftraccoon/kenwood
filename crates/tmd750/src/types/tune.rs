@@ -6,8 +6,8 @@ use crate::types::{DcsCode, Frequency, OffsetFrequency, SelectableMode, StepSize
 /// A frequency with what is needed to talk on it.
 ///
 /// [`Radio::tune`](crate::Radio::tune) sets a band to it, and
-/// [`Radio::write_memory_channel`](crate::Radio::write_memory_channel) stores it
-/// as a memory channel.
+/// [`Radio::write_memory_channel`](crate::Radio::write_memory_channel) stores
+/// it as a memory channel.
 ///
 /// ```
 /// use kenwood_tmd750::types::{

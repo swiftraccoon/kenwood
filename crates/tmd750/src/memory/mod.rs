@@ -11,7 +11,6 @@
 //! | settings, by the names and values of the radio | [`settings`](crate::settings) |
 //! | the fields of the menu, by their names in the registry | [`menu_field`], [`Configuration::field`], [`Configuration::set_field`], [`MenuUpdatePlan`] |
 //! | the texts of the menu | [`TextSetting`] |
-//! | the settings of Reflector Terminal Mode | [`ReflectorTerminalPreflight`], [`TerminalPlan`] |
 //! | the memory, CALL, weather and APRS channels and the memory groups | [`Channels`] |
 //! | the VFO | [`vfo::VfoMemory`] |
 //! | the repeater and the destination of a band in DR mode | [`dr::DrSelection`] |
@@ -43,7 +42,6 @@
 //! | lists as files of the microSD card | [`card`] |
 //!
 //! [`MenuUpdatePlan`]: crate::MenuUpdatePlan
-//! [`TerminalPlan`]: crate::TerminalPlan
 //! [`TmD750::change_memory`]: crate::TmD750::change_memory
 //! [`TmD750::read_memory`]: crate::TmD750::read_memory
 //! [`TmD750::restore`]: crate::TmD750::restore
@@ -73,11 +71,6 @@ pub use schema::{FieldDescriptor, PatchPlanner, PatchSet};
 pub use startup_picture::{StartupPicture, StartupPictureError};
 pub use stored_text::{StoredText, StoredTextError};
 pub(crate) use stored_text::{decode_lossy, encode_text};
-pub use terminal::{
-    ReflectorTerminalPreflight, TerminalFinding, TerminalGatewayMode, TerminalGatewayRoute,
-    TerminalMode, TerminalMyCallsignIndex, TerminalPreflightError, TerminalUsbFunction,
-    TerminalUsbRoute,
-};
 pub use text::{TextError, TextMetadata, TextPreview, TextSetting};
 
 pub mod access_point;
@@ -108,7 +101,6 @@ pub mod rx_history;
 pub mod schema;
 pub mod startup_picture;
 mod stored_text;
-mod terminal;
 mod text;
 pub mod tx_history;
 pub mod vfo;

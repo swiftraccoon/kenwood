@@ -60,17 +60,18 @@ pub enum Failure {
     /// [`TmD750::stop_when`](crate::TmD750::stop_when) ended the call.
     #[error("stopped")]
     Stopped,
-    /// Another program is connected to the radio there, or this one is: a connection
-    /// from [`TmD750::connect`](crate::TmD750::connect) that was not dropped.
+    /// Another program is connected to the radio there, or this one is: a
+    /// connection from [`TmD750::connect`](crate::TmD750::connect) that was not
+    /// dropped.
     #[error("{port} is in use by another program, or by a connection that is still open here")]
     PortInUse {
         /// The name of the port, or the address of the paired radio.
         port: String,
     },
-    /// Another program has a USB port of the radio open besides the connection in use,
-    /// or this one does, such as the modem of
-    /// [`TmD750::start_terminal`](crate::TmD750::start_terminal). What is sent there
-    /// could end programming mode halfway, so the call did not begin.
+    /// Another program has a USB port of the radio open besides the connection in
+    /// use, or this one does, such as the modem of
+    /// [`TmD750::start_terminal`](crate::TmD750::start_terminal). What is sent
+    /// there could end programming mode halfway, so the call did not begin.
     #[error(
         "{port}, another USB port of the radio, is in use by another program, or by a connection \
          that is still open here"
@@ -79,14 +80,16 @@ pub enum Failure {
         /// The name of the port.
         port: String,
     },
-    /// No USB port of the radio is connected besides the connection in use, or several
-    /// could be it. [`TmD750::start_terminal`](crate::TmD750::start_terminal) needs one.
+    /// No USB port of the radio is connected besides the connection in use, or
+    /// several could be it.
+    /// [`TmD750::start_terminal`](crate::TmD750::start_terminal) needs one.
     #[error(
         "no other USB port of the radio was found: Terminal Mode makes one a modem, which takes no \
          commands"
     )]
     OtherPortMissing,
-    /// Terminal Mode is on, and the radio does not answer as a modem at this USB port.
+    /// Terminal Mode is on, and the radio does not answer as a modem at this USB
+    /// port.
     #[error("the radio has not answered as a modem at {port}")]
     NoModem {
         /// The name of the port.
@@ -114,8 +117,8 @@ pub enum Failure {
         /// Why.
         source: TransportError,
     },
-    /// This reset was asked for over Bluetooth, and would erase the paired devices of the
-    /// radio.
+    /// This reset was asked for over Bluetooth, and would erase the paired devices
+    /// of the radio.
     #[error(
         "a {kind} also erases the paired devices of the radio, so this computer could not reach it \
          over Bluetooth any more"
@@ -134,8 +137,8 @@ pub enum Failure {
     )]
     InProgrammingMode,
     /// The radio stopped answering, or the connection broke, while its memory was
-    /// read or written. [`TmD750Error::session`](super::TmD750Error::session) has the
-    /// error of the exchange that failed.
+    /// read or written. [`TmD750Error::session`](super::TmD750Error::session) has
+    /// the error of the exchange that failed.
     #[error("the radio stopped answering while its memory was read or written")]
     CutOff,
     /// The radio changed its memory after it was read, before anything was

@@ -20,12 +20,13 @@ const IN_USE_B: u32 = 0x5_2128;
 const MODE_A: u32 = 0x5_2152;
 const MODE_B: u32 = 0x5_2162;
 
-/// A repeater of the tests: the callsigns, the frequency and the offset in hertz,
-/// and the shift, 1 for minus and 2 for plus.
+/// A repeater of the tests: the callsigns, the frequency and the offset in
+/// hertz, and the shift, 1 for minus and 2 for plus.
 type Repeater = (&'static [u8; 8], &'static [u8; 8], u32, u32, u8);
 
-/// The repeater list of the tests. Slot 3 is above band A, slot 4 has no gateway,
-/// slot 5 is above both bands, and slot 6 has the callsign of slot 0 again.
+/// The repeater list of the tests. Slot 3 is above band A, slot 4 has no
+/// gateway, slot 5 is above both bands, and slot 6 has the callsign of slot 0
+/// again.
 const REPEATERS: [Repeater; 7] = [
     (b"W1AW   B", b"W1AW   G", 442_100_000, 5_000_000, 2),
     (b"W1AW   C", b"W1AW   G", 145_170_000, 600_000, 1),
@@ -64,8 +65,8 @@ fn list(kind: RepeaterListKind, repeaters: &[Repeater]) -> Fixture<RepeaterList>
     Ok(list)
 }
 
-/// A standard backup with these lists. Both bands of the profile are in VFO mode
-/// and have the DR records of a new radio.
+/// A standard backup with these lists. Both bands of the profile are in VFO
+/// mode and have the DR records of a new radio.
 fn memory() -> Fixture<Configuration> {
     let mut memory = standard(0)?;
     list(RepeaterListKind::Repeater, &REPEATERS)?.store(&mut memory)?;
@@ -390,8 +391,8 @@ fn what_the_radio_would_not_take_is_refused() -> TestResult {
     Ok(())
 }
 
-/// The radio falls back to the first entry of the list, and to the repeater when a
-/// route has no RPT2.
+/// The radio falls back to the first entry of the list, and to the repeater
+/// when a route has no RPT2.
 #[test]
 fn a_selection_that_the_radio_does_not_use_is_not_read() -> TestResult {
     let mut memory = memory()?;

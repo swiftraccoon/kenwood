@@ -1,8 +1,9 @@
-//! The lists that a standard backup leaves out, `.d750` files, and what a restore
-//! writes.
+//! The lists that a standard backup leaves out, `.d750` files, and what a
+//! restore writes.
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
 use kenwood_card as _;

@@ -33,8 +33,8 @@ impl<H: ControlHost> TmD750<H> {
     /// Stop the running call, or the next one, when `signal` ends, whatever it
     /// returns.
     ///
-    /// It is for one stop: call it again for another signal. With Ctrl-C the program
-    /// goes on after the call has failed with [`Failure::Stopped`]:
+    /// It is for one stop: call it again for another signal. With Ctrl-C the
+    /// program goes on after the call has failed with [`Failure::Stopped`]:
     ///
     /// ```no_run
     /// use kenwood_tmd750::TmD750;
@@ -67,11 +67,11 @@ impl<H: ControlHost> TmD750<H> {
 /// Stops the running call of the [`TmD750`] it came from, or the next one.
 ///
 /// The call ends with [`Failure::Stopped`](super::Failure::Stopped) at the next
-/// point where the radio can be left in order, before anything is written. It does
-/// not wait until the radio answers again; the next call does.
+/// point where the radio can be left in order, before anything is written. It
+/// does not wait until the radio answers again; the next call does.
 ///
-/// A call that has begun to write finishes and returns its result. The next one is
-/// stopped then.
+/// A call that has begun to write finishes and returns its result. The next one
+/// is stopped then.
 #[derive(Debug, Clone, Default)]
 pub struct StopHandle(Arc<Stop>);
 
@@ -92,8 +92,8 @@ impl StopHandle {
 
     /// Wait until someone asks for a stop, and take it: it stops no call then.
     ///
-    /// This is for a program that has given Ctrl-C to [`TmD750::stop_when`] and does
-    /// work of its own until Ctrl-C, such as with the modem of
+    /// This is for a program that has given Ctrl-C to [`TmD750::stop_when`] and
+    /// does work of its own until Ctrl-C, such as with the modem of
     /// [`TmD750::start_terminal`]. If it waited for Ctrl-C itself, the same Ctrl-C
     /// would stop its next call, too.
     ///

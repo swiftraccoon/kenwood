@@ -25,7 +25,6 @@
 //! | read pages | [`McpSession::read_page`], [`McpSession::read_regions`] |
 //! | write pages | [`McpSession::compare_exchange_pages`] |
 //! | write menu settings | [`menu::MenuUpdatePlan`](super::menu::MenuUpdatePlan) and [`McpSession::compare_exchange_menu_update`] |
-//! | enter or leave Reflector Terminal | [`terminal`](super::terminal) |
 //!
 //! [`regions`] says which parts of the memory can be read and written. They are
 //! those that Kenwood's program MCP-D750 transfers, and three lists that the
@@ -48,8 +47,8 @@
 //! - Every page that was written is read back, and what differs is written once
 //!   more.
 //!
-//! The radio may take longer for a write while it tidies its memory. The session
-//! waits up to [`WRITE_ANSWER_TIME`] and stays open meanwhile.
+//! The radio may take longer for a write while it tidies its memory. The
+//! session waits up to [`WRITE_ANSWER_TIME`] and stays open meanwhile.
 //!
 //! After an error [`McpSession::is_ready`] says whether the session can go on.
 //! If it can, end it with [`McpSession::exit`].
@@ -58,8 +57,8 @@
 //!
 //! The radio disconnects from USB and starts again. It answers commands 10 to
 //! 13 seconds after the exit, or up to 16 seconds if DV Gateway Mode was turned
-//! on or off, and over Bluetooth after 20 to 22 seconds. Close the connection and
-//! open a new one; [`readiness`](super::readiness) waits for the answer.
+//! on or off, and over Bluetooth after 20 to 22 seconds. Close the connection
+//! and open a new one; [`readiness`](super::readiness) waits for the answer.
 //!
 //! # What ends a session early
 //!
@@ -234,9 +233,10 @@ impl<T: Transport> Radio<T> {
 /// [`Self::exit`] ends programming mode; dropping the session does not, and
 /// [`Radio::mcp_session`] gets a dropped one back.
 ///
-/// When something is lost on the way, the session [finds out what the radio
-/// has](self#when-something-is-lost) and goes on. [`Self::is_ready`] says whether
-/// it can. When the radio answers nothing more, every method returns
+/// When something is lost on the way, the session
+/// [finds out what the radio has](self#when-something-is-lost) and goes on.
+/// [`Self::is_ready`] says whether it can. When the radio answers nothing more,
+/// every method returns
 /// [`McpError::RecoveryRequired`]: turn the radio off and on.
 #[derive(Debug)]
 pub struct McpSession<'a, T: Transport> {

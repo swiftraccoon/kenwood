@@ -1,8 +1,9 @@
-//! The host files of the memory card: the addresses of reflectors and repeaters.
+//! The host files of the memory card: the addresses of reflectors and
+//! repeaters.
 //!
-//! The radio takes these addresses from the internet, or from a file when the menu
-//! says `SD Card`: Menu 664 (Reflector Hosts) for [`ReflectorHosts`], Menu 681
-//! (Repeater Hosts) for [`RepeaterHosts`]. The files are in the folder
+//! The radio takes these addresses from the internet, or from a file when the
+//! menu says `SD Card`: Menu 664 (Reflector Hosts) for [`ReflectorHosts`], Menu
+//! 681 (Repeater Hosts) for [`RepeaterHosts`]. The files are in the folder
 //! `KENWOOD/TM-D750/DV_HOST` of the card and their names end in `.txt`.
 //!
 //! ```
@@ -26,8 +27,8 @@
 //! # Format
 //!
 //! Each line has a name, a tab and an address. Empty lines and those that begin
-//! with `#` say nothing. The radio skips every other line that has not this form,
-//! and does not say so:
+//! with `#` say nothing. The radio skips every other line that has not this
+//! form, and does not say so:
 //!
 //! | | [`ReflectorHosts`] | [`RepeaterHosts`] |
 //! |---|---|---|
@@ -39,15 +40,15 @@
 //! | last line | can lack its line feed | needs its line feed |
 //! | text | UTF-8 without a byte-order mark | UTF-8 |
 //!
-//! The radio reads the first 61,440 bytes of a file. It uses every line of a file
-//! that [`HostFile::to_bytes`] wrote.
+//! The radio reads the first 61,440 bytes of a file. It uses every line of a
+//! file that [`HostFile::to_bytes`] wrote.
 //!
 //! The manual allows a tab, a space or a comma in both files. Firmware 1.02 and
-//! 1.03 take no space in a file with repeaters, and 1.03 takes no comma in one with
-//! reflectors.
+//! 1.03 take no space in a file with repeaters, and 1.03 takes no comma in one
+//! with reflectors.
 //!
-//! The rules were tried with the firmware of the operation panel, 1.02 and 1.03,
-//! running in an emulator. No such file was used in a radio.
+//! The rules were tried with the firmware of the operation panel, 1.02 and
+//! 1.03, running in an emulator. No such file was used in a radio.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -59,7 +60,8 @@ use crate::types::DstarCallsign;
 
 use self::sealed::{Cells, Key, Line};
 
-/// The name of a reflector in a host file: `REF`, `DCS` or `XRF` and three digits.
+/// The name of a reflector in a host file: `REF`, `DCS` or `XRF` and three
+/// digits.
 ///
 /// ```
 /// use kenwood_tmd750::file::ReflectorName;
@@ -185,10 +187,11 @@ pub type ReflectorHosts = HostFile<ReflectorName>;
 /// The addresses of repeaters, for Menu 681 (Repeater Hosts) and the Repeater
 /// Monitor.
 ///
-/// The radio takes the callsign of the repeater up to its first space, and the first
-/// line that has this text anywhere in it. One line is therefore enough for all
-/// modules of a repeater, unless its callsign has seven characters: then the letter
-/// of the module follows without a space, and each module needs a line.
+/// The radio takes the callsign of the repeater up to its first space, and the
+/// first line that has this text anywhere in it. One line is therefore enough
+/// for all modules of a repeater, unless its callsign has seven characters:
+/// then the letter of the module follows without a space, and each module needs
+/// a line.
 ///
 /// ```
 /// use kenwood_tmd750::file::RepeaterHosts;
@@ -369,8 +372,8 @@ impl RepeaterHosts {
     /// # Errors
     ///
     /// Returns [`HostFileError::Callsign`] for a callsign that begins with a space
-    /// or has no letter up to its first space, and [`HostFileError::AddressTooLong`]
-    /// for an address of more than 49 characters.
+    /// or has no letter up to its first space, and
+    /// [`HostFileError::AddressTooLong`] for an address of more than 49 characters.
     pub fn set(
         &mut self,
         repeater: DstarCallsign,
@@ -550,7 +553,8 @@ impl fmt::Display for SkippedLine {
     }
 }
 
-/// Why the radio skips a line of a host file. The first reason that holds is given.
+/// Why the radio skips a line of a host file. The first reason that holds is
+/// given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SkipReason {

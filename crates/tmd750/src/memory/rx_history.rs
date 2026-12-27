@@ -101,8 +101,8 @@ const SOUTH: u8 = 0x20;
 
 /// A D-STAR call that the radio received.
 ///
-/// Reading a list never fails because of a call: a field with bytes that make no
-/// sense is `None` or empty, and [`Self::to_bytes`] has the bytes.
+/// Reading a list never fails because of a call: a field with bytes that make
+/// no sense is `None` or empty, and [`Self::to_bytes`] has the bytes.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ReceivedCall {
     record: [u8; RX_HISTORY_RECORD_SIZE],

@@ -1,6 +1,6 @@
-//! The VFO memory of a profile: what each band uses, the frequency of its VFO, the
-//! one that each VFO band was tuned to last, and the limits of the VFO bands
-//! (Menu 100).
+//! The VFO memory of a profile: what each band uses, the frequency of its VFO,
+//! the one that each VFO band was tuned to last, and the limits of the VFO
+//! bands (Menu 100).
 //!
 //! Band A has four VFO bands and band B has six. Each of them keeps a record: a
 //! frequency with its mode, step, shift and tones. Tuning to a frequency in
@@ -21,7 +21,8 @@
 //! }
 //! ```
 //!
-//! A band is in one of four modes, and [`VfoMemory::tuning_mode`] says in which:
+//! A band is in one of four modes, and [`VfoMemory::tuning_mode`] says in
+//! which:
 //!
 //! | Mode | What the band uses, [`VfoMemory::in_use`] | Where to change it |
 //! |---|---|---|
@@ -31,8 +32,8 @@
 //! | DR | a repeater and a destination | [`DrSelection`](super::dr::DrSelection) |
 //!
 //! The VFO keeps its record in every mode, and [`VfoMemory::vfo`] and the calls
-//! that tune are about this record. At its start the radio reads the copies again
-//! from the channel and from the repeater.
+//! that tune are about this record. At its start the radio reads the copies
+//! again from the channel and from the repeater.
 //!
 //! # Stored format
 //!
@@ -63,12 +64,13 @@
 //! The VFO bands are in the order of [`VfoBand::ALL`]. The record of one has 40
 //! bytes, a [`StoredChannel`], and eight more without a known meaning, which
 //! are kept. Limits are two numbers in hertz and in whole megahertz: the lower
-//! limit, and the first frequency above the upper limit. A segment has the number
-//! of the step, and 0 for FM, 1 for DV or 2 for AM. Numbers are little-endian.
+//! limit, and the first frequency above the upper limit. A segment has the
+//! number of the step, and 0 for FM, 1 for DV or 2 for AM. Numbers are
+//! little-endian.
 //!
-//! In VFO mode the record in use counts: at its start the radio copies it to that
-//! of its VFO band. A frequency that the command `FQ` has set is not stored in the
-//! record of a VFO band when `FQ` then leads to another VFO band.
+//! In VFO mode the record in use counts: at its start the radio copies it to
+//! that of its VFO band. A frequency that the command `FQ` has set is not
+//! stored in the record of a VFO band when `FQ` then leads to another VFO band.
 
 use std::fmt;
 
@@ -139,10 +141,10 @@ fn type_k_shift(frequency: Frequency) -> Option<ShiftDirection> {
 
 /// A range of frequencies for which band B remembers a step and a mode.
 ///
-/// The radio remembers the step and the mode that are selected in a segment, and
-/// takes them again when band B is tuned to a frequency there. These are the
-/// segments that the official program knows for radio type `K`. Six of them, 7
-/// to 12, have the same range; the radio uses the first.
+/// The radio remembers the step and the mode that are selected in a segment,
+/// and takes them again when band B is tuned to a frequency there. These are
+/// the segments that the official program knows for radio type `K`. Six of
+/// them, 7 to 12, have the same range; the radio uses the first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StepSegment(u8);
 
@@ -1002,8 +1004,8 @@ const fn band_state(profile: Profile, band: Band) -> Region {
     }
 }
 
-/// The two bytes for the mode of `band`: whether it is in CALL mode, and the mode
-/// [`DR_MODE`] or another.
+/// The two bytes for the mode of `band`: whether it is in CALL mode, and the
+/// mode [`DR_MODE`] or another.
 pub(super) const fn tuning(profile: Profile, band: Band) -> Region {
     match band {
         Band::A => at(profile, 0x5_0152, 2),

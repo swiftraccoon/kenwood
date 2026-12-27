@@ -80,8 +80,9 @@ impl<H: ControlHost> TmD750<H> {
     /// Read the picture that the radio holds for its start-up screen, in the
     /// profile in use.
     ///
-    /// The radio shows it when it is turned on while [`Setting::CustomStartupScreen`]
-    /// is on. The tested radio, on which none had been stored, held a black one.
+    /// The radio shows it when it is turned on while
+    /// [`Setting::CustomStartupScreen`] is on. The tested radio, on which none had
+    /// been stored, held a black one.
     ///
     /// ```no_run
     /// use kenwood_tmd750::TmD750;

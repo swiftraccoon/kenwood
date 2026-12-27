@@ -22,8 +22,8 @@ async fn changes(live: &mut LiveStatus<Wire>) -> Result<Vec<String>, Error> {
     Ok(texts)
 }
 
-/// Poll `future` once and drop it, as `tokio::select!` does when another branch is
-/// ready.
+/// Poll `future` once and drop it, as `tokio::select!` does when another branch
+/// is ready.
 async fn once<F: Future>(future: F) -> Option<F::Output> {
     let mut future = pin!(future);
     std::future::poll_fn(|context| {
@@ -212,8 +212,8 @@ async fn an_event_has_the_band_and_both_values() -> TestResult {
     Ok(())
 }
 
-/// The parts of a channel record that have no event of their own are named one by
-/// one, and none is forgotten.
+/// The parts of a channel record that have no event of their own are named one
+/// by one, and none is forgotten.
 #[tokio::test(start_paused = true)]
 async fn every_detail_of_the_frequency_is_named() -> TestResult {
     let bench = Bench::new();
@@ -327,8 +327,8 @@ async fn a_band_may_leave_memory_mode_between_two_commands() -> TestResult {
     Ok(())
 }
 
-/// Commands and events are the same whether [`LiveStatus::next`] is awaited to its
-/// end or dropped at every point where it can be.
+/// Commands and events are the same whether [`LiveStatus::next`] is awaited to
+/// its end or dropped at every point where it can be.
 #[tokio::test(start_paused = true)]
 async fn dropping_next_loses_nothing() -> TestResult {
     let mut runs = Vec::new();
@@ -359,8 +359,8 @@ async fn dropping_next_loses_nothing() -> TestResult {
     Ok(())
 }
 
-/// A program that is busy with something else for longer than any deadline finds
-/// the reply that came in the meantime, even when it takes several reads.
+/// A program that is busy with something else for longer than any deadline
+/// finds the reply that came in the meantime, even when it takes several reads.
 #[tokio::test(start_paused = true)]
 async fn a_long_break_does_not_end_it() -> TestResult {
     let bench = Bench::new();
@@ -426,9 +426,9 @@ async fn every_value_has_its_turn() -> TestResult {
     Ok(())
 }
 
-/// While another program has the radio in programming mode, `FO` and `RA` end or
-/// disturb its transfer. They are sent only right after the answer to a command that
-/// does not, which the radio gives only in normal operation.
+/// While another program has the radio in programming mode, `FO` and `RA` end
+/// or disturb its transfer. They are sent only right after the answer to a
+/// command that does not, which the radio gives only in normal operation.
 #[tokio::test(start_paused = true)]
 async fn a_reading_that_could_end_a_transfer_follows_an_answer() -> TestResult {
     let bench = Bench::new();
@@ -504,8 +504,8 @@ async fn a_radio_that_does_not_answer_hears_no_more_readings() -> TestResult {
     Ok(())
 }
 
-/// The reply to one reading is lost, for example in the data of a D-STAR call. The
-/// answer to an `ID` shows that the radio is still there.
+/// The reply to one reading is lost, for example in the data of a D-STAR call.
+/// The answer to an `ID` shows that the radio is still there.
 #[tokio::test(start_paused = true)]
 async fn a_lost_reply_does_not_end_it() -> TestResult {
     let bench = Bench::new();
@@ -654,8 +654,8 @@ async fn a_lost_connection_ends_it() -> TestResult {
 const SENTENCE: &str = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47";
 const PACKET: &str = "N0CALL-7>APRS,WIDE1-1*:>on the air";
 
-/// What the radio sends by itself is reported when it comes: during a reading, in
-/// the pause after a round, and during a command of the caller.
+/// What the radio sends by itself is reported when it comes: during a reading,
+/// in the pause after a round, and during a command of the caller.
 #[tokio::test(start_paused = true)]
 async fn output_is_reported_as_it_comes() -> TestResult {
     let bench = Bench::new();
@@ -751,8 +751,8 @@ async fn a_slow_reply_is_waited_for() -> TestResult {
     Ok(())
 }
 
-/// A command of the caller that gets no answer ends it only if the radio answers
-/// nothing else either.
+/// A command of the caller that gets no answer ends it only if the radio
+/// answers nothing else either.
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_command_does_not_end_it() -> TestResult {
     for answers_id in [true, false] {

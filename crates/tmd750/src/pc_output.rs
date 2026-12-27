@@ -1,5 +1,5 @@
-//! What the radio sends by itself: GPS data, received packets, waypoints, and the
-//! data of D-STAR calls.
+//! What the radio sends by itself: GPS data, received packets, waypoints, and
+//! the data of D-STAR calls.
 //!
 //! Everything else that the radio sends is the reply to a command. These lines
 //! come without one, on the port that the radio's menu names. It calls them PC
@@ -32,10 +32,11 @@ use nmea_codec::Sentence;
 ///
 /// # D-STAR data
 ///
-/// Other stations decide what is in the data of a D-STAR call. A GPS sentence in
-/// it looks like one of the radio's own receiver, and a line in it that looks like
-/// the reply to a command is taken for one. So set Menu 985 to a port that no
-/// program uses for commands. How this data comes was not tried on a radio.
+/// Other stations decide what is in the data of a D-STAR call. A GPS sentence
+/// in it looks like one of the radio's own receiver, and a line in it that
+/// looks like the reply to a command is taken for one. So set Menu 985 to a
+/// port that no program uses for commands. How this data comes was not tried on
+/// a radio.
 ///
 /// [`Radio::set_gps_sentences`]: crate::Radio::set_gps_sentences
 /// [`Radio::set_gps_settings`]: crate::Radio::set_gps_settings

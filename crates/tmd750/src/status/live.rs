@@ -14,8 +14,8 @@ use crate::radio::Radio;
 use crate::transport::RadioPort;
 use crate::types::Band;
 
-/// The pause after each round of readings, unless [`LiveStatus::set_pause`] sets
-/// another.
+/// The pause after each round of readings, unless [`LiveStatus::set_pause`]
+/// sets another.
 pub const ROUND_PAUSE: Duration = Duration::from_millis(100);
 
 /// How old the last answer may be when a reading is sent that could end the
@@ -28,12 +28,13 @@ const FRESH: Duration = Duration::from_millis(100);
 /// How many of the readings that take turns are in one round.
 const IN_TURN_PER_ROUND: usize = 2;
 
-/// Follows what a radio is doing, and reports every change and what the radio sends
-/// by itself.
+/// Follows what a radio is doing, and reports every change and what the radio
+/// sends by itself.
 ///
 /// [`TmD750::watch`](crate::TmD750::watch) and [`Radio::watch`] start it.
-/// [`Self::next`] waits for the next change, [`Self::status`] has everything as it
-/// was read last, and [`Self::radio`] gives commands to the same radio in between:
+/// [`Self::next`] waits for the next change, [`Self::status`] has everything as
+/// it was read last, and [`Self::radio`] gives commands to the same radio in
+/// between:
 ///
 /// ```no_run
 /// use std::time::Duration;
@@ -58,8 +59,8 @@ const IN_TURN_PER_ROUND: usize = 2;
 /// It has no task of its own and reads the radio only while [`Self::next`] is
 /// awaited. What changes at other times is reported by the next call.
 ///
-/// To end it, drop it; the connection closes. [`Self::stop`] gives the connection
-/// back instead.
+/// To end it, drop it; the connection closes. [`Self::stop`] gives the
+/// connection back instead.
 pub struct LiveStatus<T: Transport = RadioPort> {
     status: Status,
     /// The connection, unless a reading has it.
@@ -134,11 +135,12 @@ impl<T: Transport + 'static> LiveStatus<T> {
         &self.status
     }
 
-    /// Wait for the next change, or for the next line that the radio sends by itself.
+    /// Wait for the next change, or for the next line that the radio sends by
+    /// itself.
     ///
-    /// A value that cannot be read is an error, once until it can be read again, and
-    /// the next call goes on with the others. When the connection fails, that is the
-    /// last error, and every call after it returns `None`;
+    /// A value that cannot be read is an error, once until it can be read again,
+    /// and the next call goes on with the others. When the connection fails, that
+    /// is the last error, and every call after it returns `None`;
     /// [`TmD750::watch`](crate::TmD750::watch) makes a new connection.
     ///
     /// # Cancellation safety
@@ -297,8 +299,8 @@ impl<T: Transport + 'static> LiveStatus<T> {
 /// With `ask_first`, read something harmless before that, and go on only if the
 /// radio answers it.
 ///
-/// After an error, the connection takes commands again unless the radio does not
-/// answer or the connection has failed.
+/// After an error, the connection takes commands again unless the radio does
+/// not answer or the connection has failed.
 async fn read<T: Transport>(
     item: Item,
     ask_first: bool,

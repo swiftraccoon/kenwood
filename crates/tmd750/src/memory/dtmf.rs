@@ -16,11 +16,11 @@
 //! }
 //! ```
 //!
-//! Each memory has ten channels with a name and a code, which the radio sends as
-//! DTMF tones. An `EchoLink` channel can have a name alone: the radio then sends
-//! the callsign in it as the command Connect by Call, `C`, two digits for each
-//! character and `#`. It stops at a character that is no letter or digit. What it
-//! does with a DTMF channel that has a name alone is unknown.
+//! Each memory has ten channels with a name and a code, which the radio sends
+//! as DTMF tones. An `EchoLink` channel can have a name alone: the radio then
+//! sends the callsign in it as the command Connect by Call, `C`, two digits for
+//! each character and `#`. It stops at a character that is no letter or digit.
+//! What it does with a DTMF channel that has a name alone is unknown.
 //!
 //! # Stored format
 //!
@@ -31,9 +31,9 @@
 //! | `0x200` | 10 × 8 | codes of the `EchoLink` memory |
 //! | `0x250` | 10 × 8 | names of the `EchoLink` memory |
 //!
-//! A name is a [`StoredText`]. A code has the characters `0` to `9`, `A` to `D`,
-//! `*` and `#`, and a space for a pause, and is filled with NUL. A channel without
-//! a name and a code is unused.
+//! A name is a [`StoredText`]. A code has the characters `0` to `9`, `A` to
+//! `D`, `*` and `#`, and a space for a pause, and is filled with NUL. A channel
+//! without a name and a code is unused.
 
 use std::fmt;
 
@@ -191,8 +191,8 @@ impl<const N: usize> DtmfEntry<N> {
     ///
     /// # Errors
     ///
-    /// Returns [`DtmfMemoryError::Name`] or [`DtmfMemoryError::MalformedCode`] for a
-    /// name or a code that [`Self::new`] refuses, or that has something after its
+    /// Returns [`DtmfMemoryError::Name`] or [`DtmfMemoryError::MalformedCode`] for
+    /// a name or a code that [`Self::new`] refuses, or that has something after its
     /// first NUL.
     pub fn from_bytes(name: [u8; N], code: [u8; N]) -> Result<Option<Self>, DtmfMemoryError> {
         let entry = Self { name, code };
@@ -259,8 +259,8 @@ const fn is_code_byte(byte: u8) -> bool {
     matches!(byte, b'0'..=b'9' | b'A'..=b'D' | b'*' | b'#' | b' ')
 }
 
-/// The code in `bytes`, unless it has a character that no code has, or something
-/// after its first NUL.
+/// The code in `bytes`, unless it has a character that no code has, or
+/// something after its first NUL.
 fn stored_code(bytes: &[u8]) -> Option<&str> {
     let end = bytes.iter().position(|&byte| byte == 0);
     let (code, filling) = bytes.split_at(end.unwrap_or(bytes.len()));

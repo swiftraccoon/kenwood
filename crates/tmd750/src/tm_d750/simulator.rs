@@ -1,8 +1,9 @@
 //! A simulated radio for tests: its memory, a few commands, programming mode,
-//! KISS mode, Terminal Mode, restarts and faults. A [`Computer`] is connected to it.
+//! KISS mode, Terminal Mode, restarts and faults. A [`Computer`] is connected
+//! to it.
 //!
-//! The computer and the radio share a clock. [`ControlHost::wait`] moves it, and so
-//! does what takes time over Bluetooth.
+//! The computer and the radio share a clock. [`ControlHost::wait`] moves it,
+//! and so does what takes time over Bluetooth.
 //!
 //! [`ControlHost::wait`]: crate::radio::readiness::ControlHost::wait
 
@@ -66,7 +67,8 @@ const DELIMITER: u8 = 0xC0;
 /// How long after a start of the radio the port of the main unit is back. The
 /// radio answers there at once.
 pub(super) const MAIN_UNIT_IS_BACK: Duration = Duration::from_secs(10);
-/// How long after a start the port of the panel is back. It gives no answer yet.
+/// How long after a start the port of the panel is back. It gives no answer
+/// yet.
 const PANEL_IS_BACK: Duration = Duration::from_secs(3);
 /// How long after a start the radio answers at the port of the panel.
 const PANEL_ANSWERS: Duration = Duration::from_secs(11);
@@ -76,8 +78,8 @@ const PANEL_IS_AWAY: Range<Duration> = Duration::from_secs(13)..Duration::from_s
 const BLUETOOTH_IS_BACK: Duration = Duration::from_secs(22);
 /// How long after a start the radio gives its first answer over Bluetooth.
 const BLUETOOTH_ANSWERS: Duration = Duration::from_secs(26);
-/// How long after the end of a connection over Bluetooth the radio gives the first
-/// answer on the next one.
+/// How long after the end of a connection over Bluetooth the radio gives the
+/// first answer on the next one.
 pub(super) const BLUETOOTH_PAUSE: Duration = Duration::from_secs(5);
 /// How long the computer tries to reach the radio over Bluetooth.
 const CONNECTING: Duration = Duration::from_secs(20);
@@ -127,14 +129,14 @@ pub(super) struct Machine {
     /// `A1234567`.
     pub(super) panel_serial: &'static str,
     pub(super) fault: Option<Fault>,
-    /// Each command and frame header the radio got. A connection that was opened stands
-    /// here with `+`, and one that was closed with `-`.
+    /// Each command and frame header the radio got. A connection that was opened
+    /// stands here with `+`, and one that was closed with `-`.
     pub(super) heard: Vec<String>,
     pub(super) opens: usize,
     pub(super) closes: usize,
     /// What the computer calls the port of the main unit after the next start.
     pub(super) new_name: Option<&'static str>,
-    /// The connections that were not dropped.
+    /// The connections that were neither closed nor dropped.
     open: Vec<Port>,
     /// When the last connection over Bluetooth ended, for the radio and for the
     /// computer.
@@ -152,7 +154,8 @@ type Port = (Interface, usize);
 
 /// Programming mode.
 struct Programming {
-    /// When it began or the last bytes came, on tokio's clock and on that of the test.
+    /// When it began or the last bytes came, on tokio's clock and on that of the
+    /// test.
     last: (Instant, Duration),
     /// Whether the radio waits for the confirmation of a page that it has sent.
     sent_page: bool,
@@ -274,8 +277,8 @@ impl Machine {
         self.open.contains(&port) || !is_let_go || self.fault == Some(Fault::PortBusy(port.0))
     }
 
-    /// How long the computer tries to reach the radio over Bluetooth, and whether it
-    /// does.
+    /// How long the computer tries to reach the radio over Bluetooth, and whether
+    /// it does.
     fn connecting(&self) -> (Duration, bool) {
         let age = self.age().unwrap_or(BLUETOOTH_IS_BACK);
         let missing = BLUETOOTH_IS_BACK.saturating_sub(age);

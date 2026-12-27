@@ -2,6 +2,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
 use kenwood_card as _;
@@ -391,8 +392,8 @@ async fn the_control_band_goes_all_its_steps_with_one_command() -> TestResult {
     Ok(())
 }
 
-/// The radio refuses changes for up to 21 ms after one step, and for up to 72 ms
-/// after 100.
+/// The radio refuses changes for up to 21 ms after one step, and for up to 72
+/// ms after 100.
 #[tokio::test(start_paused = true)]
 async fn after_steps_the_radio_is_left_alone_until_it_takes_changes_again() -> TestResult {
     let before = [
@@ -422,8 +423,8 @@ async fn after_steps_the_radio_is_left_alone_until_it_takes_changes_again() -> T
     Ok(())
 }
 
-/// The refused step has ended a scan, and for up to 20 ms the radio takes no other
-/// change.
+/// The refused step has ended a scan, and for up to 20 ms the radio takes no
+/// other change.
 #[tokio::test(start_paused = true)]
 async fn after_a_refused_step_the_radio_is_left_alone_as_well() -> TestResult {
     let mut radio = radio(&[
@@ -550,8 +551,8 @@ async fn a_step_that_leads_nowhere_is_an_error() -> TestResult {
     Ok(())
 }
 
-/// The radio acknowledges a step and stays where it is: once in VFO mode, and then
-/// at the second of two channels.
+/// The radio acknowledges a step and stays where it is: once in VFO mode, and
+/// then at the second of two channels.
 #[tokio::test(start_paused = true)]
 async fn a_lost_step_is_sent_again() -> TestResult {
     let mut vfo = radio(&[
@@ -783,8 +784,8 @@ async fn a_channel_that_cannot_be_recalled_leaves_the_band_as_it_is() -> TestRes
     Ok(())
 }
 
-/// The radio answers `N` for a channel that is empty, and always for the priority
-/// channel.
+/// The radio answers `N` for a channel that is empty, and always for the
+/// priority channel.
 #[tokio::test]
 async fn an_unreadable_channel_is_not_an_empty_one() -> TestResult {
     let mut radio = radio(&[("ME 021", "N"), ("ME Pri", "N")]).await?;

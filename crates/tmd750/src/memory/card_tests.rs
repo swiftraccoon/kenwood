@@ -17,7 +17,8 @@ type Fixture<T> = Result<T, Box<dyn std::error::Error>>;
 /// The first line of the file that the radio writes for the repeater list.
 const HEADER: &str = "Wn\tWorld Region\tCn\tCountry\tGn\tGroup\tCallsign\tGateway\tLockout\tName\tSub Name\tFrequency\tShift\tOffset\tMode\tUplink Tone\tDownlink Tone\tPosition\tLat DD\tLat MM.mm\tN/S\tLon DDD\tLon MM.mm\tE/W\tTime Zone\tTH-D74A\tTH-D74E\tTH-D74\tAux 1\tAux 2\tAux 3";
 
-/// Repeaters of a stored list, each with the line that the radio exported for it.
+/// Repeaters of a stored list, each with the line that the radio exported for
+/// it.
 const EXPORTED: [(&str, &str); 5] = [
     (
         AKIHABARA,
@@ -142,8 +143,8 @@ fn changed(line: &str, cells: &[(usize, &str)]) -> String {
     texts.join("\t")
 }
 
-/// The line of a repeater in a list of hotspots, which has neither its place nor its
-/// models, and nothing in the `Aux` columns.
+/// The line of a repeater in a list of hotspots, which has neither its place
+/// nor its models, and nothing in the `Aux` columns.
 fn hotspot_line(line: &str) -> String {
     let cells: Vec<&str> = line.split('\t').skip(6).take(19).collect();
     format!("{}\t\t\t", cells.join("\t"))

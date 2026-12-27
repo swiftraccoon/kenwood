@@ -1,6 +1,6 @@
 #![no_main]
-//! Reads any bytes as a host file. The radio uses every line of the file that is
-//! written from what was read.
+//! Reads any bytes as a host file. The radio uses every line of the file that
+//! is written from what was read.
 
 use kenwood_tmd750::file::{HostFile, HostKey, ReflectorName};
 use kenwood_tmd750::types::DstarCallsign;

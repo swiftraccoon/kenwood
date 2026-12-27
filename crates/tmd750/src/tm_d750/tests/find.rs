@@ -124,8 +124,8 @@ fn a_radio_is_found_by_its_ports() -> TestResult {
     Ok(())
 }
 
-/// Windows gives a paired radio a port that says nothing about the device. Only its
-/// name finds it.
+/// Windows gives a paired radio a port that says nothing about the device. Only
+/// its name finds it.
 #[test]
 fn a_port_that_is_not_on_usb_has_to_be_named() -> TestResult {
     let paired = SerialCandidate {

@@ -1,7 +1,7 @@
 //! Show what the radio is set to. Nothing is changed.
 //!
-//! The radio stops receiving while its settings are read, and starts again afterwards.
-//! Ctrl-C ends the program in order.
+//! The radio stops receiving while its settings are read, and starts again
+//! afterwards. Ctrl-C ends the program in order.
 //!
 //! Every setting, or those whose name holds each of some words:
 //! `cargo run -p kenwood-tmd750 --example settings`

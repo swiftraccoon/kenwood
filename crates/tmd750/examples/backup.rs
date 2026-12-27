@@ -1,8 +1,8 @@
-//! Save the radio's settings, memory channels and lists in a new file. Nothing is
-//! changed.
+//! Save the radio's settings, memory channels and lists in a new file. Nothing
+//! is changed.
 //!
-//! The radio stops receiving meanwhile, and starts again afterwards. Ctrl-C ends the
-//! program in order.
+//! The radio stops receiving meanwhile, and starts again afterwards. Ctrl-C
+//! ends the program in order.
 //!
 //! Run: `cargo run -p kenwood-tmd750 --example backup -- radio.d750`
 

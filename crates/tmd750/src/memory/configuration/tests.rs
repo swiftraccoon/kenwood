@@ -338,8 +338,9 @@ fn a_field_that_was_not_read_is_neither_shown_nor_changed() -> TestResult {
     Ok(())
 }
 
-/// A profile has 8,192 bytes. The first one is the key lock, which no program can
-/// write, and the third one says whether the profile shows its start-up picture.
+/// A profile has 8,192 bytes. The first one is the key lock, which no program
+/// can write, and the third one says whether the profile shows its start-up
+/// picture.
 #[test]
 fn a_profile_is_copied_without_its_picture_and_its_key_lock() -> TestResult {
     let mut before = whole(0)?;

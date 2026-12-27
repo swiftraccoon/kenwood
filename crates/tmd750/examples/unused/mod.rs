@@ -1,9 +1,10 @@
 //! Names every crate that an example can use, because the lint
-//! `unused_crate_dependencies` wants each example to use all of them. A program of your
-//! own does not need this.
+//! `unused_crate_dependencies` wants each example to use all of them. A program
+//! of your own does not need this.
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
 use kenwood_card as _;

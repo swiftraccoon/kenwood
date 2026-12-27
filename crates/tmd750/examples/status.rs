@@ -1,5 +1,5 @@
-//! Print what the radio is doing now: the frequency, mode, channel and signal of
-//! both bands, the TNC, VOX, DV Gateway, GPS and Bluetooth.
+//! Print what the radio is doing now: the frequency, mode, channel and signal
+//! of both bands, the TNC, VOX, DV Gateway, GPS and Bluetooth.
 //!
 //! The radio stays in operation, and nothing is changed.
 //!

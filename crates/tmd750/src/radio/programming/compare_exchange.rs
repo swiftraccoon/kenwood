@@ -7,7 +7,6 @@ use super::{McpSession, Progress};
 use crate::error::{Error, McpError, McpWriteOperation};
 use crate::protocol::mcp::regions;
 use crate::radio::menu::{MenuUpdateError, MenuUpdatePlan};
-use crate::radio::terminal::{TerminalPlan, TerminalPlanError};
 use crate::types::Page;
 use kenwood_transport::Transport;
 
@@ -150,8 +149,9 @@ impl PageReplacement {
 
 /// What one call has compared and written, in the order of its pages.
 ///
-/// Each page is in [`Self::compared_pages`] or in [`Self::already_written_pages`].
-/// [`McpSession::journal`] has what the whole session has written.
+/// Each page is in [`Self::compared_pages`] or in
+/// [`Self::already_written_pages`]. [`McpSession::journal`] has what the whole
+/// session has written.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpCompareExchangeReport {
     /// Pages that held the expected bytes. One that was being written when an
@@ -275,8 +275,9 @@ impl<T: Transport> McpSession<'_, T> {
     /// }
     /// ```
     ///
-    /// This does not look at what the pages mean. [`MenuUpdatePlan`] and
-    /// [`TerminalPlan`] do, and make the pages for a change of settings.
+    /// This does not look at what the pages mean.
+    /// [`Settings::plan`](crate::Settings::plan) does, and makes the pages for a
+    /// change of settings.
     ///
     /// After an error the pages that are written already keep their new bytes;
     /// [`Self::journal`] lists them.
@@ -329,39 +330,6 @@ impl<T: Transport> McpSession<'_, T> {
         before_write: impl FnMut(&PageReplacement) -> S,
         progress: impl FnMut(Progress) -> P,
     ) -> Result<McpCompareExchangeReport, MenuUpdateError>
-    where
-        S: Future<Output = io::Result<()>>,
-        P: Future<Output = ()>,
-    {
-        self.radio.require_mcp_ready()?;
-        let identity = self
-            .radio
-            .identity()
-            .ok_or(McpError::RecoveryRequired)
-            .map_err(Error::from)?;
-        plan.validate_identity(identity)?;
-        Ok(self
-            .compare_exchange_admitted(plan.replacements(), before_write, progress)
-            .await?)
-    }
-
-    /// Write a [`TerminalPlan`], as [`Self::compare_exchange_pages`] does.
-    ///
-    /// The radio must have the identity that the plan was made for. The plan also
-    /// has pages that it does not change: those with the memory format, the PM
-    /// profile in use and the settings of USB and of the gateway. They are compared
-    /// too.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TerminalPlanError`] for another identity, before anything is sent,
-    /// and the errors of [`Self::compare_exchange_pages`].
-    pub async fn compare_exchange_terminal<S, P>(
-        &mut self,
-        plan: &TerminalPlan,
-        before_write: impl FnMut(&PageReplacement) -> S,
-        progress: impl FnMut(Progress) -> P,
-    ) -> Result<McpCompareExchangeReport, TerminalPlanError>
     where
         S: Future<Output = io::Result<()>>,
         P: Future<Output = ()>,

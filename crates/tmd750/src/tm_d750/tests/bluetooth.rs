@@ -19,8 +19,8 @@ type TestError = Box<dyn std::error::Error>;
 const MAIN: &[Interface] = &[Interface::MainUnitUsb];
 const BOTH: &[Interface] = &[Interface::MainUnitUsb, Interface::PanelUsb];
 
-/// A computer with a radio whose Bluetooth is on in the profile in use, connected by
-/// these USB ports, too.
+/// A computer with a radio whose Bluetooth is on in the profile in use,
+/// connected by these USB ports, too.
 fn computer(usb: &[Interface]) -> Result<Computer, TestError> {
     let on = Setting::Bluetooth.to("On")?;
     let settings = Settings::new(stored(factory()?.configuration(), &[on])?)?;
@@ -103,7 +103,8 @@ async fn everything_works_without_a_cable() -> TestResult {
     Ok(())
 }
 
-/// The radio does not answer sooner over Bluetooth, and a call says so by waiting.
+/// The radio does not answer sooner over Bluetooth, and a call says so by
+/// waiting.
 #[tokio::test(start_paused = true)]
 async fn a_call_returns_when_the_radio_can_answer_again() -> TestResult {
     let mut radio = paired(&[])?;
@@ -422,7 +423,8 @@ async fn the_last_connection_is_waited_for_if_it_was_dropped() -> TestResult {
     Ok(())
 }
 
-/// Windows gives a paired radio a serial port, which says nothing about the radio.
+/// Windows gives a paired radio a serial port, which says nothing about the
+/// radio.
 #[tokio::test(start_paused = true)]
 async fn a_serial_port_for_bluetooth_works_alike() -> TestResult {
     let folder = Folder::new()?;

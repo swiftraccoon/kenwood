@@ -46,7 +46,8 @@ pub(super) fn effect_of_moving(
     before.and(after)
 }
 
-/// The setting that ends commands at `interface`, and the value with which it does.
+/// The setting that ends commands at `interface`, and the value with which it
+/// does.
 const fn switch_of(interface: Interface) -> (Setting, &'static str) {
     match interface {
         Interface::MainUnitUsb | Interface::PanelUsb => (Setting::UsbFunction, "Mass Storage"),
@@ -55,8 +56,8 @@ const fn switch_of(interface: Interface) -> (Setting, &'static str) {
 }
 
 impl Settings {
-    /// The setting because of which the radio takes no commands at `interface`, as it
-    /// is set in the profile in use. `None` when it takes them there.
+    /// The setting because of which the radio takes no commands at `interface`, as
+    /// it is set in the profile in use. `None` when it takes them there.
     ///
     /// | Setting | Where it takes no commands |
     /// |---|---|
@@ -96,8 +97,8 @@ impl Settings {
             .map(|(mode, _)| mode)
     }
 
-    /// Those of Menus 982 to 986 that name `interface` in the profile in use: what the
-    /// radio uses it for besides commands.
+    /// Those of Menus 982 to 986 that name `interface` in the profile in use: what
+    /// the radio uses it for besides commands.
     ///
     /// Such a menu says where the data goes, not whether any is sent:
     /// [`Setting::GpsPcOutput`] and [`Setting::AprsPcOutput`], for example, turn

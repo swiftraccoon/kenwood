@@ -118,8 +118,8 @@ impl<T: Transport> Radio<T> {
     /// [`Self::into_transport`], close it, and open a new one when [the radio is
     /// ready](super::readiness).
     ///
-    /// `should_cancel` is asked before each step. When it returns `true`, no more is
-    /// read. The radio waits meanwhile, so it has to return at once. Programming
+    /// `should_cancel` is asked before each step. When it returns `true`, no more
+    /// is read. The radio waits meanwhile, so it has to return at once. Programming
     /// mode is left in any case, also after a part that failed.
     ///
     /// Await this to its end: when the future is dropped halfway, the radio has to

@@ -44,27 +44,27 @@ impl TmD750 {
     ///
     /// # Errors
     ///
-    /// Returns [`FindError::NoPort`] when no TM-D750 is connected that way, which is
-    /// always so for [`UsbRole::MassStorage`], and [`FindError::Several`] when
+    /// Returns [`FindError::NoPort`] when no TM-D750 is connected that way, which
+    /// is always so for [`UsbRole::MassStorage`], and [`FindError::Several`] when
     /// several are.
     pub fn find_port(role: UsbRole) -> Result<Self, FindError> {
         Self::find_port_with(SystemControlHost::new(), role)
     }
 
     /// The radio at `port`, such as `/dev/cu.usbmodem101` or `COM5`, or at the port
-    /// to which the symbolic link `port` points, such as one in `/dev/serial/by-id`.
-    /// Nothing is opened yet.
+    /// to which the symbolic link `port` points, such as one in
+    /// `/dev/serial/by-id`. Nothing is opened yet.
     ///
-    /// On Windows this is also the way over Bluetooth, and needs no feature. A paired
-    /// radio has a COM port there, or several of which one works. The Bluetooth
-    /// settings of Windows list them; take the outgoing one. On macOS, use
-    /// `TmD750::bluetooth`: the port that macOS itself lists for a paired radio, such as
-    /// `/dev/cu.TM-D750`, was silent at times.
+    /// On Windows this is also the way over Bluetooth, and needs no feature. A
+    /// paired radio has a COM port there, or several of which one works. The
+    /// Bluetooth settings of Windows list them; take the outgoing one. On macOS,
+    /// use `TmD750::bluetooth`: the port that macOS itself lists for a paired
+    /// radio, such as `/dev/cu.TM-D750`, was silent at times.
     ///
     /// # Errors
     ///
-    /// Returns [`FindError::NotTmD750`] when there is no such port, or when it is the
-    /// port of another device on USB.
+    /// Returns [`FindError::NotTmD750`] when there is no such port, or when it is
+    /// the port of another device on USB.
     pub fn at(port: &str) -> Result<Self, FindError> {
         Self::at_with(SystemControlHost::new(), port)
     }
@@ -73,10 +73,10 @@ impl TmD750 {
     /// [name](crate::transport::bluetooth::BLUETOOTH_NAMES) that it has for them.
     /// Nothing is sent to it yet, and it need not be switched on.
     ///
-    /// To pair the radio, turn Bluetooth on in its Menu 930, open its Menu 934 (Pairing
-    /// Mode), and add the device in the settings of the computer within a minute.
-    /// Both show the same number: confirm it on the computer, and then with OK on the
-    /// radio.
+    /// To pair the radio, turn Bluetooth on in its Menu 930, open its Menu 934
+    /// (Pairing Mode), and add the device in the settings of the computer within a
+    /// minute. Both show the same number: confirm it on the computer, and then with
+    /// OK on the radio.
     ///
     /// ```no_run
     /// use kenwood_tmd750::TmD750;
@@ -99,17 +99,18 @@ impl TmD750 {
     /// # Errors
     ///
     /// Returns [`FindError::NotPaired`] when no paired device has such a name,
-    /// [`FindError::SeveralPaired`] when several have, [`FindError::NoPairedList`] on
-    /// Linux, and [`FindError::NoBluetooth`] on Windows.
+    /// [`FindError::SeveralPaired`] when several have, [`FindError::NoPairedList`]
+    /// on Linux, and [`FindError::NoBluetooth`] on Windows.
     #[cfg(feature = "bluetooth")]
     pub async fn bluetooth() -> Result<Self, FindError> {
         Self::bluetooth_at(paired_radio().await?)
     }
 
-    /// The paired radio with this address, on macOS and Linux. Nothing is opened yet.
+    /// The paired radio with this address, on macOS and Linux. Nothing is opened
+    /// yet.
     ///
-    /// Use it when [`Self::bluetooth`] finds none, for example because the radio got
-    /// another name in its Menu 935, or finds several.
+    /// Use it when [`Self::bluetooth`] finds none, for example because the radio
+    /// got another name in its Menu 935, or finds several.
     ///
     /// ```no_run
     /// use kenwood_tmd750::TmD750;
@@ -121,13 +122,13 @@ impl TmD750 {
     /// # }
     /// ```
     ///
-    /// Before each connection it asks the radio for the channel of its serial port. To
-    /// name that yourself, use [`Self::with_host`].
+    /// Before each connection it asks the radio for the channel of its serial port.
+    /// To name that yourself, use [`Self::with_host`].
     ///
     /// # Errors
     ///
-    /// Returns [`FindError::NoBluetooth`] on Windows, where a paired radio has a port for
-    /// [`Self::at`].
+    /// Returns [`FindError::NoBluetooth`] on Windows, where a paired radio has a
+    /// port for [`Self::at`].
     #[cfg(feature = "bluetooth")]
     pub fn bluetooth_at(address: BluetoothAddress) -> Result<Self, FindError> {
         if !cfg!(any(target_os = "macos", target_os = "linux")) {

@@ -29,7 +29,7 @@ pub struct ConnectionAttempt {
     pub opened: bool,
     /// The radio that answered, whether or not it is the right one.
     pub identity: Option<Identity>,
-    /// Its DV Gateway Mode, whether or not it is the right one.
+    /// Its DV Gateway Mode if it was asked for, whether or not it is the right one.
     pub gateway: Option<DvGatewayMode>,
     /// Whether the connection was closed properly, if it was opened.
     pub close: Option<Result<(), CloseFailure>>,
@@ -137,8 +137,8 @@ impl ReadinessOutcome {
 /// One attempt of [`verify_readiness`](super::verify_readiness).
 #[derive(Debug)]
 pub struct ReadinessAttempt {
-    /// What it saw while it looked for the port. Empty for a paired radio, which has
-    /// none.
+    /// What it saw while it looked for the port. Empty for a paired radio, which
+    /// has none.
     pub enumerations: Vec<Enumeration>,
     /// The connection, if the port came back in time.
     pub connection: Option<ConnectionAttempt>,
@@ -165,9 +165,9 @@ impl ReadinessAttempt {
 
     /// Whether another attempt can end differently.
     ///
-    /// While the radio starts, its port can be there and not open, give no answer or
-    /// a part of one, and go away again. An answer that says which radio is there and
-    /// in which mode is final, and so is a failure of the host.
+    /// While the radio starts, its port can be there and not open, give no answer
+    /// or a part of one, and go away again. An answer that says which radio is
+    /// there and in which mode is final, and so is a failure of the host.
     pub(super) const fn can_be_repeated(&self) -> bool {
         match &self.outcome {
             ReadinessOutcome::Failed(error) => {
@@ -217,8 +217,8 @@ pub struct ReadinessReport {
     pub attempts: Vec<ReadinessAttempt>,
     /// How it ended.
     pub ending: ReadinessEnding,
-    /// How long it took after the first wait, which is [`SETTLE`](super::SETTLE), or
-    /// [`BLUETOOTH_SETTLE`](super::BLUETOOTH_SETTLE) over Bluetooth.
+    /// How long it took after the first wait, which is [`SETTLE`](super::SETTLE),
+    /// or [`BLUETOOTH_SETTLE`](super::BLUETOOTH_SETTLE) over Bluetooth.
     pub elapsed: Duration,
 }
 
@@ -253,48 +253,6 @@ impl ReadinessReport {
     #[must_use]
     pub fn released(&self) -> bool {
         self.attempts.iter().all(ReadinessAttempt::released)
-    }
-}
-
-/// What [`observe_control`](super::observe_control) has read.
-#[derive(Debug)]
-pub struct ObservationReport {
-    /// Where it looked.
-    pub endpoint: Endpoint,
-    /// The connection, unless the caller stopped it before that.
-    pub connection: Option<ConnectionAttempt>,
-    /// How it ended.
-    pub outcome: ReadinessOutcome,
-}
-
-impl ObservationReport {
-    /// Whether both were read and are as expected, and the connection is closed.
-    #[must_use]
-    pub fn succeeded(&self) -> bool {
-        self.outcome.is_matched()
-            && self.connection.as_ref().is_some_and(|connection| {
-                connection.released()
-                    && connection.identity.is_some()
-                    && connection.gateway.is_some()
-            })
-    }
-
-    /// Whether the connection is not open any more.
-    #[must_use]
-    pub fn released(&self) -> bool {
-        self.connection
-            .as_ref()
-            .is_none_or(ConnectionAttempt::released)
-    }
-
-    /// The radio and its DV Gateway Mode, if [`Self::succeeded`].
-    #[must_use]
-    pub fn observed(&self) -> Option<(&Identity, DvGatewayMode)> {
-        if !self.succeeded() {
-            return None;
-        }
-        let connection = self.connection.as_ref()?;
-        Some((connection.identity.as_ref()?, connection.gateway?))
     }
 }
 

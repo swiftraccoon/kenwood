@@ -20,8 +20,8 @@ use super::{Endpoint, Interface};
 
 /// An open connection to the radio, over USB or Bluetooth.
 ///
-/// A serial port gets the settings that the radio needs: flow control with RTS and
-/// CTS, and DTR and RTS switched on. [`TmD750`](crate::TmD750) opens every
+/// A serial port gets the settings that the radio needs: flow control with RTS
+/// and CTS, and DTR and RTS switched on. [`TmD750`](crate::TmD750) opens every
 /// connection as this type.
 ///
 /// [`Transport::reopen`] returns [`TransportError::ReopenUnsupported`]: when a
@@ -110,8 +110,8 @@ async fn on_a_thread<T: Send + 'static>(
     opened.unwrap_or_else(|ended| Err(TransportError::Disconnected(io::Error::other(ended))))
 }
 
-/// Run `work`, which blocks, on a thread of its own. When this is dropped, the work
-/// is cancelled.
+/// Run `work`, which blocks, on a thread of its own. When this is dropped, the
+/// work is cancelled.
 #[cfg(all(feature = "bluetooth", target_os = "macos"))]
 async fn while_awaited<T: Send + 'static>(
     work: impl FnOnce(&BluetoothOpenCancellation) -> Result<T, TransportError> + Send + 'static,
@@ -130,7 +130,8 @@ async fn while_awaited<T: Send + 'static>(
     on_a_thread(move || work(&cancellation)).await
 }
 
-/// The devices that are paired with this Mac. This can take more than 20 seconds.
+/// The devices that are paired with this Mac. This can take more than 20
+/// seconds.
 #[cfg(all(feature = "bluetooth", target_os = "macos"))]
 pub(crate) async fn paired_devices() -> Result<Vec<PairedBluetoothDevice>, TransportError> {
     while_awaited(|cancellation| {

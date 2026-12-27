@@ -234,15 +234,15 @@ impl<R, E> Finished<R, E> {
 /// session on `radio`, which is `identity`.
 ///
 /// `prepare` gets the radio and all pages before anything is written. It may
-/// refuse, or return no replacement. It runs on a thread of its own, however long
-/// it takes, while the radio is kept in programming mode. Its file is on the disk
-/// before the first page is written.
+/// refuse, or return no replacement. It runs on a thread of its own, however
+/// long it takes, while the radio is kept in programming mode. Its file is on
+/// the disk before the first page is written.
 ///
 /// The session can be stopped at every page that is read, when `prepare` has
-/// returned, and once more before the first page is written. Then all of them are
-/// written. Programming mode is left in every case, unless an exchange was not
-/// completed. Drop the future only after it has ended: the radio would stay in
-/// programming mode.
+/// returned, and once more before the first page is written. Then all of them
+/// are written. Programming mode is left in every case, unless an exchange was
+/// not completed. Drop the future only after it has ended: the radio would stay
+/// in programming mode.
 pub(crate) async fn read_then_write<T, R, E>(
     radio: &mut Radio<T>,
     identity: Identity,

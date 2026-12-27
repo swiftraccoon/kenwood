@@ -18,18 +18,19 @@
 //! }
 //! ```
 //!
-//! [`card`](super::card) reads a list file of the microSD card into the memory, and
-//! writes one.
+//! [`card`](super::card) reads a list file of the microSD card into the memory,
+//! and writes one.
 //!
 //! # Damaged lists
 //!
-//! Reading the list never fails because of an entry. [`CallsignList::read`] returns the
-//! entries that it can read, and [`CallsignList::unreadable`] names the others and says
-//! what is wrong with the order. Entries that the order misses come last.
+//! Reading the list never fails because of an entry. [`CallsignList::read`]
+//! returns the entries that it can read, and [`CallsignList::unreadable`] names
+//! the others and says what is wrong with the order. Entries that the order
+//! misses come last.
 //!
-//! The radio erases the whole list when the order leads to a slot that the list does not
-//! have, or goes round in a circle. [`CallsignList::mend_order`] gives the list a whole
-//! order again.
+//! The radio erases the whole list when the order leads to a slot that the list
+//! does not have, or goes round in a circle. [`CallsignList::mend_order`] gives
+//! the list a whole order again.
 //!
 //! # Stored format
 //!
@@ -51,9 +52,9 @@
 //! | 60 | 2 | the slot of the entry before it |
 //! | 62 | 2 | the slot of the entry after it |
 //!
-//! The numbers of slots are little-endian, and `0xFFFF` stands for none. The radio
-//! follows the slots after each entry from the stored first one on, and passes over
-//! empty ones.
+//! The numbers of slots are little-endian, and `0xFFFF` stands for none. The
+//! radio follows the slots after each entry from the stored first one on, and
+//! passes over empty ones.
 
 use std::fmt;
 
@@ -261,11 +262,11 @@ impl Linked<CALLSIGN_ENTRY_SIZE> for CallsignEntry {
 
 /// The callsigns to call, in the order in which the radio shows them.
 ///
-/// A callsign is in the list once, as in the editor of the radio. A list that was read
-/// can have one twice, because the radio takes that from a list file.
+/// A callsign is in the list once, as in the editor of the radio. A list that
+/// was read can have one twice, because the radio takes that from a list file.
 ///
-/// Two lists are equal when they have the same entries in the same slots and in the same
-/// order, and the same [is wrong](Self::unreadable) with both.
+/// Two lists are equal when they have the same entries in the same slots and in
+/// the same order, and the same [is wrong](Self::unreadable) with both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallsignList {
     entries: Chain<CallsignEntry, CALLSIGN_ENTRY_SIZE>,
@@ -304,8 +305,9 @@ impl CallsignList {
     ///
     /// # Errors
     ///
-    /// Returns [`CallsignListError::Full`] for more than [`CALLSIGN_LIST_CAPACITY`],
-    /// and [`CallsignListError::DuplicateCallsign`] for two entries with one callsign.
+    /// Returns [`CallsignListError::Full`] for more than
+    /// [`CALLSIGN_LIST_CAPACITY`], and [`CallsignListError::DuplicateCallsign`] for
+    /// two entries with one callsign.
     pub fn from_entries(entries: Vec<CallsignEntry>) -> Result<Self, CallsignListError> {
         let mut list = Self::new();
         for entry in entries {
@@ -314,8 +316,8 @@ impl CallsignList {
         Ok(list)
     }
 
-    /// The list of a file, which has room for as many entries as this one and can have a
-    /// callsign twice.
+    /// The list of a file, which has room for as many entries as this one and can
+    /// have a callsign twice.
     pub(super) fn from_rows(entries: Vec<CallsignEntry>) -> Self {
         Self {
             entries: Chain::from_entries(entries),
@@ -340,9 +342,9 @@ impl CallsignList {
         CallsignListIter(self.entries.iter())
     }
 
-    /// What is wrong with the list that was read: [`CallsignListError::Entry`] for an
-    /// entry that cannot be read, [`CallsignListError::NotInOrder`] for one that the
-    /// order misses, and [`CallsignListError::BrokenOrder`].
+    /// What is wrong with the list that was read: [`CallsignListError::Entry`] for
+    /// an entry that cannot be read, [`CallsignListError::NotInOrder`] for one that
+    /// the order misses, and [`CallsignListError::BrokenOrder`].
     pub fn unreadable(&self) -> impl Iterator<Item = CallsignListError> {
         let entries = self.entries.unreadable();
         let entries = entries.map(|(index, source)| CallsignListError::Entry {
@@ -360,7 +362,8 @@ impl CallsignList {
 
     /// The entry in `slot`, or `None` for an empty slot.
     ///
-    /// To change it, change a copy and [`replace`](Self::replace) the entry with it.
+    /// To change it, change a copy and [`replace`](Self::replace) the entry with
+    /// it.
     #[must_use]
     pub fn get(&self, slot: CallsignSlot) -> Option<&CallsignEntry> {
         let found = self.iter().find(|(stored, _)| *stored == slot);
@@ -374,8 +377,8 @@ impl CallsignList {
         found.map(|(slot, _)| slot)
     }
 
-    /// Put an entry in the place of the one with the same callsign, or at the end of
-    /// the list when there is none. Returns its slot.
+    /// Put an entry in the place of the one with the same callsign, or at the end
+    /// of the list when there is none. Returns its slot.
     ///
     /// # Errors
     ///
@@ -394,8 +397,8 @@ impl CallsignList {
     ///
     /// # Errors
     ///
-    /// Returns [`CallsignListError::DuplicateCallsign`] for a callsign that the list
-    /// has, and [`CallsignListError::Full`] for a list without a free slot.
+    /// Returns [`CallsignListError::DuplicateCallsign`] for a callsign that the
+    /// list has, and [`CallsignListError::Full`] for a list without a free slot.
     pub fn push(&mut self, entry: CallsignEntry) -> Result<CallsignSlot, CallsignListError> {
         self.check_new(entry.callsign())?;
         self.insert(entry, None)
@@ -439,8 +442,8 @@ impl CallsignList {
 
     /// Take the entry out of `slot` and return it.
     ///
-    /// An entry that could not be read is gone too, but `None` is returned, as for an
-    /// empty slot.
+    /// An entry that could not be read is gone too, but `None` is returned, as for
+    /// an empty slot.
     pub fn remove(&mut self, slot: CallsignSlot) -> Option<CallsignEntry> {
         self.entries.remove(slot.0)
     }
@@ -476,8 +479,8 @@ impl CallsignList {
     /// Take the present order for the one to store.
     ///
     /// This mends the order of a list with [`CallsignListError::BrokenOrder`] or
-    /// [`CallsignListError::NotInOrder`], so that the radio shows every entry again.
-    /// Whatever adds, removes or moves an entry does the same.
+    /// [`CallsignListError::NotInOrder`], so that the radio shows every entry
+    /// again. Whatever adds, removes or moves an entry does the same.
     pub fn mend_order(&mut self) {
         self.entries.mend_order();
     }
@@ -489,14 +492,14 @@ impl CallsignList {
 
     /// Store the list in place of the one that `memory` holds.
     ///
-    /// An unchanged list alters no byte. A changed one alters the changed entries, the
-    /// slot numbers beside an entry that came, went or was moved, and slot numbers that
-    /// were wrong.
+    /// An unchanged list alters no byte. A changed one alters the changed entries,
+    /// the slot numbers beside an entry that came, went or was moved, and slot
+    /// numbers that were wrong.
     ///
     /// # Errors
     ///
-    /// Returns [`NotRead`] when `memory` does not hold the list; it then stays as it
-    /// was.
+    /// Returns [`NotRead`] when `memory` does not hold the list; it then stays as
+    /// it was.
     pub fn store(&self, memory: &mut Configuration) -> Result<(), NotRead> {
         if Self::read(memory)? == *self {
             return Ok(());
@@ -643,8 +646,8 @@ pub enum CallsignListError {
         /// The slot of the entry.
         slot: CallsignSlot,
     },
-    /// The stored order leads to a slot that the list does not have, or to one for a
-    /// second time. The radio erases such a list.
+    /// The stored order leads to a slot that the list does not have, or to one for
+    /// a second time. The radio erases such a list.
     #[error("the order of the callsign list breaks off at slot {index}")]
     BrokenOrder {
         /// The number of that slot.

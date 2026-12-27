@@ -67,10 +67,9 @@ impl Plan {
     ///
     /// These are for settings that were read some time ago.
     /// [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages)
-    /// compares every page with the radio before it writes the first, so it
-    /// refuses the plan when one of these was changed at the radio since: the
-    /// profile in use, a setting to change, or a setting it has to fit together
-    /// with.
+    /// compares every page with the radio before it writes the first, so it refuses
+    /// the plan when one of these was changed at the radio since: the profile in
+    /// use, a setting to change, or a setting it has to fit together with.
     #[must_use]
     pub fn guarded_replacements(&self) -> &[PageReplacement] {
         &self.guarded

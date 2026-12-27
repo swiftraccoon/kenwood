@@ -14,22 +14,22 @@ const PLAIN: &str = "7f000000ffffffff4e3043414c4c2020202020204351435143512020573
 /// `N0CALL` with the suffix `D750` calls `CQCQCQ` directly at 2026-09-21
 /// 23:05:36 on 145.670 MHz, with a message of twenty characters.
 const MESSAGE: &str = "7f00000070bfae084e3043414c4c2020443735304351435143512020444952454354202044495245435420201a091517052454657374206d65737361676520323020636861720000000000ff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
-/// `W1AW` with the suffix `ID52` calls directly, with no message and the comment
-/// `DMR 00000, DStar Test007`, which a carriage return ends.
+/// `W1AW` with the suffix `ID52` calls directly, with no message and the
+/// comment `DMR 00000, DStar Test007`, which a carriage return ends.
 const COMMENT: &str = "7f000000ffffffff5731415720202020494435324351435143512020444952454354202044495245435420201a090d0d251f20202020202020202020202020202020202020200000000000ff00444d522030303030302c20445374617220546573743030370d0000000000000000000000000000000000000000000000000000";
 /// The position of a call without one.
 const NO_POSITION: &str = "41420f00ffffffffffffffffffffffff000000000000000000000000000000000000000000000000000000000000000000000000ff000000ffffffffffffffff";
 /// 47 degrees 12.34 minutes north and 8 degrees 25.67 minutes east at 9 meters
 /// below the sea, sent at 12:34:00, with the comment `Test position text`.
 const BELOW_THE_SEA: &str = "f7ffffff2f0c480d08192c1affffffff004a4e343746450000000c22005465737420706f736974696f6e20746578742020002f3e03000000ffffffffffffffff";
-/// The same place at 305 meters with the course 90 degrees and 36 knots, sent at
-/// 01:23:45, with a comment that a carriage return ends.
+/// The same place at 305 meters with the course 90 degrees and 36 knots, sent
+/// at 01:23:45, with a comment that a carriage return ends.
 const ON_THE_ROAD: &str = "310100002f0c480d08192c1a5a002400004a4e3437464500000001172d206f6e2074686520726f61640d00000000000000002f3e07000400ffffffffffffffff";
 /// 33 degrees 45.5 minutes south and 71 degrees 12.25 minutes west, without an
 /// altitude, a course or a time.
 const SOUTH_WEST: &str = "41420f00212d8813470cc409ffffffff30464634364a460000000000006f62696c650d0000000000000000000000000000002f2d03000000ffffffffffffffff";
-/// 33 degrees 45.5 minutes south and 151 degrees 12.25 minutes east at 37 meters
-/// from the sentences of a GPS receiver, sent at 2026-09-03 01:23:45.
+/// 33 degrees 45.5 minutes south and 151 degrees 12.25 minutes east at 37
+/// meters from the sentences of a GPS receiver, sent at 2026-09-03 01:23:45.
 const FROM_NMEA: &str = "25000000212d8813970cc4095a000c0020514635364f461a090301172d0000000000000000000000000000000000000000000000ff000000ffffffffffffffff";
 /// A record of 68 bytes, which the table of a radio had behind its last call.
 const OLD_FORM: &str = "41420f00ffffffffffffffffffffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffff000000";
@@ -65,9 +65,9 @@ fn at(record: &str, second: u8) -> Fixture<Record> {
     Ok(record)
 }
 
-/// A memory whose history has these calls in these slots, each with its position.
-/// The other slots are as in a new radio, and the table of the positions has
-/// records of another form there.
+/// A memory whose history has these calls in these slots, each with its
+/// position. The other slots are as in a new radio, and the table of the
+/// positions has records of another form there.
 fn memory(calls: &[(usize, Record, Position)]) -> Fixture<Configuration> {
     let mut memory = whole(0x5A)?;
     let [records, positions] = RX_HISTORY;

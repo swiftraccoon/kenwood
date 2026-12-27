@@ -20,10 +20,11 @@
 //! | put only some of the memory back | [`memory::restore::RestorePlan`] |
 //! | reset the radio over a connection of your own | [`Radio::reset`] |
 //! | run a programming session of your own | [`Radio::enter_mcp`] and [`radio::programming`] |
-//! | use the radio as a D-STAR modem over a connection of your own | [`radio::terminal`] |
 
-// The extractor and proptest are dev-dependencies of the integration tests;
-// the library's own unit-test target sees them too and must name them.
+// The examples and the integration tests have these dev-dependencies. The
+// library's own unit-test target sees them, too, and must name them.
+#[cfg(test)]
+use dstar_station as _;
 #[cfg(test)]
 use mcp_d75_extract as _;
 #[cfg(test)]
@@ -35,7 +36,6 @@ pub use error::{
 pub use file::D750File;
 pub use memory::{
     Channels, ChannelsError, Configuration, MemoryPart, StartupPicture, StartupPictureError,
-    TerminalGatewayRoute,
 };
 pub use pc_output::PcOutput;
 pub use protocol::cat::Response;
@@ -47,20 +47,6 @@ pub use radio::menu::{MenuAssignment, MenuUpdateError, MenuUpdatePlan, ScopedMen
 pub use radio::probe::{McpProbeOutcome, McpProbeReport, McpProbeSegment, McpProbeStage};
 pub use radio::programming::{McpCompareExchangeReport, PageReplacement};
 pub use radio::session::SessionExit;
-pub use radio::terminal::lifecycle::{
-    LifecycleError, RestorationError, RestorationReport, RestorationState, TerminalLifecycle,
-    TerminalRecovery, TerminalStartup,
-};
-pub use radio::terminal::session::{
-    TerminalJournal, TerminalPhase, TerminalProgramError, TerminalProgramReport, TerminalRequest,
-    program_terminal,
-};
-pub use radio::terminal::transition::{
-    ModemHost, ModemOpenFailure, ProvenModem, TransitionError, TransitionReport, acquire_modem,
-};
-pub use radio::terminal::{
-    TerminalGatewayIdentity, TerminalPlan, TerminalPlanError, TerminalTarget,
-};
 pub use radio::{Identity, Progress, Radio, WRITE_TARGETS};
 pub use settings::{Change, Setting, Settings};
 pub use status::{LiveStatus, Status, StatusEvent};

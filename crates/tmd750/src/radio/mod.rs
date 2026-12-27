@@ -31,14 +31,15 @@
 //! | read and write the memory | [`programming`] |
 //! | save the settings, channels and lists | [`backup`] |
 //! | know when the radio answers again after programming mode | [`readiness`] |
-//! | use the radio as a D-STAR modem for a reflector | [`terminal`] |
+//! | use the radio as a D-STAR modem for a reflector | [`TmD750::start_terminal`](crate::TmD750::start_terminal) |
 //! | use the radio as a packet modem, for APRS and others | [`kiss`] |
 //!
 //! [`TmD750`](crate::TmD750) opens and closes the connection for each of its
 //! calls and does most of this with one of them.
 //!
 //! [`WRITE_TARGETS`] lists the firmware versions and radio types the library
-//! accepts for writes. [Hardware checks](https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750/HARDWARE.md)
+//! accepts for writes.
+//! [Hardware checks](https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750/HARDWARE.md)
 //! list the operations tried on each version and interface.
 
 use std::collections::VecDeque;
@@ -83,16 +84,15 @@ pub mod readiness;
 mod receive;
 mod reset;
 pub(crate) mod session;
-pub mod terminal;
 mod transmit;
 #[cfg(test)]
 mod transmit_tests;
 
-/// How long a command, and the reply to it, may take until [`Radio::set_timeout`]
-/// sets something else.
+/// How long a command, and the reply to it, may take until
+/// [`Radio::set_timeout`] sets something else.
 ///
-/// The radio answers most commands within some milliseconds. While it switches its
-/// Bluetooth on for a program at another port, it answers nobody for up to
+/// The radio answers most commands within some milliseconds. While it switches
+/// its Bluetooth on for a program at another port, it answers nobody for up to
 /// 2.2 seconds.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -100,7 +100,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// connection, or has not answered the last command. [`Radio::set_timeout`]
 /// replaces this one, too.
 ///
-/// A port in KISS mode never answers, and so it takes this long to find that out.
+/// A port in KISS mode never answers, and so it takes this long to find that
+/// out.
 pub const FIRST_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// How long the reply to [`Radio::set_bluetooth`] may take.
@@ -109,17 +110,20 @@ pub const FIRST_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
 /// after 1.6 to 2.2 seconds.
 pub const BLUETOOTH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long the reply to [`Radio::receive`] may take, which ends a transmission.
+/// How long the reply to [`Radio::receive`] may take, which ends a
+/// transmission.
 ///
-/// In FM the radio answers at once. After a transmission in DV or DR the answer came
-/// after five seconds, with the firmware running in an emulator.
-pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(6);
+/// In FM the radio answers at once. In DV and DR it answers when its signal
+/// processor has ended the call. It waits four to seven seconds for that, by
+/// how many sentences Menu 631 selects. This was tried with the firmware
+/// running in an emulator.
+pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How long the first reply on a new Bluetooth connection may take.
 ///
 /// The radio holds it back until about five seconds after the previous
-/// Bluetooth connection was closed. The command is not lost. [`Radio::new`] gives
-/// the first reply this time on a connection over Bluetooth.
+/// Bluetooth connection was closed. The command is not lost. [`Radio::new`]
+/// gives the first reply this time on a connection over Bluetooth.
 pub const BLUETOOTH_FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long after the end of programming mode the first reply on a new
@@ -134,8 +138,8 @@ pub const BLUETOOTH_EXIT_REPLY_BOUND: Duration = Duration::from_secs(30);
 /// This is the time left until [`BLUETOOTH_EXIT_REPLY_BOUND`], and at least
 /// [`BLUETOOTH_FIRST_REPLY_TIMEOUT`]. Give it to
 /// [`Radio::set_next_reply_timeout`] before the first command. Measure
-/// `since_exit` from the moment the radio acknowledged the exit, or a later one: a
-/// value that is too large gives the reply too little time.
+/// `since_exit` from the moment the radio acknowledged the exit, or a later
+/// one: a value that is too large gives the reply too little time.
 #[must_use]
 pub const fn bluetooth_first_reply_timeout_after_exit(since_exit: Duration) -> Duration {
     let remaining = BLUETOOTH_EXIT_REPLY_BOUND.saturating_sub(since_exit);
@@ -148,9 +152,9 @@ pub const fn bluetooth_first_reply_timeout_after_exit(since_exit: Duration) -> D
 
 /// The greatest length of a line, in bytes without its carriage return.
 ///
-/// [`CatLine`](crate::CatLine) takes no longer one. When more bytes come from the
-/// radio without a line end, they are [D-STAR data](PcOutput::DvData), which is
-/// returned in pieces of about this length.
+/// [`CatLine`](crate::CatLine) takes no longer one. When more bytes come from
+/// the radio without a line end, they are [D-STAR data](PcOutput::DvData),
+/// which is returned in pieces of about this length.
 pub const MAX_CAT_LINE_BYTES: usize = 1024;
 
 /// How many lines that the radio sent by itself [`Radio`] keeps for
@@ -285,15 +289,16 @@ impl fmt::Display for Identity {
 
 /// A connection to a TM-D750 that sends its commands.
 ///
-/// [`TmD750::connect`](crate::TmD750::connect) returns one for the radio that it
-/// has found. [`Self::new`] takes a connection that the program has opened itself,
-/// as [`transport`](crate::transport) shows. [`Self::close`] closes it.
+/// [`TmD750::connect`](crate::TmD750::connect) returns one for the radio that
+/// it has found. [`Self::new`] takes a connection that the program has opened
+/// itself, as [`transport`](crate::transport) shows. [`Self::close`] closes it.
 ///
 /// The radio takes commands on both USB ports and on Bluetooth at the same
 /// time. It answers each command on the port that it came from. The `?` for a
 /// line that it does not know goes to the port that used a known command last.
 /// It takes no commands on a port that carries packets in KISS mode ([`kiss`])
-/// or that Terminal Mode uses ([`terminal`]).
+/// or that Terminal Mode uses
+/// ([`TmD750::start_terminal`](crate::TmD750::start_terminal)).
 ///
 /// # What a change does
 ///
@@ -306,9 +311,9 @@ impl fmt::Display for Identity {
 ///    sent,
 /// 3. reads the setting back and compares it again.
 ///
-/// So after `Ok` the radio reports the new value. Nothing is taken back after an
-/// error. The methods that do something else, such as transmitting, say what `Ok`
-/// means there.
+/// So after `Ok` the radio reports the new value. Nothing is taken back after
+/// an error. The methods that do something else, such as transmitting, say what
+/// `Ok` means there.
 ///
 /// A radio that scans refuses the first change (`N`) and ends the scan. So a
 /// method that sets something or goes to a channel sends its command once more
@@ -338,41 +343,43 @@ impl fmt::Display for Identity {
 /// | [`McpError::SessionActive`] | the radio is in programming mode; nothing was sent | goes on with [`Self::mcp_session`] |
 /// | [`McpError::ConnectionRetired`] | the radio left programming mode or was reset; nothing was sent | has ended |
 ///
-/// After an [`Error::Timeout`], [`Self::identify`] brings the connection back if
-/// the radio answers it. A write that timed out may have been carried out, so
-/// read it back. [`Self::receive`], which ends a transmission, is sent after a
-/// timeout, too. When the connection has ended, close it and open a new one.
+/// After an [`Error::Timeout`], [`Self::identify`] brings the connection back
+/// if the radio answers it. A write that timed out may have been carried out,
+/// so read it back. [`Self::receive`], which ends a transmission, is sent after
+/// a timeout, too. When the connection has ended, close it and open a new one.
 ///
 /// # Time limits
 ///
-/// Each command and each reply may take [`DEFAULT_TIMEOUT`], and the first reply
-/// on a connection [`FIRST_REPLY_TIMEOUT`], or [`BLUETOOTH_FIRST_REPLY_TIMEOUT`]
-/// when the transport says that it [uses Bluetooth](Transport::uses_bluetooth).
-/// [`Self::set_timeout`] sets another limit.
+/// Each command and each reply may take [`DEFAULT_TIMEOUT`], and the first
+/// reply on a connection [`FIRST_REPLY_TIMEOUT`], or
+/// [`BLUETOOTH_FIRST_REPLY_TIMEOUT`] when the transport says that it
+/// [uses Bluetooth](Transport::uses_bluetooth). [`Self::set_timeout`] sets
+/// another limit.
 ///
 /// # Dropped futures
 ///
 /// A future may be dropped, as `tokio::select!` does. The radio carries out a
-/// command that it has got all the same, so a setting can be changed or not after
-/// this. The next method first waits for the reply to the dropped command, and
-/// discards it. After a dropped [`Self::transmit_until`] it first ends the
-/// transmission.
+/// command that it has got all the same, so a setting can be changed or not
+/// after this. The next method first waits for the reply to the dropped
+/// command, and discards it. After a dropped [`Self::transmit_until`] it first
+/// ends the transmission.
 ///
 /// [`Self::next_output`] and [`LiveStatus::next`](crate::LiveStatus::next) lose
-/// nothing when they are dropped. In [programming mode](programming), await every
-/// method to its end.
+/// nothing when they are dropped. In [programming mode](programming), await
+/// every method to its end.
 ///
 /// # What else arrives
 ///
-/// A command reads until its reply comes, and discards what is left of an earlier
-/// one. After a `?` it sends `ID` and reads up to the answer, because the `?` can
-/// be for the line of another program. A reading is sent once more then.
+/// A command reads until its reply comes, and discards what is left of an
+/// earlier one. After a `?` it sends `ID` and reads up to the answer, because
+/// the `?` can be for the line of another program. A reading is sent once more
+/// then.
 ///
 /// GPS data, received packets, waypoints and the data of D-STAR calls arrive
 /// without a command, also in front of a reply. [`PcOutput`] says when, and
-/// [`Self::next_output`] returns them. A program that leaves them switched on has
-/// to keep reading, with commands or with [`Self::next_output`], because the
-/// operating system holds only so much until then.
+/// [`Self::next_output`] returns them. A program that leaves them switched on
+/// has to keep reading, with commands or with [`Self::next_output`], because
+/// the operating system holds only so much until then.
 #[derive(Debug)]
 pub struct Radio<T: Transport = RadioPort> {
     transport: T,
@@ -385,7 +392,8 @@ pub struct Radio<T: Transport = RadioPort> {
     /// What the radio sent by itself while a command waited for its reply.
     output: VecDeque<PcOutput>,
     protocol_state: ProtocolState,
-    /// Whether the radio has not answered yet, or has not answered the last command.
+    /// Whether the radio has not answered yet, or has not answered the last
+    /// command.
     is_silent: bool,
     /// The command that a dropped future has left without its reply.
     unanswered: Option<Box<exchange::Unanswered>>,
@@ -478,8 +486,8 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ReleaseUnconfirmed`] when the radio does not confirm the end
-    /// of that transmission, and [`Error::Transport`] when closing fails. The
+    /// Returns [`Error::ReleaseUnconfirmed`] when the radio does not confirm the
+    /// end of that transmission, and [`Error::Transport`] when closing fails. The
     /// connection is gone after either.
     pub async fn close(mut self) -> Result<(), Error> {
         let released = if self.release_owed {
@@ -571,8 +579,8 @@ impl<T: Transport> Radio<T> {
     /// [`Self::set_tuning_mode`] with
     /// [`TuningMode::DStarRepeater`](crate::types::TuningMode::DStarRepeater).
     ///
-    /// If `band` is the data band of the TNC, DV and AM turn APRS and KISS mode off.
-    /// FM does not turn them on again; call [`Self::set_tnc_mode`].
+    /// If `band` is the data band of the TNC, DV and AM turn APRS and KISS mode
+    /// off. FM does not turn them on again; call [`Self::set_tnc_mode`].
     ///
     /// # Errors
     ///
@@ -596,7 +604,10 @@ impl<T: Transport> Radio<T> {
 
     /// Read DV Gateway Mode (Menu 650, `GW`).
     ///
-    /// No command changes it; [`terminal`] does so in programming mode.
+    /// No command changes it.
+    /// [`TmD750::change_settings`](crate::TmD750::change_settings) does so in
+    /// programming mode, with
+    /// [`Setting::DvGatewayMode`](crate::Setting::DvGatewayMode).
     ///
     /// # Errors
     ///

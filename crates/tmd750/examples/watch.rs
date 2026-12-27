@@ -1,8 +1,8 @@
 //! Print every change of frequency, mode, channel, signal and the rest of the
 //! radio's status as it happens, until Ctrl-C.
 //!
-//! The radio stays in operation, and nothing is changed. When it is turned off, the
-//! program waits until it is back.
+//! The radio stays in operation, and nothing is changed. When it is turned off,
+//! the program waits until it is back.
 //!
 //! Run: `cargo run -p kenwood-tmd750 --example watch`
 

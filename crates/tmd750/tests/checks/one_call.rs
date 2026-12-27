@@ -1,5 +1,5 @@
-//! The calls that do a whole task. Each check puts its files into a folder of its
-//! own.
+//! The calls that do a whole task. Each check puts its files into a folder of
+//! its own.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,11 +17,12 @@ use tokio::sync::Notify;
 
 use super::{Failure, Findings, TestResult, lists};
 
-/// Where the radio stores the squelch levels of both bands, which it takes from the
-/// knobs of its panel. These are the addresses for PM Off.
+/// Where the radio stores the squelch levels of both bands, which it takes from
+/// the knobs of its panel. These are the addresses for PM Off.
 pub(crate) const SQUELCH_LEVELS: [u32; 2] = [0x5_015B, 0x5_016B];
 
-/// A number that the radio changes by itself, for PM Off. Its meaning is not known.
+/// A number that the radio changes by itself, for PM Off. Its meaning is not
+/// known.
 const OWN_NUMBER: [u32; 2] = [0x5_018C, 0x5_018D];
 
 /// The regions of a standard backup and of `parts`.
@@ -55,8 +56,8 @@ pub(crate) fn changed_in(
     Ok(changed)
 }
 
-/// Every list is filled, saved, emptied and restored, and with them the start-up
-/// picture of PM 2.
+/// Every list is filled, saved, emptied and restored, and with them the
+/// start-up picture of PM 2.
 pub(crate) async fn every_part_is_put_back<H: ControlHost>(
     radio: &mut TmD750<H>,
     folder: &Path,
@@ -105,8 +106,8 @@ pub(crate) async fn every_part_is_put_back<H: ControlHost>(
     Ok(())
 }
 
-/// Direct Mode takes no port. Settings are changed in it like in any other mode,
-/// and it is turned off again.
+/// Direct Mode takes no port. Settings are changed in it like in any other
+/// mode, and it is turned off again.
 pub(crate) async fn settings_are_changed_in_direct_mode<H: ControlHost>(
     radio: &mut TmD750<H>,
     folder: &Path,
@@ -157,7 +158,8 @@ const READING: SessionStep = SessionStep::Reading(Progress {
     total: 1138,
 });
 
-/// Two settings on different pages, with other values than those of a new radio.
+/// Two settings on different pages, with other values than those of a new
+/// radio.
 fn two_settings() -> Result<[Change; 2], Failure> {
     Ok([
         Setting::KissInterface.to("USB (Panel)")?,
@@ -165,9 +167,9 @@ fn two_settings() -> Result<[Change; 2], Failure> {
     ])
 }
 
-/// The program does not wait for the end of a call, such as with a time limit. The
-/// radio leaves programming mode all the same, and nothing is half done. The
-/// [`two_settings`] have the values of a new radio before.
+/// The program does not wait for the end of a call, such as with a time limit.
+/// The radio leaves programming mode all the same, and nothing is half done.
+/// The [`two_settings`] have the values of a new radio before.
 pub(crate) async fn a_call_is_dropped_anywhere<H: ControlHost>(
     radio: &mut TmD750<H>,
     folder: &Path,

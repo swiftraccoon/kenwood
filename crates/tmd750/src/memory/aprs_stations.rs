@@ -21,10 +21,10 @@
 //! 800 does.
 //!
 //! The radio has one entry for a station, and one for each object and item, by
-//! their names. A new packet takes the entry to the top. It replaces the type, the
-//! digipeaters, the comment on the position and the time. The other fields stay
-//! until a packet brings new ones, so a course can be older than the time says. A
-//! position without an altitude takes the altitude away.
+//! their names. A new packet takes the entry to the top. It replaces the type,
+//! the digipeaters, the comment on the position and the time. The other fields
+//! stay until a packet brings new ones, so a course can be older than the time
+//! says. A position without an altitude takes the altitude away.
 //!
 //! # Stored format
 //!
@@ -284,8 +284,8 @@ impl fmt::Display for StationKind {
     }
 }
 
-/// What a station says of itself with a position in the Mic-E format. It is shown
-/// like a value of
+/// What a station says of itself with a position in the Mic-E format. It is
+/// shown like a value of
 /// [`Setting::AprsPositionComment`](crate::Setting::AprsPositionComment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PositionComment {
@@ -342,8 +342,8 @@ impl fmt::Display for PositionComment {
     }
 }
 
-/// The weather that a station reports, in the units of APRS. A value that it does
-/// not report is `None`.
+/// The weather that a station reports, in the units of APRS. A value that it
+/// does not report is `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct StationWeather {
     /// Where the wind comes from, in degrees.
@@ -391,8 +391,8 @@ impl StationAntenna {
 
 /// A station, an object or an item that the radio received.
 ///
-/// Reading a list never fails because of a station: a field with bytes that make
-/// no sense is `None`, and [`Self::to_bytes`] has the bytes.
+/// Reading a list never fails because of a station: a field with bytes that
+/// make no sense is `None`, and [`Self::to_bytes`] has the bytes.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AprsStation {
     record: [u8; APRS_STATION_RECORD_SIZE],

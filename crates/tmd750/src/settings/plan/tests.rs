@@ -631,8 +631,8 @@ fn letters_beyond_ascii_are_stored_in_the_form_of_the_radio() -> TestResult {
     Ok(())
 }
 
-/// A new radio stores no APRS speed. That counts as 1 knot for the stopped speed
-/// and as 3 for the moving speed, and it can be put back.
+/// A new radio stores no APRS speed. That counts as 1 knot for the stopped
+/// speed and as 3 for the moving speed, and it can be put back.
 #[test]
 fn an_aprs_speed_can_go_back_to_its_default() -> TestResult {
     let factory = factory()?;

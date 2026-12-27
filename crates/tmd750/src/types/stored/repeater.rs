@@ -89,8 +89,8 @@ impl fmt::Display for RepeaterRoute {
 /// # Ok::<(), kenwood_tmd750::ValidationError>(())
 /// ```
 ///
-/// The eighth character of such a callsign is the module of the repeater, and `G`
-/// for a gateway.
+/// The eighth character of such a callsign is the module of the repeater, and
+/// `G` for a gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelRepeater {
     /// No repeater. RPT1 and RPT2 are [`StoredCallsign::DIRECT`].

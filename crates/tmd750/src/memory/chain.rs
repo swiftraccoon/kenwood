@@ -1,13 +1,14 @@
-//! The lists that keep an order of their own: the repeaters, the hotspots and the
-//! callsigns.
+//! The lists that keep an order of their own: the repeaters, the hotspots and
+//! the callsigns.
 //!
-//! An entry ends with two numbers: the slot of the entry before it and the slot of
-//! the one after it. Two more numbers behind the slots name the first and the last
-//! entry. The numbers are little-endian, and `0xFFFF` stands for no slot.
+//! An entry ends with two numbers: the slot of the entry before it and the slot
+//! of the one after it. Two more numbers behind the slots name the first and
+//! the last entry. The numbers are little-endian, and `0xFFFF` stands for no
+//! slot.
 //!
-//! The radio starts at the stored first slot and goes from each entry to the one
-//! after it. It passes over empty slots on its way. It looks neither at the slots
-//! before nor at the stored last one.
+//! The radio starts at the stored first slot and goes from each entry to the
+//! one after it. It passes over empty slots on its way. It looks neither at the
+//! slots before nor at the stored last one.
 
 use std::iter::FusedIterator;
 
@@ -18,12 +19,12 @@ mod tests;
 /// The stored number that names no slot.
 const NO_SLOT: u16 = 0xFFFF;
 
-/// What the last four bytes of an entry hold outside the memory of a radio, where
-/// the [`Chain`] knows the order.
+/// What the last four bytes of an entry hold outside the memory of a radio,
+/// where the [`Chain`] knows the order.
 pub(super) const NO_LINKS: [u8; 4] = [0xFF; 4];
 
-/// An entry of such a list, which takes `N` bytes. Its last four bytes are the slots
-/// of the entries before and after it.
+/// An entry of such a list, which takes `N` bytes. Its last four bytes are the
+/// slots of the entries before and after it.
 pub(super) trait Linked<const N: usize>: Sized {
     /// Why the bytes of a slot are no entry.
     type Error;

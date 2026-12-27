@@ -1,8 +1,9 @@
-//! Tests of the pages that a backup reads, and of what is left of one that fails or
-//! is stopped.
+//! Tests of the pages that a backup reads, and of what is left of one that
+//! fails or is stopped.
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
 use kenwood_card as _;
@@ -220,8 +221,8 @@ fn assert_data(report: &McpBackupReport, pages: &[Page]) {
     }
 }
 
-/// A backup asks for nothing but its pages, so it also works while DV Gateway Mode
-/// is on.
+/// A backup asks for nothing but its pages, so it also works while DV Gateway
+/// Mode is on.
 #[tokio::test]
 async fn complete_backup_reads_exact_official_regions_and_retires_the_handle() -> TestResult {
     let pages = expected_pages()?;

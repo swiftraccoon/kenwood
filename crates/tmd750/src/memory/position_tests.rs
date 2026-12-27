@@ -18,8 +18,8 @@ const WORK: Record = {
     record
 };
 
-/// A position memory without positions, as the radio stores it, with `records` in
-/// their slots and `order` where the slot numbers begin.
+/// A position memory without positions, as the radio stores it, with `records`
+/// in their slots and `order` where the slot numbers begin.
 fn memory(
     records: &[(u32, Record)],
     order: &[u8],
@@ -90,7 +90,8 @@ fn a_new_position_has_what_the_official_program_stores() -> TestResult {
 }
 
 /// Records that the firmware made: a position without a GPS fix while the clock
-/// was not set, and one of a station that had sent neither a position nor a symbol.
+/// was not set, and one of a station that had sent neither a position nor a
+/// symbol.
 #[test]
 fn a_position_can_lack_everything_but_its_slot() -> TestResult {
     let mut without_time = [0; POSITION_RECORD_SIZE];

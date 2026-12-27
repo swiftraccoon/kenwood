@@ -20,10 +20,11 @@ pub const VOX_SETTLE: Duration = Duration::from_millis(100);
 impl<T: Transport> Radio<T> {
     /// Begin to transmit on `band` (`TX`), with its frequency, mode and power.
     ///
-    /// The radio transmits until [`Self::receive`], until its time-out timer ends the
-    /// transmission ([`Setting::TimeOutTimer`], Menu 111), or until it is switched
-    /// off. It does not stop when this `Radio` is dropped or the connection ends. Use
-    /// [`Self::transmit_for`] or [`Self::transmit_until`], which also end it.
+    /// The radio transmits until [`Self::receive`], until its time-out timer ends
+    /// the transmission ([`Setting::TimeOutTimer`], Menu 111), or until it is
+    /// switched off. It does not stop when this `Radio` is dropped or the
+    /// connection ends. Use [`Self::transmit_for`] or [`Self::transmit_until`],
+    /// which also end it.
     ///
     /// The person who runs the program is responsible for every transmission and
     /// needs the license for it.
@@ -32,9 +33,9 @@ impl<T: Transport> Radio<T> {
     ///
     /// - `band` has to be the PTT band. [`Self::set_band_control`] sets that.
     /// - The display has to show it, because the radio switches a hidden band off.
-    /// - The frequency on which it would transmit has to be in 144 to 148, 222 to 225
-    ///   or 430 to 450 MHz. With a shift, that is not the one on which it receives.
-    ///   These are the ranges of a radio of type K.
+    /// - The frequency on which it would transmit has to be in 144 to 148, 222 to
+    ///   225 or 430 to 450 MHz. With a shift, that is not the one on which it
+    ///   receives. These are the ranges of a radio of type K.
     /// - The band has to be in FM, NFM, DV or DR. DV and DR need a callsign MY
     ///   ([`Self::set_dstar_callsign`]).
     /// - TX Inhibit has to be off ([`Setting::TxInhibit`], Menu 110).
@@ -42,11 +43,11 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// - [`Error::NotPttBand`] and [`Error::PttBandHidden`] for the first two rules.
-    ///   Nothing was sent.
+    /// - [`Error::NotPttBand`] and [`Error::PttBandHidden`] for the first two
+    ///   rules. Nothing was sent.
     /// - [`ProtocolError::NotAvailable`] for the others.
-    /// - [`Error::ReleaseUnconfirmed`]: the radio may transmit. After every error of
-    ///   `TX` an `RX` is sent, and the radio did not answer that either. Call
+    /// - [`Error::ReleaseUnconfirmed`]: the radio may transmit. After every error
+    ///   of `TX` an `RX` is sent, and the radio did not answer that either. Call
     ///   [`Self::receive`] again.
     ///
     /// After every other one of the [errors of a command](Self#errors) the radio
@@ -106,8 +107,8 @@ impl<T: Transport> Radio<T> {
     /// ```
     ///
     /// Await this to its end. When its future is dropped, the radio goes on
-    /// transmitting, until the next call of a method of this `Radio` ends that first
-    /// or the time-out timer does ([`Setting::TimeOutTimer`], Menu 111).
+    /// transmitting, until the next call of a method of this `Radio` ends that
+    /// first or the time-out timer does ([`Setting::TimeOutTimer`], Menu 111).
     ///
     /// # Errors
     ///
@@ -194,8 +195,8 @@ impl<T: Transport> Radio<T> {
     ///
     /// # What the radio transmits by itself
     ///
-    /// In APRS mode the radio receives and transmits packets by itself. It answers a
-    /// message that has a number and is addressed to its callsign with an
+    /// In APRS mode the radio receives and transmits packets by itself. It answers
+    /// a message that has a number and is addressed to its callsign with an
     /// acknowledgement, whatever the beacon method. With the methods Auto and
     /// `SmartBeaconing` ([`Self::set_beacon_method`]) it also transmits beacons;
     /// with Manual, only on [`Self::send_aprs_beacon`]. Turn on TX Inhibit

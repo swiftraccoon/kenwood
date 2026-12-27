@@ -151,8 +151,8 @@ fn two_pages() -> Result<[Change; 2], crate::settings::InvalidValue> {
 }
 
 /// A plan can be made from settings that were read earlier and written in a
-/// session of one's own. Its guarded pages keep it from a radio on which another
-/// profile was selected since; the changed pages alone do not.
+/// session of one's own. Its guarded pages keep it from a radio on which
+/// another profile was selected since; the changed pages alone do not.
 #[tokio::test]
 async fn an_old_plan_needs_the_radio_it_was_made_for() -> TestResult {
     let settings = factory()?;
@@ -231,7 +231,8 @@ async fn a_call_runs_in_a_task_of_its_own() -> TestResult {
     Ok(())
 }
 
-/// Every call on a real port can move between threads. This only has to compile.
+/// Every call on a real port can move between threads. This only has to
+/// compile.
 const _: fn(TmD750) = |mut radio| {
     let _task = tokio::spawn(async move {
         let _connection = radio.connect().await?;
@@ -248,6 +249,11 @@ const _: fn(TmD750) = |mut radio| {
         let _report = radio.restore("c.d750", "b.d750").await?;
         let _modem = radio.start_terminal("d.d750").await?;
         let _held = radio.reset("e.d750", ResetKind::Vfo).await?;
+        let run = radio.run_terminal("f.d750", async |terminal| {
+            let _status = terminal.radio.read_status().await?;
+            Ok(())
+        });
+        let _ended: Result<(), TerminalError> = run.await;
         Ok::<(), TmD750Error>(())
     });
 };

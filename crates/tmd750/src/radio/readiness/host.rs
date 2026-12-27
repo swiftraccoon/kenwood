@@ -18,27 +18,15 @@ pub enum ControlStage {
     /// A programming session, with the wait for a steady port before it.
     Programming,
     /// Keeping another USB port of the radio open during that session. Nothing is
-    /// sent on it. All these connections are open at the same time, and those of this
-    /// stage are closed last.
+    /// sent on it. All these connections are open at the same time, and those of
+    /// this stage are closed last.
     OtherPort,
-    /// Waiting until the radio answers after that session, or after another restart.
+    /// Waiting until the radio answers after that session, or after another
+    /// restart.
     ReadinessAfterProgramming,
     /// The modem of Terminal Mode at another USB port of the radio, for
     /// [`TmD750::start_terminal`](crate::TmD750::start_terminal).
     Modem,
-    /// Reading the identity and DV Gateway Mode before Reflector Terminal is
-    /// entered.
-    Preflight,
-    /// Writing the settings of Reflector Terminal while Terminal Mode is on
-    /// already.
-    ActiveEntry,
-    /// Waiting until the radio answers and the port is steady, before the old
-    /// settings are put back.
-    ReadinessBeforeRestore,
-    /// Putting the old settings back.
-    Restore,
-    /// Waiting until the radio answers with the old DV Gateway Mode.
-    ReadinessAfterRestore,
 }
 
 /// Why a connection was not closed properly.
@@ -62,14 +50,13 @@ pub enum CloseFailure {
 
 /// Finds, opens and closes the connection for commands, and keeps the time.
 ///
-/// [`TmD750`](crate::TmD750), the functions of [`readiness`](super) and those of
-/// [`terminal`](crate::radio::terminal) send the commands. A host gives them the
-/// connection.
+/// [`TmD750`](crate::TmD750) and the functions of [`readiness`](super) send the
+/// commands. A host gives them the connection.
 ///
-/// Each connection from [`Self::open`] comes back through [`Self::close`], with two
-/// exceptions. A call such as [`TmD750::connect`](crate::TmD750::connect) gives it
-/// to its caller. A call that is dropped leaves it to its session, which closes it
-/// without the host.
+/// Each connection from [`Self::open`] comes back through [`Self::close`], with
+/// two exceptions. A call such as [`TmD750::connect`](crate::TmD750::connect)
+/// gives it to its caller. A call that is dropped leaves it to its session,
+/// which closes it without the host.
 ///
 /// [`SystemControlHost`] uses the ports of this computer. Write your own to
 /// record what goes over a port, or for tests.
@@ -153,8 +140,8 @@ pub async fn close_within<T: Transport>(
 
 /// A [`ControlHost`] with the serial ports and the Bluetooth of this computer.
 ///
-/// It connects to a paired radio only with the feature `bluetooth`, on macOS and
-/// Linux ([`RadioPort::connect`]).
+/// It connects to a paired radio only with the feature `bluetooth`, on macOS
+/// and Linux ([`RadioPort::connect`]).
 #[derive(Debug)]
 pub struct SystemControlHost {
     started: Instant,

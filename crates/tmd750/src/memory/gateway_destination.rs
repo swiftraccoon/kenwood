@@ -1,5 +1,5 @@
-//! Where a profile's DV Gateway sends a call to: the TO field of Direct Mode, and
-//! that of Repeater TERM Mode (Menus 650 and 670).
+//! Where a profile's DV Gateway sends a call to: the TO field of Direct Mode,
+//! and that of Repeater TERM Mode (Menus 650 and 670).
 //!
 //! ```
 //! use kenwood_tmd750::memory::Configuration;
@@ -16,10 +16,10 @@
 //! }
 //! ```
 //!
-//! The radio sends the destination through the network when somebody presses the
-//! PTT key. A link is made that way too. Once Direct Mode is linked, the radio
-//! changes its destination to [`GatewayDestination::UseReflector`] by itself.
-//! Reflector TERM Mode does not use these destinations.
+//! The radio sends the destination through the network when somebody presses
+//! the PTT key. A link is made that way too. Once Direct Mode is linked, the
+//! radio changes its destination to [`GatewayDestination::UseReflector`] by
+//! itself. Reflector TERM Mode does not use these destinations.
 //!
 //! # Stored format
 //!
@@ -65,8 +65,8 @@ const NETWORKS: [(&str, u8); 4] = [("REF", 1), ("DCS", 5), ("XRF", 6), ("XLX", 7
 /// The kind of a destination that has no choice of its own at the radio.
 const OTHER: u8 = 0xFF;
 
-/// A module of a reflector, such as `REF030C`: the network `REF`, `DCS`, `XRF` or
-/// `XLX`, three digits or capital letters, and a module from `A` to `Z`.
+/// A module of a reflector, such as `REF030C`: the network `REF`, `DCS`, `XRF`
+/// or `XLX`, three digits or capital letters, and a module from `A` to `Z`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReflectorModule(String);
 

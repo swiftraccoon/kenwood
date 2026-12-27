@@ -5,8 +5,8 @@ use checked_newtype::checked_text_traits;
 use super::{StoredCallsign, UrCallsign};
 use crate::error::ValidationError;
 
-/// The callsign of a repeater, gateway or station: one to eight of the characters
-/// `A` to `Z`, `0` to `9`, `/` and space.
+/// The callsign of a repeater, gateway or station: one to eight of the
+/// characters `A` to `Z`, `0` to `9`, `/` and space.
 ///
 /// ```
 /// use kenwood_tmd750::types::DstarCallsign;
@@ -21,8 +21,8 @@ use crate::error::ValidationError;
 /// ```
 ///
 /// The radio takes no other characters in its lists. Spaces at the end say
-/// nothing, so this type leaves them out: `W1AW` is the same as `W1AW` with four
-/// spaces.
+/// nothing, so this type leaves them out: `W1AW` is the same as `W1AW` with
+/// four spaces.
 ///
 /// The histories of the radio hold what was received, whatever it is, as a
 /// [`StoredCallsign`]. `DstarCallsign::try_from` takes such a one.

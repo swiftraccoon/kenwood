@@ -17,8 +17,8 @@ use crate::radio::{Identity, Radio};
 use crate::transport::{Endpoint, Interface};
 use crate::types::DvGatewayMode;
 
-/// How long a call waits for a radio that an earlier one left in programming mode.
-/// One that is turned off and on answers within this time.
+/// How long a call waits for a radio that an earlier one left in programming
+/// mode. One that is turned off and on answers within this time.
 const POWER_CYCLE_BUDGET: Duration = Duration::from_secs(30);
 
 /// How long a call waits for the end of the last connection over Bluetooth. A
@@ -101,7 +101,8 @@ fn is_in_use(error: &TransportError) -> bool {
 }
 
 impl<H: ControlHost> TmD750<H> {
-    /// Connect to the radio for what `stage` says, and check that a TM-D750 answers.
+    /// Connect to the radio for what `stage` says, and check that a TM-D750
+    /// answers.
     ///
     /// Before that it waits for the session of a call that was dropped, for a radio
     /// that is starting, and until the panel's port is steady if that is needed.
@@ -243,8 +244,8 @@ impl<H: ControlHost> TmD750<H> {
         self.settle(endpoint).await
     }
 
-    /// Wait until `endpoint` stays, if it is the panel's port, and return where it is
-    /// then.
+    /// Wait until `endpoint` stays, if it is the panel's port, and return where it
+    /// is then.
     async fn settle(&mut self, endpoint: Endpoint) -> Result<Endpoint, Failure> {
         let Some(port) = endpoint.serial() else {
             return Ok(endpoint);

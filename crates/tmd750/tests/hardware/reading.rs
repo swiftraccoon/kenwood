@@ -31,8 +31,8 @@ use crate::checks::rounds::compare_commands;
 use crate::checks::{Failure, Findings, TestResult};
 use crate::support::{connected, turn};
 
-/// What a command reads. It can be private, such as the serial number, so only the
-/// command is shown.
+/// What a command reads. It can be private, such as the serial number, so only
+/// the command is shown.
 #[derive(PartialEq, Eq)]
 pub(crate) struct Reading {
     /// The command, and the band or the place that it asks for.
@@ -40,7 +40,8 @@ pub(crate) struct Reading {
     value: String,
 }
 
-/// Every value that a command reads and that the radio does not change by itself.
+/// Every value that a command reads and that the radio does not change by
+/// itself.
 pub(crate) async fn readings<T: Transport>(radio: &mut Radio<T>) -> Result<Vec<Reading>, Failure> {
     let mut readings = Vec::new();
     macro_rules! read {
@@ -118,7 +119,8 @@ async fn every_command_reads() -> TestResult {
     findings.conclude()
 }
 
-/// The library understands all that the memory holds, and the commands read the same.
+/// The library understands all that the memory holds, and the commands read the
+/// same.
 #[tokio::test]
 #[ignore = "needs a connected TM-D750"]
 async fn the_memory_is_read() -> TestResult {
@@ -185,7 +187,8 @@ fn every_list_is_readable(memory: &Configuration, findings: &mut Findings) -> Te
     Ok(())
 }
 
-/// The smallest programming session, without [`TmD750`](kenwood_tmd750::TmD750).
+/// The smallest programming session, without
+/// [`TmD750`](kenwood_tmd750::TmD750).
 #[tokio::test]
 #[ignore = "needs a connected TM-D750"]
 async fn the_radio_returns_after_a_probe() -> TestResult {

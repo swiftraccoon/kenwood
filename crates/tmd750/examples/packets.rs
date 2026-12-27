@@ -1,8 +1,8 @@
 //! Print every packet that the radio hears on band A, until Ctrl-C.
 //!
-//! Tune band A before, to 144.390 MHz in FM for example. The packets come at the port
-//! that Menu 984 names, so that port has to be connected to this computer. Nothing is
-//! transmitted.
+//! Tune band A before, to 144.390 MHz in FM for example. The packets come at
+//! the port that Menu 984 names, so that port has to be connected to this
+//! computer. Nothing is transmitted.
 //!
 //! Run: `cargo run -p kenwood-tmd750 --example packets`
 

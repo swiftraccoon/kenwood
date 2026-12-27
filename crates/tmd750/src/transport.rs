@@ -1,8 +1,8 @@
 //! Connections that a program opens itself.
 //!
 //! [`TmD750`](crate::TmD750) finds the radio and opens a connection for each
-//! call. For a connection of your own, open the port inside a Tokio runtime, and
-//! give it to [`Radio`](crate::Radio):
+//! call. For a connection of your own, open the port inside a Tokio runtime,
+//! and give it to [`Radio`](crate::Radio):
 //!
 //! ```rust,no_run
 //! use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort};
@@ -25,9 +25,9 @@
 //! | connect over Bluetooth | [`RadioPort::connect`] with an [`Endpoint`], and [`bluetooth`] to find the radio among the paired devices |
 //! | find the port again after the radio was gone from USB | [`readiness`](crate::radio::readiness), or [`reenumeration`] |
 //!
-//! The main unit and the operation panel each have a USB port, and the panel has
-//! Bluetooth. The radio takes commands on all three. The USB ids tell which port is
-//! which. That the radio is a TM-D750 is only certain after
+//! The main unit and the operation panel each have a USB port, and the panel
+//! has Bluetooth. The radio takes commands on all three. The USB ids tell which
+//! port is which. That the radio is a TM-D750 is only certain after
 //! [`Radio::identify`](crate::Radio::identify), which asks it.
 
 use std::num::NonZeroU32;

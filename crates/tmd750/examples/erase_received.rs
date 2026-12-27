@@ -1,8 +1,8 @@
-//! Erase the APRS stations, the APRS messages and the D-STAR calls that the radio has
-//! received. The example `received` prints them.
+//! Erase the APRS stations, the APRS messages and the D-STAR calls that the
+//! radio has received. The example `received` prints them.
 //!
-//! Everything that the radio holds is saved in a new file before. The radio stops
-//! receiving meanwhile, and starts again afterwards.
+//! Everything that the radio holds is saved in a new file before. The radio
+//! stops receiving meanwhile, and starts again afterwards.
 //!
 //! Run: `cargo run -p kenwood-tmd750 --example erase_received -- before.d750`
 

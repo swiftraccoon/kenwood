@@ -12,8 +12,8 @@
 //! - It ignores a message in which a byte is missing. If that message had only
 //!   one byte, such as an [`ACK`] or the [`EXIT`], it also ignores the next 250
 //!   bytes or so.
-//! - While it stores a write, it answers every other request, and a read already
-//!   gets the new bytes. It confirms the write when that is stored.
+//! - While it stores a write, it answers every other request, and a read
+//!   already gets the new bytes. It confirms the write when that is stored.
 //!
 //! So a lone [`ACK`] shows whether the radio still listens and brings it to
 //! where it waits for a request, and only reading back shows what became of a
@@ -49,8 +49,8 @@ pub const LONE_ACK_ANSWER_TIME: Duration = Duration::from_millis(200);
 /// How long the radio may take in all to confirm that it has stored a write.
 ///
 /// It takes some milliseconds, and now and then longer, because it tidies its
-/// memory: up to 540 ms in more than 4,000 writes to a radio. A lone [`ACK`] every
-/// [`KEEP_ALIVE_INTERVAL`] keeps the session alive meanwhile.
+/// memory: up to 540 ms in more than 4,000 writes to a radio. A lone [`ACK`]
+/// every [`KEEP_ALIVE_INTERVAL`] keeps the session alive meanwhile.
 pub const WRITE_ANSWER_TIME: Duration = Duration::from_secs(10);
 
 /// How many lone [`ACK`]s in a row the radio may leave without an answer. The
@@ -59,8 +59,8 @@ const LONE_ACKS: usize = 3;
 
 /// A lone [`ACK`] at the end of the longest message that the panel passes on.
 ///
-/// The radio ignores the zeros before it, or takes them for the bytes that it still
-/// waits for. So it listens again to the message after this one.
+/// The radio ignores the zeros before it, or takes them for the bytes that it
+/// still waits for. So it listens again to the message after this one.
 pub(super) const LONG_ACK: [u8; 240] = {
     let mut message = [0; 240];
     message[239] = ACK;

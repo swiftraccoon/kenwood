@@ -251,9 +251,9 @@ impl<H: ControlHost> TmD750<H> {
     }
 }
 
-/// Call `change` with the memory of `before`, check what it did for a computer that
-/// is connected to `interface`, and work out what to write after saving a backup at
-/// `path`.
+/// Call `change` with the memory of `before`, check what it did for a computer
+/// that is connected to `interface`, and work out what to write after saving a
+/// backup at `path`.
 fn changed_by<T>(
     change: impl FnOnce(&mut Configuration) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
     before: Settings,

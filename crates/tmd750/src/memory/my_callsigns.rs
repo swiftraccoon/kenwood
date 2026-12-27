@@ -43,7 +43,8 @@ const REGION: Region = Region::const_new(
 ///
 /// To change them, store the settings from [`Setting::DvMyCallsign`] on, or use
 /// [`Radio::set_dstar_callsign`] and [`Radio::set_dstar_slot`], which need no
-/// programming mode. The callsigns of the DV Gateway (Menu 651) are another list.
+/// programming mode. The callsigns of the DV Gateway (Menu 651) are another
+/// list.
 ///
 /// # Stored format
 ///

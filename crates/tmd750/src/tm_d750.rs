@@ -2,9 +2,9 @@
 //!
 //! [`TmD750`] finds the radio and opens, checks and closes the connection for
 //! every call. Read what the radio is set to, change any number of settings
-//! together, change its channels and lists, save a backup and put one back, reset
-//! it, choose the picture it shows when it is turned on, send and receive packets,
-//! use it as a D-STAR modem, or see [what it is doing](crate::status):
+//! together, change its channels and lists, save a backup and put one back,
+//! reset it, choose the picture it shows when it is turned on, send and receive
+//! packets, use it as a D-STAR modem, or see [what it is doing](crate::status):
 //!
 //! ```no_run
 //! use kenwood_tmd750::{Setting, TmD750};
@@ -33,39 +33,41 @@
 //!
 //! # USB and Bluetooth
 //!
-//! [`TmD750::find`] takes a USB port. The main unit and the operation panel each
-//! have one. With the feature `bluetooth`, `TmD750::bluetooth` finds the radio that is
-//! paired with this computer. Every call works both ways. Over Bluetooth:
+//! [`TmD750::find`] takes a USB port. The main unit and the operation panel
+//! each have one. With the feature `bluetooth`, `TmD750::bluetooth` finds the
+//! radio that is paired with this computer. Every call works both ways. Over
+//! Bluetooth:
 //!
 //! - The radio holds back its first answer until about 5 seconds after the last
-//!   connection was closed, and 20 to 22 seconds after programming mode. The calls
-//!   wait for it.
+//!   connection was closed, and 20 to 22 seconds after programming mode. The
+//!   calls wait for it.
 //! - Turning Bluetooth off (Menu 930) needs [`Change::allow_disconnect`].
-//! - [`TmD750::reset`] refuses a partial and a full reset, which erase the paired
-//!   devices.
+//! - [`TmD750::reset`] refuses a partial and a full reset, which erase the
+//!   paired devices.
 //!
 //! # Commands and programming mode
 //!
-//! The radio takes [a few settings](crate::Setting::has_command) as normal commands and
-//! stays in operation. Everything else is read and written in programming mode:
-//! the radio stops receiving, and starts again afterwards. A call uses one
-//! programming session for all it has to do, and returns when the radio answers
-//! commands again. At every start the radio takes the volume and the squelch level
-//! of both bands from the controls on its panel, so what
-//! [`Radio::set_volume`] and [`Radio::set_squelch`] have set lasts only until then.
+//! The radio takes [a few settings](crate::Setting::has_command) as normal
+//! commands and stays in operation. Everything else is read and written in
+//! programming mode: the radio stops receiving, and starts again afterwards. A
+//! call uses one programming session for all it has to do, and returns when the
+//! radio answers commands again. At every start the radio takes the volume and
+//! the squelch level of both bands from the controls on its panel, so what
+//! [`Radio::set_volume`] and [`Radio::set_squelch`] have set lasts only until
+//! then.
 //!
 //! # Ending a call early
 //!
-//! A radio that is left in programming mode answers nothing until it is turned off
-//! and on. So a call has to leave that mode before it ends:
+//! A radio that is left in programming mode answers nothing until it is turned
+//! off and on. So a call has to leave that mode before it ends:
 //!
 //! - [`TmD750::stop_when`] stops it on a signal such as Ctrl-C, and
-//!   [`TmD750::stop_handle`] from another task. The call leaves programming mode
-//!   and returns [`Failure::Stopped`], within a second in most cases. One that has
-//!   begun to write finishes first.
-//! - A call that is dropped, by [`tokio::time::timeout`] or [`tokio::select!`], is
-//!   stopped in the same way. It ends in the background, and the next call waits for
-//!   that. Do not end the program before.
+//!   [`TmD750::stop_handle`] from another task. The call leaves programming
+//!   mode and returns [`Failure::Stopped`], within a second in most cases. One
+//!   that has begun to write finishes first.
+//! - A call that is dropped, by [`tokio::time::timeout`] or [`tokio::select!`],
+//!   is stopped in the same way. It ends in the background, and the next call
+//!   waits for that. Do not end the program before.
 //!
 //! If the program is killed in programming mode, turn the radio off and on. The
 //! backup has what the radio held before.
@@ -73,38 +75,42 @@
 //! # Packets
 //!
 //! [`TmD750::enter_kiss`] makes the radio a modem for packets, such as those of
-//! APRS. It stays in this [KISS mode](crate::radio::kiss) when a program is stopped
-//! there, and one of its ports takes no commands then. The next call at that port
-//! ends the mode first.
+//! APRS. It stays in this [KISS mode](crate::radio::kiss) when a program is
+//! stopped there, and one of its ports takes no commands then. The next call at
+//! that port ends the mode first.
 //!
 //! # D-STAR modem
 //!
-//! [`TmD750::start_terminal`] makes the radio a modem for a program that connects
-//! to D-STAR reflectors. One USB port of the radio is the modem then, and the
-//! connection in use goes on taking commands. The radio stays in this mode, too,
-//! until a call turns it off.
+//! [`TmD750::run_terminal`] makes the radio a modem for a program that connects
+//! to D-STAR reflectors, runs the program, and puts the settings back. One USB
+//! port of the radio is the modem meanwhile, and the connection in use goes on
+//! taking commands. [`TmD750::start_terminal`] only turns this mode on. The
+//! radio stays in it until a call turns it off.
 //!
 //! # What protects the radio
 //!
 //! - A value that a setting does not accept is refused where it is typed, by
 //!   [`Setting::to`]; settings that exclude one another are refused before
 //!   anything is written.
-//! - [`TmD750::change_settings`], [`TmD750::change_memory`], [`TmD750::restore`]
-//!   and [`TmD750::reset`] save the radio's settings, channels and lists in a new
-//!   file before they write, and [`TmD750::change_startup_picture`] the old
-//!   picture. They never overwrite a file.
+//! - [`TmD750::change_settings`], [`TmD750::change_memory`],
+//!   [`TmD750::restore`] and [`TmD750::reset`] save the radio's settings,
+//!   channels and lists in a new file before they write, and
+//!   [`TmD750::change_startup_picture`] the old picture. They never overwrite a
+//!   file.
 //! - Only the parts of the memory that change are written. Each is read again
-//!   just before, and compared with what the change was worked out from, and read
-//!   back afterwards.
+//!   just before, and compared with what the change was worked out from, and
+//!   read back afterwards.
 //! - Writing needs a radio of [`WRITE_TARGETS`](crate::WRITE_TARGETS).
 //! - Values with which the radio transmits by itself or loses the computer need
 //!   [`Change::allow_transmit`] or [`Change::allow_disconnect`].
-//! - What another program sends to the radio could end programming mode halfway. So
-//!   a call keeps the other USB ports of the radio open meanwhile, if they are
-//!   connected, and fails before it begins if another program has one.
+//! - What another program sends to the radio could end programming mode
+//!   halfway. So a call keeps the other USB ports of the radio open meanwhile,
+//!   if they are connected, and fails before it begins if another program has
+//!   one.
 //!
-//! No write is tried again or taken back by itself. When a call fails,
-//! [`TmD750Error`] says whether anything was written and what to do.
+//! No write is tried again, and only [`TmD750::run_terminal`] takes its changes
+//! back. When a call fails, [`TmD750Error`] says whether anything was written
+//! and what to do.
 //!
 //! [`Change::allow_disconnect`]: crate::Change::allow_disconnect
 //! [`Change::allow_transmit`]: crate::Change::allow_transmit
@@ -123,10 +129,11 @@ use port::Condition;
 use stop::Observer;
 
 pub use crate::radio::session::{SessionExit, SessionReport, SessionStep};
-pub use error::{Failure, FindError, TmD750Error, Written};
+pub use error::{Failure, FindError, TerminalError, TmD750Error, Written};
 pub use memory::MemoryReport;
 pub use startup_picture::StartupPictureReport;
 pub use stop::StopHandle;
+pub use terminal::Terminal;
 
 mod backup;
 mod error;
@@ -153,8 +160,8 @@ mod tests;
 /// answers, and closes it. It follows the radio when the port gets another name
 /// at a restart.
 ///
-/// A call that is dropped leaves the radio in order, but only in the background:
-/// see [how to end a call early](self#ending-a-call-early).
+/// A call that is dropped leaves the radio in order, but only in the
+/// background: see [how to end a call early](self#ending-a-call-early).
 pub struct TmD750<H = SystemControlHost> {
     host: H,
     endpoint: Endpoint,
@@ -188,8 +195,8 @@ impl<H: ControlHost> TmD750<H> {
     /// The radio at `endpoint`, with a host of your own, which opens and closes the
     /// connections and can record what is sent. Nothing is opened yet.
     ///
-    /// [`Self::find_with`] finds the endpoint on USB. With [`SystemControlHost`], this
-    /// is for a paired radio whose channel you want to name yourself
+    /// [`Self::find_with`] finds the endpoint on USB. With [`SystemControlHost`],
+    /// this is for a paired radio whose channel you want to name yourself
     /// ([`Endpoint::Bluetooth`]).
     pub fn with_host(host: H, endpoint: Endpoint) -> Self {
         Self {
@@ -230,10 +237,10 @@ impl<H: ControlHost> TmD750<H> {
     /// [`Radio::set_frequency`]. Drop the connection before the next call on this
     /// `TmD750`, which has to open one itself.
     ///
-    /// If a program was stopped in KISS mode at this port, the radio does not answer.
-    /// This ends the mode then, which takes three to five seconds. For a port that
-    /// does not answer at all, the error comes after about seven. Over Bluetooth, both
-    /// take up to ten seconds longer.
+    /// If a program was stopped in KISS mode at this port, the radio does not
+    /// answer. This ends the mode then, which takes three to five seconds. For a
+    /// port that does not answer at all, the error comes after about seven. Over
+    /// Bluetooth, both take up to ten seconds longer.
     ///
     /// The radio may be turned off and on, or reset, while you have the connection.
     /// The next call waits up to a minute for it.

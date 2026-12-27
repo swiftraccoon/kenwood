@@ -115,6 +115,19 @@ impl Link {
             pass(&self.machine, held).await;
         }
     }
+
+    /// Let go of the port, unless that is done. Bluetooth is free after `later`.
+    fn end(&mut self, later: Duration) {
+        if std::mem::replace(&mut self.is_closed, true) {
+            return;
+        }
+        let mut machine = lock(&self.machine);
+        let port = self.port;
+        machine.open.retain(|open| *open != port);
+        if port.0 == Interface::Bluetooth {
+            machine.bluetooth_ended = Some(machine.now + later);
+        }
+    }
 }
 
 impl Transport for Link {
@@ -139,7 +152,10 @@ impl Transport for Link {
     }
 
     fn close(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send {
-        self.is_closed = true;
+        if self.is_closed {
+            return ready(Ok(()));
+        }
+        self.end(Duration::ZERO);
         let mut machine = lock(&self.machine);
         machine.closes += 1;
         machine.heard.push(format!("- {}", name(self.port.0)));
@@ -157,17 +173,7 @@ impl Transport for Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        let mut machine = lock(&self.machine);
-        let port = self.port;
-        machine.open.retain(|open| *open != port);
-        if port.0 == Interface::Bluetooth {
-            let later = if self.is_closed {
-                Duration::ZERO
-            } else {
-                BLUETOOTH_IS_LET_GO
-            };
-            machine.bluetooth_ended = Some(machine.now + later);
-        }
+        self.end(BLUETOOTH_IS_LET_GO);
     }
 }
 

@@ -1,6 +1,6 @@
 //! What the memory holds for a channel: a record of 40 bytes
-//! ([`StoredChannel`]), four bytes of flags ([`StoredChannelFlag`]) and a name of
-//! 16 bytes ([`ChannelName`]).
+//! ([`StoredChannel`]), four bytes of flags ([`StoredChannelFlag`]) and a name
+//! of 16 bytes ([`ChannelName`]).
 //!
 //! ```
 //! use kenwood_tmd750::memory::Channels;
@@ -166,11 +166,11 @@ impl StoredCallsign {
     /// `U` after seven spaces: as URCALL, the command to a repeater to end its link
     /// to a reflector.
     pub const UNLINK: Self = Self(*b"       U");
-    /// `E` after seven spaces: as URCALL, the command to a repeater to send back what
-    /// it receives.
+    /// `E` after seven spaces: as URCALL, the command to a repeater to send back
+    /// what it receives.
     pub const ECHO_TEST: Self = Self(*b"       E");
-    /// `I` after seven spaces: as URCALL, the command to a repeater to say what it is
-    /// linked to.
+    /// `I` after seven spaces: as URCALL, the command to a repeater to say what it
+    /// is linked to.
     pub const REFLECTOR_INFO: Self = Self(*b"       I");
 
     /// The callsign with these stored bytes.
@@ -353,10 +353,10 @@ pub struct StoredChannel {
     ///
     /// The commands `FO` and `ME` turn it on with narrow FM and off with FM, and
     /// leave it as it is with DV and AM. The command `MD` turns it off with FM and
-    /// leaves it as it is with every other mode, so narrow FM that was selected with
-    /// `MD` on band B ends with the next frequency. It is on in an empty channel, and
-    /// off in the APRS channel, the weather channels and the CALL channels of a new
-    /// radio.
+    /// leaves it as it is with every other mode, so narrow FM that was selected
+    /// with `MD` on band B ends with the next frequency. It is on in an empty
+    /// channel, and off in the APRS channel, the weather channels and the CALL
+    /// channels of a new radio.
     pub narrow_fm: bool,
     /// Three bits whose meaning is unknown: 0 in the channels that the command
     /// `ME` stores and in the APRS channel, 1 in the weather and CALL channels.

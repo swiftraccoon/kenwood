@@ -18,13 +18,23 @@ use crate::memory::{Configuration, ConfigurationError, NotRead, decode_lossy};
 use crate::protocol::mcp::regions::pages_holding;
 use crate::radio::Identity;
 use crate::radio::programming::PageReplacement;
-use crate::types::{Page, PhysicalChannel, Profile, Region, StoredChannelFlag};
+use crate::types::{DvGatewayMode, Page, PhysicalChannel, Profile, Region, StoredChannelFlag};
 
 #[cfg(test)]
 mod tests;
 
 /// The byte that names the layout of the memory.
 pub(super) const MEMORY_FORMAT: Region = Region::const_new(10, 11);
+
+/// The values of Menu 651, each with the setting that has this callsign.
+const DV_GATEWAY_CALLSIGNS: [(&str, Setting); 6] = [
+    ("Callsign 1", Setting::DvGatewayMyCallsign1),
+    ("Callsign 2", Setting::DvGatewayMyCallsign2),
+    ("Callsign 3", Setting::DvGatewayMyCallsign3),
+    ("Callsign 4", Setting::DvGatewayMyCallsign4),
+    ("Callsign 5", Setting::DvGatewayMyCallsign5),
+    ("Callsign 6", Setting::DvGatewayMyCallsign6),
+];
 
 /// Every page that a [`Settings`] reads, in address order.
 static PAGES: LazyLock<Vec<Page>> = LazyLock::new(|| {
@@ -51,10 +61,15 @@ pub(super) const fn priority_flag() -> Region {
 
 /// The byte that holds the number of the profile in use.
 fn profile_in_use() -> Region {
-    let [select] = Setting::ActiveProfile.spec().kind.fields() else {
-        unreachable!("the profile in use is one field")
+    only_field(Setting::ActiveProfile, Profile::PmOff)
+}
+
+/// The bytes in which `profile` stores `setting`, which has one field.
+fn only_field(setting: Setting, profile: Profile) -> Region {
+    let [field] = setting.spec().kind.fields() else {
+        unreachable!("{setting} is one field")
     };
-    place(select, Profile::PmOff)
+    place(field, profile)
 }
 
 /// The bytes in which `profile` stores `field`.
@@ -171,6 +186,30 @@ impl Settings {
     #[must_use]
     pub const fn active_profile(&self) -> Profile {
         self.active
+    }
+
+    /// DV Gateway Mode (Menu 650, [`Setting::DvGatewayMode`]) in the profile in
+    /// use, as a radio that has started with these settings reports it
+    /// ([`Radio::get_dv_gateway_mode`](crate::Radio::get_dv_gateway_mode)).
+    #[must_use]
+    pub fn dv_gateway_mode(&self) -> DvGatewayMode {
+        let [stored] = self.bytes(only_field(Setting::DvGatewayMode, self.active)) else {
+            unreachable!("the mode is one byte")
+        };
+        DvGatewayMode::from(*stored)
+    }
+
+    /// The callsign that the radio sends in Terminal Mode, in the profile in use:
+    /// the one of the six that Menu 651 selects
+    /// ([`Setting::DvGatewayMyCallsign`]). `None` when that one is empty. The radio
+    /// does not transmit in this mode then.
+    #[must_use]
+    pub fn dv_gateway_callsign(&self) -> Option<Value> {
+        let selected = self.get(Setting::DvGatewayMyCallsign);
+        let (_name, own) = DV_GATEWAY_CALLSIGNS
+            .into_iter()
+            .find(|(name, _own)| selected == *name)?;
+        Some(self.get(own)).filter(|callsign| !callsign.as_str().is_empty())
     }
 
     /// The radio, or the file's note of it, that the settings came from.

@@ -10,13 +10,14 @@ use crate::types::{
     TncState, TuningMode, VolumeLevel, VoxMode,
 };
 
-/// Defines the events, from a list with one row for each: its documentation, its
-/// name, the type of its value, the method of [`BandStatus`](super::BandStatus) or
-/// [`Status`] that has the value, the words for it in a line of text and, for a
-/// value that cannot write itself, the function that does.
+/// Defines the events, from a list with one row for each: its documentation,
+/// its name, the type of its value, the method of
+/// [`BandStatus`](super::BandStatus) or [`Status`] that has the value, the
+/// words for it in a line of text and, for a value that cannot write itself,
+/// the function that does.
 ///
-/// Two events are defined here and not in the list: [`StatusEvent::Details`], whose
-/// value holds two others that have an event of their own, and
+/// Two events are defined here and not in the list: [`StatusEvent::Details`],
+/// whose value holds two others that have an event of their own, and
 /// [`StatusEvent::Output`], which is no change of a value.
 macro_rules! status_events {
     (

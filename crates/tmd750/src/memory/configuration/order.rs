@@ -1,9 +1,10 @@
 //! The order in which the pages of a change are written.
 //!
 //! The flags of a channel say whether it is stored. With these and without its
-//! record, the radio lists a channel that has no frequency. So that a write which
-//! is interrupted leaves no such channel, the record and the name go out before
-//! the flags of a channel that is stored, and after those of an empty one.
+//! record, the radio lists a channel that has no frequency. So that a write
+//! which is interrupted leaves no such channel, the record and the name go out
+//! before the flags of a channel that is stored, and after those of an empty
+//! one.
 
 use std::ops::Range;
 
@@ -15,8 +16,8 @@ use crate::types::{Address, BandCode, FLAG_RECORD_SIZE, Region};
 #[cfg(test)]
 mod tests;
 
-/// The slots of the channels that can be empty. Those of the CALL channels, which
-/// always hold one, come after them.
+/// The slots of the channels that can be empty. Those of the CALL channels,
+/// which always hold one, come after them.
 const CHANNELS: Range<u16> = 0..1132;
 
 /// The flags of all channels, also those of the CALL channels.
@@ -34,14 +35,14 @@ enum Turn {
     Emptied,
 }
 
-/// Put `pages` into the order in which they are written, by their addresses within
-/// each turn. `after` is what the radio holds then.
+/// Put `pages` into the order in which they are written, by their addresses
+/// within each turn. `after` is what the radio holds then.
 pub(super) fn sort(pages: &mut [PageReplacement], after: &Configuration) {
     pages.sort_by_cached_key(|page| (turn(page, after), page.page().address()));
 }
 
-/// A page with the data of a stored and of an empty channel goes with the stored
-/// ones.
+/// A page with the data of a stored and of an empty channel goes with the
+/// stored ones.
 fn turn(change: &PageReplacement, after: &Configuration) -> Turn {
     let page = change.page().region();
     if FLAGS.overlaps(page) {

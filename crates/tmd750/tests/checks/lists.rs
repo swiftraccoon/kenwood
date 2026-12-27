@@ -208,8 +208,8 @@ pub(crate) fn received_call(callsign: [u8; 8], second: u8) -> Vec<u8> {
     call
 }
 
-/// The position of a received call: 33 degrees 45.5 minutes south and 71 degrees
-/// 12.25 minutes west.
+/// The position of a received call: 33 degrees 45.5 minutes south and 71
+/// degrees 12.25 minutes west.
 pub(crate) fn position_of_a_call() -> Vec<u8> {
     let mut position = 1_000_001_u32.to_le_bytes().to_vec();
     position.extend([33, 45, 0x88, 0x13, 71, 12, 0xC4, 0x09]);
@@ -246,8 +246,8 @@ fn record<const LENGTH: usize>(fields: &[(usize, &[u8])]) -> Result<[u8; LENGTH]
     Ok(record)
 }
 
-/// One APRS station, one message that was read, two received calls, a sent call and
-/// a reflector, in place of what the radio has.
+/// One APRS station, one message that was read, two received calls, a sent call
+/// and a reflector, in place of what the radio has.
 fn fill_received(memory: &mut Configuration) -> TestResult {
     let station: [u8; 256] = record(&[
         (0, b"W1AW"),
@@ -332,8 +332,8 @@ pub(crate) fn empty(memory: &mut Configuration) -> TestResult {
     Ok(())
 }
 
-/// Check that each list of `found` is the one of `wanted`. A difference names the
-/// list, not what it holds.
+/// Check that each list of `found` is the one of `wanted`. A difference names
+/// the list, not what it holds.
 pub(crate) fn compare(
     wanted: &Configuration,
     found: &Configuration,

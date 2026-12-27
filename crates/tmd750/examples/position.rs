@@ -1,7 +1,7 @@
 //! Print where the radio is, by its GPS receiver.
 //!
-//! For a moment the radio sends the data of its receiver to the computer, and then
-//! everything is as before. Ctrl-C ends the program in order.
+//! For a moment the radio sends the data of its receiver to the computer, and
+//! then everything is as before. Ctrl-C ends the program in order.
 //!
 //! Run: `cargo run -p kenwood-tmd750 --example position`
 

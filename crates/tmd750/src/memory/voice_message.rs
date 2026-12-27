@@ -1,5 +1,5 @@
-//! The voice messages that somebody recorded at the radio (Menu 310): their names,
-//! and whether and how fast the radio repeats them.
+//! The voice messages that somebody recorded at the radio (Menu 310): their
+//! names, and whether and how fast the radio repeats them.
 //!
 //! ```
 //! use kenwood_tmd750::memory::Configuration;
@@ -15,8 +15,8 @@
 //! ```
 //!
 //! Only the radio records a message. The sound is in a memory that programming
-//! mode does not reach, so no backup of this crate has it. A standard backup holds
-//! what this module reads.
+//! mode does not reach, so no backup of this crate has it. A standard backup
+//! holds what this module reads.
 //!
 //! # Stored format
 //!

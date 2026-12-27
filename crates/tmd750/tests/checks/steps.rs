@@ -82,8 +82,8 @@ pub(crate) async fn steps_count_and_go_round<T: Transport>(
     Ok(())
 }
 
-/// Band B has a step and a mode for each segment of its frequencies. One begins at
-/// 148 MHz. Band A has one step and one mode there.
+/// Band B has a step and a mode for each segment of its frequencies. One begins
+/// at 148 MHz. Band A has one step and one mode there.
 pub(crate) async fn steps_go_on_in_the_next_segment<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -105,11 +105,12 @@ pub(crate) async fn steps_go_on_in_the_next_segment<T: Transport>(
     Ok(())
 }
 
-/// The frequency of the priority channel, if a radio has one. No command reads it.
+/// The frequency of the priority channel, if a radio has one. No command reads
+/// it.
 pub(crate) const PRIORITY: u32 = 146_520_000;
 
-/// The stored channels in the order in which the radio steps through them. Of the
-/// regular ones there are only `regular`.
+/// The stored channels in the order in which the radio steps through them. Of
+/// the regular ones there are only `regular`.
 async fn channels_in_order<T: Transport>(
     radio: &mut Radio<T>,
     regular: [MemoryChannelAddress; 2],
@@ -153,9 +154,9 @@ async fn channels_in_order<T: Transport>(
     Ok(channels)
 }
 
-/// Through all stored channels to the first one again, and many at once. Two have
-/// one frequency, as repeaters with different tones do. The radio has no regular
-/// channel before. `priority` is the frequency of its priority channel.
+/// Through all stored channels to the first one again, and many at once. Two
+/// have one frequency, as repeaters with different tones do. The radio has no
+/// regular channel before. `priority` is the frequency of its priority channel.
 pub(crate) async fn steps_in_memory_mode_go_from_channel_to_channel<T: Transport>(
     radio: &mut Radio<T>,
     priority: Option<u32>,
@@ -197,11 +198,12 @@ pub(crate) async fn steps_in_memory_mode_go_from_channel_to_channel<T: Transport
 }
 
 /// The frequencies of the repeaters that DR mode has to have for
-/// [`steps_in_dr_mode_go_from_repeater_to_repeater`]. The first two are the same.
+/// [`steps_in_dr_mode_go_from_repeater_to_repeater`]. The first two are the
+/// same.
 pub(crate) const REPEATERS: [u32; 4] = [145_100_000, 145_100_000, 145_300_000, 444_500_000];
 
-/// The radio has the [`REPEATERS`], and both bands have the first of them selected, as
-/// in a new radio.
+/// The radio has the [`REPEATERS`], and both bands have the first of them
+/// selected, as in a new radio.
 pub(crate) async fn steps_in_dr_mode_go_from_repeater_to_repeater<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -233,8 +235,8 @@ pub(crate) async fn steps_in_dr_mode_go_from_repeater_to_repeater<T: Transport>(
 }
 
 /// A stored channel is recalled. One that is empty, or that the band does not
-/// receive, leaves the band as it was. The radio has a repeater for DR mode, and
-/// channel 500 is empty.
+/// receive, leaves the band as it was. The radio has a repeater for DR mode,
+/// and channel 500 is empty.
 pub(crate) async fn a_channel_is_recalled_from_every_tuning_mode<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,

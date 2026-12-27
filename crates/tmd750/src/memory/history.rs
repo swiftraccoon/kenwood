@@ -1,9 +1,9 @@
 //! What the lists of received and of sent D-STAR calls have in common.
 //!
 //! Each list is a table of slots, and a slot that holds a call begins with
-//! `0x7F`. The slots say nothing about the order: the radio puts a new call into
-//! the first free slot, or in place of the oldest call when none is free, and
-//! shows the calls by their time.
+//! `0x7F`. The slots say nothing about the order: the radio puts a new call
+//! into the first free slot, or in place of the oldest call when none is free,
+//! and shows the calls by their time.
 
 use std::cmp::Reverse;
 
@@ -91,8 +91,8 @@ pub(super) fn held<const N: usize>(table: &[u8]) -> Vec<bool> {
 }
 
 /// Put `records` into the first slots of a table. A slot after them that held a
-/// call gets `0xFF` in every byte, as when somebody deletes a call at the radio.
-/// One that held none stays as it is.
+/// call gets `0xFF` in every byte, as when somebody deletes a call at the
+/// radio. One that held none stays as it is.
 pub(super) fn put<const N: usize>(
     table: &mut [u8],
     records: impl IntoIterator<Item = [u8; N]>,

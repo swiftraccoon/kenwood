@@ -30,8 +30,8 @@ macro_rules! set_and_read {
     };
 }
 
-/// Transmit power, squelch, attenuator, tuning mode and operating mode of each band,
-/// which stays on 146.52 MHz.
+/// Transmit power, squelch, attenuator, tuning mode and operating mode of each
+/// band, which stays on 146.52 MHz.
 pub(crate) async fn each_band_takes_every_value<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -151,8 +151,8 @@ pub(crate) async fn the_whole_radio_takes_every_value<T: Transport>(
     Ok(())
 }
 
-/// Settings that have a command, with every value of [`values`]. Each is set back
-/// after that.
+/// Settings that have a command, with every value of [`values`]. Each is set
+/// back after that.
 pub(crate) async fn settings_take_their_values<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -258,9 +258,9 @@ async fn check_step<T: Transport>(
     Ok(())
 }
 
-/// Times around the end of a day, a February and the last year. The radio counts its
-/// seconds from one full minute to the next, so they are right only after the first
-/// full minute.
+/// Times around the end of a day, a February and the last year. The radio
+/// counts its seconds from one full minute to the next, so they are right only
+/// after the first full minute.
 pub(crate) async fn the_clock_is_set_and_goes_on<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,

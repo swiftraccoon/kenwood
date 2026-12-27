@@ -19,11 +19,11 @@ const REGION_NAMES: Region = Region::const_new(0x4_A000, 0x4_A060);
 const COUNTRY_NAMES: Region = Region::const_new(0x4_A100, 0x4_AA60);
 const GROUP_NAMES: Region = Region::const_new(0x4_AB00, 0x4_BDC0);
 
-/// The short code of a country or a group, such as `JPN` or `JA1`: up to four of the
-/// characters `A` to `Z` and `0` to `9`.
+/// The short code of a country or a group, such as `JPN` or `JA1`: up to four
+/// of the characters `A` to `Z` and `0` to `9`.
 ///
-/// What the radio does with it is unknown. It is in the columns `Aux 1` and `Aux 2`
-/// of a list file.
+/// What the radio does with it is unknown. It is in the columns `Aux 1` and
+/// `Aux 2` of a list file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VoiceCode([u8; VOICE_CODE_SIZE]);
 
@@ -80,8 +80,8 @@ const fn is_voice_byte(byte: u8) -> bool {
 }
 
 /// The names of the world regions, countries and groups to which the
-/// [place](super::RepeaterPlace) of a repeater leads, and the voice codes of the
-/// countries and groups.
+/// [place](super::RepeaterPlace) of a repeater leads, and the voice codes of
+/// the countries and groups.
 ///
 /// ```
 /// use kenwood_tmd750::memory::repeater_list::{RepeaterNames, RepeaterPlace};
@@ -96,8 +96,8 @@ const fn is_voice_byte(byte: u8) -> bool {
 /// }
 /// ```
 ///
-/// A name or code that the radio could not have stored itself is given up to its
-/// first wrong character. Its bytes are kept until it is changed.
+/// A name or code that the radio could not have stored itself is given up to
+/// its first wrong character. Its bytes are kept until it is changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeaterNames {
     regions: Vec<[u8; REPEATER_TEXT_SIZE]>,
@@ -152,12 +152,13 @@ impl RepeaterNames {
         })
     }
 
-    /// Store the names and codes in place of those that `memory` holds. An unchanged
-    /// one keeps its bytes.
+    /// Store the names and codes in place of those that `memory` holds. An
+    /// unchanged one keeps its bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`NotRead`] when `memory` does not hold them; it then stays as it was.
+    /// Returns [`NotRead`] when `memory` does not hold them; it then stays as it
+    /// was.
     pub fn store(&self, memory: &mut Configuration) -> Result<(), NotRead> {
         memory.require(&Self::regions())?;
         store_table(memory, REGION_NAMES, &self.regions)?;

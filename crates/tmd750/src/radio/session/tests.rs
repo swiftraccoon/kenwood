@@ -414,8 +414,8 @@ async fn an_end_that_is_not_confirmed_is_an_error_of_its_own() -> TestResult {
     Ok(())
 }
 
-/// Such as a cross-band repeater. It takes commands, so nobody has to turn it off
-/// and on.
+/// Such as a cross-band repeater. It takes commands, so nobody has to turn it
+/// off and on.
 #[tokio::test(start_paused = true)]
 async fn a_radio_that_ignores_the_entry_has_not_entered_programming_mode() -> TestResult {
     let pages = two_pages()?;

@@ -1,11 +1,11 @@
-//! Every setting in every profile: the library plans it, the radio keeps it after a
-//! restart, and the commands report it.
+//! Every setting in every profile: the library plans it, the radio keeps it
+//! after a restart, and the commands report it.
 //!
 //! A round gives every setting another value, a different one in each profile.
 //! After all rounds each setting has had every value that [`values`] lists for
-//! it, in two profiles where each profile has a value of its own. A round leaves
-//! out what does not go together with its other values, and what ends the commands
-//! where the checks send them.
+//! it, in two profiles where each profile has a value of its own. A round
+//! leaves out what does not go together with its other values, and what ends
+//! the commands where the checks send them.
 
 use kenwood_tmd750::settings::{Plan, PlanError, Settings, Value};
 use kenwood_tmd750::transport::Interface;
@@ -155,8 +155,8 @@ pub(crate) fn is_held(found: &Value, wanted: &Value) -> bool {
     found == wanted || is_same_number
 }
 
-/// Compare what the radio holds after its restart: every changed setting has its
-/// value, and nothing else is different from the plan.
+/// Compare what the radio holds after its restart: every changed setting has
+/// its value, and nothing else is different from the plan.
 pub(crate) fn compare(
     round: usize,
     changes: &[Change],
@@ -184,7 +184,8 @@ pub(crate) fn compare(
     }
 }
 
-/// Every setting that has a command reports by it what the memory holds.
+/// Every setting that has a command reports by it what the memory holds, and so
+/// does DV Gateway Mode, which a command only reads.
 pub(crate) async fn compare_commands<T: Transport>(
     radio: &mut Radio<T>,
     round: usize,
@@ -198,4 +199,7 @@ pub(crate) async fn compare_commands<T: Transport>(
             findings.equal(what, found, &settings.get(setting));
         }
     }
+    let what = format!("round {round}, DV Gateway Mode by command");
+    let mode = radio.get_dv_gateway_mode().await;
+    findings.equal(what, mode, &settings.dv_gateway_mode());
 }

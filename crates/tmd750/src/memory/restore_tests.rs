@@ -395,8 +395,8 @@ fn a_part_has_to_be_in_both() -> TestResult {
     Ok(())
 }
 
-/// A target point is the slot of a position, which is another one or none when the
-/// positions are not restored.
+/// A target point is the slot of a position, which is another one or none when
+/// the positions are not restored.
 #[test]
 fn the_target_points_are_restored_with_the_positions() -> TestResult {
     let parts = [MemoryPart::PositionMemory];

@@ -145,9 +145,8 @@ Not known:
 ## Only tried in the emulator
 
 [`tmd750-emu`](https://github.com/swiftraccoon/kenwood/tree/main/crates/tmd750-emu)
-runs the main unit firmware without a radio. Its `radio_firmware` tests
-exercise commands and settings on 1.02 and 1.03. The following checks
-used the emulator.
+runs the main unit firmware without a radio. Its `radio_firmware` tests exercise
+commands and settings on 1.02 and 1.03. The following checks used the emulator.
 
 - the writes of `TmD750::change_settings`, `TmD750::change_memory`,
   `TmD750::restore` and `TmD750::change_startup_picture`; the changes in the
@@ -198,17 +197,18 @@ used the emulator.
 
 ## Try it with your radio
 
-These tests read every value that has a command, and the whole memory. They change
-nothing and do not transmit. The radio starts again a few times:
+These tests read every value that has a command, and the whole memory. They
+change nothing and do not transmit. The radio starts again a few times:
 
 ```sh
 TMD750_PORT=/dev/cu.usbmodem101 \
   cargo test -p kenwood-tmd750 --test hardware -- --ignored --nocapture reading
 ```
 
-These also change settings, channels and lists, and put them back. TX Inhibit (Menu
-110) is on meanwhile. The folder gets files with what the radio held before, your
-Wi-Fi passwords included:
+These also change settings, channels and lists, and put them back. TX Inhibit
+(Menu
+110) is on meanwhile. The folder gets files with what the radio held before,
+     your Wi-Fi passwords included:
 
 ```sh
 TMD750_PORT=/dev/cu.usbmodem101 TMD750_BACKUPS=backups \
