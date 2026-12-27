@@ -2,8 +2,8 @@
 //!
 //! The words after the options are one command; without them the program asks
 //! for commands at a prompt. Commands of the prompt go over a CAT connection
-//! that this module opens. `mcp` and `dstar probe` work on the command line
-//! only and open their own connections. Output is lines of plain text.
+//! that this module opens. `mcp` and `dstar` work on the command line only and
+//! open their own connections. Output is lines of plain text.
 
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
@@ -38,7 +38,6 @@ mod help;
 mod mcp;
 mod native;
 mod report_labels;
-mod terminal;
 mod watch;
 
 const PROMPT: &str = "tmd750> ";
@@ -67,7 +66,8 @@ struct Cli {
     #[arg(long)]
     bluetooth: bool,
 
-    /// Take the paired radio with this Bluetooth address (macOS only).
+    /// Take the paired radio with this Bluetooth address (macOS, and on Linux for
+    /// `dstar`).
     #[arg(long, value_name = "ADDRESS")]
     bluetooth_address: Option<BluetoothAddress>,
 
@@ -75,7 +75,7 @@ struct Cli {
     #[arg(long, requires = "native_selection", value_name = "EXECUTABLE")]
     bluetooth_helper: Option<PathBuf>,
 
-    /// Speed of the USB port. Writing with `mcp` and `dstar probe` need 9600.
+    /// Speed of the USB port. Writing with `mcp` and `dstar` need 9600.
     #[arg(long, default_value_t = DEFAULT_BAUD, conflicts_with = "native_selection")]
     baud: NonZeroU32,
 
@@ -90,7 +90,8 @@ struct Cli {
     ///
     /// `help` lists them. They are the same here and at the prompt, but for two:
     /// `mcp` (settings by menu number, backup, restore, memory channels, lists and
-    /// files; see `mcp --help`) and `dstar probe` work here only.
+    /// files; see `mcp --help`) and `dstar` (talk to D-STAR reflectors; see
+    /// `dstar --help`) work here only.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
 }
@@ -106,6 +107,15 @@ impl Cli {
             helper: self.bluetooth_helper.clone(),
         }
     }
+
+    /// Where the radio takes its commands during a D-STAR command.
+    fn dstar_commands(&self) -> dstar::Commands<'_> {
+        if self.requests_bluetooth() {
+            dstar::Commands::Bluetooth(self.bluetooth_address.as_ref())
+        } else {
+            dstar::Commands::Usb(self.port.as_deref())
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,10 +129,8 @@ enum Command {
         set_to: Option<SelectableMode>,
     },
     Dv(Band),
-    DstarStart(dstar::StartRequest),
     Fm(Band),
     Gateway,
-    Terminal,
     Read(cat::Read),
     Write(cat::Write),
     Action(cat::Action),
@@ -146,8 +154,6 @@ enum ParseCommandError {
     Syntax(#[from] CommandError),
     #[error("{0}")]
     Cat(#[from] cat::ParseError),
-    #[error("{0}")]
-    Dstar(#[from] dstar::StartParseError),
 }
 
 /// Why a CAT connection over USB failed.
@@ -179,25 +185,25 @@ enum Request {
     /// One command, or a session when there is none.
     Command(Option<Command>),
     Mcp(mcp::McpCommand),
-    DstarProbe(dstar::probe::Request),
+    Dstar(dstar::Request),
 }
 
 impl Request {
     /// Parse the words.
     ///
-    /// The parsers of `mcp` and `dstar probe` keep the argument boundaries. The
-    /// words of any other command are joined, so that it can also be a single
-    /// quoted argument.
+    /// The parsers of `mcp` and `dstar` keep the argument boundaries. The words of
+    /// any other command are joined, so that it can also be a single quoted
+    /// argument.
     fn parse(words: &[String]) -> Result<Self, clap::Error> {
-        if dstar::probe::matches_arguments(words) {
-            dstar::probe::parse(words).map(Self::DstarProbe)
-        } else if words.first().is_some_and(|word| word == "mcp") {
-            mcp::parse(words).map(Self::Mcp)
-        } else {
-            parse_command(&words.join(" "))
-                .map(Self::Command)
-                .map_err(|error| clap::Error::raw(ErrorKind::InvalidSubcommand, error))
+        if let Some(arguments) = dstar::arguments(words) {
+            return dstar::parse(&arguments).map(Self::Dstar);
         }
+        if words.first().is_some_and(|word| word == "mcp") {
+            return mcp::parse(words).map(Self::Mcp);
+        }
+        parse_command(&words.join(" "))
+            .map(Self::Command)
+            .map_err(|error| clap::Error::raw(ErrorKind::InvalidSubcommand, error))
     }
 }
 
@@ -227,21 +233,26 @@ async fn run(cli: &Cli, request: Request) -> AppResult<()> {
     match request {
         Request::Command(command) => run_command(cli, command).await,
         Request::Mcp(command) => run_mcp(cli, &command).await,
-        Request::DstarProbe(request) => run_dstar_probe(cli, &request).await,
+        Request::Dstar(request) => run_dstar(cli, &request).await,
     }
 }
 
-async fn run_dstar_probe(cli: &Cli, request: &dstar::probe::Request) -> AppResult<()> {
-    if cli.requests_bluetooth() {
+/// Run a D-STAR command, for which the library opens the connections.
+async fn run_dstar(cli: &Cli, request: &dstar::Request) -> AppResult<()> {
+    if cli.bluetooth_helper.is_some() {
         return Err(CommandError(
-            "dstar probe requires USB; native Bluetooth diagnostics use identity, status, or gateway"
+            "dstar runs the built-in Bluetooth helper only: leave --bluetooth-helper out"
                 .to_owned(),
         )
         .into());
     }
-    let path = request.validate(cli.port.as_deref(), cli.baud)?;
-    let endpoint = dstar::probe::select_endpoint(path, discover_serial()?)?;
-    dstar::probe::run(&endpoint, request).await
+    if cli.baud != DEFAULT_BAUD {
+        return Err(CommandError(format!(
+            "dstar works at {DEFAULT_BAUD} baud only: leave --baud out"
+        ))
+        .into());
+    }
+    dstar::run(request, cli.dstar_commands()).await
 }
 
 /// Run one MCP command; an offline one selects and opens no radio.
@@ -261,18 +272,10 @@ async fn run_mcp(cli: &Cli, command: &mcp::McpCommand) -> AppResult<()> {
 ///
 /// A command that needs no radio is done before a connection is selected.
 async fn run_command(cli: &Cli, one_shot: Option<Command>) -> AppResult<()> {
-    let one_shot = match one_shot {
-        Some(Command::DstarStart(request)) => return run_dstar_start(cli, request),
-        other => other,
-    };
     if let Some(command) = one_shot.as_ref() {
         match command {
             Command::Help => {
                 help::print();
-                return Ok(());
-            }
-            Command::Terminal => {
-                print_terminal_information();
                 return Ok(());
             }
             Command::Quit => return Ok(()),
@@ -286,7 +289,6 @@ async fn run_command(cli: &Cli, one_shot: Option<Command>) -> AppResult<()> {
             | Command::Read(_)
             | Command::Write(_)
             | Command::Action(_) => {}
-            Command::DstarStart(_) => unreachable!("D-STAR startup was dispatched above"),
         }
     }
 
@@ -303,16 +305,6 @@ async fn run_command(cli: &Cli, one_shot: Option<Command>) -> AppResult<()> {
         identity.radio_type
     );
     run_connected(radio, one_shot).await
-}
-
-fn run_dstar_start(cli: &Cli, request: dstar::StartRequest) -> AppResult<()> {
-    if cli.port.is_none() && cli.baud != DEFAULT_BAUD {
-        return Err(CommandError(
-            "--baud needs --port, because it does not apply to Bluetooth".to_owned(),
-        )
-        .into());
-    }
-    Err(Box::new(request.refuse()))
 }
 
 /// Run one MCP command over the native Bluetooth transport.
@@ -680,14 +672,7 @@ async fn execute_on<T: Transport>(
         Command::Dv(band) => {
             policy.admit_mode_write(radio).await?;
             radio.set_operating_mode(band, SelectableMode::Dv).await?;
-            aprintln!(
-                "Band {band} D-STAR DV mode: active (write and readback verified). Terminal Mode was not changed."
-            );
-        }
-        Command::DstarStart(_) => {
-            aeprintln!(
-                "Command error: dstar start is unavailable because the Kenwood modem configuration is unsupported."
-            );
+            aprintln!("Band {band} mode: DV, for D-STAR (write and readback verified).");
         }
         Command::Fm(band) => {
             policy.admit_mode_write(radio).await?;
@@ -698,7 +683,6 @@ async fn execute_on<T: Transport>(
             let gateway = radio.get_dv_gateway_mode().await?;
             aprintln!("DV Gateway state: {gateway} (read only).");
         }
-        Command::Terminal => print_terminal_information(),
         Command::Read(read) => cat::execute_read(radio, read, policy).await?,
         Command::Write(write) => {
             policy.admit_mode_write(radio).await?;
@@ -723,10 +707,6 @@ fn print_identity(identity: &Identity) {
         identity.firmware,
         identity.radio_type
     );
-}
-
-fn print_terminal_information() {
-    aprintln!("{}", terminal::instructions());
 }
 
 fn parse_command(line: &str) -> Result<Option<Command>, ParseCommandError> {
@@ -768,21 +748,11 @@ fn parse_command(line: &str) -> Result<Option<Command>, ParseCommandError> {
             band: parse_band(band)?,
             set_to: Some(parse_selectable_mode(mode)?),
         },
-        ["dstar" | "d-star", "start", arguments @ ..] => {
-            Command::DstarStart(dstar::StartRequest::parse(arguments)?)
-        }
-        ["dstar" | "d-star", "probe", ..] => {
-            return Err(CommandError(
-                "dstar probe is startup-only; quit this prompt and run tmd750-repl dstar probe --help"
-                    .to_owned(),
-            ).into());
-        }
-        ["dstar" | "d-star", "terminal"] | ["terminal"] => Command::Terminal,
         ["dv"] => Command::Dv(Band::A),
         ["dv", band] => Command::Dv(parse_band(band)?),
         ["dstar" | "d-star", ..] => {
             return Err(CommandError(
-                "dstar requires: dstar start <callsign> [reflector]; use dv [a|b] for ordinary RF DV mode"
+                "dstar works on the command line only, because it needs two connections to the radio: quit, and run tmd750-repl dstar --help. For D-STAR over the air use dv [a|b]"
                     .to_owned(),
             ).into());
         }
@@ -1132,15 +1102,14 @@ mod tests {
     }
 
     #[test]
-    fn favorite_dstar_start_command_parses() -> TestResult {
-        let request = dstar::StartRequest::parse(&["KQ4NIT", "REF030C"])?;
-        assert_eq!(
-            parse_command("dstar start KQ4NIT REF030C"),
-            Ok(Some(Command::DstarStart(request)))
-        );
-        assert!(parse_command("dstar").is_err());
-        assert!(parse_command("dstar b").is_err());
-        Ok(())
+    fn dstar_is_no_command_of_the_prompt() {
+        for line in ["dstar", "dstar start N0CALL REF030C", "D-STAR probe"] {
+            let rejected = parse_command(line);
+            assert!(
+                matches!(&rejected, Err(ParseCommandError::Syntax(CommandError(message))) if message.contains("tmd750-repl dstar --help")),
+                "{line}: {rejected:?}"
+            );
+        }
     }
 
     #[test]
@@ -1161,10 +1130,29 @@ mod tests {
         assert!(cli.port.is_none());
         assert!(!cli.bluetooth);
         assert!(cli.bluetooth_address.is_none());
-        assert!(matches!(
-            parse_command(&cli.command.join(" "))?,
-            Some(Command::DstarStart(_))
-        ));
+        assert!(matches!(Request::parse(&cli.command)?, Request::Dstar(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn dstar_takes_its_commands_where_the_options_say() -> TestResult {
+        let address: BluetoothAddress = "01:23:45:67:89:AB".parse()?;
+        for (options, commands) in [
+            (vec![], dstar::Commands::Usb(None)),
+            (
+                vec!["--port", "/not/a/radio"],
+                dstar::Commands::Usb(Some("/not/a/radio")),
+            ),
+            (vec!["--bluetooth"], dstar::Commands::Bluetooth(None)),
+            (
+                vec!["--bluetooth-address", "01:23:45:67:89:AB"],
+                dstar::Commands::Bluetooth(Some(&address)),
+            ),
+        ] {
+            let line = std::iter::once("tmd750-repl").chain(options);
+            let cli = Cli::try_parse_from(line.chain(["dstar", "probe"]))?;
+            assert_eq!(cli.dstar_commands(), commands, "{:?}", cli.command);
+        }
         Ok(())
     }
 
@@ -1316,12 +1304,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_has_two_names() {
-        assert_eq!(parse_command("terminal"), Ok(Some(Command::Terminal)));
-        assert_eq!(parse_command("dstar terminal"), Ok(Some(Command::Terminal)));
-    }
-
-    #[test]
     fn unqualified_writes_are_rejected() {
         let dr = parse_command("mode a dr");
         assert!(
@@ -1432,19 +1414,6 @@ mod tests {
             (released?, transmitted?),
             (LoopAction::Continue, LoopAction::Continue)
         );
-        radio.into_transport().assert_complete();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn terminal_command_performs_no_radio_io() -> TestResult {
-        let mock = MockTransport::new();
-        let radio = Radio::new(mock);
-
-        let (radio, action) =
-            execute_command(radio, Command::Terminal, CommandPolicy::Direct).await;
-
-        assert_eq!(action?, LoopAction::Continue);
         radio.into_transport().assert_complete();
         Ok(())
     }

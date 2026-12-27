@@ -78,7 +78,7 @@ pub(super) async fn read<T: Transport>(
     cancelled: &AtomicBool,
 ) -> PendingClose<T> {
     let ready = transport.synchronize().is_ok() && !cancelled.load(Ordering::Relaxed);
-    let mut radio = Radio::new_bluetooth(transport);
+    let mut radio = Radio::new(transport);
     let backup = if ready {
         let should_cancel = || cancelled.load(Ordering::Relaxed);
         Some(

@@ -74,8 +74,8 @@ impl std::fmt::Display for Failure {
 pub(super) enum CaptureKind {
     /// An `mcp` command, except the reads over native Bluetooth.
     Mcp,
-    /// `dstar probe`.
-    DstarProbe,
+    /// `dstar start` or `dstar probe`, which write backups and no transcript.
+    Dstar,
     /// A CAT session, `mcp probe` or `mcp backup` over native Bluetooth.
     NativeBluetooth,
 }
@@ -84,7 +84,7 @@ impl CaptureKind {
     fn directory_name(self) -> String {
         let prefix = match self {
             Self::Mcp => "tmd750-mcp",
-            Self::DstarProbe => "tmd750-dstar-probe",
+            Self::Dstar => "tmd750-dstar",
             Self::NativeBluetooth => "tmd750-native-bluetooth",
         };
         format!(
@@ -105,23 +105,14 @@ pub(super) struct Artifacts {
 }
 
 impl Artifacts {
-    /// Create the directory and `transcript.jsonl` before the radio is opened.
-    ///
-    /// `requested` names a directory that does not exist yet, in one that does.
-    /// Without it the directory gets a name of its own under `captures/`, which
-    /// is created when it is missing. The error names the path.
+    /// Create the directory, as [`create_directory`] does, and `transcript.jsonl`
+    /// before the radio is opened.
     pub(super) fn create(
         kind: CaptureKind,
         requested: Option<&Path>,
         cancelled: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let directory = match requested {
-            Some(path) => {
-                durable_file::create_directory(path, Access::Private)?;
-                path.to_owned()
-            }
-            None => create_default_directory(&kind.directory_name())?,
-        };
+        let directory = create_directory(kind, requested)?;
         let transcript = Recorder::create(&directory, TRANSCRIPT, cancelled)?;
         Ok(Self {
             directory,
@@ -136,6 +127,21 @@ impl Artifacts {
         cancelled: Arc<AtomicBool>,
     ) -> io::Result<Recorder<File>> {
         Recorder::create(&self.directory, "post-exit-transcript.jsonl", cancelled)
+    }
+}
+
+/// Create the new directory of a capture, and return its path.
+///
+/// `requested` names a directory that does not exist yet, in one that does.
+/// Without it the directory gets a name of its own under `captures/`, which is
+/// created when it is missing. The error names the path.
+pub(super) fn create_directory(kind: CaptureKind, requested: Option<&Path>) -> io::Result<PathBuf> {
+    match requested {
+        Some(path) => {
+            durable_file::create_directory(path, Access::Private)?;
+            Ok(path.to_owned())
+        }
+        None => create_default_directory(&kind.directory_name()),
     }
 }
 
@@ -437,32 +443,6 @@ pub(super) struct CaptureTransport<T, W> {
     inner: T,
     recorder: Recorder<W>,
     policy: CapturePolicy,
-    activity: TransportActivity,
-}
-
-/// Write and read counters for one handle, incremented whether or not the
-/// bytes parsed and whether or not the capture succeeded.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct TransportActivity {
-    writes_started: u64,
-    writes_completed: u64,
-    received_bytes: u64,
-}
-
-impl TransportActivity {
-    const EMPTY: Self = Self {
-        writes_started: 0,
-        writes_completed: 0,
-        received_bytes: 0,
-    };
-
-    /// Whether exactly one write completed and no byte at all was received.
-    ///
-    /// The bytes written are not inspected; the caller matches the command and
-    /// its timeout result.
-    pub(super) const fn silent_first_exchange(self) -> bool {
-        self.writes_started == 1 && self.writes_completed == 1 && self.received_bytes == 0
-    }
 }
 
 impl<T, W> CaptureTransport<T, W> {
@@ -472,7 +452,6 @@ impl<T, W> CaptureTransport<T, W> {
             inner,
             recorder,
             policy: CapturePolicy::Observational,
-            activity: TransportActivity::EMPTY,
         }
     }
 
@@ -486,13 +465,7 @@ impl<T, W> CaptureTransport<T, W> {
             inner,
             recorder,
             policy: CapturePolicy::Required,
-            activity: TransportActivity::EMPTY,
         }
-    }
-
-    /// The write and read counters accumulated on this handle.
-    pub(super) const fn activity(&self) -> TransportActivity {
-        self.activity
     }
 
     fn require_capture(&self, context: &'static str) -> io::Result<()>
@@ -526,15 +499,19 @@ impl<T> CaptureTransport<T, File> {
 }
 
 impl<T: Transport, W: Write + Send + Sync> Transport for CaptureTransport<T, W> {
+    fn uses_bluetooth(&self) -> bool {
+        self.inner.uses_bluetooth()
+    }
+
+    fn uses_usb_serial(&self) -> bool {
+        self.inner.uses_usb_serial()
+    }
+
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         self.recorder.record(Event::WriteRequested { bytes: data });
         self.require_capture("before write dispatch; write was not attempted")
             .map_err(TransportError::Write)?;
-        self.activity.writes_started = self.activity.writes_started.saturating_add(1);
         let result = self.inner.write(data).await;
-        if result.is_ok() {
-            self.activity.writes_completed = self.activity.writes_completed.saturating_add(1);
-        }
         self.recorder.record(match &result {
             Ok(()) => Event::WriteCompleted,
             Err(error) => Event::WriteFailed {
@@ -552,10 +529,6 @@ impl<T: Transport, W: Write + Send + Sync> Transport for CaptureTransport<T, W> 
         let result = self.inner.read(buf).await;
         match &result {
             Ok(count) => {
-                self.activity.received_bytes = self
-                    .activity
-                    .received_bytes
-                    .saturating_add(u64::try_from(*count).unwrap_or(u64::MAX));
                 if let Some(bytes) = buf.get(..*count) {
                     self.recorder.record(Event::ReadCompleted { bytes });
                 } else {
@@ -693,7 +666,7 @@ mod tests {
     fn default_names_preserve_distinct_workflow_namespaces() -> TestResult {
         for (kind, prefix) in [
             (CaptureKind::Mcp, "tmd750-mcp-"),
-            (CaptureKind::DstarProbe, "tmd750-dstar-probe-"),
+            (CaptureKind::Dstar, "tmd750-dstar-"),
             (CaptureKind::NativeBluetooth, "tmd750-native-bluetooth-"),
         ] {
             let name = kind.directory_name();
@@ -711,7 +684,7 @@ mod tests {
         let path = root.path().join("Selected Diagnostic");
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut original =
-            Artifacts::create(CaptureKind::DstarProbe, Some(&path), Arc::clone(&cancelled))?;
+            Artifacts::create(CaptureKind::Mcp, Some(&path), Arc::clone(&cancelled))?;
         assert_eq!(original.directory, path);
         save_report(&path.join("report.json"), &"diagnostic evidence")?;
         original.transcript.record(Event::OpenCompleted);
@@ -719,10 +692,10 @@ mod tests {
         let transcript = fs::read(path.join("transcript.jsonl"))?;
         for kind in [
             CaptureKind::Mcp,
-            CaptureKind::DstarProbe,
+            CaptureKind::Dstar,
             CaptureKind::NativeBluetooth,
         ] {
-            assert!(Artifacts::create(kind, Some(&path), Arc::clone(&cancelled)).is_err());
+            assert!(create_directory(kind, Some(&path)).is_err());
         }
         assert_eq!(
             fs::read(path.join("report.json"))?,
@@ -1287,7 +1260,6 @@ mod tests {
                 inner: InvalidReadCountTransport,
                 recorder: Recorder::new(Vec::new(), Arc::new(AtomicBool::new(false))),
                 policy,
-                activity: TransportActivity::EMPTY,
             };
             let result = transport.read(&mut [0; 1]).await;
             match policy {

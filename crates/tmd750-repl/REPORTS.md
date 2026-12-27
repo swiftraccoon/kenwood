@@ -15,7 +15,7 @@ name from there. Otherwise it is below `captures` in the current directory:
 | Name | Run |
 |---|---|
 | `tmd750-mcp-TIME-PID-N` | An `mcp` command |
-| `tmd750-dstar-probe-TIME-PID-N` | `dstar probe` |
+| `tmd750-dstar-TIME-PID-N` | `dstar start`, `dstar probe` |
 | `tmd750-native-bluetooth-TIME-PID-N` | Over native Bluetooth: a session, a single command, `mcp probe`, `mcp backup` |
 
 `TIME` is in nanoseconds since 1970 (UTC), and `PID` is the process number. On
@@ -28,18 +28,17 @@ Unix only the user who ran the program can open the directory and its files.
 | `post-exit-transcript.jsonl` | The same for the check that the radio answers after programming mode |
 | `NAME-journal.jsonl` | The pages of a change, before and after. A page goes to the radio only when its line is on the disk |
 
-Two commands write more transcripts:
+`mcp reentry-probe` writes more transcripts:
 
-| Command | File | Part of the run |
-|---|---|---|
-| `mcp reentry-probe` | `session-2-transcript.jsonl` | The second session |
-| | `session-2-post-exit-transcript.jsonl` | The check after it |
-| | `serial-registry.jsonl` | The output of `ioreg` during the whole run |
-| `dstar probe --manage-terminal` | `transcript.jsonl` | Turning Terminal Mode on |
-| | `entry-readiness.jsonl` | Waiting until the radio answers after it |
-| | `entry-verification.jsonl` | Reading the identity and DV Gateway Mode after it |
-| | `modem-transcript.jsonl` | The probe of the modem port |
-| | `restore-transcript.jsonl`, `restore-readiness.jsonl`, `restore-verification.jsonl` | The first three steps again, for restoring the settings |
+| File | Part of the run |
+|---|---|
+| `session-2-transcript.jsonl` | The second session |
+| `session-2-post-exit-transcript.jsonl` | The check after it |
+| `serial-registry.jsonl` | The output of `ioreg` during the whole run |
+
+The `dstar` commands write none of these files, but two backups in the format of
+the radio's Menu 800: `before.d750` from before Terminal Mode is turned on, and
+`between.d750` from before it is turned off.
 
 ## Values
 
@@ -122,8 +121,6 @@ can look the same. Transcripts have no spaces after colons and commas.
 | `startup_picture_update` | `mcp startup-picture apply` | 1 | `startup-picture-journal.jsonl` |
 | `menu_update` | `mcp menu apply` | 3; over Bluetooth 2 | `menu-journal.jsonl` |
 | `gateway_off_reentry_probe` | `mcp reentry-probe` | 3 | `session-journal.jsonl` |
-| `dstar_probe` | `dstar probe` | 1 | |
-| `managed_terminal_diagnostic` | `dstar probe --manage-terminal` | 1 | `terminal-journal.jsonl` |
 
 These are over native Bluetooth:
 
@@ -174,8 +171,8 @@ including unchanged passwords, in `expected` and `replacement`.
 
 ### A change
 
-The reports of all commands with a journal in the first table, apart from the
-last three:
+The reports of all commands with a journal in the first table, apart from
+`mcp reentry-probe`:
 
 | Field | Content |
 |---|---|
@@ -287,29 +284,6 @@ has:
 The transcript has every reading of `watch`, too, and grows by about half a
 kilobyte for each.
 
-### `dstar probe`
-
-| Field | Content |
-|---|---|
-| `limits` | The times for a CAT write or reply, for both binary exchanges, and for closing |
-| `outcome` | `kind` and its fields, as below |
-| `close_error`, `synchronization_error`, `cancelled` | |
-
-| `kind` | Fields |
-|---|---|
-| `cat_observed` | `identity`, `gateway`: the port takes commands |
-| `cat_gateway_failed` | `identity`, `error` |
-| `mmdvm_observed` | `version` (`protocol`, `description`, `capabilities`), `status`: the port is the modem |
-| `version_failed`, `status_failed` | `error` |
-| `cancelled` | What was read until then |
-| `failed` | `stage` (`open`, `capture`, `cat_identity`), `error` |
-
-With `--manage-terminal`, `control` and `modem` are the two ports. `workflow`
-has the steps `entry`, `probe` and `restore`, and `restoration`: `not_owed`
-(nothing was changed), `verified` (the old settings are back) or `owed` (they
-may not be). In the last case `terminal-journal.jsonl` has the pages as they
-were.
-
 ### `mcp reentry-probe`
 
 `workflow.sessions` has the two sessions, each with `probe`, `transcript`,
@@ -325,8 +299,6 @@ These `--output` options name one new JSON file:
 |---|---|---|---|
 | `mcp menu preview` | `offline_menu_preview` | 1 | `field`, `slot`, `before`, `after`, and the changed bytes in `pages` |
 | `mcp text preview` | `offline_text_preview` | 2 | `setting`, `slot`, `before`, `after`, and the changed bytes in `pages` |
-| `mcp terminal compare` | `terminal_configuration_comparison` | 2 | `before` and `after` with the decoded settings, every changed byte in `pages`, and the named settings in `fields` |
 
 A changed byte has its `offset` in the page, the `mask` of the bits that belong
-to the setting, and `before` and `after`. In a comparison it has `address`,
-`before` and `after`.
+to the setting, and `before` and `after`.

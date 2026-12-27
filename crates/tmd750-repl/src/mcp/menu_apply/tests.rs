@@ -273,12 +273,17 @@ struct Connection {
     mock: MockTransport,
     proof: Arc<Proof>,
     log: Log,
+    is_bluetooth: bool,
     fail_close: bool,
     error_after: Option<Vec<u8>>,
     cancellation: Option<(Vec<u8>, Arc<AtomicBool>)>,
 }
 
 impl Transport for Connection {
+    fn uses_bluetooth(&self) -> bool {
+        self.is_bluetooth
+    }
+
     async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         self.proof
             .before_protocol(self.id, bytes)
@@ -562,6 +567,7 @@ impl Harness {
                 mock,
                 proof: Arc::clone(&proof),
                 log: Arc::clone(&log),
+                is_bluetooth: false,
                 fail_close: false,
                 error_after: None,
                 cancellation: None,
@@ -1245,9 +1251,10 @@ impl native::Backend for NativeBackend {
     ) -> impl Future<Output = Result<native::Opened<Connection>, Box<native::OpenFailure>>> {
         std::future::poll_fn(move |_| {
             self.services.push(service);
-            let connection = self.connections.pop_front().ok_or_else(|| {
+            let mut connection = self.connections.pop_front().ok_or_else(|| {
                 native::OpenFailure::from_error(io::Error::other("no scripted native connection"))
             })?;
+            connection.is_bluetooth = true;
             append(&self.log, Event::Open(self.opens)).map_err(native::OpenFailure::from_error)?;
             self.opens += 1;
             std::task::Poll::Ready(Ok(native::Opened {

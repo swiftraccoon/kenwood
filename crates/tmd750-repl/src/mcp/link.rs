@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use kenwood_tmd750::radio::bluetooth_first_reply_timeout_after_exit;
 use kenwood_tmd750::transport::{SerialCandidate, TMD750_PANEL_PID};
-use kenwood_tmd750::{DvGatewayMode, Identity, Radio};
+use kenwood_tmd750::{DvGatewayMode, Identity};
 use kenwood_transport::bluetooth::{BluetoothService, RfcommChannel};
 use serde::Serialize;
 use tokio::time::Instant;
@@ -76,12 +76,6 @@ pub(super) trait WriteLink {
 
     /// The attempts of the last `open_session`, over native Bluetooth.
     fn take_opening_history(&mut self) -> Option<History>;
-
-    /// The radio over a new connection, with the times that it has for its replies.
-    fn radio(
-        &self,
-        transport: CaptureTransport<Self::Connection, File>,
-    ) -> Radio<CaptureTransport<Self::Connection, File>>;
 
     /// Hold the connection after the exit and record that in `post_exit`.
     async fn hold_after_exit(
@@ -199,13 +193,6 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
         None
     }
 
-    fn radio(
-        &self,
-        transport: CaptureTransport<Self::Connection, File>,
-    ) -> Radio<CaptureTransport<Self::Connection, File>> {
-        Radio::new(transport)
-    }
-
     fn hold_after_exit(
         &mut self,
         _post_exit: &mut Recorder<File>,
@@ -309,13 +296,6 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
 
     fn take_opening_history(&mut self) -> Option<History> {
         self.opening.take()
-    }
-
-    fn radio(
-        &self,
-        transport: CaptureTransport<Self::Connection, File>,
-    ) -> Radio<CaptureTransport<Self::Connection, File>> {
-        Radio::new_bluetooth(transport)
     }
 
     async fn hold_after_exit(

@@ -3,6 +3,7 @@
 //! the exit status of each failure path.
 
 use clap as _;
+use dstar_gateway as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_schema as _;
@@ -27,6 +28,7 @@ use cli_console::testing::{closed_pipe, final_error};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[cfg(unix)]
 fn normalized_text(bytes: &[u8]) -> Result<String, std::str::Utf8Error> {
     Ok(std::str::from_utf8(bytes)?
         .split_whitespace()
@@ -62,7 +64,6 @@ fn native_help_does_not_open_the_helper_or_create_artifacts() -> TestResult {
 fn automatic_bluetooth_local_commands_never_launch_discovery() -> TestResult {
     for command in [
         vec!["help"],
-        vec!["terminal"],
         vec!["quit"],
         vec!["mcp", "menu", "list"],
         vec!["mcp", "settings", "list", "921"],
@@ -218,8 +219,6 @@ fn unsupported_native_operations_stop_before_helper_validation_or_capture() -> T
             "--apply",
             "picture.bmp",
         ],
-        vec!["dstar", "probe"],
-        vec!["dstar", "probe", "--approve-live-test"],
     ] {
         let directory = tempfile::tempdir()?;
         let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
@@ -549,171 +548,6 @@ fn native_backup_startup_reaches_its_distinct_configuration_report() -> TestResu
             .map(Vec::len),
         Some(2)
     );
-    Ok(())
-}
-
-#[test]
-fn automatic_start_validates_arguments_before_any_endpoint_or_capture() -> TestResult {
-    for command in [
-        vec!["dstar", "start"],
-        vec!["dstar", "start", "INVALIDCALLSIGN"],
-        vec!["dstar", "start", "KQ4NIT", "REF030!"],
-        vec!["dstar", "start", "KQ4NIT", "REF030C", "extra"],
-    ] {
-        let directory = tempfile::tempdir()?;
-        let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
-            .current_dir(directory.path())
-            .args([
-                "--bluetooth-address",
-                "01:23:45:67:89:AB",
-                "--bluetooth-helper",
-                "/not/a/native/helper",
-            ])
-            .args(command)
-            .output()?;
-        assert!(!result.status.success(), "{result:?}");
-        assert!(!String::from_utf8(result.stderr)?.contains("/not/a/native/helper"));
-        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn startup_refusal_precedes_bluetooth_helper_validation_and_capture() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
-        .current_dir(directory.path())
-        .args([
-            "--bluetooth-address",
-            "01:23:45:67:89:AB",
-            "--bluetooth-helper",
-            "/not/a/native/helper",
-            "dstar",
-            "start",
-            "KQ4NIT",
-            "REF030C",
-        ])
-        .output()?;
-    assert!(!result.status.success(), "{result:?}");
-    let stderr = String::from_utf8(result.stderr)?;
-    assert!(
-        !stderr.contains("supports only"),
-        "D-STAR must be admitted by the CLI: {stderr}"
-    );
-    assert!(
-        !stderr.contains("/not/a/native/helper"),
-        "USB selection must precede helper validation: {stderr}"
-    );
-    assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn unsupported_start_refuses_aliases_case_and_quoted_commands_before_io() -> TestResult {
-    for explicit_bluetooth in [false, true] {
-        for command in [
-            vec!["dstar", "start", "KQ4NIT", "REF030C"],
-            vec!["d-star", "start", "KQ4NIT", "REF030C"],
-            vec!["D-STAR", "START", "KQ4NIT", "REF030C"],
-            vec!["dstar start KQ4NIT REF030C"],
-            vec!["D-STAR START KQ4NIT REF030C"],
-            vec!["dstar start", "KQ4NIT", "REF030C"],
-        ] {
-            let directory = tempfile::tempdir()?;
-            let mut process = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"));
-            let _configured = process.current_dir(directory.path());
-            if explicit_bluetooth {
-                let _configured = process.args([
-                    "--bluetooth-address",
-                    "01:23:45:67:89:AB",
-                    "--bluetooth-helper",
-                    "/not/a/native/helper",
-                ]);
-            }
-            let result = process.args(&command).output()?;
-            assert!(!result.status.success(), "{command:?}: {result:?}");
-            let stderr = normalized_text(&result.stderr)?;
-            assert!(
-                stderr.contains("no supported D-STAR configuration layout for KenwoodTerminal"),
-                "parsed startup must refuse an unverified configuration before endpoint discovery: {command:?}: {stderr}"
-            );
-            assert!(!stderr.contains("/not/a/native/helper"), "{stderr}");
-            assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn removed_startup_control_option_is_rejected_before_io() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
-        .current_dir(directory.path())
-        .args([
-            "--control-port",
-            "/not/a/control/port",
-            "--port",
-            "/not/a/manual/port",
-            "dstar start KQ4NIT REF030C",
-        ])
-        .output()?;
-    assert!(!result.status.success(), "{result:?}");
-    let stderr = normalized_text(&result.stderr)?;
-    assert!(stderr.contains("unknown or malformed command"), "{stderr}");
-    assert!(stderr.contains("--control-port"), "{stderr}");
-    assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
-    Ok(())
-}
-
-#[test]
-fn automatic_start_rejects_custom_baud_before_endpoint_discovery() -> TestResult {
-    for command in [
-        vec!["dstar", "start", "KQ4NIT", "REF030C"],
-        vec!["D-STAR START KQ4NIT REF030C"],
-    ] {
-        let directory = tempfile::tempdir()?;
-        let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
-            .current_dir(directory.path())
-            .args(["--baud", "19200"])
-            .args(&command)
-            .output()?;
-        assert!(!result.status.success(), "{command:?}: {result:?}");
-        let stderr = normalized_text(&result.stderr)?;
-        assert!(stderr.contains("--baud needs --port"), "{stderr}");
-        assert!(!stderr.contains("/not/a/usb/radio"), "{stderr}");
-        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
-    }
-    Ok(())
-}
-
-#[test]
-fn explicit_port_refuses_unverified_configuration_before_opening() -> TestResult {
-    for command in [
-        vec!["dstar", "start", "KQ4NIT", "REF030C"],
-        vec!["D-STAR START KQ4NIT REF030C"],
-    ] {
-        let directory = tempfile::tempdir()?;
-        let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
-            .current_dir(directory.path())
-            .args(["--port", "/not/a/manual/port", "--baud", "19200"])
-            .args(&command)
-            .output()?;
-        assert!(!result.status.success(), "{command:?}: {result:?}");
-        let stderr = normalized_text(&result.stderr)?;
-        assert!(
-            stderr.contains("no supported D-STAR configuration layout for KenwoodTerminal"),
-            "{stderr}"
-        );
-        assert!(!stderr.contains("/not/a/manual/port"), "{stderr}");
-        assert!(!stderr.contains("--baud needs --port"), "{stderr}");
-        assert!(
-            !stderr.contains("USB endpoint") && !stderr.contains("paired"),
-            "{stderr}"
-        );
-        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
-    }
     Ok(())
 }
 

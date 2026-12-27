@@ -66,6 +66,7 @@ options:
 | `tmd750-repl help` | The commands at the prompt |
 | `tmd750-repl mcp --help` | Settings, backups, memory channels, lists and files |
 | `tmd750-repl mcp settings apply --help` | One command, here `mcp settings apply` |
+| `tmd750-repl dstar --help` | D-STAR reflectors, with the radio as the modem |
 
 ## Connect
 
@@ -76,7 +77,7 @@ takes the paired one over Bluetooth, on macOS.
 |---|---|
 | `--port PATH` | This USB port, such as `/dev/cu.usbmodem101`, `/dev/ttyACM0` or `COM5` |
 | `--bluetooth` | The paired radio, even when one is on USB (macOS) |
-| `--bluetooth-address ADDRESS` | The paired radio with this address (macOS) |
+| `--bluetooth-address ADDRESS` | The paired radio with this address (macOS, and on Linux for `dstar`) |
 
 - The main unit and the operation panel each have a USB port, and both take
   commands. When both are connected, the program prints their paths and ends:
@@ -451,22 +452,26 @@ tmd750-repl mcp aprs-history list --file from-the-card.d750
   networks, for example.
 - No export overwrites a file.
 
-## D-STAR modem
+## D-STAR reflectors
 
-In DV Gateway Terminal Mode (Menu 650) a computer uses the radio as a D-STAR
-modem. This program cannot start a D-STAR session: how to configure this modem
-is not known, so `dstar start` is always refused. It can check the settings and
-ask the modem for its version and status:
+`dstar start` links to a module of a D-STAR reflector. You talk there with the
+microphone and the speaker of the radio, which sends nothing over the air:
 
 ```sh
-tmd750-repl mcp terminal preflight --backup backup-01/report.json \
-  --profile pm-off --interface panel-usb
-tmd750-repl dstar probe --help
-tmd750-repl --port /dev/cu.usbmodem101 dstar probe --approve-live-test
+tmd750-repl dstar start N0CALL REF030C
+tmd750-repl dstar start N0CALL XRF012A --address xrf012.example.org
 ```
 
-Read the help of `dstar probe` first: on a port that Menu 985 selects for DV and
-DR data, the bytes of the probe can make the radio transmit.
+- Connect both USB ports of the radio, that of the main unit and that of the
+  operation panel: the program makes one of them a D-STAR modem. With a paired
+  radio one is enough: `tmd750-repl --bluetooth dstar start N0CALL REF030C`.
+- Store your callsign in Menu 651, with a letter in the eighth place, such as
+  `N0CALL B`. The radio does not transmit without one.
+- To talk, select "Use Reflector" in the Reflector menu of the radio, and press
+  PTT. With "Echo Test" the radio repeats what you say, also without a
+  reflector: `dstar start N0CALL`.
+- Type `stop` or press Ctrl-C to end, and the program puts the settings back. If
+  it cannot, or is killed, set DV Gateway Mode (Menu 650) to Off at the radio.
 
 ## Scripts, output and logs
 
@@ -500,14 +505,16 @@ the same events go to stderr.
 
 ## Files of a run
 
-Each `mcp` command that opens the radio, `dstar probe` and each session over
-Bluetooth leaves a new directory: the one of `--output`, whose parent must
+Each `mcp` command that opens the radio, each `dstar` command and each session
+over Bluetooth leaves a new directory: the one of `--output`, whose parent must
 exist, or one below `captures` in the current directory.
 
 - `report.json` has the result. For `mcp backup` it is the backup. When it is
   missing, the program was killed or could not save it.
 - The other files hold every byte that was sent and received and, for a change,
   each page before and after.
+- `dstar` leaves two backups of the radio instead: `before.d750`, and
+  `between.d750` from its time as a modem.
 
 They contain callsigns, messages, positions and settings. Check them before
 sharing. Keep captures from `mcp backup --access-points` and `mcp wifi apply`
@@ -528,14 +535,16 @@ Commands without a radio read backups and `.d750` files of any TM-D750.
 | System | What works |
 |---|---|
 | macOS | Everything |
-| Linux | Everything but Bluetooth and the test `mcp reentry-probe` |
-| Windows | The prompt, `mcp backup`, `mcp probe`, `dstar probe` and commands without a radio; no `mcp` command that writes |
+| Linux | Everything but the test `mcp reentry-probe` and Bluetooth, which only `dstar` takes. That has not been tried |
+| Windows | The prompt, `mcp backup`, `mcp probe` and commands without a radio; no `mcp` command that writes. `dstar` has not been tried |
 
 [`HARDWARE.md`](https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750/HARDWARE.md)
 of the library lists what was tried on a radio. These were not:
 
 - `status` and `watch` over Bluetooth, apart from a simulated radio.
-- `dstar probe --manage-terminal` from end to end.
+- `dstar start` and `dstar probe`, over USB or Bluetooth. With the firmware in
+  an emulator they carried calls both ways, to and from a reflector on the same
+  computer.
 - Loading a file of `mcp export d750` with the radio or the official program,
   and restoring a file that the official program saved.
 - A hotspot list with entries: the radio has written none to compare with. Its

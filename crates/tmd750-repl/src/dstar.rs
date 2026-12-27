@@ -1,187 +1,232 @@
-//! The commands `dstar start` and `dstar probe`.
+//! `dstar start` and `dstar probe`: the radio as a D-STAR modem.
 //!
-//! `dstar start` checks its arguments and is then refused before anything is
-//! opened: how the D-STAR modem of a TM-D750 is configured is not known.
+//! [`request`] reads the words, [`session`] works with the radio and the
+//! reflector, and [`calls`] decides where each part of a call goes. This module
+//! finds the radio, prints the lines, and takes the wish to end.
 
 use std::fmt;
+use std::io;
+use std::mem;
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 
-use dstar_gateway_core::{Module, RoutingCallsign, TypeError};
-use mmdvm::{ConfigurationError, ConfigurationProfile};
+use cli_console::aprintln;
+use kenwood_tmd750::TmD750;
+use kenwood_tmd750::tm_d750::{FindError, SessionStep};
+use kenwood_tmd750::transport::{Interface, SerialCandidate, discover_serial};
+use kenwood_transport::bluetooth::BluetoothAddress;
+use tokio::sync::watch;
 
-pub(crate) mod probe;
+use crate::capture::{CaptureKind, create_directory};
+use crate::{AppResult, CommandError};
+use request::Task;
 
-/// The arguments of `dstar start`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct StartRequest {
-    callsign: RoutingCallsign,
-    reflector: Option<LinkArg>,
-}
-
-/// Why the arguments of `dstar start` are wrong.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub(super) enum StartParseError {
-    #[error("callsign required; expected dstar start <callsign> [reflector]")]
-    MissingCallsign,
-    #[error("too many arguments; expected dstar start <callsign> [reflector]")]
-    TooManyArguments,
-    #[error("invalid reflector {0:?}; expected a name and module such as REF030C")]
-    Reflector(String),
-    #[error("local module prefix must be one letter, not {0:?}")]
-    LocalPrefix(String),
-    #[error("invalid D-STAR routing identity or module: {0}")]
-    Routing(#[from] TypeError),
-    #[error("invalid modem identity: {0}")]
-    Identity(#[from] mmdvm::dstar::DstarConfigError),
-}
-
-impl StartRequest {
-    /// Check a callsign and an optional reflector, in any letter case.
-    pub(super) fn parse(arguments: &[&str]) -> Result<Self, StartParseError> {
-        let raw_callsign = arguments.first().ok_or(StartParseError::MissingCallsign)?;
-        if arguments.len() > 2 {
-            return Err(StartParseError::TooManyArguments);
-        }
-        let station = raw_callsign.to_ascii_uppercase();
-        let _identity = mmdvm::dstar::DstarModemConfig::new(&station)?;
-        let callsign = station.parse()?;
-        let reflector = arguments
-            .get(1)
-            .map(|value| LinkArg::parse(&value.to_ascii_uppercase()))
-            .transpose()?;
-        Ok(Self {
-            callsign,
-            reflector,
-        })
-    }
-
-    /// The error with which the command always ends.
-    pub(super) const fn refuse(self) -> StartRefusal {
-        StartRefusal {
-            request: self,
-            source: ConfigurationError::UnsupportedProfile {
-                profile: ConfigurationProfile::KenwoodTerminal,
-            },
-        }
-    }
-}
-
-/// A reflector with its module, and the local module that links to it:
-/// `REF030C`, or `B:REF030C` for a local module other than the reflector's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LinkArg {
-    reflector_name: RoutingCallsign,
-    reflector_module: Module,
-    local_module: Module,
-}
-
-impl LinkArg {
-    fn parse(value: &str) -> Result<Self, StartParseError> {
-        let (local_prefix, reflector) = value
-            .split_once(':')
-            .map_or((None, value), |(left, right)| (Some(left), right));
-        if reflector.len() < 4 {
-            return Err(StartParseError::Reflector(reflector.to_owned()));
-        }
-        let module_char = reflector
-            .chars()
-            .last()
-            .ok_or_else(|| StartParseError::Reflector(reflector.to_owned()))?;
-        let name_end = reflector.len().saturating_sub(module_char.len_utf8());
-        let name = reflector
-            .get(..name_end)
-            .ok_or_else(|| StartParseError::Reflector(reflector.to_owned()))?;
-        let reflector_module = Module::try_from(module_char)?;
-        let reflector_name = name.parse()?;
-        let local_module = match local_prefix {
-            Some(prefix) if prefix.len() == 1 => Module::try_from(
-                prefix
-                    .chars()
-                    .next()
-                    .ok_or_else(|| StartParseError::LocalPrefix(prefix.to_owned()))?,
-            )?,
-            Some(prefix) => return Err(StartParseError::LocalPrefix(prefix.to_owned())),
-            None => reflector_module,
-        };
-        Ok(Self {
-            reflector_name,
-            reflector_module,
-            local_module,
-        })
-    }
-}
-
-/// The refusal of `dstar start`, with the request that it names.
-#[derive(Debug)]
-pub(super) struct StartRefusal {
-    request: StartRequest,
-    source: ConfigurationError,
-}
-
-impl fmt::Display for StartRefusal {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "D-STAR startup for {}", self.request.callsign)?;
-        if let Some(link) = &self.request.reflector {
-            write!(
-                formatter,
-                " to {}{} using local module {}",
-                link.reflector_name, link.reflector_module, link.local_module
-            )?;
-        }
-        write!(formatter, " refused before I/O: {}", self.source)
-    }
-}
-
-impl std::error::Error for StartRefusal {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
+mod calls;
+mod request;
+mod session;
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::AppResult;
+mod tests;
 
-    #[test]
-    fn startup_input_is_normalized_and_checked_before_refusal() -> AppResult<()> {
-        let request = StartRequest::parse(&["kq4nit", "b:ref030c"])?;
-        assert_eq!(request.callsign.to_string(), "KQ4NIT");
-        let link = request.reflector.as_ref().ok_or("reflector missing")?;
-        assert_eq!(link.reflector_name.to_string(), "REF030");
-        assert_eq!(link.local_module, Module::B);
-        assert_eq!(link.reflector_module, Module::C);
-        let refusal = request.refuse();
-        assert!(matches!(
-            refusal.source,
-            ConfigurationError::UnsupportedProfile {
-                profile: ConfigurationProfile::KenwoodTerminal
+pub(crate) use request::{Request, arguments, parse};
+
+/// Where the radio takes its commands during a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Commands<'a> {
+    /// At the USB port with this name, or at the one that [`TmD750::find`]
+    /// chooses.
+    Usb(Option<&'a str>),
+    /// Over Bluetooth: the paired radio with this address, or the only one.
+    Bluetooth(Option<&'a BluetoothAddress>),
+}
+
+/// Run a command. The radio takes its commands at `commands`, and one of its
+/// USB ports becomes the modem.
+pub(crate) async fn run(request: &Request, commands: Commands<'_>) -> AppResult<()> {
+    let found = match commands {
+        Commands::Usb(None) => TmD750::find(),
+        Commands::Usb(Some(port)) => TmD750::at(port),
+        Commands::Bluetooth(None) => {
+            aprintln!("Looking for the paired radio.");
+            TmD750::bluetooth().await
+        }
+        Commands::Bluetooth(Some(address)) => TmD750::bluetooth_at(address.clone()),
+    };
+    let mut radio = found.map_err(|error| CommandError(describe(&error)))?;
+    check_ports(radio.endpoint().interface(), &discover_serial()?)?;
+    let signal = end_signal()?;
+    let directory = create_directory(CaptureKind::Dstar, request.output.as_deref())?;
+
+    let (printer, printing) = Printer::start()?;
+    let over_bluetooth = if radio.endpoint().uses_bluetooth() {
+        " over Bluetooth"
+    } else {
+        ""
+    };
+    printer.print(format!(
+        "The radio takes commands{over_bluetooth} at {}. Its backups go to {}.",
+        radio.endpoint(),
+        directory.display()
+    ));
+    radio.on_progress(printer.steps());
+    let (stop, stopped) = watch::channel(false);
+    read_words(stop.clone(), printer.clone())?;
+    let waiting = tokio::spawn(async move {
+        signal.await;
+        stop.send_replace(true)
+    });
+
+    let tell = |line: &dyn fmt::Display| printer.print(line.to_string());
+    let result = match &request.task {
+        Task::Start(station) => {
+            session::start(&mut radio, station, &directory, &stopped, &tell).await
+        }
+        Task::Probe => session::probe(&mut radio, &directory, &stopped, &tell).await,
+    };
+    waiting.abort();
+    printer.finish();
+    let _ended = printing.join();
+    Ok(result?)
+}
+
+/// Check that `ports` has a USB port of a radio that can become the modem while
+/// the commands go to `commands`. Nothing is opened for this.
+fn check_ports(commands: Option<Interface>, ports: &[SerialCandidate]) -> Result<(), CommandError> {
+    let can_be_the_modem = |port: &SerialCandidate| match port.interface() {
+        usb @ Some(Interface::MainUnitUsb | Interface::PanelUsb) => usb != commands,
+        Some(Interface::Bluetooth) | None => false,
+    };
+    if ports.iter().any(can_be_the_modem) {
+        return Ok(());
+    }
+    let (there, missing) = match commands {
+        Some(Interface::MainUnitUsb) => ("main unit", "operation panel"),
+        Some(Interface::PanelUsb) => ("operation panel", "main unit"),
+        Some(Interface::Bluetooth) | None => {
+            return Err(CommandError(
+                "no USB port of the radio is connected. Connect that of the operation panel or \
+                 that of the main unit to this computer: it becomes the modem, while the commands \
+                 go over Bluetooth. Nothing was changed"
+                    .to_owned(),
+            ));
+        }
+    };
+    Err(CommandError(format!(
+        "only the USB port of the {there} is connected, and the modem needs a second connection. \
+         Connect the USB port of the {missing} to this computer, too, or pair the radio with it \
+         and put --bluetooth in front of dstar. Nothing was changed"
+    )))
+}
+
+/// Why no radio was found, with the options of this program in place of the
+/// functions of the library.
+fn describe(error: &FindError) -> String {
+    error
+        .to_string()
+        .replace("TmD750::bluetooth_at", "--bluetooth-address")
+        .replace("TmD750::at", "--port")
+}
+
+/// Wait for Ctrl-C, for the end of the terminal, or for a request to end the
+/// program. From this call on none of them ends it by itself.
+#[cfg(unix)]
+fn end_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = hangup.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+/// Wait for Ctrl-C. From this call on it does not end the program by itself.
+#[cfg(windows)]
+fn end_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        let _pressed = interrupt.recv().await;
+    })
+}
+
+/// Read what is typed, on a thread that nobody waits for: it can stay in a read
+/// until the program ends.
+fn read_words(stop: watch::Sender<bool>, printer: Printer) -> io::Result<()> {
+    let _reader = thread::Builder::new().spawn(move || {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            if asks_to_stop(&line) {
+                let _before = stop.send_replace(true);
+                return;
             }
-        ));
-        assert!(
-            std::error::Error::source(&refusal)
-                .is_some_and(|source| source.downcast_ref::<ConfigurationError>().is_some())
-        );
-        Ok(())
+            if !line.trim().is_empty() {
+                printer.print("Type stop, or press Ctrl-C, to end this.".to_owned());
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Whether this line is one of the words that end a run.
+fn asks_to_stop(line: &str) -> bool {
+    ["stop", "quit", "exit"]
+        .iter()
+        .any(|word| line.trim().eq_ignore_ascii_case(word))
+}
+
+/// Prints lines on a thread of its own, so that neither the radio nor a call
+/// waits for the terminal.
+#[derive(Clone, Debug)]
+struct Printer(mpsc::Sender<Option<String>>);
+
+impl Printer {
+    /// Start the thread, which ends after [`Self::finish`].
+    fn start() -> io::Result<(Self, JoinHandle<()>)> {
+        let (lines, printed) = mpsc::channel::<Option<String>>();
+        let printing = thread::Builder::new().spawn(move || {
+            for line in printed.iter().map_while(|line| line) {
+                aprintln!("{line}");
+            }
+        })?;
+        Ok((Self(lines), printing))
     }
 
-    #[test]
-    fn malformed_startup_values_preserve_their_typed_cause() {
-        for arguments in [
-            &[][..],
-            &[""][..],
-            &["   "][..],
-            &["KQ4NIT", "REF0301"][..],
-            &["KQ4NIT", "REF030C", "extra"][..],
-            &["KQ4,NIT"][..],
-            &["KQ4NIT\r"][..],
-            &["KQ4NIT   "][..],
-            &["KQ4NITé"][..],
-        ] {
-            assert!(StartRequest::parse(arguments).is_err(), "{arguments:?}");
+    /// Print a line after those before it.
+    fn print(&self, line: String) {
+        let _sent = self.0.send(Some(line));
+    }
+
+    /// End the thread when it has printed the lines before this.
+    fn finish(&self) {
+        let _sent = self.0.send(None);
+    }
+
+    /// Print each step of the radio's work once, however often it is reported.
+    fn steps(&self) -> impl FnMut(SessionStep) + Send + use<> {
+        let printer = self.clone();
+        let mut last = None;
+        move |step| {
+            let kind = Some(mem::discriminant(&step));
+            if mem::replace(&mut last, kind) == kind {
+                return;
+            }
+            if let Some(line) = step_line(step) {
+                printer.print(line.to_owned());
+            }
         }
-        assert!(matches!(
-            StartRequest::parse(&["KQ4,NIT"]),
-            Err(StartParseError::Identity(_))
-        ));
+    }
+}
+
+/// The line for a step, or `None` for one that takes no time.
+const fn step_line(step: SessionStep) -> Option<&'static str> {
+    match step {
+        SessionStep::Settling => Some("Waiting until the USB port of the panel stays."),
+        SessionStep::Reading(_) => Some("Reading the memory of the radio."),
+        SessionStep::Writing(_) => Some("Changing the settings."),
+        SessionStep::Restarting => Some("Waiting for the radio to start again."),
+        _ => None,
     }
 }

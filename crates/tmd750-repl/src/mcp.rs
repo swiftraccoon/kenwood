@@ -59,7 +59,6 @@ mod restore;
 mod settings;
 pub(crate) mod snapshot;
 mod startup_picture;
-mod terminal;
 mod text;
 mod vfo;
 mod wifi;
@@ -71,7 +70,7 @@ mod workflow_tests;
 /// `backup` reads the configuration of the radio into a report, and the other
 /// commands work on that report. `apply` and `set` write what changes back to
 /// the radio. `list`, `names`, `describe`, `show`, `preview`, `compare`,
-/// `preflight`, `export`, `dstar-history` and `aprs-history` need no radio.
+/// `export`, `dstar-history` and `aprs-history` need no radio.
 #[derive(Debug, Parser)]
 #[command(
     name = "mcp",
@@ -125,7 +124,6 @@ pub(crate) enum McpCommand {
     AprsHistory(aprs_history::AprsHistoryRequest),
     Menu(menu::MenuRequest),
     Text(text::TextRequest),
-    Terminal(terminal::TerminalRequest),
     Probe(ProbeRequest),
     ReentryProbe(reentry_probe::Request),
 }
@@ -151,11 +149,9 @@ impl McpCommand {
             Self::Restore(request) => request.validate_endpoint_selection(explicit_port),
             Self::Channels(request) => request.validate_endpoint_selection(explicit_port),
             Self::Wifi(request) => request.validate_endpoint_selection(explicit_port),
-            Self::Text(_)
-            | Self::Terminal(_)
-            | Self::Export(_)
-            | Self::DstarHistory(_)
-            | Self::AprsHistory(_) => Ok(()),
+            Self::Text(_) | Self::Export(_) | Self::DstarHistory(_) | Self::AprsHistory(_) => {
+                Ok(())
+            }
             Self::Probe(_) | Self::Backup(_) | Self::ReentryProbe(_) if explicit_port => Ok(()),
             Self::Probe(_) => Err(Box::new(crate::CommandError(
                 "mcp probe requires an explicit --port before mcp; USB paths are not physical radio identities"
@@ -194,7 +190,6 @@ pub(crate) fn run_offline(request: &McpCommand) -> Option<AppResult<()>> {
         McpCommand::Export(request) => Some(export::run(request)),
         McpCommand::DstarHistory(request) => Some(dstar_history::run(request)),
         McpCommand::AprsHistory(request) => Some(aprs_history::run(request)),
-        McpCommand::Terminal(request) => Some(terminal::run(request)),
         McpCommand::Probe(_) | McpCommand::ReentryProbe(_) | McpCommand::Backup(_) => None,
     }
 }
@@ -474,7 +469,6 @@ pub(crate) async fn run(
         McpCommand::Export(request) => export::run(request),
         McpCommand::DstarHistory(request) => dstar_history::run(request),
         McpCommand::AprsHistory(request) => aprs_history::run(request),
-        McpCommand::Terminal(request) => terminal::run(request),
     }
 }
 

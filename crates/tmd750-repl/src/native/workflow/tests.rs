@@ -224,6 +224,10 @@ struct Connection {
 }
 
 impl Transport for Connection {
+    fn uses_bluetooth(&self) -> bool {
+        true
+    }
+
     async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         record(&self.log, Seen::Write(self.id, bytes.to_vec()))?;
         self.fixture.script.write(bytes).await

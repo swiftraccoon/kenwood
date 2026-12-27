@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use kenwood_transport::{MockTransport, TransportError};
 
@@ -68,6 +69,10 @@ struct Connection {
 }
 
 impl Transport for Connection {
+    fn uses_bluetooth(&self) -> bool {
+        true
+    }
+
     async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         self.log
             .lock()
@@ -205,6 +210,24 @@ fn prompt_interrupt_is_orderly_but_never_completes_a_startup_command() {
     assert!(!Mode::Startup.completed(Termination::Interrupted, false));
     assert!(!Mode::Startup.completed(Termination::Interrupted, true));
     assert!(!Mode::Interactive.completed(Termination::Failed, false));
+}
+
+/// The radio holds back its first reply for some seconds after the end of the last
+/// connection.
+#[tokio::test(start_paused = true)]
+async fn the_first_reply_may_come_late() -> TestResult {
+    let harness = Harness::new()?;
+    let mut script = MockTransport::new();
+    script.expect_reads(b"ID\r", []);
+    script.queue_read_delayed(b"ID TM-D750\r", Duration::from_secs(8));
+    script.expect(b"FV\r", b"FV 1.02\r");
+    script.expect(b"TY\r", b"TY K,2,1\r");
+    script.expect(b"GW\r", b"GW 0\r");
+    let transport = harness.captured(script, false, None)?;
+    let mut commands = Commands::Prompt(Input::lines(&["quit"]));
+    let evidence = session(transport, &mut commands, &harness.cancelled).await;
+    assert!(evidence.succeeded(), "{evidence:?}");
+    harness.assert_retired_once()
 }
 
 #[tokio::test]

@@ -73,7 +73,7 @@ impl<I: CommandInput> Commands<I> {
                 return Ok(Next::End(Termination::Interrupted));
             }
             match input.next(cancelled).await? {
-                Event::Line(line) => match parse_input_command(&line) {
+                Event::Line(line) => match crate::parse_command(&line) {
                     Ok(Some(command)) => return Ok(Next::Command(command)),
                     Ok(None) => {}
                     Err(error) => {
@@ -105,16 +105,6 @@ impl<I: CommandInput> Commands<I> {
                 .map(|error| Failure::from_error(error.as_ref())),
             Self::Startup(_) => None,
         }
-    }
-}
-
-fn parse_input_command(line: &str) -> Result<Option<Command>, crate::ParseCommandError> {
-    match crate::parse_command(line)? {
-        Some(Command::DstarStart(_)) => Err(CommandError(
-            "dstar start is startup-only; exit this CAT session and supply it as the startup command"
-                .to_owned(),
-        ).into()),
-        command => Ok(command),
     }
 }
 
@@ -293,7 +283,7 @@ async fn session_with_output(
 ) -> SessionEvidence {
     let mut evidence = SessionEvidence::new(transport.transcript_summary());
     let ready = transport.synchronize();
-    let mut radio = Radio::new_bluetooth(transport);
+    let mut radio = Radio::new(transport);
     match ready {
         Ok(()) => {
             let result;

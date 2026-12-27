@@ -751,7 +751,7 @@ async fn original(
         }
     };
     let opening = transport.synchronize();
-    let mut radio = link.radio(transport);
+    let mut radio = Radio::new(transport);
     let mut raw = RawSynchronization::new(synchronization);
     match opening {
         Ok(()) => {

@@ -2,6 +2,7 @@
 
 use clap as _;
 use cli_console as _;
+use dstar_gateway as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_schema as _;

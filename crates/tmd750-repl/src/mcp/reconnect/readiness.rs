@@ -354,7 +354,7 @@ async fn verify_readiness_with(
     let mut host = RecordingHost::new(backend, endpoint, recorder);
     let report = Box::pin(readiness::verify_readiness(
         &mut host,
-        endpoint,
+        &endpoint.clone().into(),
         baud,
         original_identity,
         gateway,

@@ -52,15 +52,15 @@
 - Every `apply` and `set` reaches the radio only with `--apply` and `--port`.
   For `mcp menu apply` alone, `--bluetooth` or `--bluetooth-address` can replace
   `--port`, with a native backup of that radio.
-- `dstar probe` and `mcp reentry-probe` require `--port` and
-  `--approve-live-test`.
-- `dstar start` refuses `ConfigurationProfile::KenwoodTerminal` before it looks
-  for a radio, creates a file or writes. Never send a generic MMDVM
-  configuration to a Kenwood modem whose configuration is not verified.
+- `mcp reentry-probe` requires `--port` and `--approve-live-test`.
+- `dstar start` and `dstar probe` turn Terminal Mode on and put the settings
+  back. They need no `--apply`, because the user asks for nothing else, and they
+  change nothing before a USB port for the modem is there besides the connection
+  of the commands, and the reflector is linked.
 - Do not add a command that reaches the radio outside these conditions.
 - Native Bluetooth takes `mcp probe`, `mcp backup` without `--position-memory`
   and `--startup-pictures`, and `mcp menu apply`. The program refuses every
-  other command before it starts the helper.
+  other `mcp` command before it starts the helper.
 - A write over native Bluetooth checks its options, its backup and its value
   before it looks for a radio, and refuses one whose address is not that of the
   backup.
@@ -71,9 +71,10 @@
 
 ## Writes
 
-- A write reaches the radio only through `mcp::link::WriteLink` (`UsbLink` or
-  `NativeLink`): open, reply times, hold after the exit, check afterwards. Never
-  branch on the connection inside a workflow.
+- A write of an `mcp` command reaches the radio only through
+  `mcp::link::WriteLink` (`UsbLink` or `NativeLink`): open, reply times, hold
+  after the exit, check afterwards. Never branch on the connection inside a
+  workflow.
 - Every `apply` and `set` hands a `PagePlan` to `mcp::page_apply`. A new one adds
   a `PlanKind` with its words, never a workflow of its own.
 - `mcp settings apply` hands over `Plan::guarded_replacements`, never
@@ -111,10 +112,20 @@
 
 ## D-STAR modem
 
-- What the modem is comes from `mmdvm::probe`. This program has no relay and
-  never turns Terminal Mode on by itself.
-- `dstar probe --manage-terminal` uses the library's Terminal plan and page
-  writes over the two USB ports, with a journal of its own.
+- `dstar` runs from the command line only: it needs two connections to the radio
+  and the keyboard for itself.
+- `dstar::session` works with the radio through `kenwood_tmd750::TmD750` alone,
+  over Bluetooth, too: never through `native`. Once `start_terminal` has changed
+  the settings, every way out of a run goes through `turn_off`, which puts them
+  back. No signal ends that.
+- `dstar::calls` decides where each part of a call goes, and neither waits nor
+  sends. A new rule goes there, with a unit test.
+- The tests of `tmd750-emu` compile `dstar/calls.rs` and `dstar/session.rs` by
+  path. Both have no modules of their own, and use nothing else of this program.
+- Every line of a run goes through `Printer`, whose thread prints it: neither
+  the modem nor a call may wait for the terminal.
+- A test of the command line names a port that cannot exist, so that it reaches
+  no radio.
 - No direct or indirect dependency on `kenwood-thd75`;
   `tests/dependency_seam.rs` checks the sources and the manifest.
 

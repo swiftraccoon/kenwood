@@ -18,7 +18,7 @@ use kenwood_tmd750::radio::readiness::{
     ReadinessError, SETTLE, SETTLE_BUDGET, SETTLE_QUIET, SettleOutcome,
     await_continuous_enumeration,
 };
-use kenwood_tmd750::transport::{RadioPort, SerialCandidate, discover_serial};
+use kenwood_tmd750::transport::{Endpoint, RadioPort, SerialCandidate, discover_serial};
 use kenwood_tmd750::{DvGatewayMode, Identity};
 use kenwood_transport::{Transport, TransportError};
 use serde::ser::SerializeStruct;
@@ -266,6 +266,19 @@ impl From<&SerialCandidate> for ObservedEndpoint {
             usb_vendor_id: endpoint.vid,
             usb_product_id: endpoint.pid,
         }
+    }
+}
+
+impl From<&Endpoint> for ObservedEndpoint {
+    fn from(endpoint: &Endpoint) -> Self {
+        endpoint.serial().map_or_else(
+            || Self {
+                path: endpoint.name().to_owned(),
+                usb_vendor_id: None,
+                usb_product_id: None,
+            },
+            Self::from,
+        )
     }
 }
 

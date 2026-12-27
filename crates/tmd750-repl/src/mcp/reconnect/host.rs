@@ -10,7 +10,7 @@ use std::io;
 use std::time::Duration;
 
 use kenwood_tmd750::radio::readiness::{CLOSE_BUDGET, CloseFailure, ControlHost};
-use kenwood_tmd750::transport::SerialCandidate;
+use kenwood_tmd750::transport::{Endpoint, SerialCandidate};
 use kenwood_transport::{Transport, TransportError};
 
 use super::{Backend, LifecycleEvent, milliseconds, observed_candidates};
@@ -65,6 +65,14 @@ fn require_complete(
     })
 }
 
+/// The error for an `endpoint` that a host does not open.
+fn not_opened(endpoint: &Endpoint, reason: &str) -> TransportError {
+    TransportError::Open {
+        path: endpoint.name().to_owned(),
+        source: io::Error::other(reason),
+    }
+}
+
 /// The host of the wait before programming mode. It opens no port.
 pub(super) struct SettleHost<'a, B> {
     backend: &'a mut B,
@@ -108,13 +116,13 @@ impl<B: Backend> ControlHost for SettleHost<'_, B> {
 
     fn open(
         &mut self,
-        endpoint: &SerialCandidate,
+        endpoint: &Endpoint,
         _baud: std::num::NonZeroU32,
-    ) -> Result<Self::Connection, TransportError> {
-        Err(TransportError::Open {
-            path: endpoint.path.clone(),
-            source: io::Error::other("a settle wait opens no connection"),
-        })
+    ) -> impl Future<Output = Result<Self::Connection, TransportError>> + Send {
+        std::future::ready(Err(not_opened(
+            endpoint,
+            "a settle wait opens no connection",
+        )))
     }
 
     fn now(&self) -> Duration {
@@ -164,6 +172,38 @@ impl<'a, B> RecordingHost<'a, B> {
     }
 }
 
+impl<B: Backend> RecordingHost<'_, B> {
+    /// Open the serial port `endpoint` and record that.
+    fn open_recorded(
+        &mut self,
+        endpoint: &Endpoint,
+        baud: std::num::NonZeroU32,
+    ) -> Result<CaptureTransport<B::Connection, File>, TransportError> {
+        let port = endpoint
+            .serial()
+            .ok_or_else(|| not_opened(endpoint, "this check opens serial ports only"))?;
+        let recorder = self.recorder.as_mut().ok_or_else(transcript_held)?;
+        recorder.record(LifecycleEvent::OpenRequested {
+            path: &port.path,
+            baud,
+        });
+        require_complete(recorder, &mut self.capture_refused)?;
+        match self.backend.open(port, baud) {
+            Ok(connection) => {
+                recorder.record(LifecycleEvent::OpenCompleted);
+                let recorder = self.recorder.take().ok_or_else(transcript_held)?;
+                Ok(CaptureTransport::required(connection, recorder))
+            }
+            Err(error) => {
+                recorder.record(LifecycleEvent::OpenFailed {
+                    error: Failure::from_error(&error),
+                });
+                Err(error)
+            }
+        }
+    }
+}
+
 /// The error for a call while a connection is open.
 fn transcript_held() -> TransportError {
     TransportError::Write(io::Error::other(
@@ -186,28 +226,10 @@ impl<B: Backend> ControlHost for RecordingHost<'_, B> {
 
     fn open(
         &mut self,
-        endpoint: &SerialCandidate,
+        endpoint: &Endpoint,
         baud: std::num::NonZeroU32,
-    ) -> Result<Self::Connection, TransportError> {
-        let recorder = self.recorder.as_mut().ok_or_else(transcript_held)?;
-        recorder.record(LifecycleEvent::OpenRequested {
-            path: &endpoint.path,
-            baud,
-        });
-        require_complete(recorder, &mut self.capture_refused)?;
-        match self.backend.open(endpoint, baud) {
-            Ok(connection) => {
-                recorder.record(LifecycleEvent::OpenCompleted);
-                let recorder = self.recorder.take().ok_or_else(transcript_held)?;
-                Ok(CaptureTransport::required(connection, recorder))
-            }
-            Err(error) => {
-                recorder.record(LifecycleEvent::OpenFailed {
-                    error: Failure::from_error(&error),
-                });
-                Err(error)
-            }
-        }
+    ) -> impl Future<Output = Result<Self::Connection, TransportError>> + Send {
+        std::future::ready(self.open_recorded(endpoint, baud))
     }
 
     fn now(&self) -> Duration {

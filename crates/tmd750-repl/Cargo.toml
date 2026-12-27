@@ -15,10 +15,11 @@ description = "Reads and sets a Kenwood TM-D750 from a terminal, in plain lines 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 cli-console = { path = "../cli-console", features = ["clap", "logging"] }
+dstar-gateway = { path = "../dstar-gateway" }
 dstar-gateway-core = { path = "../dstar-gateway-core" }
 durable-file = { path = "../durable-file" }
 kenwood-schema = { path = "../kenwood-schema" }
-kenwood-tmd750 = { path = "../tmd750" }
+kenwood-tmd750 = { path = "../tmd750", features = ["bluetooth"] }
 kenwood-transport = { path = "../kenwood-transport", default-features = false, features = [
     "native-bluetooth",
 ] }

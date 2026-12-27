@@ -14,6 +14,22 @@ pub(crate) enum Connection {
 }
 
 impl Transport for Connection {
+    fn uses_bluetooth(&self) -> bool {
+        match self {
+            Self::Serial(transport) => transport.uses_bluetooth(),
+            #[cfg(target_os = "macos")]
+            Self::NativeBluetooth(transport) => transport.uses_bluetooth(),
+        }
+    }
+
+    fn uses_usb_serial(&self) -> bool {
+        match self {
+            Self::Serial(transport) => transport.uses_usb_serial(),
+            #[cfg(target_os = "macos")]
+            Self::NativeBluetooth(transport) => transport.uses_usb_serial(),
+        }
+    }
+
     async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         match self {
             Self::Serial(transport) => transport.write(bytes).await,

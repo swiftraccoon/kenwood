@@ -68,12 +68,10 @@ const LINES: &[&str] = &[
     "send-beacon: Send one APRS beacon; needs tnc aprs.",
     "-- This program --",
     "help | ?: This list.",
-    "terminal: What works in DV Gateway Terminal Mode, and what does not.",
     "quit | exit: End the session.",
     "-- Not at the prompt, only after tmd750-repl --",
     "mcp --help: Settings by menu number, backup, restore, lists, files.",
-    "dstar probe --help: Ask the D-STAR modem of the radio what it is.",
-    "dstar start CALL [REFLECTOR]: Refused; see terminal.",
+    "dstar --help: Talk to D-STAR reflectors with this radio, not on air.",
 ];
 
 /// The first line of a session.
