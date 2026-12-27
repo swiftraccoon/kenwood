@@ -2,8 +2,8 @@
 //!
 //! The library's `file::D750File` makes the `.d750` files. `D750Layout::unread`
 //! says which bytes the backup did not read, and
-//! `Configuration::missing_for_import` which of them an import at the radio would
-//! take.
+//! `Configuration::missing_for_import` which of them an import at the radio
+//! would take.
 
 use std::fs::File;
 use std::io::Read;
@@ -47,8 +47,8 @@ enum ExportCommand {
     ///
     /// The official program and the radio (Menu 800) make files of this kind. None
     /// from this command has been opened with the program or imported by a radio
-    /// yet. Do not import one at the radio (Menu 810): a backup lacks lists that the
-    /// import replaces, among them the paired Bluetooth devices.
+    /// yet. Do not import one at the radio (Menu 810): a backup lacks lists that
+    /// the import replaces, among them the paired Bluetooth devices.
     D750(D750Request),
     /// Write the D-STAR repeater list as a card file (Menu 802).
     RepeaterList(ListRequest),

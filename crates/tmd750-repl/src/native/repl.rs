@@ -450,13 +450,13 @@ pub(crate) async fn run(endpoint: &Endpoint, command: Option<Command>) -> AppRes
         cancelled.store(true, Ordering::Relaxed);
     }
     let (outcome, signal_error) = crate::mcp::finish_on_interrupt(
-        run_selected(
+        Box::pin(run_selected(
             &mut SystemBackend,
             endpoint,
             transcript,
             &mut commands,
             &cancelled,
-        ),
+        )),
         crate::watch::session_interrupt(),
         &cancelled,
     )

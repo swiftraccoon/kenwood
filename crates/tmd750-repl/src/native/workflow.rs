@@ -3,8 +3,8 @@
 //!
 //! After the radio has acknowledged the end of programming mode, the two `mcp`
 //! commands hold the connection for [`POST_EXIT_SETTLE`] and close it. The same
-//! address and channel are opened again, and the radio must answer with the same
-//! identity and tell its DV Gateway Mode. It takes up to
+//! address and channel are opened again, and the radio must answer with the
+//! same identity and tell its DV Gateway Mode. It takes up to
 //! `BLUETOOTH_EXIT_REPLY_BOUND` after the exit for the first reply.
 
 use std::fs::File;

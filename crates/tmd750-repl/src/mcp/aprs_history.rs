@@ -25,10 +25,10 @@ mod tests;
 
 /// List the APRS stations and messages of the radio.
 ///
-/// The radio keeps up to 100 stations, objects and items that it has received, and
-/// up to 100 messages that it has received and sent. `mcp backup` does not read
-/// them, so take the `.d750` file that the radio writes to its microSD card with
-/// Menu 800.
+/// The radio keeps up to 100 stations, objects and items that it has received,
+/// and up to 100 messages that it has received and sent. `mcp backup` does not
+/// read them, so take the `.d750` file that the radio writes to its microSD
+/// card with Menu 800.
 #[derive(Debug, Parser)]
 pub(crate) struct AprsHistoryRequest {
     #[command(subcommand)]
@@ -138,7 +138,8 @@ impl Histories {
         ])
     }
 
-    /// The type as the radio shows it: for an own Mic-E code, the model of its entry.
+    /// The type as the radio shows it: for an own Mic-E code, the model of its
+    /// entry.
     fn kind(&self, kind: StationKind) -> String {
         let own = match kind {
             StationKind::OwnCode { family, position } => self.models.get(family, position),

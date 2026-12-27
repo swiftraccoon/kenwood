@@ -212,8 +212,8 @@ fn prompt_interrupt_is_orderly_but_never_completes_a_startup_command() {
     assert!(!Mode::Interactive.completed(Termination::Failed, false));
 }
 
-/// The radio holds back its first reply for some seconds after the end of the last
-/// connection.
+/// The radio holds back its first reply for some seconds after the end of the
+/// last connection.
 #[tokio::test(start_paused = true)]
 async fn the_first_reply_may_come_late() -> TestResult {
     let harness = Harness::new()?;

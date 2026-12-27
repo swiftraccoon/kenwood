@@ -38,7 +38,7 @@ Unix only the user who ran the program can open the directory and its files.
 
 The `dstar` commands write none of these files, but two backups in the format of
 the radio's Menu 800: `before.d750` from before Terminal Mode is turned on, and
-`between.d750` from before it is turned off.
+`before-end.d750` from before it is turned off.
 
 ## Values
 
@@ -53,7 +53,7 @@ the radio's Menu 800: `before.d750` from before Terminal Mode is turned on, and
 | A page | `{"address", "length"}`; with `data` in a backup, with `expected` and `replacement` in a journal |
 | `transcript` | `{"file", "complete", "events", "error"}`: whether the file holds everything |
 | `slot` | The profile: 0 is PM Off, 1 to 5 are PM1 to PM5, `null` is a value of the whole radio |
-| DV Gateway Mode | 0 Off, 1 Direct, 2 Terminal; in some places `{"state", "raw"}` with that number in `raw` |
+| DV Gateway Mode | 0 Off, 1 Direct, 2 Terminal; in some places `{"state", "raw"}` with that number in `raw` and `off`, `direct`, `terminal` or `unnamed` in `state` |
 | `exit` | `not_entered`, `acknowledged`, `not_acknowledged` (the radio did not confirm the end of programming mode) or `recovery_required` (it may still be in it) |
 | `scope`, `verification_scope`, `identity_assurance`, `limitations` | Fixed texts that say what the run covers |
 
@@ -103,24 +103,24 @@ can look the same. Transcripts have no spaces after colons and commas.
 |---|---|---|---|
 | `configuration_backup` | `mcp backup` | 4 | |
 | `wifi_backup` | `mcp backup --access-points` | 1 | |
-| `wifi_update` | `mcp wifi apply` | 1 | `wifi-journal.jsonl` |
+| `wifi_update` | `mcp wifi apply` | 2 | `wifi-journal.jsonl` |
 | (no field) | `mcp probe` | 3 | |
-| `settings_update` | `mcp settings apply` | 1 | `settings-journal.jsonl` |
-| `configuration_restore` | `mcp restore apply` | 1 | `restore-journal.jsonl` |
-| `memory_channels_update` | `mcp channels apply` | 3 | `memory-channels-journal.jsonl` |
-| `channel_names_update` | `mcp channel-names apply` | 2 | `channel-names-journal.jsonl` |
-| `channel_groups_update` | `mcp channel-groups apply` | 1 | `channel-groups-journal.jsonl` |
-| `group_names_update` | `mcp group-names apply` | 2 | `group-names-journal.jsonl` |
-| `call_channel_update` | `mcp call-channel set` | 1 | `call-channel-journal.jsonl` |
-| `vfo_update` | `mcp vfo set` | 2 | `vfo-journal.jsonl` |
-| `repeater_update` | `mcp repeater set`, `mcp repeater voice set` | 2 | `repeater-journal.jsonl` |
-| `callsign_list_update` | `mcp callsign-list apply` | 1 | `callsign-list-journal.jsonl` |
-| `position_memory_update` | `mcp position apply` | 2 | `position-memory-journal.jsonl` |
-| `dtmf_memory_update` | `mcp dtmf apply` | 1 | `dtmf-journal.jsonl` |
-| `mic_e_update` | `mcp mic-e apply` | 1 | `mic-e-journal.jsonl` |
-| `startup_picture_update` | `mcp startup-picture apply` | 1 | `startup-picture-journal.jsonl` |
-| `menu_update` | `mcp menu apply` | 3; over Bluetooth 2 | `menu-journal.jsonl` |
-| `gateway_off_reentry_probe` | `mcp reentry-probe` | 3 | `session-journal.jsonl` |
+| `settings_update` | `mcp settings apply` | 2 | `settings-journal.jsonl` |
+| `configuration_restore` | `mcp restore apply` | 2 | `restore-journal.jsonl` |
+| `memory_channels_update` | `mcp channels apply` | 4 | `memory-channels-journal.jsonl` |
+| `channel_names_update` | `mcp channel-names apply` | 3 | `channel-names-journal.jsonl` |
+| `channel_groups_update` | `mcp channel-groups apply` | 2 | `channel-groups-journal.jsonl` |
+| `group_names_update` | `mcp group-names apply` | 3 | `group-names-journal.jsonl` |
+| `call_channel_update` | `mcp call-channel set` | 2 | `call-channel-journal.jsonl` |
+| `vfo_update` | `mcp vfo set` | 3 | `vfo-journal.jsonl` |
+| `repeater_update` | `mcp repeater set`, `mcp repeater voice set` | 3 | `repeater-journal.jsonl` |
+| `callsign_list_update` | `mcp callsign-list apply` | 2 | `callsign-list-journal.jsonl` |
+| `position_memory_update` | `mcp position apply` | 3 | `position-memory-journal.jsonl` |
+| `dtmf_memory_update` | `mcp dtmf apply` | 2 | `dtmf-journal.jsonl` |
+| `mic_e_update` | `mcp mic-e apply` | 2 | `mic-e-journal.jsonl` |
+| `startup_picture_update` | `mcp startup-picture apply` | 2 | `startup-picture-journal.jsonl` |
+| `menu_update` | `mcp menu apply` | 4; over Bluetooth 3 | `menu-journal.jsonl` |
+| `gateway_off_reentry_probe` | `mcp reentry-probe` | 4 | `session-journal.jsonl` |
 
 These are over native Bluetooth:
 
@@ -236,7 +236,7 @@ Over USB, in `post_exit_verification` or `post_exit`:
 | `settle_milliseconds` | The wait before the first look |
 | `readiness_budget_milliseconds` | The time in which the radio must answer |
 | `retry_interval_milliseconds`, `exchange_timeout_milliseconds`, `attempt_allowance_milliseconds`, `maximum_open_attempts` | The times and the number of the attempts |
-| `required_gateway_mode` | There when DV Gateway Mode was read, too |
+| `required_gateway_mode` | The DV Gateway Mode that the radio had to report; missing when it was not asked for |
 | `elapsed_milliseconds`, `transcript` | |
 
 | `stage` | What failed |
@@ -245,11 +245,12 @@ Over USB, in `post_exit_verification` or `post_exit`:
 | `endpoint_selection` | Another radio is at the port, or several match it |
 | `open`, `close`, `capture` | Opening or closing the port, or writing the transcript |
 | `identity`, `gateway` | The radio did not answer completely |
-| `identity_mismatch`, `gateway_mismatch` | It names another model, firmware or type; or DV Gateway Mode is not Off |
+| `identity_mismatch`, `gateway_mismatch` | It names another model, firmware or type, or another DV Gateway Mode |
 | `readiness` | The time was over, or the last attempt had no answer |
 
 The reason of a check that was skipped names what failed before it, such as
-`original_open_failed` or `original_update_incomplete`.
+`original_open_failed` or `original_update_incomplete`. With `port_taken`
+nothing failed: the radio takes no commands at this port with its new settings.
 
 Over Bluetooth, `post_exit` has `outcome`, `opening` (the attempts to open),
 `observation` (what the radio answered), `hold_milliseconds` and

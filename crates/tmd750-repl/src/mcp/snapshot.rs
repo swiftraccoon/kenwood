@@ -157,8 +157,8 @@ struct Enumeration {
 /// The port `original` in the last of the recorded lists, where its path can be
 /// another one than before.
 ///
-/// `None` unless the lists fit: the port is missing in each but the last, and the
-/// times do not decrease.
+/// `None` unless the lists fit: the port is missing in each but the last, and
+/// the times do not decrease.
 fn found_port(
     enumerations: &[Enumeration],
     original: &Endpoint,

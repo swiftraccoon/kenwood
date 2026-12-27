@@ -26,9 +26,9 @@ mod tests;
 
 /// List the D-STAR callsign list, add and remove entries.
 ///
-/// The list holds up to 300 entries, and each callsign once. In a name or memo, a
-/// letter such as ę takes the room of two. `mcp export callsign-list` writes the
-/// list as a file for the radio's microSD card.
+/// The list holds up to 300 entries, and each callsign once. In a name or memo,
+/// a letter such as ę takes the room of two. `mcp export callsign-list` writes
+/// the list as a file for the radio's microSD card.
 #[derive(Debug, Parser)]
 pub(crate) struct CallsignListRequest {
     #[command(subcommand)]

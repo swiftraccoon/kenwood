@@ -11,16 +11,19 @@ use super::*;
 use crate::mcp::snapshot::tests::patched_backup;
 use crate::mcp::{McpCommand, parse};
 
+mod ports;
+
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-/// A backup with PM Off in use. Every byte is `0x42` except the stored `values`
-/// of these fields, each in a profile unless it is global.
+/// A backup with PM Off in use and DV Data Mode off. Every other byte is `0x42`
+/// except the stored `values` of these fields, each in a profile unless it is
+/// global.
 fn backup(
     directory: &Path,
     values: &[(MenuFieldId, Option<Profile>, u8)],
 ) -> Result<PathBuf, TestError> {
-    let mut bytes = BTreeMap::from([(10, 0), (0x4_F009, 0)]);
+    let mut bytes = BTreeMap::from([(10, 0), (0x1A22, 0), (0x4_F009, 0)]);
     for (field, profile, byte) in values {
         let address = field.field().descriptor.address(*profile)?;
         let _filler = bytes.insert(address.as_u32(), *byte);
@@ -155,7 +158,10 @@ fn describe_tells_what_a_setting_is() -> TestResult {
         )
     );
     for (menu, value) in [("980", "Mass Storage"), ("650", "Terminal Mode")] {
-        let line = format!("With {value} the computer can lose the radio; set it at the radio.");
+        let line = format!(
+            "With {value} the port in use can stop taking commands; --allow-disconnect accepts \
+             that."
+        );
         assert!(printed(&["describe", menu])?.contains(&line), "{line}");
     }
     let whole_radio = printed(&["describe", "ActiveProfile"])?;
@@ -386,17 +392,9 @@ fn preview_shows_what_changes_and_what_stays() -> TestResult {
 fn refusals_name_what_helps_here() -> TestResult {
     let directory = tempfile::tempdir()?;
     let first = Some(Profile::Pm1);
-    let gateway = MenuFieldId::DV_DV_GATEWAY_MODE_DV_GATEWAY;
-    let report = backup(
-        directory.path(),
-        &[
-            (MenuFieldId::RADIO_VOX, first, 1),
-            (gateway, first, 0),
-            (gateway, Some(Profile::PmOff), 0),
-        ],
-    )?
-    .display()
-    .to_string();
+    let report = backup(directory.path(), &[(MenuFieldId::RADIO_VOX, first, 1)])?
+        .display()
+        .to_string();
     for (arguments, reason) in [
         (
             &["150=On (AF)"][..],
@@ -410,17 +408,13 @@ fn refusals_name_what_helps_here() -> TestResult {
         ),
         (
             &["--allow-transmit", "980=Mass Storage"],
-            "Menu 980 USB Function: with Mass Storage the computer can lose the radio; set it \
-             at the radio",
+            "Menu 980 USB Function: with Mass Storage the port in use can stop taking \
+             commands; --allow-disconnect accepts that",
         ),
         (
             &["650=Terminal Mode"],
-            "Menu 650 DV Gateway Mode: with Terminal Mode the computer can lose the radio; set \
-             it at the radio",
-        ),
-        (
-            &["650=Direct Mode"],
-            "Menu 650 DV Gateway Mode cannot be turned on here; turn it on at the radio",
+            "Menu 650 DV Gateway Mode: with Terminal Mode the port in use can stop taking \
+             commands; --allow-disconnect accepts that",
         ),
         (
             &["921=3", "beep volume=4"],
@@ -492,7 +486,7 @@ fn apply_hands_over_the_pages_it_relies_on() -> TestResult {
             Setting::Profile2Name.to("Car")?,
         ],
     )?;
-    let pages = page_plan(&snapshot, &settings, &plan);
+    let pages = page_plan(&snapshot, &settings, &plan, Afterwards::SameMode);
     assert_eq!(pages.kind.journal(), "settings-journal.jsonl");
     let written: Vec<(u32, bool)> = pages
         .replacements

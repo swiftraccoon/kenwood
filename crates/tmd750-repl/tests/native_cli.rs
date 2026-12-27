@@ -3,8 +3,7 @@
 //! the exit status of each failure path.
 
 use clap as _;
-use dstar_gateway as _;
-use dstar_gateway_core as _;
+use dstar_station as _;
 use durable_file as _;
 use kenwood_schema as _;
 use kenwood_tmd750 as _;

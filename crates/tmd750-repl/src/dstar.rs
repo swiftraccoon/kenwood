@@ -1,31 +1,33 @@
 //! `dstar start` and `dstar probe`: the radio as a D-STAR modem.
 //!
-//! [`request`] reads the words, [`session`] works with the radio and the
-//! reflector, and [`calls`] decides where each part of a call goes. This module
-//! finds the radio, prints the lines, and takes the wish to end.
+//! [`request`] reads the words of the command line and [`typed`] what is typed
+//! during a run, and [`session`] works with the radio and the reflector. This
+//! module finds the radio, prints the lines, and takes the wish to end.
 
+use std::error::Error;
 use std::fmt;
 use std::io;
 use std::mem;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
-use cli_console::aprintln;
+use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::TmD750;
-use kenwood_tmd750::tm_d750::{FindError, SessionStep};
+use kenwood_tmd750::tm_d750::{FindError, SessionStep, StopHandle};
 use kenwood_tmd750::transport::{Interface, SerialCandidate, discover_serial};
 use kenwood_transport::bluetooth::BluetoothAddress;
-use tokio::sync::watch;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::capture::{CaptureKind, create_directory};
 use crate::{AppResult, CommandError};
 use request::Task;
+use typed::LinkChange;
 
-mod calls;
 mod request;
 mod session;
 #[cfg(test)]
 mod tests;
+mod typed;
 
 pub(crate) use request::{Request, arguments, parse};
 
@@ -53,7 +55,7 @@ pub(crate) async fn run(request: &Request, commands: Commands<'_>) -> AppResult<
     };
     let mut radio = found.map_err(|error| CommandError(describe(&error)))?;
     check_ports(radio.endpoint().interface(), &discover_serial()?)?;
-    let signal = end_signal()?;
+    radio.stop_when(end_signal()?);
     let directory = create_directory(CaptureKind::Dstar, request.output.as_deref())?;
 
     let (printer, printing) = Printer::start()?;
@@ -68,21 +70,21 @@ pub(crate) async fn run(request: &Request, commands: Commands<'_>) -> AppResult<
         directory.display()
     ));
     radio.on_progress(printer.steps());
-    let (stop, stopped) = watch::channel(false);
-    read_words(stop.clone(), printer.clone())?;
-    let waiting = tokio::spawn(async move {
-        signal.await;
-        stop.send_replace(true)
-    });
 
     let tell = |line: &dyn fmt::Display| printer.print(line.to_string());
+    let stop = radio.stop_handle();
     let result = match &request.task {
-        Task::Start(station) => {
-            session::start(&mut radio, station, &directory, &stopped, &tell).await
+        Task::Start { station, reflector } => {
+            let (changes, typed) = unbounded_channel();
+            read_typed(stop, Some(changes))?;
+            let (station, reflector) = (station.clone(), reflector.as_ref());
+            session::start(&mut radio, station, reflector, &directory, typed, &tell).await
         }
-        Task::Probe => session::probe(&mut radio, &directory, &stopped, &tell).await,
+        Task::Probe => {
+            read_typed(stop, None)?;
+            session::probe(&mut radio, &directory, &tell).await
+        }
     };
-    waiting.abort();
     printer.finish();
     let _ended = printing.join();
     Ok(result?)
@@ -154,19 +156,33 @@ fn end_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
 }
 
 /// Read what is typed, on a thread that nobody waits for: it can stay in a read
-/// until the program ends.
-fn read_words(stop: watch::Sender<bool>, printer: Printer) -> io::Result<()> {
+/// until the program ends. A run with a link takes its changes from `changes`.
+fn read_typed(stop: StopHandle, changes: Option<UnboundedSender<LinkChange>>) -> io::Result<()> {
     let _reader = thread::Builder::new().spawn(move || {
         for line in io::stdin().lines().map_while(Result::ok) {
             if asks_to_stop(&line) {
-                let _before = stop.send_replace(true);
+                stop.stop();
                 return;
             }
-            if !line.trim().is_empty() {
-                printer.print("Type stop, or press Ctrl-C, to end this.".to_owned());
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Err(error) = pass_on(&line, changes.as_ref()) {
+                aeprintln!("Command error: {error}");
             }
         }
     })?;
+    Ok(())
+}
+
+/// Hand the run the change of its link that this line asks for.
+fn pass_on(
+    line: &str,
+    changes: Option<&UnboundedSender<LinkChange>>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let changes = changes.ok_or("type stop, or press Ctrl-C, to end this")?;
+    // Nobody takes it any more when the run has ended.
+    let _taken = changes.send(LinkChange::read(line)?);
     Ok(())
 }
 

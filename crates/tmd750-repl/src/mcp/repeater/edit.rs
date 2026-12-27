@@ -1,5 +1,5 @@
-//! The change of `mcp repeater preview` and `set`: one record is changed, added or
-//! removed.
+//! The change of `mcp repeater preview` and `set`: one record is changed, added
+//! or removed.
 
 use std::path::PathBuf;
 

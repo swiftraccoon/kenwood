@@ -21,7 +21,8 @@ pub(super) struct Fields {
     /// FM, NFM, AM, DV or DR. DR needs a repeater.
     #[arg(long, value_parser = mode)]
     mode: Option<OperatingMode>,
-    /// Signed offset in MHz, for example --offset=-0.600 or --offset=+5. Use 0 for simplex.
+    /// Signed offset in MHz, for example --offset=-0.600 or --offset=+5. Use 0 for
+    /// simplex.
     #[arg(long, value_name = "MHZ", value_parser = offset, allow_negative_numbers = true, conflicts_with = "split")]
     offset: Option<ChannelTransmit>,
     /// Independent transmit frequency in MHz.
@@ -140,8 +141,9 @@ fn mode(text: &str) -> Result<OperatingMode, CommandError> {
     }
 }
 
-/// A D-STAR callsign with its module in the eighth place, or `DIRECT`. One space
-/// before the module is enough, so `N0CALL B` and `N0CALL  B` are the same.
+/// A D-STAR callsign with its module in the eighth place, or `DIRECT`. One
+/// space before the module is enough, so `N0CALL B` and `N0CALL  B` are the
+/// same.
 fn callsign(text: &str) -> Result<StoredCallsign, CommandError> {
     let text = text.trim().to_ascii_uppercase();
     let padded = match text.rsplit_once(' ') {

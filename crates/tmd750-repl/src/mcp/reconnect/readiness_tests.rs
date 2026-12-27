@@ -341,6 +341,7 @@ async fn run_with_file(
         &endpoint(),
         kenwood_tmd750::transport::DEFAULT_BAUD,
         &identity()?,
+        None,
         recorder,
         cancelled,
     )
@@ -463,12 +464,20 @@ async fn an_incomplete_or_strange_answer_is_asked_for_again() -> TestResult {
     radio_type.expect(b"ID\r", b"ID TM-D750\r");
     radio_type.expect(b"FV\r", b"FV 1.02\r");
     radio_type.expect_hang(b"TY\r");
+    // An `ID` follows what a radio that has answered before does not answer.
+    for _ in 0..3 {
+        firmware.expect_hang(b"ID\r");
+        radio_type.expect_hang(b"ID\r");
+    }
     let mut ended = MockTransport::new();
     ended.expect_eof(b"ID\r");
     let mut cases: Vec<(MockTransport, &[&[u8]])> = vec![
         (partial, &[b"ID\r"]),
-        (firmware, &[b"ID\r", b"FV\r"]),
-        (radio_type, &[b"ID\r", b"FV\r", b"TY\r"]),
+        (firmware, &[b"ID\r", b"FV\r", b"ID\r", b"ID\r", b"ID\r"]),
+        (
+            radio_type,
+            &[b"ID\r", b"FV\r", b"TY\r", b"ID\r", b"ID\r", b"ID\r"],
+        ),
         (ended, &[b"ID\r"]),
     ];
     // Only a refused `ID` is sent once more, on the same connection.
@@ -722,11 +731,12 @@ async fn run_gateway_off(
         Arc::new(AtomicBool::new(false)),
         "post-exit-transcript.jsonl",
     );
-    Ok(verify_readiness_gateway_off(
+    Ok(verify_readiness(
         backend,
         &endpoint(),
         kenwood_tmd750::transport::DEFAULT_BAUD,
         &identity()?,
+        Some(DvGatewayMode::Off),
         recorder,
         cancelled,
     )

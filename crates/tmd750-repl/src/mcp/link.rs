@@ -3,8 +3,9 @@
 //! | Step | USB | Native Bluetooth |
 //! | --- | --- | --- |
 //! | open | wait until the port of the panel stays | the Serial Port service first, then always the channel that it gave |
+//! | DV Gateway Mode before the session | any | Off |
 //! | after the exit | nothing | hold the connection for [`POST_EXIT_SETTLE`] |
-//! | check of the radio | [`reconnect::verify_readiness_gateway_off`] | the identity and DV Gateway Mode Off over a new connection; the time for the first reply counts from the exit |
+//! | check of the radio | [`reconnect::verify_readiness`] | the identity and DV Gateway Mode over a new connection; the time for the first reply counts from the exit |
 
 use std::fs::File;
 use std::io;
@@ -77,6 +78,9 @@ pub(super) trait WriteLink {
     /// The attempts of the last `open_session`, over native Bluetooth.
     fn take_opening_history(&mut self) -> Option<History>;
 
+    /// The DV Gateway Mode in which this connection writes, or `None` for any.
+    fn required_gateway(&self) -> Option<DvGatewayMode>;
+
     /// Hold the connection after the exit and record that in `post_exit`.
     async fn hold_after_exit(
         &mut self,
@@ -84,11 +88,12 @@ pub(super) trait WriteLink {
         cancelled: &AtomicBool,
     ) -> io::Result<()>;
 
-    /// Check over a new connection that the radio answers with `identity`, and that
-    /// DV Gateway Mode is Off.
+    /// Check over a new connection that the radio answers with `identity`
+    /// and, unless `gateway` is `None`, reports that DV Gateway Mode.
     async fn verify_post_exit(
         &mut self,
         identity: &Identity,
+        gateway: Option<DvGatewayMode>,
         post_exit: Recorder<File>,
         cancelled: &AtomicBool,
     ) -> PostExit;
@@ -193,6 +198,10 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
         None
     }
 
+    fn required_gateway(&self) -> Option<DvGatewayMode> {
+        None
+    }
+
     fn hold_after_exit(
         &mut self,
         _post_exit: &mut Recorder<File>,
@@ -204,14 +213,16 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
     async fn verify_post_exit(
         &mut self,
         identity: &Identity,
+        gateway: Option<DvGatewayMode>,
         post_exit: Recorder<File>,
         cancelled: &AtomicBool,
     ) -> PostExit {
-        let verification = reconnect::verify_readiness_gateway_off(
+        let verification = reconnect::verify_readiness(
             self.backend,
             self.endpoint,
             self.baud,
             identity,
+            gateway,
             post_exit,
             cancelled,
         );
@@ -298,6 +309,10 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
         self.opening.take()
     }
 
+    fn required_gateway(&self) -> Option<DvGatewayMode> {
+        Some(DvGatewayMode::Off)
+    }
+
     async fn hold_after_exit(
         &mut self,
         post_exit: &mut Recorder<File>,
@@ -310,6 +325,7 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
     async fn verify_post_exit(
         &mut self,
         identity: &Identity,
+        gateway: Option<DvGatewayMode>,
         post_exit: Recorder<File>,
         cancelled: &AtomicBool,
     ) -> PostExit {
@@ -336,7 +352,7 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
                     native_cat::Request {
                         scope: Scope::Gateway,
                         expected_identity: Some(identity),
-                        expected_gateway: Some(DvGatewayMode::Off),
+                        expected_gateway: gateway,
                         first_reply_timeout,
                     },
                     cancelled,

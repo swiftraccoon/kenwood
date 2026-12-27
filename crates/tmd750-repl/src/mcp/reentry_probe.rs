@@ -154,7 +154,7 @@ pub(super) async fn run(
     )
     .await;
     let report = Report {
-        format_version: 3,
+        format_version: 4,
         operation: "gateway_off_reentry_probe",
         software_version: env!("CARGO_PKG_VERSION"),
         started_at_utc,

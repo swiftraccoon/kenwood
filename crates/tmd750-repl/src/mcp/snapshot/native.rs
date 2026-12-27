@@ -11,8 +11,8 @@ use crate::AppResult;
 #[cfg(test)]
 mod tests;
 
-/// The times for an ordinary reply, in milliseconds, with which backups have been
-/// made.
+/// The times for an ordinary reply, in milliseconds, with which backups have
+/// been made.
 const CAT_EXCHANGE_TIMEOUTS: [u64; 2] = [1_500, 5_000];
 
 #[derive(Debug, Deserialize)]

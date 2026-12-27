@@ -47,8 +47,8 @@ struct NamesSelection {
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
     /// Name a channel; repeatable. CHANNEL is 000 to 999, L00 to L49, U00 to U49 or
-    /// Pri, a weather channel wx1 to wx10, or a CALL channel: vhf-fm, vhf-dv, 220-fm,
-    /// 220-dv, uhf-fm or uhf-dv. NAME has at most 16 characters.
+    /// Pri, a weather channel wx1 to wx10, or a CALL channel: vhf-fm, vhf-dv,
+    /// 220-fm, 220-dv, uhf-fm or uhf-dv. NAME has at most 16 characters.
     #[arg(
         long = "set",
         num_args = 2,
@@ -244,7 +244,8 @@ fn print_plan(prepared: &Prepared) {
     }
 }
 
-/// The change in the journal: each channel with its new name, or `null` for none.
+/// The change in the journal: each channel with its new name, or `null` for
+/// none.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let entry = |(channel, name): &(NamedChannel, ChannelName)| {
         let name = (!name.is_empty()).then(|| name.text());

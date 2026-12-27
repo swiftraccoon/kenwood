@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{McpProbeReport, Radio};
+use kenwood_tmd750::{DvGatewayMode, McpProbeReport, Radio};
 use kenwood_transport::Transport;
 use serde::Serialize;
 
@@ -261,8 +261,9 @@ async fn verify(
     };
     match eligibility {
         Ok(identity) => {
-            reconnect::verify_readiness_gateway_off(
-                backend, endpoint, baud, identity, post_exit, cancelled,
+            let gateway = Some(DvGatewayMode::Off);
+            reconnect::verify_readiness(
+                backend, endpoint, baud, identity, gateway, post_exit, cancelled,
             )
             .await
         }

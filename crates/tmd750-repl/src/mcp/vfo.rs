@@ -389,8 +389,8 @@ fn print_edit(prepared: &Prepared) {
     }
 }
 
-/// What to know about the mode of a band whose VFO was tuned, unless it was in VFO
-/// mode before.
+/// What to know about the mode of a band whose VFO was tuned, unless it was in
+/// VFO mode before.
 fn mode_notice(prepared: &Prepared, band: Band) -> Option<String> {
     let before = prepared.before.tuning_mode(band);
     if before == TuningMode::Vfo {

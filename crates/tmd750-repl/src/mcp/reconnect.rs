@@ -7,7 +7,7 @@
 //! the library's report into JSON.
 
 pub(super) use readiness::MAXIMUM_OPEN_ATTEMPTS;
-pub(crate) use readiness::{ReadinessVerification, verify_readiness, verify_readiness_gateway_off};
+pub(crate) use readiness::{ReadinessVerification, verify_readiness};
 
 use std::fs::File;
 use std::future::Future;
@@ -170,6 +170,9 @@ pub(super) enum SkipReason {
     /// The time for which the connection stayed open after the exit was not
     /// recorded.
     PostExitHoldFailed,
+    /// Nothing failed: with its new settings the radio takes no commands at this
+    /// port.
+    PortTaken,
     /// Cancelled.
     Cancelled,
 }
@@ -190,7 +193,7 @@ pub(super) enum VerificationStage {
     IdentityMismatch,
     /// The reply to `GW` was not complete.
     Gateway,
-    /// DV Gateway Mode is not Off.
+    /// It names another DV Gateway Mode than the one that is wanted.
     GatewayMismatch,
     /// The port could not be closed.
     Close,
@@ -231,6 +234,7 @@ impl std::fmt::Display for VerificationOutcome {
                 SkipReason::OriginalCloseFailed => "original connection close failed",
                 SkipReason::OriginalCaptureIncomplete => "original capture was incomplete",
                 SkipReason::PostExitHoldFailed => "post-exit hold failed to record",
+                SkipReason::PortTaken => "the port takes no commands with the new settings",
                 SkipReason::Cancelled => "cancelled before verification",
             }),
             Self::Failed { stage, error } => {
@@ -241,7 +245,7 @@ impl std::fmt::Display for VerificationOutcome {
                     VerificationStage::Identity => "fresh CAT identity read",
                     VerificationStage::IdentityMismatch => "identity comparison",
                     VerificationStage::Gateway => "fresh Gateway read",
-                    VerificationStage::GatewayMismatch => "Gateway Off comparison",
+                    VerificationStage::GatewayMismatch => "DV Gateway Mode comparison",
                     VerificationStage::Close => "fresh connection close",
                     VerificationStage::Capture => "required transcript capture",
                     VerificationStage::Readiness => "bounded CAT readiness",
@@ -307,7 +311,8 @@ impl Serialize for ObservedIdentity {
 
 /// A DV Gateway Mode that reports show as a word and the number of the reply.
 ///
-/// The word is `off`, `terminal` or, for every other mode, `unqualified`.
+/// The word is `off`, `direct`, `terminal` or, for a number without a name,
+/// `unnamed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GatewayEvidence(DvGatewayMode);
 
@@ -315,8 +320,9 @@ impl Serialize for GatewayEvidence {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let name = match self.0 {
             DvGatewayMode::Off => "off",
+            DvGatewayMode::Direct => "direct",
             DvGatewayMode::Terminal => "terminal",
-            DvGatewayMode::Direct | DvGatewayMode::Unnamed(_) => "unqualified",
+            DvGatewayMode::Unnamed(_) => "unnamed",
         };
         let mut state = serializer.serialize_struct("GatewayEvidence", 2)?;
         state.serialize_field("state", name)?;
@@ -357,6 +363,17 @@ impl PostExit {
             Self::Readiness(verification) => verification.succeeded(),
             Self::Native(verification) => verification.succeeded(),
         }
+    }
+
+    /// Whether the check was not made because the radio takes no commands at
+    /// this port with its new settings.
+    pub(super) const fn is_port_taken(&self) -> bool {
+        matches!(
+            self.outcome(),
+            VerificationOutcome::Skipped {
+                reason: SkipReason::PortTaken
+            }
+        )
     }
 
     /// How the check ended.
@@ -599,6 +616,7 @@ mod tests {
             &endpoint(),
             kenwood_tmd750::transport::DEFAULT_BAUD,
             &identity()?,
+            None,
             recorder,
             &AtomicBool::new(false),
         )
@@ -629,6 +647,7 @@ mod tests {
             &endpoint(),
             kenwood_tmd750::transport::DEFAULT_BAUD,
             &identity()?,
+            None,
             recorder,
             &user_cancelled,
         )
@@ -673,6 +692,7 @@ mod tests {
             &endpoint(),
             kenwood_tmd750::transport::DEFAULT_BAUD,
             &identity()?,
+            None,
             recorder,
             &AtomicBool::new(false),
         )
@@ -701,6 +721,7 @@ mod tests {
             &endpoint(),
             kenwood_tmd750::transport::DEFAULT_BAUD,
             &identity()?,
+            None,
             recorder,
             &AtomicBool::new(false),
         )

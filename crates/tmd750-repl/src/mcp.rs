@@ -88,7 +88,7 @@ struct McpCli {
 /// The end of the help of every command that writes to the radio.
 const WRITE_HELP: &str = "\
 Use --port PATH before mcp with either USB port on macOS or Linux. USB writes need \
-firmware 1.02 or 1.03, type K,2,1 and DV Gateway Mode Off (Menu 650).
+firmware 1.02 or 1.03 and type K,2,1.
 
 The radio stops receiving for the session and starts again after it. Before the first \
 write, every page is compared with the backup: if one has changed, nothing is written. \
@@ -636,8 +636,10 @@ async fn run_workflow(
         cancelled,
     ) {
         Ok(identity) => {
-            reconnect::verify_readiness(backend, endpoint, baud, identity, post_exit, cancelled)
-                .await
+            reconnect::verify_readiness(
+                backend, endpoint, baud, identity, None, post_exit, cancelled,
+            )
+            .await
         }
         Err(reason) => ReadinessVerification::skipped(reason, post_exit.summary()),
     };

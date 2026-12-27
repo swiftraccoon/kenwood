@@ -450,8 +450,10 @@ pub(super) async fn run_workflow(
         cancelled,
     ) {
         Ok(identity) => {
-            reconnect::verify_readiness(backend, endpoint, baud, identity, post_exit, cancelled)
-                .await
+            reconnect::verify_readiness(
+                backend, endpoint, baud, identity, None, post_exit, cancelled,
+            )
+            .await
         }
         Err(reason) => ReadinessVerification::skipped(reason, post_exit.summary()),
     };

@@ -477,8 +477,8 @@ async fn probe_path(path: &str, baud: NonZeroU32) -> AppResult<(Radio<Connection
 
 /// Ask which radio this is.
 ///
-/// A program that was stopped can have left the port in KISS mode, where nothing
-/// answers. This ends it when the port belongs to a TM-D750.
+/// A program that was stopped can have left the port in KISS mode, where
+/// nothing answers. This ends it when the port belongs to a TM-D750.
 async fn identify(
     radio: &mut Radio<impl Transport>,
     is_tmd750: bool,
@@ -1397,7 +1397,12 @@ mod tests {
         mock.expect(b"FV\r", b"FV 1.02\r");
         mock.expect(b"TY\r", b"TY K,2,1\r");
         mock.expect(b"BC\r", b"BC 1,1\r");
+        mock.expect(b"FQ 1\r", b"FQ 1,0440000000\r");
+        mock.expect(b"FQ 1\r", b"FQ 1,0440000000\r");
+        mock.expect(b"BC\r", b"BC 1,1\r");
         mock.expect(b"DL\r", b"DL 0\r");
+        mock.expect(b"BC\r", b"BC 1,1\r");
+        mock.expect(b"FQ 1\r", b"FQ 1,0440000000\r");
         mock.expect(b"TX\r", b"TX 1\r");
         mock.expect(b"RX\r", b"RX\r");
         let radio = Radio::new(mock);

@@ -1,5 +1,5 @@
-//! Tests for the identity-plus-Gateway-Off check over mock connections that
-//! record every write, close and drop.
+//! Tests for the check of the identity and DV Gateway Mode over mock
+//! connections that record every write, close and drop.
 
 use super::*;
 use std::collections::VecDeque;
@@ -206,11 +206,21 @@ async fn verify_off(
     file: File,
     cancelled: &AtomicBool,
 ) -> Result<ReadinessVerification, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(verify_readiness_gateway_off(
+    verify_mode(backend, DvGatewayMode::Off, file, cancelled).await
+}
+
+async fn verify_mode(
+    backend: &mut FreshBackend,
+    wanted: DvGatewayMode,
+    file: File,
+    cancelled: &AtomicBool,
+) -> Result<ReadinessVerification, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(verify_readiness(
         backend,
         &endpoint(),
         kenwood_tmd750::transport::DEFAULT_BAUD,
         &identity()?,
+        Some(wanted),
         recorder(file),
         cancelled,
     )
@@ -293,6 +303,7 @@ async fn required_identity_keeps_three_queries_and_the_connection_serialized_sha
         &endpoint(),
         kenwood_tmd750::transport::DEFAULT_BAUD,
         &identity,
+        None,
         recorder,
         &cancelled,
     )
@@ -315,37 +326,67 @@ async fn required_identity_keeps_three_queries_and_the_connection_serialized_sha
 }
 
 #[tokio::test]
-async fn every_gateway_state_but_off_is_retained_and_never_accepted() -> TestResult {
-    for (reply, mode, state) in [
-        (b"GW 2\r".as_slice(), DvGatewayMode::Terminal, "terminal"),
-        (b"GW 1\r", DvGatewayMode::Direct, "unqualified"),
-        (b"GW 255\r", DvGatewayMode::from(255), "unqualified"),
-    ] {
-        let mut backend = FreshBackend::new(gateway_script(reply));
-        let report =
-            verify_off(&mut backend, tempfile::tempfile()?, &AtomicBool::new(false)).await?;
-        assert_failed(&report, VerificationStage::GatewayMismatch)?;
-        assert_eq!(
-            connection(&report)?.get("gateway_mode"),
-            Some(&json!({"state":state, "raw":u8::from(mode)}))
-        );
-        backend.assert_operations(OFF_WRITES, true)?;
+async fn only_the_wanted_gateway_mode_is_accepted_and_both_are_retained() -> TestResult {
+    let modes = [
+        (b"GW 0\r".as_slice(), DvGatewayMode::Off, "off"),
+        (b"GW 1\r", DvGatewayMode::Direct, "direct"),
+        (b"GW 2\r", DvGatewayMode::Terminal, "terminal"),
+        (b"GW 255\r", DvGatewayMode::from(255), "unnamed"),
+    ];
+    let shown = |mode, state| json!({"state":state, "raw":u8::from(mode)});
+    for (_, wanted, wanted_state) in modes {
+        for (reply, mode, state) in modes {
+            let mut backend = FreshBackend::new(gateway_script(reply));
+            let cancelled = AtomicBool::new(false);
+            let report =
+                verify_mode(&mut backend, wanted, tempfile::tempfile()?, &cancelled).await?;
+            if mode == wanted {
+                assert!(report.succeeded(), "{report:?}");
+            } else {
+                assert_failed(&report, VerificationStage::GatewayMismatch)?;
+            }
+            assert_eq!(
+                report.gateway_off_evidence().is_some(),
+                (wanted, mode) == (DvGatewayMode::Off, DvGatewayMode::Off)
+            );
+            assert_eq!(
+                serde_json::to_value(&report)?.get("required_gateway_mode"),
+                Some(&shown(wanted, wanted_state))
+            );
+            assert_eq!(
+                connection(&report)?.get("gateway_mode"),
+                Some(&shown(mode, state))
+            );
+            backend.assert_operations(OFF_WRITES, true)?;
+        }
     }
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_gateway_query_without_a_right_answer_is_repeated_on_a_new_connection() -> TestResult {
+    const ID: &[u8] = b"ID\r";
+    let mut refused = gateway_script(b"N\r");
+    refused.expect(ID, b"ID TM-D750\r");
     let mut silent = identity_script(b"FV 1.02\r", b"TY K,2,1\r");
     silent.expect_hang(b"GW\r");
-    let strange = [b"GW invalid\r".as_slice(), b"N\r", b"MD 0,0\r"].map(gateway_script);
-    for script in strange.into_iter().chain([silent]) {
+    for _ in 0..3 {
+        silent.expect_hang(ID);
+    }
+    // Each with the commands that follow the query.
+    let cases: [(MockTransport, &[&[u8]]); 4] = [
+        (gateway_script(b"GW invalid\r"), &[]),
+        (gateway_script(b"MD 0,0\r"), &[]),
+        (refused, &[ID]),
+        (silent, &[ID, ID, ID]),
+    ];
+    for (script, after) in cases {
         let mut backend = FreshBackend::with_connections([script, gateway_script(b"GW 0\r")]);
         let report =
             verify_off(&mut backend, tempfile::tempfile()?, &AtomicBool::new(false)).await?;
         assert!(report.gateway_off_evidence().is_some(), "{report:?}");
         assert!(connection(&report)?.get("gateway_mode").is_none());
-        backend.assert_connections(&[OFF_WRITES, OFF_WRITES].concat(), 2)?;
+        backend.assert_connections(&[OFF_WRITES, after, OFF_WRITES].concat(), 2)?;
         let report = serde_json::to_value(&report)?;
         assert_eq!(
             report.pointer("/attempts/0/outcome/stage"),

@@ -14,10 +14,10 @@ use kenwood_tmd750::settings::{
     Accepts, Change, Difference, Effect, Menu, MenuAccess, Plan, PlanError, Setting, Settings,
     UnknownSetting, Value as SettingValue,
 };
-use kenwood_tmd750::transport::SerialCandidate;
+use kenwood_tmd750::transport::{Interface, SerialCandidate};
 use serde_json::{Map, Value, json};
 
-use super::page_apply::{self, PagePlan, PlanKind};
+use super::page_apply::{self, Afterwards, PagePlan, PlanKind};
 use super::profile::place;
 use super::restore::read_d750;
 use super::snapshot::Snapshot;
@@ -102,6 +102,10 @@ struct ChangeSelection {
     /// help.
     #[arg(long)]
     allow_transmit: bool,
+    /// Accept values with which the port in use can stop taking commands, such as
+    /// Terminal Mode or Mass Storage.
+    #[arg(long)]
+    allow_disconnect: bool,
     /// A setting with its new value, such as 921=3 or "Beep Volume=Level 3";
     /// several are written together.
     #[arg(required = true, value_name = "SETTING=VALUE")]
@@ -179,6 +183,12 @@ async fn run_apply(
     let snapshot = Snapshot::load_for_usb_write(&request.selection.backup)?;
     let settings = Settings::new(snapshot.configuration().clone())?;
     let plan = plan(&settings, &changes)?;
+    let afterwards = afterwards(
+        &settings,
+        &plan,
+        endpoint.interface(),
+        request.selection.allow_disconnect,
+    )?;
     print(&planned_changes(&settings, &changes, &plan));
     if plan.replacements().is_empty() {
         return Err(CommandError(
@@ -189,7 +199,7 @@ async fn run_apply(
     page_apply::run_usb(
         endpoint,
         baud,
-        &page_plan(&snapshot, &settings, &plan),
+        &page_plan(&snapshot, &settings, &plan, afterwards),
         request.output.as_deref(),
         &request.selection.backup,
     )
@@ -197,13 +207,19 @@ async fn run_apply(
 }
 
 /// The pages to write, and unchanged the others that the plan was decided on.
-fn page_plan<'a>(snapshot: &'a Snapshot, settings: &Settings, plan: &'a Plan) -> PagePlan<'a> {
+fn page_plan<'a>(
+    snapshot: &'a Snapshot,
+    settings: &Settings,
+    plan: &'a Plan,
+    afterwards: Afterwards,
+) -> PagePlan<'a> {
     PagePlan::pages(
         PlanKind::Settings,
         snapshot.identity(),
         plan.guarded_replacements(),
         description(settings, plan),
     )
+    .with_afterwards(afterwards)
 }
 
 fn print(lines: &[String]) {
@@ -430,6 +446,9 @@ impl ChangeSelection {
             if self.allow_transmit {
                 change = change.allow_transmit();
             }
+            if self.allow_disconnect {
+                change = change.allow_disconnect();
+            }
             if let Some(profile) = self.profile.filter(|_| setting.is_per_profile()) {
                 change = change.in_profile(profile);
             }
@@ -468,18 +487,47 @@ impl ChangeSelection {
 }
 
 fn plan(settings: &Settings, changes: &[Change]) -> AppResult<Plan> {
-    let plan = settings
+    settings
         .plan(changes.to_vec())
-        .map_err(|error| CommandError(refusal(&error)))?;
-    // `apply` checks the radio after the restart, with the gateway off.
-    let gateway = Setting::DvGatewayMode;
-    if settings.get(gateway).is_off() && !plan.after().get(gateway).is_off() {
-        return Err(CommandError(format!(
-            "{gateway} cannot be turned on here; turn it on at the radio"
-        ))
+        .map_err(|error| CommandError(refusal(&error)).into())
+}
+
+/// How the radio is after `plan`, for a computer at the port `interface`.
+///
+/// Unless `allow_disconnect` is set, a plan that ends commands at this port is
+/// refused. [`Settings::plan`] does not know the port, and lets DV Data Mode
+/// pass.
+fn afterwards(
+    settings: &Settings,
+    plan: &Plan,
+    interface: Option<Interface>,
+    allow_disconnect: bool,
+) -> AppResult<Afterwards> {
+    if let Some(setting) = interface.and_then(|port| taken_by(settings, plan, port)) {
+        if allow_disconnect {
+            return Ok(Afterwards::PortTaken(setting));
+        }
+        return Err(CommandError(refusal(&PlanError::NotAllowed {
+            setting,
+            value: plan.after().get(setting),
+            effect: Effect::Disconnects,
+        }))
         .into());
     }
-    Ok(plan)
+    let mode = plan.after().dv_gateway_mode();
+    Ok(if mode == settings.dv_gateway_mode() {
+        Afterwards::SameMode
+    } else {
+        Afterwards::Mode(mode)
+    })
+}
+
+/// The setting with which the radio takes no commands at `interface` after
+/// `plan`, when it takes them there before.
+fn taken_by(settings: &Settings, plan: &Plan, interface: Interface) -> Option<Setting> {
+    plan.after()
+        .port_taken_by(interface)
+        .filter(|_| settings.port_taken_by(interface).is_none())
 }
 
 /// Why the changes are refused, naming what accepts them here.
@@ -509,7 +557,7 @@ const fn consequence(effect: Effect) -> &'static str {
         Effect::Transmits => {
             "the radio may transmit by itself or call for help; --allow-transmit accepts that"
         }
-        _ => "the computer can lose the radio; set it at the radio",
+        _ => "the port in use can stop taking commands; --allow-disconnect accepts that",
     }
 }
 
@@ -533,10 +581,25 @@ fn planned_changes(settings: &Settings, changes: &[Change], plan: &Plan) -> Vec<
                 "The backup already holds {setting}{place} at {}.",
                 shown(setting, &value)
             ));
-        } else if change.effect().is_some() {
+        } else if change.effect() == Some(Effect::Transmits) {
             lines.push(format!(
                 "With {setting} at {} the radio may transmit by itself or call for help.",
                 change.value()
+            ));
+        }
+    }
+    for (interface, place) in [
+        (Interface::MainUnitUsb, "at the USB port of the main unit"),
+        (
+            Interface::PanelUsb,
+            "at the USB port of the operation panel",
+        ),
+        (Interface::Bluetooth, "over Bluetooth"),
+    ] {
+        if let Some(setting) = taken_by(settings, plan, interface) {
+            lines.push(format!(
+                "With {setting} at {} the radio takes no commands {place}.",
+                plan.after().get(setting)
             ));
         }
     }

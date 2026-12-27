@@ -1,18 +1,10 @@
 //! The words of `dstar start` and `dstar probe`.
 
-use std::error::Error;
-use std::num::NonZeroU16;
 use std::path::PathBuf;
-use std::str::FromStr;
 
 use clap::error::ErrorKind;
 use clap::{ColorChoice, Parser, Subcommand};
-use dstar_gateway::tokio_shell::LinkTarget;
-use dstar_gateway_core::hosts::{HostAddress, HostEndpointError};
-use dstar_gateway_core::{ClientProtocol, HostEndpoint, Module, ProtocolKind, RoutingCallsign};
-use mmdvm::dstar::DstarModemConfig;
-
-use super::session::{Reflector, Station};
+use dstar_station::{Reflector, ReflectorAddress, StationCallsign, StationConfig};
 
 /// The end of the help: what both commands need, and what they change.
 const NEEDS_AND_CHANGES: &str = "\
@@ -57,6 +49,9 @@ enum Words {
 /// echo test in its reflector menu repeats what you say, also without a
 /// reflector.
 ///
+/// To change the reflector, type link REF001C, or unlink to end the link. The
+/// radio can do that, too, with the reflector menu.
+///
 /// Type stop or press Ctrl-C to end the call and the link, and to put the radio
 /// back.
 #[derive(Debug, Parser)]
@@ -65,22 +60,21 @@ struct StartWords {
     /// Your callsign, with which the program links.
     ///
     /// REF reflectors take only callsigns that are registered for D-STAR.
-    #[arg(value_parser = callsign)]
-    callsign: RoutingCallsign,
+    callsign: StationCallsign,
 
     /// Reflector and module, such as XRF012A.
     ///
     /// The name begins with REF, XRF, XLX or DCS. The program links from the
     /// module of your station that has the same letter, or from another one, such
     /// as module B with B:XRF012A.
-    reflector: Option<LinkedModule>,
+    reflector: Option<Reflector>,
 
     /// Address of the reflector, such as xrf012.example.org or 192.0.2.7:30001.
     ///
     /// Only REF reflectors need none. The port is 20001 for REF, 30001 for XRF and
     /// XLX, and 30051 for DCS, unless you name another.
     #[arg(long, value_name = "HOST[:PORT]", requires = "reflector")]
-    address: Option<Address>,
+    address: Option<ReflectorAddress>,
 
     /// New directory for backups of the radio [default: a new one below
     /// ./captures].
@@ -113,7 +107,11 @@ pub(crate) struct Request {
 #[derive(Debug)]
 pub(super) enum Task {
     /// `dstar start`.
-    Start(Station),
+    Start {
+        station: StationConfig,
+        /// The reflector that it links to first, with an address.
+        reflector: Option<Reflector>,
+    },
     /// `dstar probe`.
     Probe,
 }
@@ -140,11 +138,24 @@ pub(crate) fn arguments(words: &[String]) -> Option<Vec<String>> {
 pub(crate) fn parse(arguments: &[String]) -> Result<Request, clap::Error> {
     match DstarCli::try_parse_from(arguments)?.command {
         Words::Start(words) => {
-            let station = words
-                .station()
-                .map_err(|error| clap::Error::raw(ErrorKind::ValueValidation, error))?;
+            let reflector = match (words.reflector, words.address) {
+                (Some(reflector), Some(address)) => Some(reflector.at(address)),
+                (reflector, _) => reflector,
+            };
+            if let Some(reflector) = &reflector
+                && reflector.endpoint().is_none()
+            {
+                let error = format!(
+                    "give the address of {reflector} with --address HOST: only the addresses of \
+                     REF reflectors are known here"
+                );
+                return Err(clap::Error::raw(ErrorKind::ValueValidation, error));
+            }
             Ok(Request {
-                task: Task::Start(station),
+                task: Task::Start {
+                    station: StationConfig::new(words.callsign),
+                    reflector,
+                },
                 output: words.output,
             })
         }
@@ -155,136 +166,11 @@ pub(crate) fn parse(arguments: &[String]) -> Result<Request, clap::Error> {
     }
 }
 
-impl StartWords {
-    /// The station, and the reflector with its address.
-    fn station(&self) -> Result<Station, Box<dyn Error + Send + Sync>> {
-        let modem = DstarModemConfig::new(&self.callsign.to_string())?.with_echo();
-        let reflector = match self.reflector {
-            Some(linked) => Some(Reflector {
-                name: linked.reflector,
-                target: LinkTarget {
-                    protocol: ClientProtocol::for_reflector(linked.protocol, linked.reflector)?,
-                    endpoint: self.endpoint(linked)?,
-                    callsign: self.callsign,
-                    local_module: linked.local_module,
-                    reflector_module: linked.module,
-                },
-            }),
-            None => None,
-        };
-        Ok(Station { modem, reflector })
-    }
-
-    /// Where the reflector listens.
-    fn endpoint(&self, linked: LinkedModule) -> Result<HostEndpoint, Box<dyn Error + Send + Sync>> {
-        let LinkedModule {
-            reflector,
-            protocol,
-            ..
-        } = linked;
-        let Address { host, port } = match (&self.address, protocol) {
-            (Some(address), _) => address.clone(),
-            (None, ProtocolKind::DPlus) => {
-                let name = reflector.to_string().to_ascii_lowercase();
-                format!("{name}.dstargateway.org").parse()?
-            }
-            (None, ProtocolKind::DExtra | ProtocolKind::Dcs) => {
-                return Err(format!(
-                    "give the address of {reflector} with --address HOST: only the addresses of \
-                     REF reflectors are known here"
-                )
-                .into());
-            }
-        };
-        Ok(HostEndpoint {
-            address: host,
-            port: port.unwrap_or_else(|| protocol.default_port()),
-        })
-    }
-}
-
-/// Read a callsign in any letter case.
-fn callsign(text: &str) -> Result<RoutingCallsign, &'static str> {
-    text.to_ascii_uppercase()
-        .parse()
-        .ok()
-        .filter(|_callsign| text.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-        .ok_or("a callsign has 1 to 7 letters and digits, such as N0CALL")
-}
-
-/// A module of a reflector, and the module of this station that links to it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LinkedModule {
-    reflector: RoutingCallsign,
-    protocol: ProtocolKind,
-    module: Module,
-    local_module: Module,
-}
-
-impl LinkedModule {
-    /// How many characters the name of a reflector has.
-    const NAME_LEN: usize = 6;
-
-    fn read(text: &str) -> Option<Self> {
-        let (local_module, name) = text
-            .split_once(':')
-            .map_or((None, text), |(module, name)| (Some(module), name));
-        let (reflector, module) = name.split_at_checked(Self::NAME_LEN)?;
-        if !reflector.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-            return None;
-        }
-        let module = module.parse().ok()?;
-        Some(Self {
-            reflector: reflector.parse().ok()?,
-            protocol: ProtocolKind::from_reflector_prefix(reflector)?,
-            module,
-            local_module: match local_module {
-                Some(module) => module.parse().ok()?,
-                None => module,
-            },
-        })
-    }
-}
-
-/// Read `XRF012A` or `B:XRF012A`, in any letter case.
-impl FromStr for LinkedModule {
-    type Err = &'static str;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::read(&text.to_ascii_uppercase()).ok_or(
-            "it is the name of a reflector with the letter of its module, such as REF030C or \
-             XRF012A, and B: in front links from module B",
-        )
-    }
-}
-
-/// The address of a reflector, without a port when it is the usual one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Address {
-    host: HostAddress,
-    port: Option<NonZeroU16>,
-}
-
-impl FromStr for Address {
-    type Err = HostEndpointError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if let Ok(host) = text.parse() {
-            return Ok(Self { host, port: None });
-        }
-        let HostEndpoint { address, port } = text.parse()?;
-        Ok(Self {
-            host: address,
-            port: Some(port),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    type TestResult = Result<(), Box<dyn Error>>;
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn read(words: &[&str]) -> Result<Request, clap::Error> {
         let words: Vec<String> = words.iter().map(ToString::to_string).collect();
@@ -293,13 +179,22 @@ mod tests {
         parse(&arguments)
     }
 
-    /// The link that `dstar start` with these words makes.
-    fn target(words: &[&str]) -> Result<LinkTarget, Box<dyn Error>> {
-        let words: Vec<&str> = ["dstar", "start"].iter().chain(words).copied().collect();
-        let Task::Start(station) = read(&words)?.task else {
+    /// A callsign, and a reflector with the place where it listens.
+    type Started = (String, Option<[String; 2]>);
+
+    /// What a `dstar start` begins with.
+    fn started(words: &[&str]) -> Result<Started, Box<dyn std::error::Error>> {
+        let Task::Start { station, reflector } = read(words)?.task else {
             return Err("not a start".into());
         };
-        Ok(station.reflector.ok_or("no reflector")?.target)
+        let reflector = match reflector {
+            Some(reflector) => {
+                let endpoint = reflector.endpoint().ok_or("no address")?;
+                Some([reflector.to_string(), endpoint.to_string()])
+            }
+            None => None,
+        };
+        Ok((station.callsign.to_string(), reflector))
     }
 
     #[test]
@@ -311,12 +206,10 @@ mod tests {
             vec!["dstar start N0CALL REF030C"],
             vec!["dstar start", "N0CALL", "REF030C"],
         ] {
-            let Task::Start(Station { reflector, .. }) = read(&words)?.task else {
-                return Err("not a start".into());
-            };
-            let Reflector { name, target } = reflector.ok_or("no reflector")?;
-            assert_eq!(name.to_string(), "REF030", "{words:?}");
-            assert_eq!(target.callsign.to_string(), "N0CALL", "{words:?}");
+            let (callsign, reflector) = started(&words)?;
+            assert_eq!(callsign, "N0CALL", "{words:?}");
+            let expected = ["REF030C", "ref030.dstargateway.org:20001"].map(str::to_owned);
+            assert_eq!(reflector, Some(expected), "{words:?}");
         }
         for words in [vec![], vec!["status"], vec!["start", "dstar"], vec![""]] {
             let words: Vec<String> = words.into_iter().map(str::to_owned).collect();
@@ -326,81 +219,30 @@ mod tests {
     }
 
     #[test]
-    fn a_ref_reflector_needs_no_address() -> TestResult {
-        let link = target(&["N0CALL", "REF030C"])?;
-        assert_eq!(link.protocol, ClientProtocol::DPlus);
-        assert_eq!(link.endpoint.to_string(), "ref030.dstargateway.org:20001");
-        assert_eq!(
-            (link.local_module, link.reflector_module),
-            (Module::C, Module::C)
+    fn a_reflector_can_need_an_address() -> TestResult {
+        let words = ["dstar", "start", "N0CALL", "b:xrf012a"];
+        let refused = started(&words);
+        assert!(
+            refused.as_ref().is_err_and(|error| {
+                let text = error.to_string();
+                text.contains("give the address of B:XRF012A with --address HOST")
+            }),
+            "{refused:?}"
         );
-
-        let link = target(&["N0CALL", "REF030C", "--address", "192.0.2.7"])?;
-        assert_eq!(link.endpoint.to_string(), "192.0.2.7:20001");
-        Ok(())
-    }
-
-    #[test]
-    fn other_reflectors_need_an_address() -> TestResult {
-        for reflector in ["XRF012A", "XLX307A", "DCS001A"] {
-            let refused = target(&["N0CALL", reflector]).map(|_link| ());
-            assert!(
-                refused.as_ref().is_err_and(|error| {
-                    let name = reflector.trim_end_matches('A');
-                    let text = format!("give the address of {name} with --address HOST");
-                    error.to_string().contains(&text)
-                }),
-                "{reflector}: {refused:?}"
-            );
-        }
-        for (reflector, address, protocol, endpoint) in [
-            (
-                "XRF012A",
-                "xrf012.example.org",
-                ProtocolKind::DExtra,
-                "xrf012.example.org:30001",
-            ),
-            (
-                "XLX307A",
-                "[2001:db8::7]",
-                ProtocolKind::DExtra,
-                "[2001:db8::7]:30001",
-            ),
-            (
-                "DCS001A",
-                "192.0.2.7:30052",
-                ProtocolKind::Dcs,
-                "192.0.2.7:30052",
-            ),
-        ] {
-            let link = target(&["N0CALL", reflector, "--address", address])?;
-            assert_eq!(link.protocol.kind(), protocol, "{reflector}");
-            assert_eq!(link.endpoint.to_string(), endpoint, "{reflector}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn the_module_of_the_station_can_be_another_one() -> TestResult {
-        let link = target(&["N0CALL", "b:ref030c"])?;
-        assert_eq!(
-            (link.local_module, link.reflector_module),
-            (Module::B, Module::C)
-        );
+        let address = ["--address", "xrf012.example.org"];
+        let (_callsign, reflector) = started(&[&words[..], &address].concat())?;
+        let expected = ["B:XRF012A", "xrf012.example.org:30001"].map(str::to_owned);
+        assert_eq!(reflector, Some(expected));
         Ok(())
     }
 
     #[test]
     fn a_station_alone_has_the_echo() -> TestResult {
-        let Task::Start(station) = read(&["dstar", "start", "n0call"])?.task else {
+        let Task::Start { station, reflector } = read(&["dstar", "start", "n0call"])?.task else {
             return Err("not a start".into());
         };
-        assert!(station.reflector.is_none(), "{station:?}");
-        assert_eq!(
-            station.modem,
-            DstarModemConfig::new("N0CALL")?.with_echo(),
-            "the callsign is in capitals"
-        );
+        assert_eq!(reflector, None);
+        assert!(station.echo, "{station:?}");
         Ok(())
     }
 
@@ -422,14 +264,8 @@ mod tests {
             vec!["dstar", "start"],
             vec!["dstar", "start", "INVALIDCALLSIGN"],
             vec!["dstar", "start", "N0CALL C"],
-            vec!["dstar", "start", "N0-CALL"],
             vec!["dstar", "start", ""],
-            vec!["dstar", "start", "N0CALL", "REF030!"],
             vec!["dstar", "start", "N0CALL", "REF030"],
-            vec!["dstar", "start", "N0CALL", "REF0301C"],
-            vec!["dstar", "start", "N0CALL", "ABC030C"],
-            vec!["dstar", "start", "N0CALL", "1:REF030C"],
-            vec!["dstar", "start", "N0CALL", "R\u{c9}F030C"],
             vec!["dstar", "start", "N0CALL", "REF030C", "extra"],
             vec!["dstar", "start", "N0CALL", "--address", "192.0.2.7"],
             vec!["dstar", "start", "N0CALL", "REF030C", "--address", "a:0"],
@@ -451,7 +287,7 @@ mod tests {
             (vec!["dstar", "--help"], vec!["start", "probe"]),
             (
                 vec!["dstar", "start", "--help"],
-                vec!["CQCQCQ", "Ctrl-C", "--address", "XRF012A"],
+                vec!["CQCQCQ", "Ctrl-C", "--address", "XRF012A", "unlink"],
             ),
             (vec!["dstar", "probe", "--help"], vec!["dstar start"]),
         ] {

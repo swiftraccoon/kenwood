@@ -53,8 +53,8 @@ struct NamesSelection {
     /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Name a group, 0 to 29 or wx for the weather channels; repeatable. NAME has at
-    /// most 16 characters. "" gives the group its factory name.
+    /// Name a group, 0 to 29 or wx for the weather channels; repeatable. NAME has
+    /// at most 16 characters. "" gives the group its factory name.
     #[arg(
         long = "set",
         num_args = 2,

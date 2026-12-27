@@ -1,5 +1,6 @@
-//! `mcp repeater`: the D-STAR repeater and hotspot lists. [`edit`] has the change
-//! of a record, [`voice`] the names and voice codes of the countries and groups.
+//! `mcp repeater`: the D-STAR repeater and hotspot lists. [`edit`] has the
+//! change of a record, [`voice`] the names and voice codes of the countries and
+//! groups.
 
 use std::path::PathBuf;
 
@@ -22,8 +23,8 @@ mod voice;
 
 /// List the D-STAR repeater and hotspot lists, change, add and remove records.
 ///
-/// The repeater list holds up to 1500 records, the hotspot list 30. In a name, a
-/// letter such as ę takes the room of two. `mcp export repeater-list` and
+/// The repeater list holds up to 1500 records, the hotspot list 30. In a name,
+/// a letter such as ę takes the room of two. `mcp export repeater-list` and
 /// `hotspot-list` write the lists as files for the radio's microSD card.
 #[derive(Debug, Parser)]
 pub(crate) struct RepeaterRequest {

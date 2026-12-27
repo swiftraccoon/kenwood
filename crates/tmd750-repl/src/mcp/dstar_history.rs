@@ -24,8 +24,8 @@ mod tests;
 /// List the D-STAR calls that the radio has received and sent.
 ///
 /// The radio keeps up to 100 received and 20 sent calls, and the last five
-/// reflectors. `mcp backup` does not read them, so take the `.d750` file that the
-/// radio writes to its microSD card with Menu 800.
+/// reflectors. `mcp backup` does not read them, so take the `.d750` file that
+/// the radio writes to its microSD card with Menu 800.
 #[derive(Debug, Parser)]
 pub(crate) struct DstarHistoryRequest {
     #[command(subcommand)]
@@ -148,7 +148,8 @@ fn received(call: &ReceivedCall) -> String {
     line(parts)
 }
 
-/// Where a caller was: place, height, course and speed, time, symbol and comment.
+/// Where a caller was: place, height, course and speed, time, symbol and
+/// comment.
 fn place(position: &RxPosition, comment: &str) -> String {
     let parts = [
         Some(format!(

@@ -1,6 +1,7 @@
 //! Changes of the repeater and hotspot lists planned from backup reports: the
-//! lines of a list, a changed, an added and a removed record with the pages that
-//! they write and their journal description, the refusals and the endpoint gate.
+//! lines of a list, a changed, an added and a removed record with the pages
+//! that they write and their journal description, the refusals and the endpoint
+//! gate.
 
 use std::path::Path;
 

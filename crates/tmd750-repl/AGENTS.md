@@ -65,18 +65,21 @@
   before it looks for a radio, and refuses one whose address is not that of the
   backup.
 - A new write of the library is tried on a radio with a command of this program,
-  such as `mcp channels apply`, never with a driver of its own, so that every run
-  leaves a journal, transcripts and a report.
+  such as `mcp channels apply`, never with a driver of its own, so that every
+  run leaves a journal, transcripts and a report.
 - No test may open a port or a Bluetooth connection.
 
 ## Writes
 
 - A write of an `mcp` command reaches the radio only through
-  `mcp::link::WriteLink` (`UsbLink` or `NativeLink`): open, reply times, hold
-  after the exit, check afterwards. Never branch on the connection inside a
-  workflow.
-- Every `apply` and `set` hands a `PagePlan` to `mcp::page_apply`. A new one adds
-  a `PlanKind` with its words, never a workflow of its own.
+  `mcp::link::WriteLink` (`UsbLink` or `NativeLink`): open, the DV Gateway Mode
+  in which it writes, hold after the exit, check afterwards. Never branch on the
+  connection inside a workflow.
+- Every `apply` and `set` hands a `PagePlan` to `mcp::page_apply`. A new one
+  adds a `PlanKind` with its words, never a workflow of its own.
+- The check after a write wants the DV Gateway Mode from before. A change with
+  which the radio reports another one, or takes no more commands at the port in
+  use, says so with `PagePlan::with_afterwards`.
 - `mcp settings apply` hands over `Plan::guarded_replacements`, never
   `replacements`. The equal pages in it stop the run when something that the
   plan relied on has changed since the backup.
@@ -91,18 +94,17 @@
   moment fails with `ENXIO`. Both open the port that the wait returns, because
   Linux can give it another path.
 - After programming mode over USB, the radio is checked with
-  `reconnect::verify_readiness` or `verify_readiness_gateway_off`, never with a
-  single `ID`: the port of the panel is back within seconds and answers `ID`
-  only later.
-- Both run the library's `radio::readiness` through `mcp::reconnect::host`,
-  which only writes each list of ports, wait and open to the transcript. Never
-  add a loop, a retry or a time limit here.
+  `reconnect::verify_readiness`, never with a single `ID`: the port of the panel
+  is back within seconds and answers `ID` only later.
+- It runs the library's `radio::readiness` through `mcp::reconnect::host`, which
+  only writes each list of ports, wait and open to the transcript. Never add a
+  loop, a retry or a time limit here.
 - Limits and times that come from the radio are imported from the library, never
   copied: the constants of `radio::readiness`, and `select_pinned` of
   `transport::reenumeration`.
-- A new native connection gets its `Radio` from `Radio::new_bluetooth`, or in
-  the shared fixed read the time `BLUETOOTH_FIRST_REPLY_TIMEOUT`: the first
-  reply may take ten seconds, every later one five.
+- `Radio::new` gives the first reply over Bluetooth ten seconds and every later
+  one five, when the connection says `uses_bluetooth`. So a type that wraps a
+  connection passes on `uses_bluetooth` and `uses_usb_serial`.
 - The first reply after programming mode gets
   `bluetooth_first_reply_timeout_after_exit`, counted from the moment the
   exiting read returned, never from the new open.
@@ -114,14 +116,13 @@
 
 - `dstar` runs from the command line only: it needs two connections to the radio
   and the keyboard for itself.
-- `dstar::session` works with the radio through `kenwood_tmd750::TmD750` alone,
-  over Bluetooth, too: never through `native`. Once `start_terminal` has changed
-  the settings, every way out of a run goes through `turn_off`, which puts them
-  back. No signal ends that.
-- `dstar::calls` decides where each part of a call goes, and neither waits nor
-  sends. A new rule goes there, with a unit test.
-- The tests of `tmd750-emu` compile `dstar/calls.rs` and `dstar/session.rs` by
-  path. Both have no modules of their own, and use nothing else of this program.
+- `dstar::session` makes the radio a modem with `TmD750::run_terminal` alone,
+  over Bluetooth, too: never through `native`. That call puts the settings back
+  on every way out of a run, and no signal ends it.
+- `DstarStation` of `dstar-station` has the link and the modem, and decides
+  where each part of a call goes. This program prints its events, and changes
+  the link as they and the typed lines ask for it. A new rule for calls goes
+  there.
 - Every line of a run goes through `Printer`, whose thread prints it: neither
   the modem nor a call may wait for the terminal.
 - A test of the command line names a port that cannot exist, so that it reaches

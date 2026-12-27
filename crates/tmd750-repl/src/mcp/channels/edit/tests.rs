@@ -389,11 +389,11 @@ fn an_edit_needs_valid_channels_and_stored_sources() -> TestResult {
         (selection(report.clone(), &[], &[]), "give at least one"),
         (
             selection(report.clone(), &[("1000", "a")], &[]),
-            "memory address \"1000\"",
+            "\"1000\" does not name",
         ),
         (
             selection(report.clone(), &[("990", "c")], &[]),
-            "memory address \"c\"",
+            "\"c\" does not name",
         ),
         (
             selection(report.clone(), &[("990", "006")], &[]),

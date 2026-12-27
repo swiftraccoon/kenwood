@@ -36,8 +36,8 @@ const LISTED_PAGES: usize = 16;
 /// Some settings stay as they are, and are listed by name when they differ: the
 /// profile in use, the network, Bluetooth, USB and the interfaces, DV Gateway
 /// and Terminal Mode, Auto Power Off, and what can make the radio transmit by
-/// itself. The D-STAR data mode and the list of the recorded voice messages stay
-/// too. The GPS position memory and the start-up pictures are not restored
+/// itself. The D-STAR data mode and the list of the recorded voice messages
+/// stay too. The GPS position memory and the start-up pictures are not restored
 /// either.
 #[derive(Debug, Parser)]
 pub(crate) struct RestoreRequest {

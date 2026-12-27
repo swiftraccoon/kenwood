@@ -5,8 +5,7 @@
 //! goes on over Bluetooth, so that no test reaches a radio of this computer.
 
 use clap as _;
-use dstar_gateway as _;
-use dstar_gateway_core as _;
+use dstar_station as _;
 use durable_file as _;
 use kenwood_schema as _;
 use kenwood_tmd750 as _;

@@ -29,9 +29,11 @@ use super::{Captures, WorkflowResult, run_workflow};
 use crate::capture::Recorder;
 use crate::mcp::ExitDisposition;
 use crate::mcp::link::{NativeLink, UsbLink};
-use crate::mcp::page_apply::PlanKind;
+use crate::mcp::page_apply::{Afterwards, PlanKind};
 use crate::mcp::reconnect::{Backend, PostExit, VerificationOutcome, VerificationStage};
 use crate::native;
+
+mod afterwards;
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -462,8 +464,8 @@ fn fresh_script(firmware: &[u8], gateway: &[u8]) -> MockTransport {
     mock
 }
 
-fn entry_script() -> MockTransport {
-    let mut mock = fresh_script(b"FV 1.02\r", b"GW 0\r");
+fn entry_script(gateway: &[u8]) -> MockTransport {
+    let mut mock = fresh_script(b"FV 1.02\r", gateway);
     mock.expect(b"0M PROGRAM\r", b"0M\r");
     mock
 }
@@ -479,8 +481,8 @@ fn read(mock: &mut MockTransport, page: Page, bytes: &[u8]) {
     mock.expect(&[ACK], &[ACK]);
 }
 
-fn compared_script(plan: &MenuUpdatePlan) -> MockTransport {
-    let mut mock = entry_script();
+fn compared_script(plan: &MenuUpdatePlan, gateway: &[u8]) -> MockTransport {
+    let mut mock = entry_script(gateway);
     for replacement in plan.replacements() {
         read(&mut mock, replacement.page(), replacement.expected());
     }
@@ -504,8 +506,8 @@ fn first_request(replacement: &PageReplacement) -> Result<Vec<u8>, TestError> {
         .ok_or_else(|| "the page does not change".into())
 }
 
-fn complete_script(plan: &MenuUpdatePlan) -> MockTransport {
-    let mut mock = compared_script(plan);
+fn complete_script(plan: &MenuUpdatePlan, gateway: &[u8]) -> MockTransport {
+    let mut mock = compared_script(plan, gateway);
     for replacement in plan
         .replacements()
         .iter()
@@ -520,6 +522,7 @@ fn complete_script(plan: &MenuUpdatePlan) -> MockTransport {
 struct Harness {
     _directory: tempfile::TempDir,
     plan: MenuUpdatePlan,
+    afterwards: Afterwards,
     backend: TestBackend,
     captures: Option<Captures>,
     journal: Recorder<File>,
@@ -559,7 +562,7 @@ impl Harness {
             endpoint: endpoint.clone(),
         });
         let log = Arc::new(Mutex::new(Vec::new()));
-        let connections = std::iter::once(complete_script(&plan))
+        let connections = std::iter::once(complete_script(&plan, b"GW 0\r"))
             .chain(fresh)
             .enumerate()
             .map(|(id, mock)| Connection {
@@ -576,6 +579,7 @@ impl Harness {
         Ok(Self {
             _directory: directory,
             plan,
+            afterwards: Afterwards::SameMode,
             backend: TestBackend {
                 connections,
                 proof,
@@ -596,6 +600,7 @@ impl Harness {
         Ok(run_workflow(
             &mut UsbLink::new(&mut self.backend, &endpoint, DEFAULT_BAUD),
             &self.plan,
+            self.afterwards,
             self.captures
                 .take()
                 .ok_or("workflow captures already consumed")?,
@@ -603,6 +608,32 @@ impl Harness {
             &self.cancelled,
         )
         .await)
+    }
+
+    /// The same over native Bluetooth, with the services that were opened.
+    async fn run_native(&mut self) -> Result<(WorkflowResult, Vec<BluetoothService>), TestError> {
+        let mut backend = NativeBackend {
+            connections: std::mem::take(&mut self.backend.connections),
+            log: Arc::clone(&self.backend.log),
+            opens: 0,
+            services: Vec::new(),
+        };
+        let endpoint = native::Endpoint {
+            address: "01:23:45:67:89:AB".parse()?,
+            helper: None,
+        };
+        let result = run_workflow(
+            &mut NativeLink::new(&mut backend, &endpoint),
+            &self.plan,
+            self.afterwards,
+            self.captures
+                .take()
+                .ok_or("workflow captures already consumed")?,
+            &mut self.journal,
+            &self.cancelled,
+        )
+        .await;
+        Ok((result, backend.services))
     }
 
     fn connection(&mut self, id: usize) -> Result<&mut Connection, TestError> {
@@ -728,7 +759,7 @@ async fn no_op_compares_every_guard_but_writes_no_pages() -> TestResult {
 #[tokio::test]
 async fn stale_later_before_image_prevents_every_write_and_fresh_open() -> TestResult {
     let mut harness = Harness::new(false)?;
-    let mut script = entry_script();
+    let mut script = entry_script(b"GW 0\r");
     for (index, replacement) in harness.plan.replacements().iter().enumerate() {
         let mut actual = replacement.expected().to_vec();
         if index + 1 == harness.plan.replacements().len() {
@@ -769,7 +800,7 @@ async fn an_unconfirmed_exit_without_a_write_warns_against_a_retry() -> TestResu
     for entered in [false, true] {
         let mut harness = Harness::new(false)?;
         let script = if entered {
-            let mut script = entry_script();
+            let mut script = entry_script(b"GW 0\r");
             for (index, replacement) in harness.plan.replacements().iter().enumerate() {
                 let mut actual = replacement.expected().to_vec();
                 if index + 1 == harness.plan.replacements().len() {
@@ -811,43 +842,31 @@ async fn an_unconfirmed_exit_without_a_write_warns_against_a_retry() -> TestResu
 }
 
 #[tokio::test]
-async fn current_gateway_and_identity_refuse_programming_entry() -> TestResult {
-    for identity_mismatch in [false, true] {
-        let mut harness = Harness::new(false)?;
-        let mut script = MockTransport::new();
-        script.expect(b"ID\r", b"ID TM-D750\r");
-        script.expect(
-            b"FV\r",
-            if identity_mismatch {
-                b"FV 1.03\r"
-            } else {
-                b"FV 1.02\r"
-            },
-        );
-        script.expect(b"TY\r", b"TY K,2,1\r");
-        if !identity_mismatch {
-            script.expect(b"GW\r", b"GW 2\r");
-        }
-        harness.connection(0)?.mock = script;
-        let result = harness.run().await?;
-        assert!(
-            !result.succeeded() && result.operation_error.is_some(),
-            "current CAT guards must block entry"
-        );
-        assert!(
-            matches!(result.exit, ExitDisposition::NotEntered),
-            "failed CAT guards must never enter or exit MCP"
-        );
-        assert_eq!(
-            result.closing(PlanKind::Menu, Path::new("run")),
-            "menu update incomplete; nothing was written. Inspect run"
-        );
-        assert_eq!(
-            harness.backend.opens, 1,
-            "failed original guards must not open a verifier"
-        );
-        assert_released(&harness.events()?, 1);
-    }
+async fn another_identity_refuses_programming_entry() -> TestResult {
+    let mut harness = Harness::new(false)?;
+    let mut script = MockTransport::new();
+    script.expect(b"ID\r", b"ID TM-D750\r");
+    script.expect(b"FV\r", b"FV 1.03\r");
+    script.expect(b"TY\r", b"TY K,2,1\r");
+    harness.connection(0)?.mock = script;
+    let result = harness.run().await?;
+    assert!(
+        !result.succeeded() && result.operation_error.is_some(),
+        "current CAT guards must block entry"
+    );
+    assert!(
+        matches!(result.exit, ExitDisposition::NotEntered),
+        "failed CAT guards must never enter or exit MCP"
+    );
+    assert_eq!(
+        result.closing(PlanKind::Menu, Path::new("run")),
+        "menu update incomplete; nothing was written. Inspect run"
+    );
+    assert_eq!(
+        harness.backend.opens, 1,
+        "failed original guards must not open a verifier"
+    );
+    assert_released(&harness.events()?, 1);
     Ok(())
 }
 
@@ -862,7 +881,7 @@ async fn a_missing_first_ack_names_the_page_and_stops_the_connection() -> TestRe
         .ok_or("first changed page missing")?;
     let address = first.page().address().as_u32();
     let trigger = first_request(first)?;
-    let mut script = compared_script(&harness.plan);
+    let mut script = compared_script(&harness.plan, b"GW 0\r");
     script.expect_hang(trigger.clone());
     // The radio is asked for a sign of life every 300 ms, for ten seconds.
     for _ in 0..33 {
@@ -910,7 +929,7 @@ async fn uncertain_write_retains_previous_verification_and_does_not_exit_or_retr
     let first = changed.first().ok_or("first changed page missing")?;
     let second = changed.get(1).ok_or("second changed page missing")?;
     let trigger = first_request(second)?;
-    let mut script = compared_script(&harness.plan);
+    let mut script = compared_script(&harness.plan, b"GW 0\r");
     write(&mut script, first);
     script.expect(&trigger, b"");
     harness.connection(0)?.mock = script;
@@ -953,7 +972,7 @@ async fn uncertain_write_retains_previous_verification_and_does_not_exit_or_retr
 async fn the_same_command_finishes_an_interrupted_change() -> TestResult {
     for written in [1, 3] {
         let mut harness = Harness::new(false)?;
-        let mut script = entry_script();
+        let mut script = entry_script(b"GW 0\r");
         let mut missing = Vec::new();
         let mut changed = 0;
         for replacement in harness.plan.replacements() {
@@ -990,6 +1009,7 @@ async fn an_entry_that_is_ignored_leaves_the_radio_in_normal_operation() -> Test
     let mut script = fresh_script(b"FV 1.02\r", b"GW 0\r");
     script.expect_hang(b"0M PROGRAM\r");
     script.expect(b"ID\r", b"ID TM-D750\r");
+    script.pend_when_empty();
     harness.connection(0)?.mock = script;
     let result = harness.run().await?;
     assert!(!result.succeeded(), "{result:?}");
@@ -1024,7 +1044,7 @@ async fn cancellation_before_open_performs_no_radio_operations() -> TestResult {
 #[tokio::test]
 async fn cancellation_after_the_comparison_exits_without_a_write() -> TestResult {
     let mut harness = Harness::new(false)?;
-    let mut script = compared_script(&harness.plan);
+    let mut script = compared_script(&harness.plan, b"GW 0\r");
     script.expect(b"E", &[ACK]);
     let last = harness.plan.replacements().last().ok_or("page missing")?;
     let cancellation = (
@@ -1275,31 +1295,11 @@ impl native::Backend for NativeBackend {
 #[tokio::test]
 async fn native_update_holds_after_the_exit_and_reopens_the_pinned_channel() -> TestResult {
     let mut harness = Harness::new(false)?;
-    let mut backend = NativeBackend {
-        connections: std::mem::take(&mut harness.backend.connections),
-        log: Arc::clone(&harness.backend.log),
-        opens: 0,
-        services: Vec::new(),
-    };
-    let endpoint = native::Endpoint {
-        address: "01:23:45:67:89:AB".parse()?,
-        helper: None,
-    };
-    let result = run_workflow(
-        &mut NativeLink::new(&mut backend, &endpoint),
-        &harness.plan,
-        harness
-            .captures
-            .take()
-            .ok_or("workflow captures already consumed")?,
-        &mut harness.journal,
-        &harness.cancelled,
-    )
-    .await;
+    let (result, services) = harness.run_native().await?;
     assert!(result.succeeded(), "{result:?}");
     let channel = RfcommChannel::new(27)?;
     assert_eq!(
-        backend.services,
+        services,
         [
             BluetoothService::SerialPort,
             BluetoothService::FixedChannel(channel),

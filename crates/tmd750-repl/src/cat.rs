@@ -1148,7 +1148,11 @@ pub(crate) async fn execute_action<T: Transport>(
             "Transmitter released (RX acknowledged).".to_owned()
         }
         Action::SendBeacon => match radio.send_aprs_beacon().await {
-            Ok(()) => "APRS beacon sent (BE acknowledged).".to_owned(),
+            Ok(()) => {
+                "APRS beacon requested (BE acknowledged). Nothing goes out without a callsign \
+                 and a position, or with TX Inhibit on."
+                    .to_owned()
+            }
             Err(error @ Error::Protocol(ProtocolError::NotAvailable { .. })) => {
                 return Err(
                     CommandError(format!("{error}; select APRS mode first with tnc aprs")).into(),
@@ -1596,12 +1600,21 @@ mod tests {
         }
     }
 
+    /// Script how the library sees that nobody tunes the radio. The control band is
+    /// band A.
+    fn script_band_at_rest(mock: &mut MockTransport) {
+        mock.expect(b"BC\r", b"BC 0,1\r");
+        mock.expect(b"FQ 0\r", b"FQ 0,0146520000\r");
+        mock.expect(b"FQ 0\r", b"FQ 0,0146520000\r");
+    }
+
     #[tokio::test]
     async fn tnc_and_vox_writes_verify_echo_and_readback() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"FV\r", b"FV 1.02\r");
         mock.expect(b"TY\r", b"TY K,2,1\r");
+        script_band_at_rest(&mut mock);
         mock.expect(b"TN 1,1\r", b"TN 1,1\r");
         mock.expect(b"TN\r", b"TN 1,1\r");
         mock.expect(b"VX 2\r", b"VX 2\r");
@@ -1657,16 +1670,15 @@ mod tests {
 
     /// Script what `tx` asks before `TX`. The PTT is on band B.
     fn script_before_tx(mock: &mut MockTransport) {
-        for (command, reply) in [
-            ("BC\r", "BC 0,1\r"),
-            ("ID\r", "ID TM-D750\r"),
-            ("FV\r", "FV 1.02\r"),
-            ("TY\r", "TY K,2,1\r"),
-            ("BC\r", "BC 0,1\r"),
-            ("DL\r", "DL 0\r"),
-        ] {
-            mock.expect(command.as_bytes(), reply.as_bytes());
-        }
+        mock.expect(b"BC\r", b"BC 0,1\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        mock.expect(b"FV\r", b"FV 1.02\r");
+        mock.expect(b"TY\r", b"TY K,2,1\r");
+        script_band_at_rest(mock);
+        mock.expect(b"BC\r", b"BC 0,1\r");
+        mock.expect(b"DL\r", b"DL 0\r");
+        mock.expect(b"BC\r", b"BC 0,1\r");
+        mock.expect(b"FQ 0\r", b"FQ 0,0146520000\r");
     }
 
     #[tokio::test]
@@ -1695,6 +1707,9 @@ mod tests {
         script_before_tx(&mut mock);
         mock.expect(b"TX\r", b"TX 0\r");
         mock.expect_hang(b"RX\r");
+        for _ in 0..3 {
+            mock.expect_hang(b"ID\r");
+        }
         let mut radio = Radio::new(mock);
         let hold = TransmitHold::new(Duration::from_millis(1))?;
         let result = execute_action(&mut radio, Action::Transmit(hold)).await;
@@ -1713,6 +1728,8 @@ mod tests {
         let mut mock = MockTransport::new();
         script_before_tx(&mut mock);
         mock.expect_hang(b"TX\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        mock.expect(b"TY\r", b"TY K,2,1\r");
         mock.expect(b"RX\r", b"RX\r");
         let mut radio = Radio::new(mock);
         let hold = TransmitHold::new(Duration::from_millis(1))?;
@@ -1733,8 +1750,11 @@ mod tests {
         let mut mock = MockTransport::new();
         script_before_tx(&mut mock);
         mock.expect(b"TX\r", b"N\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"RX\r", b"RX\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"BE\r", b"N\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
         let mut radio = Radio::new(mock);
         let hold = TransmitHold::new(Duration::from_millis(1))?;
         let refused = execute_action(&mut radio, Action::Transmit(hold)).await;
@@ -1920,12 +1940,14 @@ mod tests {
         }
     }
 
+    /// The library sends an `ID` after an `N`, to see that it was the only answer.
     #[tokio::test]
     async fn reads_send_one_query_each() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect(b"FQ 1\r", b"FQ 1,0223000000\r");
         mock.expect(b"SH 0\r", b"SH 0,2\r");
         mock.expect(b"ME 021\r", b"N\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
         let mut radio = Radio::new(mock);
         execute_read(&mut radio, Read::Frequency(Band::B), CommandPolicy::Direct).await?;
         execute_read(&mut radio, Read::AmHighCut, CommandPolicy::Direct).await?;
@@ -2069,6 +2091,9 @@ mod tests {
         mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"FV\r", b"FV 1.02\r");
         mock.expect(b"TY\r", b"TY K,2,1\r");
+        // No band is on the channel.
+        mock.expect(b"VM 0\r", b"VM 0,0\r");
+        mock.expect(b"VM 1\r", b"VM 1,0\r");
         mock.expect(STORED, STORED);
         mock.expect(b"ME 995\r", STORED);
         let mut radio = Radio::new(mock);

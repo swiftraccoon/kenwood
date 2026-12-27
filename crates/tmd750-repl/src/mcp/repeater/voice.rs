@@ -1,6 +1,6 @@
-//! `mcp repeater names` and `mcp repeater voice`: the world regions, countries and
-//! groups of the repeater list. Each has a name, a country or group also a voice
-//! code.
+//! `mcp repeater names` and `mcp repeater voice`: the world regions, countries
+//! and groups of the repeater list. Each has a name, a country or group also a
+//! voice code.
 
 use std::path::PathBuf;
 

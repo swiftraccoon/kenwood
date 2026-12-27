@@ -101,6 +101,8 @@ fn pages() -> Result<[Page; 2], TestError> {
 
 fn identity_script() -> MockTransport {
     let mut mock = MockTransport::new();
+    // As at a port, a read finds nothing before the first request.
+    mock.pend_when_empty();
     mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"FV\r", b"FV 1.02\r");
     mock.expect(b"TY\r", b"TY K,2,1\r");

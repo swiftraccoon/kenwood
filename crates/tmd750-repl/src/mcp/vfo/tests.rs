@@ -73,8 +73,8 @@ fn backup(directory: &Path) -> Result<PathBuf, TestError> {
     crate::mcp::snapshot::tests::patched_backup(directory, &vfo_patches())
 }
 
-/// The image bytes that put PM Off in use and hold its VFO memory: both bands in
-/// VFO mode, band A at 145.190 MHz FM and band B at 223.020 MHz FM.
+/// The image bytes that put PM Off in use and hold its VFO memory: both bands
+/// in VFO mode, band A at 145.190 MHz FM and band B at 223.020 MHz FM.
 pub(crate) fn vfo_patches() -> BTreeMap<u32, u8> {
     let mut patches = BTreeMap::from([(10, 0), (0x4_F009, 0)]);
     put(&mut patches, 0x5_0100, &CURRENT_A);

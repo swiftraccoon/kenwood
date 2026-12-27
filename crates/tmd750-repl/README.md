@@ -231,8 +231,9 @@ Menu 500 APRS My Callsign: "N0CALL".
   `--profile pm1`.
 - `apply` takes a value with which the radio may transmit without PTT or call
   for help only with `--allow-transmit`.
-- `apply` works only while DV Gateway Mode (Menu 650) is Off. Turn it on and off
-  at the radio, and set USB Function (Menu 980) to Mass Storage there, too.
+- `apply` takes a value with which the port in use can stop taking commands,
+  such as `"650=Terminal Mode"`, only with `--allow-disconnect`. Change it back
+  over the other USB port or at the radio.
 - `mcp settings compare --before FILE --after FILE` prints what differs between
   two backups or `.d750` files.
 
@@ -308,22 +309,22 @@ These rules hold for every `mcp` command with `apply` or `set`. It needs:
   change.
 - `--apply`, and `--port` with either USB port of the radio at 9600 baud. `mcp
   menu apply` also works with `--bluetooth`.
-- macOS or Linux, radio type `K,2,1` and DV Gateway Mode Off. USB accepts
-  firmware 1.02 and 1.03. Native Bluetooth writes require 1.02.
+- macOS or Linux, and radio type `K,2,1`. USB accepts firmware 1.02 and 1.03.
+  Native Bluetooth writes require 1.02 and DV Gateway Mode (Menu 650) Off.
 
 `preview` in place of `apply` or `set` shows the change without a radio.
 
 The first lines of `mcp settings apply` describe the plan from the backup.
 The program counts a page as verified only after the radio has returned the
-expected bytes. After restart the program checks identity and Gateway mode.
+expected bytes. After restart the program checks identity and DV Gateway Mode.
 Compare a fresh backup to check which settings persisted.
 
 The radio stops receiving. The program compares every page that it will change
-with the backup and writes nothing when one holds something else. It skips a page
-that an interrupted run has written already, writes every other one and reads it
-back. The radio starts again, and the program waits until it answers, some 10 to
-13 seconds. Ctrl-C ends a run before its first write; after that the run goes on
-to its end.
+with the backup and writes nothing when one holds something else. It skips a
+page that an interrupted run has written already, writes every other one and
+reads it back. The radio starts again, and the program waits until it answers,
+some 10 to 16 seconds. Ctrl-C ends a run before its first write; after that the
+run goes on to its end.
 
 When a run fails, its last line tells what to do:
 
@@ -470,6 +471,10 @@ tmd750-repl dstar start N0CALL XRF012A --address xrf012.example.org
 - To talk, select "Use Reflector" in the Reflector menu of the radio, and press
   PTT. With "Echo Test" the radio repeats what you say, also without a
   reflector: `dstar start N0CALL`.
+- To change the reflector meanwhile, type `link REF001C`, or `unlink` to end the
+  link. All but REF reflectors need an address the first time:
+  `link XRF012A xrf012.example.org`. "Link to Reflector" and "Unlink Reflector"
+  in the menu of the radio do the same when you press PTT.
 - Type `stop` or press Ctrl-C to end, and the program puts the settings back. If
   it cannot, or is killed, set DV Gateway Mode (Menu 650) to Off at the radio.
 
@@ -514,7 +519,7 @@ exist, or one below `captures` in the current directory.
 - The other files hold every byte that was sent and received and, for a change,
   each page before and after.
 - `dstar` leaves two backups of the radio instead: `before.d750`, and
-  `between.d750` from its time as a modem.
+  `before-end.d750` from its time as a modem.
 
 They contain callsigns, messages, positions and settings. Check them before
 sharing. Keep captures from `mcp backup --access-points` and `mcp wifi apply`
@@ -542,9 +547,9 @@ Commands without a radio read backups and `.d750` files of any TM-D750.
 of the library lists what was tried on a radio. These were not:
 
 - `status` and `watch` over Bluetooth, apart from a simulated radio.
-- `dstar start` and `dstar probe`, over USB or Bluetooth. With the firmware in
-  an emulator they carried calls both ways, to and from a reflector on the same
-  computer.
+- `dstar start` and `dstar probe`, over USB or Bluetooth. The library calls that
+  they use carried calls both ways with the firmware in an emulator, to and from
+  a reflector on the same computer.
 - Loading a file of `mcp export d750` with the radio or the official program,
   and restoring a file that the official program saved.
 - A hotspot list with entries: the radio has written none to compare with. Its

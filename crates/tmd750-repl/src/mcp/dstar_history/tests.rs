@@ -22,8 +22,8 @@ const MESSAGE: &str = "7f00000070bfae084e3043414c4c20204437353043514351435120204
 /// `W1AW` with the suffix `ID52` calls directly, with the comment `DMR 00000,
 /// DStar Test007`.
 const COMMENT: &str = "7f000000ffffffff5731415720202020494435324351435143512020444952454354202044495245435420201a090d0d251f20202020202020202020202020202020202020200000000000ff00444d522030303030302c20445374617220546573743030370d0000000000000000000000000000000000000000000000000000";
-/// 47 degrees 12.34 minutes north and 8 degrees 25.67 minutes east at 305 meters,
-/// with the course 90 degrees and 36 knots, sent at 01:23:45.
+/// 47 degrees 12.34 minutes north and 8 degrees 25.67 minutes east at 305
+/// meters, with the course 90 degrees and 36 knots, sent at 01:23:45.
 const POSITION: &str = "310100002f0c480d08192c1a5a002400004a4e3437464500000001172d206f6e2074686520726f61640d00000000000000002f3e07000400ffffffffffffffff";
 /// 33 degrees 45.5 minutes south and 71 degrees 12.25 minutes west, and nothing
 /// else.

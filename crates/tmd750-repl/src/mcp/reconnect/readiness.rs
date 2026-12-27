@@ -288,7 +288,8 @@ impl ReadinessVerification {
     }
 }
 
-/// Check that the radio at `endpoint` answers with `original_identity`.
+/// Check that the radio at `endpoint` answers with `original_identity` and,
+/// unless `gateway` is `None`, reports that DV Gateway Mode.
 ///
 /// The connection of the session must be closed. A cancellation takes effect
 /// between two attempts.
@@ -297,50 +298,9 @@ pub(crate) async fn verify_readiness(
     endpoint: &SerialCandidate,
     baud: std::num::NonZeroU32,
     original_identity: &Identity,
-    recorder: Recorder<File>,
-    cancelled: &AtomicBool,
-) -> ReadinessVerification {
-    verify_readiness_with(
-        backend,
-        endpoint,
-        baud,
-        original_identity,
-        recorder,
-        cancelled,
-        None,
-    )
-    .await
-}
-
-/// [`verify_readiness`] that also wants DV Gateway Mode to be Off.
-pub(crate) async fn verify_readiness_gateway_off(
-    backend: &mut impl Backend,
-    endpoint: &SerialCandidate,
-    baud: std::num::NonZeroU32,
-    original_identity: &Identity,
-    recorder: Recorder<File>,
-    cancelled: &AtomicBool,
-) -> ReadinessVerification {
-    verify_readiness_with(
-        backend,
-        endpoint,
-        baud,
-        original_identity,
-        recorder,
-        cancelled,
-        Some(DvGatewayMode::Off),
-    )
-    .await
-}
-
-async fn verify_readiness_with(
-    backend: &mut impl Backend,
-    endpoint: &SerialCandidate,
-    baud: std::num::NonZeroU32,
-    original_identity: &Identity,
+    gateway: Option<DvGatewayMode>,
     mut recorder: Recorder<File>,
     cancelled: &AtomicBool,
-    gateway: Option<DvGatewayMode>,
 ) -> ReadinessVerification {
     let mut result = ReadinessVerification::skipped(SkipReason::Cancelled, recorder.summary());
     if gateway.is_some() {

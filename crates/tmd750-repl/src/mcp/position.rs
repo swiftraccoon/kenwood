@@ -1,7 +1,7 @@
 //! `mcp position`: the stored positions, and the target point of each profile.
 //!
-//! A position keeps its number. A change first removes positions, then gives each
-//! new one the lowest free number, and then sets the target points.
+//! A position keeps its number. A change first removes positions, then gives
+//! each new one the lowest free number, and then sets the target points.
 
 use std::path::PathBuf;
 
@@ -27,9 +27,9 @@ mod tests;
 
 /// List and change the stored positions and the target points.
 ///
-/// The radio has room for positions 1 to 100. The navigation of a profile leads to
-/// its target point, which is one of them. `mcp backup` reads the positions only
-/// with `--position-memory`.
+/// The radio has room for positions 1 to 100. The navigation of a profile leads
+/// to its target point, which is one of them. `mcp backup` reads the positions
+/// only with `--position-memory`.
 #[derive(Debug, Parser)]
 pub(crate) struct PositionRequest {
     #[command(subcommand)]
@@ -128,8 +128,8 @@ fn captured(snapshot: &Snapshot) -> AppResult<PositionMemory> {
     })
 }
 
-/// Why the position with this number cannot be read; `None` if it can, and if there
-/// is none.
+/// Why the position with this number cannot be read; `None` if it can, and if
+/// there is none.
 fn unreadable(memory: &PositionMemory, number: PositionNumber) -> Option<Box<PositionMemoryError>> {
     memory.unreadable().find_map(|error| match error {
         PositionMemoryError::Entry { number: of, source } if of == number => Some(source),
@@ -349,7 +349,8 @@ fn print_pages(prepared: &Prepared) {
     }
 }
 
-/// The change in the journal: the positions and the target points before and after.
+/// The change in the journal: the positions and the target points before and
+/// after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let positions = |memory: &PositionMemory| -> Value {
         memory

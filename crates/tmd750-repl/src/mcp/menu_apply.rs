@@ -14,7 +14,7 @@ use crate::{AppResult, CommandError, native};
 #[cfg(test)]
 use super::link::WriteLink;
 #[cfg(test)]
-use super::page_apply::{Captures, WorkflowResult};
+use super::page_apply::{Afterwards, Captures, WorkflowResult};
 #[cfg(test)]
 use crate::capture::Recorder;
 #[cfg(test)]
@@ -97,6 +97,7 @@ pub(super) async fn run_native(
 async fn run_workflow(
     link: &mut impl WriteLink,
     plan: &MenuUpdatePlan,
+    afterwards: Afterwards,
     captures: Captures,
     journal: &mut Recorder<File>,
     cancelled: &AtomicBool,
@@ -104,7 +105,7 @@ async fn run_workflow(
     let description = description(plan).unwrap_or_default();
     page_apply::run_workflow(
         link,
-        &PagePlan::menu(plan, description),
+        &PagePlan::menu(plan, description).with_afterwards(afterwards),
         captures,
         journal,
         cancelled,

@@ -1,18 +1,19 @@
 //! Writes pages to the radio: the way of every `mcp` command that writes.
 //!
 //! 1. The journal gets the new pages and the pages as they were in the backup.
-//! 2. The radio must have the identity of the backup and DV Gateway Mode Off.
+//! 2. The radio must have the identity of the backup, and over native Bluetooth
+//!    DV Gateway Mode Off.
 //! 3. In programming mode every page of the plan is compared with the backup.
 //!    If one has neither its old nor its new bytes, nothing is written.
 //! 4. Each page that changes is recorded in the journal, written and read back.
 //!    A page that has its new bytes already is skipped.
-//! 5. After programming mode, the radio must answer over a new connection with
-//!    the same identity and DV Gateway Mode Off.
+//! 5. After programming mode, the radio must answer over a new connection as
+//!    [`Afterwards`] says, with the same identity.
 //!
 //! Ctrl-C ends a run before its first write; after that the run goes on to its
 //! end. A failure is not undone: the journal tells which pages may be new, and
-//! the same command with the same backup finishes the change. Whether the values
-//! are still there after the radio was turned off is not checked.
+//! the same command with the same backup finishes the change. Whether the
+//! values are still there after the radio was turned off is not checked.
 
 use std::fs::File;
 use std::io;
@@ -24,7 +25,7 @@ use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, TMD750_MAIN_PID, TMD750_PANEL_PID};
 use kenwood_tmd750::{
     DvGatewayMode, Error, Identity, McpError, MenuUpdateError, MenuUpdatePlan, Page,
-    PageReplacement, Progress, Radio, SessionExit,
+    PageReplacement, Progress, Radio, SessionExit, Setting,
 };
 use kenwood_transport::Transport;
 use serde::Serialize;
@@ -174,28 +175,6 @@ impl PlanKind {
         }
     }
 
-    /// The message when DV Gateway Mode is not Off.
-    const fn gateway_refusal(self) -> &'static str {
-        match self {
-            Self::Menu => "ordinary menu updates require current Gateway Off",
-            Self::Repeater => "repeater updates require current Gateway Off",
-            Self::ChannelNames => "channel name updates require current Gateway Off",
-            Self::CallsignList => "callsign list updates require current Gateway Off",
-            Self::CallChannel => "CALL channel updates require current Gateway Off",
-            Self::MicE => "Mic-E type code updates require current Gateway Off",
-            Self::Vfo => "VFO memory updates require current Gateway Off",
-            Self::Dtmf => "DTMF memory updates require current Gateway Off",
-            Self::GroupNames => "group name updates require current Gateway Off",
-            Self::ChannelGroups => "channel group updates require current Gateway Off",
-            Self::MemoryChannels => "memory channel updates require current Gateway Off",
-            Self::Wifi => "Wi-Fi updates require current Gateway Off",
-            Self::PositionMemory => "position memory updates require current Gateway Off",
-            Self::Restore => "configuration restores require current Gateway Off",
-            Self::Settings => "settings updates require current Gateway Off",
-            Self::StartupPicture => "start-up picture updates require current Gateway Off",
-        }
-    }
-
     /// The `operation` of its report.
     const fn operation(self) -> &'static str {
         match self {
@@ -243,7 +222,7 @@ impl PlanKind {
     /// The `format_version` of its report, over native Bluetooth or USB.
     const fn format_version(self, native: bool) -> u8 {
         match (self, native) {
-            (Self::Menu, false) | (Self::MemoryChannels, _) => 3,
+            (Self::Menu, false) | (Self::MemoryChannels, _) => 4,
             (Self::Menu, true)
             | (
                 Self::ChannelNames
@@ -252,7 +231,7 @@ impl PlanKind {
                 | Self::PositionMemory
                 | Self::Repeater,
                 _,
-            ) => 2,
+            ) => 3,
             (
                 Self::CallsignList
                 | Self::CallChannel
@@ -264,7 +243,34 @@ impl PlanKind {
                 | Self::Settings
                 | Self::StartupPicture,
                 _,
-            ) => 1,
+            ) => 2,
+        }
+    }
+}
+
+/// How the radio is after the restart that follows the write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Afterwards {
+    /// It reports the same DV Gateway Mode as before.
+    SameMode,
+    /// It reports this DV Gateway Mode.
+    Mode(DvGatewayMode),
+    /// It takes no commands at the port in use, because of this setting.
+    PortTaken(Setting),
+}
+
+impl Afterwards {
+    /// The last line of a run that succeeded.
+    fn closing(self) -> String {
+        const NEXT: &str = "Compare a new backup to check the stored values.";
+        match self {
+            Self::SameMode => format!("The radio answers again. {NEXT}"),
+            Self::Mode(mode) => {
+                format!("The radio answers again, in DV Gateway Mode {mode}. {NEXT}")
+            }
+            Self::PortTaken(setting) => format!(
+                "This port takes no commands now, because of {setting}. Set it back at the radio, or over a port that takes commands."
+            ),
         }
     }
 }
@@ -278,6 +284,7 @@ pub(super) struct PagePlan<'a> {
     description: Map<String, Value>,
     /// The plan of `mcp menu apply`, which has its own method of the library.
     menu: Option<&'a MenuUpdatePlan>,
+    pub(super) afterwards: Afterwards,
 }
 
 impl<'a> PagePlan<'a> {
@@ -289,6 +296,7 @@ impl<'a> PagePlan<'a> {
             replacements: plan.replacements(),
             description,
             menu: Some(plan),
+            afterwards: Afterwards::SameMode,
         }
     }
 
@@ -305,7 +313,14 @@ impl<'a> PagePlan<'a> {
             replacements,
             description,
             menu: None,
+            afterwards: Afterwards::SameMode,
         }
+    }
+
+    /// The same pages, for a change of what the radio does afterwards.
+    pub(super) const fn with_afterwards(mut self, afterwards: Afterwards) -> Self {
+        self.afterwards = afterwards;
+        self
     }
 }
 
@@ -414,7 +429,8 @@ impl WorkflowResult {
     }
 
     pub(super) const fn succeeded(&self) -> bool {
-        self.ineligible().is_none() && self.post_exit.succeeded()
+        self.ineligible().is_none()
+            && (self.post_exit.succeeded() || self.post_exit.is_port_taken())
     }
 
     /// The last line of a run that failed: what it may have changed, and what to
@@ -465,7 +481,7 @@ impl WorkflowResult {
                 aeprintln!("{} {stage} failed: {error}", kind.label());
             }
         }
-        if !self.post_exit.succeeded() {
+        if !self.post_exit.succeeded() && !self.post_exit.is_port_taken() {
             aeprintln!("Fresh verification: {}.", self.post_exit.outcome());
         }
     }
@@ -618,10 +634,12 @@ fn check_cancellation(kind: PlanKind, cancelled: &AtomicBool) -> io::Result<()> 
 
 /// Steps 2 to 4, over an open connection.
 ///
-/// A cancellation takes effect between two exchanges, and not after the first
-/// write is in the journal.
+/// `required_gateway` is the DV Gateway Mode in which the connection writes, or
+/// `None` for any. A cancellation takes effect between two exchanges, and not
+/// after the first write is in the journal.
 async fn operate(
     radio: &mut Radio<impl Transport>,
+    required_gateway: Option<DvGatewayMode>,
     plan: &PagePlan<'_>,
     journal: &mut Recorder<File>,
     raw: &mut RawSynchronization,
@@ -640,14 +658,14 @@ async fn operate(
     }
     check_cancellation(kind, cancelled)?;
     let gateway = radio.get_dv_gateway_mode().await?;
-    result.gateway_mode = Some(match gateway {
-        DvGatewayMode::Off => 0,
-        DvGatewayMode::Direct => 1,
-        DvGatewayMode::Terminal => 2,
-        DvGatewayMode::Unnamed(raw) => raw.get(),
-    });
-    if gateway != DvGatewayMode::Off {
-        return Err(CommandError(kind.gateway_refusal().to_owned()).into());
+    result.gateway_mode = Some(gateway.into());
+    if let Some(required) = required_gateway
+        && gateway != required
+    {
+        return Err(CommandError(format!(
+            "a write over this connection needs DV Gateway Mode {required} (Menu 650); the radio reports {gateway}"
+        ))
+        .into());
     }
     check_cancellation(kind, cancelled)?;
     result.exit = ExitDisposition::RecoveryRequired;
@@ -753,11 +771,13 @@ async fn original(
     let opening = transport.synchronize();
     let mut radio = Radio::new(transport);
     let mut raw = RawSynchronization::new(synchronization);
+    let required = link.required_gateway();
     match opening {
         Ok(()) => {
-            if let Err(error) =
-                operate(&mut radio, plan, journal, &mut raw, cancelled, result).await
-            {
+            let done = operate(
+                &mut radio, required, plan, journal, &mut raw, cancelled, result,
+            );
+            if let Err(error) = done.await {
                 result.operation_error = Some(Failure::from_error(error.as_ref()));
             }
         }
@@ -831,8 +851,13 @@ pub(super) async fn run_workflow(
             .get_or_insert_with(|| Failure::from_error(&error));
     }
     let skip = result.ineligible().or_else(|| {
-        (result.possible_pages.is_empty() && cancelled.load(Ordering::Relaxed))
-            .then_some(SkipReason::Cancelled)
+        if result.possible_pages.is_empty() && cancelled.load(Ordering::Relaxed) {
+            Some(SkipReason::Cancelled)
+        } else if matches!(plan.afterwards, Afterwards::PortTaken(_)) {
+            Some(SkipReason::PortTaken)
+        } else {
+            None
+        }
     });
     result.post_exit = if let Some(reason) = skip {
         if let Err(error) = post_exit.synchronize() {
@@ -849,7 +874,13 @@ pub(super) async fn run_workflow(
         } else {
             &finish_required
         };
-        link.verify_post_exit(plan.identity, post_exit, cancellation)
+        let gateway = match plan.afterwards {
+            Afterwards::Mode(mode) => Some(mode),
+            Afterwards::SameMode | Afterwards::PortTaken(_) => {
+                result.gateway_mode.map(DvGatewayMode::from)
+            }
+        };
+        link.verify_post_exit(plan.identity, gateway, post_exit, cancellation)
             .await
     };
     if let Err(error) = record_journal(journal, JournalEvent::Finished { evidence: &result }) {
@@ -971,7 +1002,7 @@ pub(super) async fn run_prepared(
         format_version: kind.format_version(link.native()),
         operation: kind.operation(),
         transport: link.native().then_some("native_bluetooth"),
-        verification_scope: "immediate_complete_page_readback_and_fresh_cat_gateway_off",
+        verification_scope: "immediate_complete_page_readback_and_fresh_cat_identity_and_gateway_mode",
         software_version: env!("CARGO_PKG_VERSION"),
         started_at_utc,
         finished_at_utc: OffsetDateTime::now_utc().format(&Rfc3339)?,
@@ -999,9 +1030,7 @@ pub(super) async fn run_prepared(
         report.workflow.verified_pages.len()
     );
     if succeeded {
-        aprintln!(
-            "Fresh CAT identity and Gateway Off verified. Compare a new backup to check the stored values after restart."
-        );
+        aprintln!("{}", plan.afterwards.closing());
         Ok(())
     } else {
         Err(CommandError(report.workflow.closing(kind, &directory)).into())
