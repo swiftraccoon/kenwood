@@ -3,13 +3,15 @@
 use std::time::Duration;
 
 use kenwood_tmd750::memory::{ChangedPage, MenuFieldId};
-use kenwood_tmd750::protocol::mcp::{ACK, FILL};
+use kenwood_tmd750::protocol::mcp::{ACK, WRITE};
+use kenwood_tmd750::radio::SESSION_RESTART_TIME;
 use kenwood_tmd750::types::{
     Address, Band, Frequency, PowerLevel, SelectableMode, SquelchLevel, TuningMode, VolumeLevel,
 };
 use kenwood_tmd750::{DvGatewayMode, McpProbeOutcome, PageReplacement, Profile, Radio, regions};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::Port;
+use tokio::time::{Instant, sleep_until};
 
 use crate::checks::one_call::SQUELCH_LEVELS;
 use crate::support::{
@@ -50,7 +52,7 @@ async fn the_radio_starts_again_after_a_session() -> TestResult {
     Ok(())
 }
 
-/// A part of a page whose new bytes are all equal is sent as one byte.
+/// A part of a page whose new bytes are all equal goes out whole, as any other.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn parts_of_a_page_are_filled_and_put_back() -> TestResult {
@@ -67,7 +69,7 @@ async fn parts_of_a_page_are_filled_and_put_back() -> TestResult {
         let requests = change.requests();
         assert_eq!(requests.len(), 2, "a request for each part");
         for request in requests {
-            assert_eq!(request.first(), Some(&FILL), "{request:02x?}");
+            assert_eq!(request.first(), Some(&WRITE), "{request:02x?}");
         }
         let _report = write(&mut session, &[change]).await?;
         assert_eq!(session.read_page(page).await?, filled, "both parts");
@@ -217,8 +219,8 @@ async fn the_knobs_change_the_squelch_levels_in_the_memory() -> TestResult {
     Ok(())
 }
 
-/// The library sends its next request in time. Without one the radio leaves
-/// programming mode and answers nothing until it is switched off and on.
+/// The library sends its next request in time. Without one the radio gives up
+/// the session and answers nothing until it starts again.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn silence_in_programming_mode_ends_all_answers() -> TestResult {
@@ -238,6 +240,37 @@ async fn silence_in_programming_mode_ends_all_answers() -> TestResult {
     drop((radio, bluetooth));
 
     let emulated = switch_off_and_on(emulated)?;
+    let _radio = connect(&emulated, Port::PanelUsb).await?;
+    Ok(())
+}
+
+/// A program that ended in the middle of a session leaves a radio that nobody
+/// has to switch off and on: it starts again by itself. What arrives before
+/// that does not begin the time anew.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_radio_that_gave_up_a_session_starts_again() -> TestResult {
+    const ATTEMPTS: u32 = 5;
+    const EITHER_WAY: Duration = Duration::from_secs(10);
+
+    let emulated = switch_on()?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let mut session = radio.enter_mcp().await?;
+    let page = regions::writable_page_for(Address::new(0x1_2000)?).ok_or("no such page")?;
+    let _bytes = session.read_page(page).await?;
+    let starts = emulated.starts()?;
+    let begin = Instant::now();
+    let mut connection = radio.into_transport();
+    for attempt in 1..=ATTEMPTS {
+        sleep_until(begin + SESSION_RESTART_TIME * attempt / (ATTEMPTS + 1)).await;
+        connection.write(b"ID\r").await?;
+        assert_eq!(received(&mut connection).await?, b"", "attempt {attempt}");
+    }
+    drop(connection);
+    sleep_until(begin + SESSION_RESTART_TIME - EITHER_WAY).await;
+    assert_eq!(emulated.starts()?, starts, "too early");
+    sleep_until(begin + SESSION_RESTART_TIME + EITHER_WAY).await;
+    assert_eq!(emulated.starts()?, starts + 1, "one more start");
     let _radio = connect(&emulated, Port::PanelUsb).await?;
     Ok(())
 }

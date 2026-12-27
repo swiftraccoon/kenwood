@@ -1,8 +1,11 @@
 //! Channels, the VFO memory, the repeater of DR mode and a copied profile. The
 //! library changes them in the memory, and the firmware works with them.
 
+use std::time::Duration;
+
 use kenwood_tmd750::memory::dr::{DrRoute, DrSelection};
 use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind, RepeaterMode};
+use kenwood_tmd750::memory::tx_history::LinkHistory;
 use kenwood_tmd750::memory::vfo::{StepSegment, VfoBand, VfoMemory};
 use kenwood_tmd750::memory::{CallBand, CallChannel, CallMode, ChannelEdit, MemoryGroup};
 use kenwood_tmd750::types::{
@@ -739,6 +742,38 @@ async fn the_memory_selects_the_repeater_of_dr_mode() -> TestResult {
     }
 
     findings.conclude()
+}
+
+/// For the radio, a link that the library stored is one from its own menu: when
+/// PTT asks for it, the reflector goes into the list of the last ones.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_link_in_dr_mode_is_one_of_the_last_reflectors() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let emulated = switch_on()?;
+    let hartford = repeater("Hartford", "W1AW   B", 444_150_000)?;
+    let repeaters = RepeaterList::from_records(RepeaterListKind::Repeater, vec![hartford])?;
+    let link = StoredCallsign::new("REF030CL")?;
+    let mut radio = find_radio(&emulated).await?;
+    let _report = radio
+        .change_memory(files.path().join("before.d750"), move |memory| {
+            repeaters.store(memory)?;
+            memory.change_settings([Setting::DvMyCallsign1.to("K1ZZ")?])?;
+            let hartford = StoredCallsign::new("W1AW   B")?;
+            let selection = DrSelection::find(memory, RepeaterListKind::Repeater, hartford)?;
+            let selection = selection.through_gateway(link);
+            Ok(selection.activate(memory, Profile::PmOff, Band::A)?)
+        })
+        .await?;
+    let mut control = radio.connect().await?;
+    control
+        .transmit_for(Band::A, Duration::from_millis(500))
+        .await?;
+    drop(control);
+    let memory = radio.read_memory(&LinkHistory::regions()).await?;
+    let links = LinkHistory::read(&memory)?;
+    assert!(links.iter().eq([link]), "{links:?}");
+    Ok(())
 }
 
 /// The radio takes the first repeater of the list when the selected slot has

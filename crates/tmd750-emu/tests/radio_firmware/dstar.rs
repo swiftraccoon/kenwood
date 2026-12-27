@@ -15,17 +15,21 @@ use dstar_gateway_server::{
     AllowAllAuthorizer, FrameRate, Reflector as Server, ReflectorConfig, ShutdownHandle,
 };
 use dstar_station::{DialedCommand, DstarStation, Reflector, StationConfig, StationEvent};
+use kenwood_tmd750::memory::gateway_destination::{GatewayDestination, GatewayDestinations};
 use kenwood_tmd750::memory::rx_history::RxHistory;
 use kenwood_tmd750::radio::readiness::ControlHost;
 use kenwood_tmd750::tm_d750::TerminalError;
-use kenwood_tmd750::{Band, DvGatewayMode, Error, ProtocolError, Radio, Setting, TmD750};
-use kenwood_transport::Transport;
+use kenwood_tmd750::types::TncMode;
+use kenwood_tmd750::{Band, DvGatewayMode, Error, Profile, ProtocolError, Radio, Setting, TmD750};
+use kenwood_transport::{StreamAdapter, Transport};
+use mmdvm::dstar::{DstarEvent, DstarModem, DstarModemConfig};
 use mmdvm::probe::probe_diagnostics;
+use mmdvm::{AsyncModem, DstarConfiguration};
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
 
+use crate::aprs_settings::Vehicle;
 use crate::bluetooth::{Cable, Paired};
-use crate::checks::lists::put;
 use crate::lists;
 use crate::one_call::BothPorts;
 use crate::support::{
@@ -39,10 +43,6 @@ const LIMIT: Duration = Duration::from_secs(600);
 /// How long one voice frame lasts.
 const FRAME: Duration = Duration::from_millis(20);
 const REFLECTOR: &str = "XRF000";
-/// Where the radio keeps what PTT calls in Reflector TERM Mode, in PM Off:
-/// eight characters. The Reflector menu of the radio changes them, and the
-/// command `FO` is refused in that mode.
-const DESTINATION: u32 = 0x5_108F;
 
 /// Run a test, but not longer than [`LIMIT`].
 ///
@@ -345,7 +345,9 @@ async fn a_command_dialed_at_the_radio_is_followed_and_answered() -> TestResult 
         change_settings(&emulated, [callsign]).await?;
         let before = read_memory(&emulated).await?;
         let _dialed = lists::write(&emulated, &before, |memory| {
-            put(memory, DESTINATION, b"XRF000BL")
+            let mut destinations = GatewayDestinations::read(memory, Profile::PmOff)?;
+            destinations.set_reflector_terminal(&"XRF000B".parse()?);
+            Ok::<_, Failure>(destinations.store(memory)?)
         })
         .await?;
         let mut radio = BothPorts::main_unit_of(&emulated).await?;
@@ -376,6 +378,76 @@ async fn a_command_dialed_at_the_radio_is_followed_and_answered() -> TestResult 
         run.await?;
         let listed = listed(&mut radio).await?;
         assert_eq!(listed, ["N0CALL: No reflector linked"], "the last answer");
+        Ok(())
+    };
+    in_time(Box::pin(test)).await
+}
+
+/// A program stores the destination of each profile, and the station hears what
+/// PTT calls then.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn ptt_calls_the_stored_destination() -> TestResult {
+    let test = async {
+        let files = tempfile::tempdir()?;
+        let mut radio = BothPorts::main_unit_of(&switch_on()?).await?;
+        for (profile, destination, told) in [
+            (
+                Profile::PmOff,
+                "REF030C".parse()?,
+                "The radio asks for a link to REF030C.",
+            ),
+            (
+                Profile::Pm1,
+                GatewayDestination::Unlink,
+                "The radio asks to end the link.",
+            ),
+            (
+                Profile::Pm2,
+                GatewayDestination::EchoTest,
+                "The radio talks as K1ZZ to the echo, which repeats it.",
+            ),
+            (
+                Profile::Pm3,
+                GatewayDestination::ReflectorInfo,
+                "The radio asks what is linked.",
+            ),
+            (
+                Profile::Pm4,
+                GatewayDestination::Callsign("W1AW".parse()?),
+                "The radio calls W1AW as K1ZZ. Only calls to CQCQCQ go to the reflector.",
+            ),
+            (
+                Profile::Pm5,
+                GatewayDestination::UseReflector,
+                "The radio talks as K1ZZ. No reflector is linked, so nobody hears it.",
+            ),
+        ] {
+            let backup = |name: &str| files.path().join(format!("{name}-{profile}.d750"));
+            let _report = radio
+                .change_memory(backup("destination"), move |memory| {
+                    memory.change_settings([
+                        Setting::ActiveProfile.to(profile)?,
+                        Setting::DvGatewayMyCallsign1
+                            .to("K1ZZ")?
+                            .in_profile(profile),
+                    ])?;
+                    let mut destinations = GatewayDestinations::read(memory, profile)?;
+                    destinations.set_reflector_terminal(&destination);
+                    Ok(destinations.store(memory)?)
+                })
+                .await?;
+            let station = DstarStation::new(StationConfig::new("N0CALL".parse()?));
+            let run = radio.run_terminal(backup("terminal"), async |terminal| {
+                station.attach(terminal.modem).await?;
+                let mut commands = terminal.radio.connect().await?;
+                commands.transmit_for(Band::A, FRAME * 10).await?;
+                let event = next(&station).await?;
+                assert_eq!(event.to_string(), told, "{profile}: {event:?}");
+                Ok(())
+            });
+            run.await?;
+        }
         Ok(())
     };
     in_time(Box::pin(test)).await
@@ -491,17 +563,109 @@ async fn probe<H: ControlHost>(radio: &mut TmD750<H>) -> TestResult {
     Ok(())
 }
 
+/// The modem says what it is by the name of Menu 673. A radio with another name
+/// is a TM-D750 as long as the program runs.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_probe_leaves_no_trace() -> TestResult {
     let test = async {
         let emulated = switch_on()?;
+        let renamed = Setting::DvGatewayDeviceName.to("SHACK")?;
+        change_settings(&emulated, [renamed]).await?;
         let before = read_memory(&emulated).await?;
         let mut radio = BothPorts::main_unit_of(&emulated).await?;
         probe(&mut radio).await?;
         drop(radio);
         let differences = differences(&before, &read_memory(&emulated).await?)?;
         assert_eq!(differences, Vec::<String>::new(), "as before");
+        Ok(())
+    };
+    in_time(Box::pin(test)).await
+}
+
+/// Start the modem of the radio, without a station.
+async fn start<T: Transport + Unpin + 'static>(
+    connection: T,
+) -> Result<DstarModem<StreamAdapter<T>>, Failure> {
+    let modem = AsyncModem::spawn(StreamAdapter::new(connection));
+    let station = DstarModemConfig::new("N0CALL")?;
+    let radio = DstarConfiguration::tm_d750_terminal();
+    let started = DstarModem::initialize(modem, station, radio).await;
+    Ok(started.map_err(|(_modem, error)| error)?)
+}
+
+/// Wait for the next call of the radio, and return its header.
+async fn next_call<T: Transport + Unpin + 'static>(
+    modem: &mut DstarModem<StreamAdapter<T>>,
+) -> Result<DstarHeader, Failure> {
+    loop {
+        if let Some(DstarEvent::VoiceStart(header)) = modem.next_event().await? {
+            return Ok(header);
+        }
+    }
+}
+
+/// Menus 671 and 672 are stored, but not sent.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_call_names_no_repeater() -> TestResult {
+    let test = async {
+        let files = tempfile::tempdir()?;
+        let emulated = switch_on()?;
+        let changes = [
+            Setting::DvGatewayMyCallsign1.to("K1ZZ")?,
+            Setting::DvGatewayRpt1.to("W1AW   B")?,
+            Setting::DvGatewayRpt2.to("W1AW   G")?,
+        ];
+        change_settings(&emulated, changes).await?;
+        let mut radio = BothPorts::main_unit_of(&emulated).await?;
+        let run = radio.run_terminal(files.path().join("before.d750"), async |terminal| {
+            let mut modem = start(terminal.modem).await?;
+            let mut commands = terminal.radio.connect().await?;
+            commands.transmit_for(Band::A, FRAME * 10).await?;
+            let header = timeout(PATIENCE, next_call(&mut modem)).await??;
+            let direct = Callsign::from_wire_bytes(*b"DIRECT  ");
+            assert_eq!([header.rpt1, header.rpt2], [direct; 2], "{header:?}");
+            Ok(())
+        });
+        Ok(run.await?)
+    };
+    in_time(Box::pin(test)).await
+}
+
+/// Menu 632, as its description says: after 12 seconds the radio calls
+/// everybody on the reflector by itself, but only while Menu 630 is On.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_position_is_sent_without_ptt() -> TestResult {
+    let test = async {
+        let files = tempfile::tempdir()?;
+        for (position, is_sent) in [("On", true), ("Off", false)] {
+            let emulated = switch_on()?;
+            let changes = [
+                Setting::DvGatewayMyCallsign1.to("K1ZZ")?,
+                Setting::DvGpsInfoInFrame.to(position)?,
+                Setting::DvGpsAutoTx.to("0.2 min")?.allow_transmit(),
+            ];
+            change_settings(&emulated, changes).await?;
+            let mut radio = BothPorts::main_unit_of(&emulated).await?;
+            let mut vehicle = Vehicle::of(emulated);
+            let backup = files.path().join(format!("{position}.d750"));
+            let run = radio.run_terminal(backup, async |terminal| {
+                let mut modem = start(terminal.modem).await?;
+                let call = timeout(Duration::from_secs(20), next_call(&mut modem));
+                let (driven, call) = tokio::join!(vehicle.drive(100, 20), call);
+                let _beacons = driven?;
+                assert_eq!(call.is_ok(), is_sent, "{position}: {call:?}");
+                if let Ok(header) = call {
+                    let header = header?;
+                    let everybody = Callsign::from_wire_bytes(*b"CQCQCQ  ");
+                    assert_eq!(header.ur_call, everybody, "{header:?}");
+                }
+                Ok(())
+            });
+            run.await?;
+        }
         Ok(())
     };
     in_time(Box::pin(test)).await
@@ -514,6 +678,76 @@ async fn a_paired_radio_needs_one_cable() -> TestResult {
     let test = async {
         let mut radio = Paired::with(&switch_on()?, Cable::Panel).await?;
         probe(&mut radio).await
+    };
+    in_time(Box::pin(test)).await
+}
+
+/// Terminal Mode was on at the port of the main unit, which has no cable here.
+/// After the run the modem is there again.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_modem_at_another_port_goes_back_there() -> TestResult {
+    let test = async {
+        let files = tempfile::tempdir()?;
+        let emulated = switch_on()?;
+        let changes = [
+            Setting::Bluetooth.to("On")?,
+            Setting::DvGatewayInterface.to("USB (Main Unit)")?,
+            Setting::DvGatewayMode
+                .to("Terminal Mode")?
+                .allow_disconnect(),
+        ];
+        change_settings(&emulated, changes).await?;
+        let before = read_memory(&emulated).await?;
+        let mut radio = Paired::with(&emulated, Cable::Panel).await?;
+        let run = radio.run_terminal(files.path().join("before.d750"), async |mut terminal| {
+            is_the_modem(&mut terminal.modem).await
+        });
+        run.await?;
+        let gateway = radio.read_status().await?.gateway();
+        assert_eq!(gateway, DvGatewayMode::Terminal, "it is on again");
+        drop(radio);
+        let differences = differences(&before, &read_memory(&emulated).await?)?;
+        assert_eq!(differences, Vec::<String>::new(), "as before");
+        Ok(())
+    };
+    in_time(Box::pin(test)).await
+}
+
+/// The radio turns off a TNC on band A in this mode, and leaves it off. One on
+/// band B goes on. After the run both are as before.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn an_aprs_station_is_one_again() -> TestResult {
+    let test = async {
+        let files = tempfile::tempdir()?;
+        let emulated = switch_on()?;
+        for (band, menu, meanwhile) in [
+            (Band::A, "A Band", TncMode::Off),
+            (Band::B, "B Band", TncMode::Aprs),
+        ] {
+            let changes = [
+                Setting::AprsDataBand.to(menu)?,
+                Setting::TncMode.to("APRS")?.allow_transmit(),
+            ];
+            change_settings(&emulated, changes).await?;
+            let before = read_memory(&emulated).await?;
+            let mut radio = BothPorts::main_unit_of(&emulated).await?;
+            let backup = files.path().join(format!("{band}.d750"));
+            let run = radio.run_terminal(backup, async |mut terminal| {
+                is_the_modem(&mut terminal.modem).await?;
+                let tnc = terminal.radio.read_status().await?.tnc();
+                assert_eq!((tnc.mode, tnc.data_band), (meanwhile, band), "{tnc}");
+                Ok(())
+            });
+            run.await?;
+            let tnc = radio.read_status().await?.tnc();
+            assert_eq!((tnc.mode, tnc.data_band), (TncMode::Aprs, band), "{tnc}");
+            drop(radio);
+            let differences = differences(&before, &read_memory(&emulated).await?)?;
+            assert_eq!(differences, Vec::<String>::new(), "band {band}");
+        }
+        Ok(())
     };
     in_time(Box::pin(test)).await
 }

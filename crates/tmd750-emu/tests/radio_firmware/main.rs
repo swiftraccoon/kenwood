@@ -29,6 +29,7 @@ use tmd750_panel as _;
 use unicorn_engine as _;
 
 mod aprs_lists;
+mod aprs_settings;
 mod bluetooth;
 mod channels;
 #[path = "../../../tmd750/tests/checks/mod.rs"]

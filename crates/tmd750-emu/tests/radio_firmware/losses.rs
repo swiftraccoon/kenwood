@@ -10,17 +10,21 @@ use std::slice::from_ref;
 use std::time::Duration;
 
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, FILL, HEADER_LEN, Header, NAK, READ, WRITE};
+use kenwood_tmd750::radio::McpSession;
 use kenwood_tmd750::types::{
     Address, CatMemoryChannelRecord, ChannelName, MemoryChannelAddress, Page, Region,
 };
-use kenwood_tmd750::{Channels, Error, McpError, PageReplacement, regions};
+use kenwood_tmd750::{Channels, Error, McpError, PageReplacement, Radio, regions};
+use kenwood_transport::Transport;
 use tmd750_emu::radio::Direction::{self, ToComputer, ToRadio};
-use tmd750_emu::radio::{Fault, Port};
+use tmd750_emu::radio::{EmulatedRadio, Fault, Port};
 use tokio::time::{Instant, sleep};
 
+use crate::checks;
 use crate::checks::records::plain;
+use crate::kiss::SlowLine;
 use crate::support::{
-    Failure, Findings, PORTS_VANISH, TestResult, connect, read_memory, stored_regions,
+    Failure, Findings, PORTS_VANISH, TestResult, connect, find_radio, read_memory, stored_regions,
     switch_off_and_on, switch_on, write, write_memory,
 };
 
@@ -33,6 +37,14 @@ const LINE_BYTES: usize = 24;
 
 /// A value that [`pattern`] never has.
 const OTHER: u8 = 0x2A;
+
+/// How many milliseconds later a message can come to the radio. It waits for a
+/// request for one second.
+const LATE_TO_RADIO: [u64; 9] = [90, 250, 390, 410, 590, 610, 750, 850, 950];
+
+/// How many milliseconds later an answer can come beside that. The session
+/// waits for ten seconds, and keeps the radio in programming mode.
+const LATER_TO_COMPUTER: [u64; 3] = [1_500, 4_000, 9_000];
 
 fn page_at(address: u32) -> Result<Page, Failure> {
     Ok(regions::writable_page_for(Address::new(address)?).ok_or("no such page")?)
@@ -76,30 +88,35 @@ fn changed_bits(direction: Direction, header: [u8; HEADER_LEN]) -> Vec<Fault> {
         .collect()
 }
 
-/// What can happen while a page is read. Only a byte of the page itself does
-/// not change here, because nobody would notice that.
+/// What can happen while a page is read, without that the call fails. A byte of
+/// the page itself does not change here, because nobody would notice that.
 fn reading_faults(page: Page) -> Vec<Fault> {
-    let short = [90, 250, 390, 410, 590, 610, 750];
-    let long = [850, 950];
-    // This one asks the radio to fill the page.
-    let fill = Fault::byte_changed(ToRadio, 0, FILL);
+    let late_answers = || {
+        late(
+            LATE_TO_RADIO.into_iter().chain(LATER_TO_COMPUTER),
+            ToComputer,
+        )
+    };
 
     let mut requests = vec![Fault::lost(ToRadio)];
     requests.extend((0..HEADER_LEN).map(|at| Fault::byte_lost(ToRadio, at)));
     requests.extend((0..HEADER_LEN + LINE_BYTES).map(Fault::line_byte_lost));
-    requests.extend(late(short.into_iter().chain(long), ToRadio));
+    requests.extend(late(LATE_TO_RADIO, ToRadio));
     requests.extend(changed_bits(ToRadio, Header::read_request(page)));
-    requests.retain(|fault| *fault != fill);
+    // `a_read_that_becomes_a_write_is_told` has this one.
+    requests.retain(|fault| *fault != Fault::byte_changed(ToRadio, 0, FILL));
 
     let mut answers = vec![Fault::lost(ToComputer)];
     answers.extend((0..HEADER_LEN + page.len()).map(|at| Fault::byte_lost(ToComputer, at)));
-    answers.extend(late(short.into_iter().chain(long), ToComputer));
+    answers.extend(late_answers());
     answers.extend(changed_bits(ToComputer, Header::write_request(page)));
+    // This would be one byte for the whole page.
+    answers.push(Fault::byte_changed(ToComputer, 0, FILL));
 
     let mut confirmations = vec![Fault::lost(ToRadio), Fault::lost(ToComputer)];
     confirmations.extend((0..=LINE_BYTES).map(Fault::line_byte_lost));
-    confirmations.extend(late(short, ToRadio));
-    confirmations.extend(late(short, ToComputer));
+    confirmations.extend(late(LATE_TO_RADIO, ToRadio));
+    confirmations.extend(late_answers());
     confirmations.push(Fault::byte_changed(ToRadio, 0, OTHER));
     confirmations.push(Fault::byte_changed(ToComputer, 0, OTHER));
 
@@ -136,29 +153,42 @@ async fn a_page_is_read_whatever_happens_to_a_message() -> TestResult {
     findings.conclude()
 }
 
+/// What keeps a write from arriving.
+fn lost_writes() -> Vec<Fault> {
+    let mut faults = vec![Fault::lost(ToRadio)];
+    faults.extend((0..HEADER_LEN + HALF + LINE_BYTES).map(Fault::line_byte_lost));
+    faults.extend((0..8).map(|bit| Fault::byte_changed(ToRadio, 0, WRITE ^ (1 << bit))));
+    faults
+}
+
+/// Lose a write after `passing` others, and the next one too, with which the
+/// session repeats it.
+fn lose_twice(emulated: &EmulatedRadio, fault: &Fault, passing: usize) -> TestResult {
+    emulated.add_fault(fault.clone().after(passing))?;
+    emulated.add_fault(fault.clone())?;
+    Ok(())
+}
+
 /// The radio does not tell that it has missed a request. The session finds it
 /// out, and the same change goes through when it is made again.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
-async fn a_write_that_does_not_arrive_is_told() -> TestResult {
+async fn a_write_that_does_not_arrive_twice_is_told() -> TestResult {
     let emulated = switch_on()?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
     let page = page_at(0x1_2000)?;
     let mut held = session.read_page(page).await?;
 
-    let mut faults = vec![Fault::lost(ToRadio)];
-    faults.extend((0..HEADER_LEN + HALF + LINE_BYTES).map(Fault::line_byte_lost));
-    faults.extend((0..8).map(|bit| Fault::byte_changed(ToRadio, 0, WRITE ^ (1 << bit))));
     let mut findings = Findings::default();
     let mut numbers = (0..=u8::MAX).cycle();
-    for fault in faults {
+    for fault in lost_writes() {
+        let fault = fault.starting_with(&[WRITE]);
         for (part, place) in [(0, 0), (1, 0x80)] {
-            let fault = fault.clone().starting_with(&[WRITE]).after(part);
-            let what = format!("{fault:?}");
+            let what = format!("{fault:?} of part {part}");
             let new = pattern(numbers.next().ok_or("no number")?);
             let change = PageReplacement::new(page, &held, &new)?;
-            emulated.add_fault(fault)?;
+            lose_twice(&emulated, &fault, part)?;
             let result = write(&mut session, from_ref(&change)).await;
             let error = cause(result);
             let half = page.address().as_u32() + place;
@@ -190,13 +220,14 @@ async fn a_write_that_does_not_arrive_is_told() -> TestResult {
 /// What can happen while a page is written, without that the call fails.
 fn writing_faults() -> Vec<Fault> {
     let delays = [90, 290, 310, 590, 610, 890, 950];
-    let mut requests = late(delays, ToRadio);
+    let mut requests = lost_writes();
+    requests.extend(late(delays, ToRadio));
     requests.push(Fault::byte_changed(ToRadio, 4, 0x7F));
     for at in HEADER_LEN..HEADER_LEN + HALF {
         requests.push(Fault::byte_lost(ToRadio, at));
         requests.push(Fault::byte_changed(ToRadio, at, OTHER));
     }
-    let mut answers = late(delays, ToComputer);
+    let mut answers = late(delays.into_iter().chain(LATER_TO_COMPUTER), ToComputer);
     answers.push(Fault::lost(ToComputer));
     answers.extend([NAK, WRITE, OTHER].map(|value| Fault::byte_changed(ToComputer, 0, value)));
 
@@ -247,6 +278,39 @@ async fn a_damaged_or_late_write_is_put_right() -> TestResult {
     findings.conclude()
 }
 
+/// The panel can pass a request on in several messages, of which one gets lost.
+/// The radio then waits for the rest of it, or takes that for other requests.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_change_survives_the_loss_of_any_piece() -> TestResult {
+    // The two requests for the page, their confirmations, and the write of its
+    // parts, which takes five pieces for each.
+    const PIECES: u8 = 14;
+
+    let emulated = switch_on()?;
+    let mut radio = Radio::new(SlowLine(emulated.connect(Port::PanelUsb).await?));
+    let mut session = radio.enter_mcp().await?;
+    let page = page_at(0x1_2000)?;
+    let mut held = session.read_page(page).await?;
+    let mut findings = Findings::default();
+    for lost in 0..PIECES {
+        let what = format!("piece {lost}");
+        let new = pattern(lost);
+        let change = PageReplacement::new(page, &held, &new)?;
+        emulated.add_fault(Fault::lost(ToRadio).after(lost.into()))?;
+        let report = write(&mut session, &[change]).await;
+        findings.equal(
+            &what,
+            report.map(|report| report.verified_pages),
+            &vec![page],
+        );
+        findings.equal(&what, emulated.waiting_faults(), &0);
+        held = new;
+    }
+    let _ended = findings.value("the exit", session.exit().await);
+    findings.conclude()
+}
+
 /// A damaged request can name a part of the memory that the radio refuses.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
@@ -283,7 +347,7 @@ async fn a_refused_page_does_not_end_the_session() -> TestResult {
 
     let new = pattern(0);
     let change = PageReplacement::new(page, &before, &new)?;
-    emulated.add_fault(refused(WRITE).after(1))?;
+    lose_twice(&emulated, &refused(WRITE), 1)?;
     let written = cause(write(&mut session, from_ref(&change)).await);
     assert!(
         matches!(
@@ -296,8 +360,161 @@ async fn a_refused_page_does_not_end_the_session() -> TestResult {
         "{written:?}"
     );
     let report = write(&mut session, &[change]).await?;
-    assert_eq!(report.verified_pages, [page], "taken the second time");
+    assert_eq!(report.verified_pages, [page], "taken the next time");
     session.exit().await?;
+    Ok(())
+}
+
+/// The 256 bytes at each of these addresses, if the radio hands them over.
+async fn bytes_at<T: Transport>(
+    session: &mut McpSession<'_, T>,
+    addresses: &[u32],
+) -> Vec<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    for address in addresses {
+        let page = Address::new(*address).and_then(|address| Page::new(address, 256));
+        bytes.push(match page {
+            Ok(page) => session.read_page(page).await.ok(),
+            Err(_) => None,
+        });
+    }
+    bytes
+}
+
+/// The line inside the radio has no check value. One other bit in the address
+/// of a write puts the bytes somewhere else, and one in its length takes what
+/// follows for bytes of the page.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_write_that_changes_another_place_is_told() -> TestResult {
+    let emulated = switch_on()?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let mut session = radio.enter_mcp().await?;
+    let page = page_at(0x1_2000)?;
+    let mut held = session.read_page(page).await?;
+
+    let mut findings = Findings::default();
+    let mut numbers = (0..=u8::MAX).cycle();
+    let mut damages = 0;
+    for (part, place) in [(0, 0), (1, 0x80)] {
+        let half = Page::new(Address::new(page.address().as_u32() + place)?, HALF)?;
+        let bits = (1..HEADER_LEN).flat_map(|at| (0..8).map(move |bit| (at, 1 << bit)));
+        for (at, bit) in bits {
+            let mut header = Header::write_request(half);
+            let byte = header.get_mut(at).ok_or("no such byte")?;
+            *byte ^= bit;
+            let fault = Fault::byte_changed(ToRadio, at, *byte).starting_with(&[WRITE]);
+            let what = format!("part {part} with {header:02x?}");
+            // Where the bytes go then, and what lies behind the page.
+            let [_, high, middle, low, _] = header;
+            let start = u32::from_be_bytes([0, high, middle, low]);
+            let mut others = vec![start & !0xFF, page.end()];
+            others.retain(|other| *other != page.address().as_u32());
+
+            let before = bytes_at(&mut session, &others).await;
+            let new = pattern(numbers.next().ok_or("no number")?);
+            let change = PageReplacement::new(page, &held, &new)?;
+            emulated.add_fault(fault.after(part))?;
+            let error = cause(write(&mut session, &[change]).await);
+            findings.equal(&what, emulated.waiting_faults(), &0);
+            findings.equal(&what, session.read_page(page).await, &new);
+            let is_damaged = bytes_at(&mut session, &others).await != before;
+            let is_right = match error {
+                None => !is_damaged,
+                // One part can also have gone to the place of the other one.
+                Some(McpError::DamagedRequest { .. }) => is_damaged || (at, bit) == (3, 0x80),
+                Some(_) => false,
+            };
+            findings.holds(is_right, format!("{what}: damage {is_damaged}, {error:?}"));
+            damages += usize::from(is_damaged);
+            held = new;
+        }
+    }
+    findings.holds(damages > 0, "the radio does not check the address");
+    let _ended = findings.value("the exit", session.exit().await);
+    findings.conclude()
+}
+
+/// Another first byte makes a request to fill or to write the page of the one
+/// to read it. The radio takes the lone [`ACK`]s after it for the bytes.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_read_that_becomes_a_write_is_told() -> TestResult {
+    let emulated = switch_on()?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let mut session = radio.enter_mcp().await?;
+    let whole = page_at(0x1_2000)?;
+    let short = Page::new(whole.address(), 40)?;
+    let changed = |first| Fault::byte_changed(ToRadio, 0, first).starting_with(&[READ]);
+
+    let mut findings = Findings::default();
+    for (page, first) in [(whole, FILL), (short, FILL), (short, WRITE)] {
+        let what = format!("{} of {} bytes", char::from(first), page.len());
+        let held = session.read_page(whole).await?;
+        let change = PageReplacement::new(whole, &held, &pattern(0))?;
+        let _report = write(&mut session, &[change]).await?;
+        emulated.add_fault(changed(first))?;
+        let read = cause(session.read_page(page).await);
+        let is_told = matches!(
+            read,
+            Some(McpError::DamagedRequest { address: 0x1_2000, len }) if len == page.len()
+        );
+        findings.holds(is_told, format!("{what}: {read:?}"));
+        let is_damaged = !pattern(0).starts_with(&session.read_page(page).await?);
+        findings.holds(is_damaged, format!("{what}: the radio took the bytes"));
+    }
+
+    // The bytes for a whole page do not come in time. So the radio keeps the old
+    // ones, and answers nothing more.
+    let held = session.read_page(whole).await?;
+    emulated.add_fault(changed(WRITE))?;
+    let read = session.read_page(whole).await;
+    findings.holds(
+        matches!(read, Err(Error::Timeout { .. })),
+        format!("{read:?}"),
+    );
+    findings.holds(!session.is_ready(), "nothing more is sent");
+    drop(radio);
+    let emulated = switch_off_and_on(emulated)?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let mut session = radio.enter_mcp().await?;
+    findings.equal("the page", session.read_page(whole).await, &held);
+    session.exit().await?;
+    findings.conclude()
+}
+
+/// Only what the radio sends is lost, from any message on. It hears the last
+/// exit, and nobody has to turn it off.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_radio_that_nobody_hears_leaves_programming_mode() -> TestResult {
+    // More answers than the radio gives until then.
+    const ANSWERS: usize = 100;
+
+    let page = page_at(0x1_2000)?;
+    // The page, its confirmation, and those of the two parts of the write.
+    for heard in 0..4 {
+        let emulated = switch_on()?;
+        let mut radio = connect(&emulated, Port::PanelUsb).await?;
+        let mut session = radio.enter_mcp().await?;
+        let held = session.read_page(page).await?;
+        let starts = emulated.starts()?;
+        emulated.add_fault(Fault::lost(ToComputer).after(heard))?;
+        for _ in 1..ANSWERS {
+            emulated.add_fault(Fault::lost(ToComputer))?;
+        }
+        let change = PageReplacement::new(page, &held, &pattern(0))?;
+        let result = write(&mut session, &[change]).await;
+        let Err(Error::Mcp(McpError::Interrupted { source, .. })) = result else {
+            return Err(format!("{heard} answers: {result:?}").into());
+        };
+        assert!(matches!(*source, Error::Timeout { .. }), "{source:?}");
+        assert!(!session.is_ready(), "{heard} answers");
+        assert!(emulated.waiting_faults()? > 0, "every answer was lost");
+        drop(radio);
+        sleep(PORTS_VANISH).await;
+        assert_eq!(emulated.starts()?, starts + 1, "{heard} answers");
+    }
     Ok(())
 }
 
@@ -326,12 +543,13 @@ async fn an_interrupted_change_is_finished_or_taken_back() -> TestResult {
         .map(PageReplacement::reversed)
         .collect();
 
+    let fault = Fault::lost(ToRadio).starting_with(&[WRITE]);
     for lost in 0..6 {
         let mut radio = connect(&emulated, Port::PanelUsb).await?;
         let mut session = radio.enter_mcp().await?;
         let done = lost / 2;
 
-        emulated.add_fault(Fault::lost(ToRadio).starting_with(&[WRITE]).after(lost))?;
+        lose_twice(&emulated, &fault, lost)?;
         let error = cause(write(&mut session, &changes).await);
         assert!(
             matches!(error, Some(McpError::WriteNotTaken { .. })),
@@ -347,7 +565,7 @@ async fn an_interrupted_change_is_finished_or_taken_back() -> TestResult {
             assert_eq!(session.read_page(change.page()).await?, change.expected());
         }
 
-        emulated.add_fault(Fault::lost(ToRadio).starting_with(&[WRITE]).after(lost))?;
+        lose_twice(&emulated, &fault, lost)?;
         let error = cause(write(&mut session, &changes).await);
         assert!(
             matches!(error, Some(McpError::WriteNotTaken { .. })),
@@ -400,7 +618,7 @@ async fn an_interrupted_change_leaves_no_broken_channel() -> TestResult {
         for (number, request) in requests.iter().enumerate() {
             let mut radio = connect(&emulated, Port::PanelUsb).await?;
             let mut session = radio.enter_mcp().await?;
-            emulated.add_fault(Fault::lost(ToRadio).starting_with(request))?;
+            lose_twice(&emulated, &Fault::lost(ToRadio).starting_with(request), 0)?;
             let error = cause(write(&mut session, changes).await);
             let is_told = matches!(error, Some(McpError::WriteNotTaken { .. }));
             findings.holds(is_told, format!("{what}, request {number}: {error:?}"));
@@ -423,6 +641,26 @@ async fn an_interrupted_change_leaves_no_broken_channel() -> TestResult {
             sleep(PORTS_VANISH).await;
         }
     }
+    findings.conclude()
+}
+
+/// A connected radio has to pass this check, too. It takes longer to enter
+/// programming mode than the emulated one, so the entry is late here.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_session_survives_losses() -> TestResult {
+    let emulated = switch_on()?;
+    let endpoint = find_radio(&emulated).await?.endpoint().clone();
+    let before = read_memory(&emulated).await?;
+    let entry = Fault::late(ToRadio, Duration::from_millis(600)).starting_with(ENTER);
+    emulated.add_fault(entry.clone())?;
+    emulated.add_fault(entry)?;
+
+    let mut findings = Findings::default();
+    checks::losses::a_session_survives_losses(&mut emulated.host(), &endpoint, &mut findings)
+        .await?;
+    findings.equal("the late entries", emulated.waiting_faults(), &0);
+    findings.holds(read_memory(&emulated).await? == before, "another page");
     findings.conclude()
 }
 

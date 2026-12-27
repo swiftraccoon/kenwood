@@ -22,9 +22,9 @@ use crate::support::{
 };
 
 /// A line that takes some milliseconds for a frame, so that a call can be
-/// dropped in the middle of one.
+/// dropped in the middle of one. The radio gets it in pieces of 30 bytes.
 #[derive(Debug)]
-struct SlowLine(Connection);
+pub(crate) struct SlowLine(pub(crate) Connection);
 
 impl Transport for SlowLine {
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
@@ -383,8 +383,8 @@ async fn only_the_port_of_menu_984_gets_the_packets() -> TestResult {
         data_band: Band::A,
     };
     assert_eq!(panel.get_tnc_mode().await?, on, "seen at the other port");
-    let beacon = panel.send_aprs_beacon().await;
-    assert!(beacon.is_err(), "the radio sends no beacons: {beacon:?}");
+    let beacons = panel.toggle_aprs_beacons().await;
+    assert!(beacons.is_err(), "the radio sends no beacons: {beacons:?}");
     let (returned, error) = refused(panel, Band::A).await?;
     assert!(matches!(error, Error::KissOnOtherPort), "{error:?}");
     assert!(sends(&emulated, &mut kiss).await?, "it goes on");

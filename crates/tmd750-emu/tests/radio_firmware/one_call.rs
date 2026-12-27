@@ -13,16 +13,16 @@ use kenwood_tmd750::transport::{
 };
 use kenwood_tmd750::types::{Frequency, MemoryChannelAddress, Region, SelectableTncMode};
 use kenwood_tmd750::{
-    Band, Channels, DvGatewayMode, MemoryPart, ResetKind, Setting, TmD750, regions,
+    Band, Change, Channels, DvGatewayMode, MemoryPart, ResetKind, Setting, TmD750, regions,
 };
 use kenwood_transport::{Transport, TransportError};
-use tmd750_emu::radio::{EmulatedHost, EmulatedRadio, Port};
+use tmd750_emu::radio::{Direction, EmulatedHost, EmulatedRadio, Fault, Port};
 
 use crate::checks::lists;
 use crate::checks::one_call::{self, changed_in, regions_with};
 use crate::support::{
-    Failure, Findings, Numbered, TestResult, connect, differences, find_radio, gps_receiver,
-    packet, paired, read_memory, received, switch_on, write_memory,
+    Failure, Findings, Numbered, PORTS_VANISH, TestResult, connect, differences, find_radio,
+    gps_receiver, packet, paired, read_memory, received, switch_on, write_memory,
 };
 
 /// The name of the port that stands in for the one of the main unit.
@@ -119,6 +119,7 @@ macro_rules! leaves_no_trace {
 leaves_no_trace! {
     a_call_is_dropped_anywhere,
     a_signal_stops_a_call,
+    a_slow_display_does_not_end_a_call,
     settings_are_changed_in_direct_mode,
 }
 
@@ -148,6 +149,37 @@ async fn a_call_waits_after_a_session_of_the_program() -> TestResult {
     control.reset(ResetKind::Vfo).await?;
     drop(control);
     let _gain = radio.read_setting(Setting::VoxGain).await?;
+    Ok(())
+}
+
+/// From the middle of a backup on, nothing that the radio sends arrives. The
+/// call gives up, and the radio hears its last exit and starts again. So the
+/// next call works, and nobody has to turn the radio off.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_call_works_after_one_that_got_no_more_answers() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let file = files.path().join("before.d750");
+    let emulated = switch_on()?;
+    let mut radio = find_radio(&emulated).await?;
+    emulated.add_fault(Fault::lost(Direction::ToComputer).after(1_000))?;
+    for _ in 1..100 {
+        emulated.add_fault(Fault::lost(Direction::ToComputer))?;
+    }
+    let error = radio.back_up(&file).await.err().ok_or("no more answers")?;
+    assert!(matches!(error.failure(), CallFailure::CutOff), "{error}");
+    assert!(!file.exists(), "there is no part of a backup");
+
+    // The rest of the faults must not happen to the next call.
+    tokio::time::sleep(PORTS_VANISH).await;
+    let mut port = emulated.connect(Port::PanelUsb).await?;
+    while emulated.waiting_faults()? > 0 {
+        port.write(b"ID\r").await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(port);
+    let _held = radio.back_up(&file).await?;
+    assert!(file.exists(), "the whole backup");
     Ok(())
 }
 
@@ -310,7 +342,8 @@ fn lists_in_a_reset() -> [(&'static str, Vec<Region>, bool); 5] {
 }
 
 /// Everything that a reset erases is in the file that was saved before, and
-/// comes back from there.
+/// comes back from there. APRS mode, in which the radio transmits by itself,
+/// comes back when that is allowed.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_reset_is_taken_back_with_its_backup() -> TestResult {
@@ -357,8 +390,14 @@ async fn a_reset_is_taken_back_with_its_backup() -> TestResult {
             assert_eq!(held.parts(), MemoryPart::ALL, "{kind}: the file");
             &LISTS
         };
-        let _report = radio
+        let report = radio
             .restore_with(file("reset"), file("held"), parts)
+            .await?;
+        let kept: Vec<Setting> = report.kept().iter().map(Difference::setting).collect();
+        assert_eq!(kept, [Setting::TncMode], "{kind}: {report}");
+        let allowed = report.kept().iter().filter_map(Difference::to_change);
+        let _report = radio
+            .change_settings(file("kept"), allowed.map(Change::allow_transmit))
             .await?;
         let restored = radio.read_memory(&regions_with(&LISTS)).await?;
         let changed = changed_in(&filled, &restored, &regions_with(&LISTS))?;

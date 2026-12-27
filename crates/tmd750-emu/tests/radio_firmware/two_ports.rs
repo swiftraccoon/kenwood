@@ -4,13 +4,14 @@
 
 use std::time::Duration;
 
+use kenwood_tmd750::protocol::mcp::ENTER;
 use kenwood_tmd750::types::{
     Address, AprsCallsign, Band, BeaconMethod, CurrentMemorySelector, Frequency,
     MemoryChannelAddress, SelectableMode, SelectableTncMode, SquelchLevel, TuningMode, VolumeLevel,
 };
 use kenwood_tmd750::{Error, Setting, regions};
-use kenwood_transport::Transport;
-use tmd750_emu::radio::{Connection, Port};
+use kenwood_transport::{Transport, TransportError};
+use tmd750_emu::radio::{Connection, Direction, Fault, Port};
 use tokio::time::sleep;
 
 use crate::checks::tuning::fm;
@@ -205,6 +206,53 @@ async fn a_session_begins_after_another_program_set_the_volume() -> TestResult {
             if let Some(mut session) = findings.value(&what, radio.enter_mcp().await) {
                 let _page = findings.value(&what, session.read_page(page).await);
                 let _ended = findings.value(&what, session.exit().await);
+            }
+        }
+    }
+    findings.conclude()
+}
+
+/// The radio can send its answer to the line of the other program to this port,
+/// before it enters programming mode, and the reply to the entry to the other
+/// port. When that line comes after the entry, the entry is late, because a
+/// real radio takes longer for it than the emulated one.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_session_begins_while_another_program_sends_a_line() -> TestResult {
+    const LATE: Duration = Duration::from_millis(600);
+
+    let page = regions::writable_page_for(Address::new(0x1_2000)?).ok_or("no such page")?;
+    let mut findings = Findings::default();
+    // The first one is not understood, and the second one not available.
+    for line in [&b"\0ID\r"[..], b"AI\r"] {
+        for ms in 0..=12 {
+            let wait = Duration::from_millis(ms);
+            for is_first in [true, false] {
+                let emulated = switch_on()?;
+                let mut other = emulated.connect(Port::Bluetooth).await?;
+                let mut radio = connect(&emulated, Port::PanelUsb).await?;
+                if is_first {
+                    other.write(line).await?;
+                    sleep(wait).await;
+                } else {
+                    let entry = Fault::late(Direction::ToRadio, LATE).starting_with(ENTER);
+                    emulated.add_fault(entry)?;
+                }
+                let send_later = async {
+                    if !is_first {
+                        sleep(LATE + wait).await;
+                        other.write(line).await?;
+                    }
+                    Ok::<(), TransportError>(())
+                };
+                let (entered, sent) = tokio::join!(radio.enter_mcp(), send_later);
+                sent?;
+                let order = if is_first { "before" } else { "after" };
+                let what = format!("{} {ms} ms {order} the entry", line.escape_ascii());
+                if let Some(mut session) = findings.value(&what, entered) {
+                    let _page = findings.value(&what, session.read_page(page).await);
+                    let _ended = findings.value(&what, session.exit().await);
+                }
             }
         }
     }

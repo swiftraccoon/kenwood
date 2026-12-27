@@ -57,7 +57,7 @@ dstar-station = { path = "../dstar-station" }
 flate2 = "1.1.10"
 kiss-link = { path = "../kiss-link" }
 kiss-tnc = { path = "../kiss-tnc" }
-mmdvm = { path = "../mmdvm", default-features = false, features = ["probe"] }
+mmdvm = { path = "../mmdvm", default-features = false, features = ["dstar", "probe"] }
 nmea-codec = { path = "../nmea-codec" }
 tmd750-fw = { path = "../tmd750-fw", features = ["testing"] }
 # A clock that tests move, so that a session takes only its computing time.

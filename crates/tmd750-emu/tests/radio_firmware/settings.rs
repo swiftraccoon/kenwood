@@ -84,7 +84,7 @@ async fn a_new_radio_holds_the_factory_defaults() -> TestResult {
 
 /// Switch on a radio, and store a frequency in the channel Pri, without which
 /// Priority Scan cannot be turned on.
-async fn prepared_radio() -> Result<(EmulatedRadio, Settings), Failure> {
+pub(crate) async fn prepared_radio() -> Result<(EmulatedRadio, Settings), Failure> {
     let emulated = switch_on()?;
     let new = read_memory(&emulated).await?;
     let mut channels = Channels::read(&new)?;

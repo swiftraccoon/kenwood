@@ -21,7 +21,7 @@ use kenwood_tmd750::types::{
     OperatingMode, Place, Profile, RealTimeClock, Region, SelectableMode, ShiftDirection,
     TransmitSetting, TuningMode,
 };
-use kenwood_tmd750::{Channels, Configuration, Error, ProtocolError};
+use kenwood_tmd750::{Channels, Configuration, Error, ProtocolError, Setting};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::{EmulatedRadio, Port};
 
@@ -132,7 +132,8 @@ async fn a_recorded_voice_message_keeps_its_changes() -> TestResult {
     Ok(())
 }
 
-/// Write what `change` changes, without a look at the memory after that.
+/// Write what `change` changes, without a look at the memory after that. This
+/// goes over Bluetooth, because in Terminal Mode the USB port is a modem.
 async fn change(
     emulated: &EmulatedRadio,
     memory: &mut Configuration,
@@ -142,7 +143,7 @@ async fn change(
     change(&mut changed)?;
     let pages = memory.replacements(&changed)?;
     *memory = changed;
-    let mut radio = connect(emulated, Port::PanelUsb).await?;
+    let mut radio = connect(emulated, Port::Bluetooth).await?;
     let mut session = radio.enter_mcp().await?;
     let _report = session
         .compare_exchange_pages(&pages, |_page| async { Ok(()) }, |_progress| async {})
@@ -156,8 +157,8 @@ async fn change(
 
 /// The destination that the radio shows for the band of its DV Gateway: a digit
 /// or letter for its kind, and its text.
-async fn shown_destination(emulated: &EmulatedRadio, port: Port) -> Result<String, Failure> {
-    let mut port = emulated.connect(port).await?;
+async fn shown_destination(emulated: &EmulatedRadio) -> Result<String, Failure> {
+    let mut port = emulated.connect(Port::Bluetooth).await?;
     port.write(b"FO 0\r").await?;
     let answer = String::from_utf8(received(&mut port).await?)?;
     drop(port);
@@ -165,22 +166,38 @@ async fn shown_destination(emulated: &EmulatedRadio, port: Port) -> Result<Strin
     Ok(fields.join(" "))
 }
 
+/// Sets the destination of one mode of the DV Gateway.
+type SetDestination = fn(&mut GatewayDestinations, &GatewayDestination);
+
+/// Each mode in a profile of its own. The command `FO` reports the words of the
+/// Reflector menu as the kinds 9 to D, and another destination as 8.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn the_gateway_uses_the_stored_destinations() -> TestResult {
-    const PROFILE: Profile = Profile::PmOff;
-    let emulated = switch_on()?;
-    let mut memory = read_memory(&emulated).await?;
-    let new = GatewayDestinations::read(&memory, PROFILE)?;
-    let cq = GatewayDestination::Callsign("CQCQCQ".parse()?);
-    assert_eq!(new.direct().as_ref(), Some(&cq), "of a new radio");
-    assert_eq!(new.repeater_terminal().as_ref(), Some(&cq));
-
+    /// Menus 650 and 670 with the byte between them, and what a new radio shows.
+    const MODES: [(Profile, [u8; 3], &str, SetDestination); 3] = [
+        (
+            Profile::PmOff,
+            [2, 0, 0], // Terminal Mode, Reflector TERM Mode
+            "9 CQCQCQ",
+            GatewayDestinations::set_reflector_terminal,
+        ),
+        (
+            Profile::Pm1,
+            [2, 0, 1], // Terminal Mode, Repeater TERM Mode
+            "9 CQCQCQ",
+            GatewayDestinations::set_repeater_terminal,
+        ),
+        (
+            Profile::Pm5,
+            [1, 0, 0], // Direct Mode
+            "8 CQCQCQ",
+            GatewayDestinations::set_direct,
+        ),
+    ];
     let link = |name: &str| Ok::<_, Failure>(GatewayDestination::Link(name.parse()?));
     let call = |name: &str| Ok::<_, Failure>(GatewayDestination::Callsign(name.parse()?));
-    let mut findings = Findings::default();
-    for (destination, shown) in [
-        (GatewayDestination::UseReflector, "9 CQCQCQ"),
+    let destinations = [
         (link("REF030C")?, "A REF030CL"),
         (link("DCS001Z")?, "A DCS001ZL"),
         (link("XRF757A")?, "A XRF757AL"),
@@ -190,31 +207,45 @@ async fn the_gateway_uses_the_stored_destinations() -> TestResult {
         (GatewayDestination::ReflectorInfo, "D        I"),
         (call("W1AW")?, "8 W1AW"),
         (call("/W1ABC B")?, "8 /W1ABC B"),
-    ] {
+        (GatewayDestination::UseReflector, "9 CQCQCQ"),
+    ];
+    let emulated = switch_on()?;
+    let mut memory = read_memory(&emulated).await?;
+    let mut findings = Findings::default();
+    for (profile, menus, new, set) in MODES {
+        let of_new = GatewayDestinations::read(&memory, profile)?;
+        assert_eq!(of_new.direct(), Some(call("CQCQCQ")?), "{profile}");
+        let use_reflector = Some(GatewayDestination::UseReflector);
+        assert_eq!(of_new.repeater_terminal(), use_reflector, "{profile}");
+        assert_eq!(of_new.reflector_terminal(), use_reflector, "{profile}");
         change(&emulated, &mut memory, |memory| {
-            put(memory, 0x5_1000, &[1])?; // Direct Mode
-            let mut destinations = GatewayDestinations::read(memory, PROFILE)?;
-            destinations.set_direct(&destination);
-            Ok(destinations.store(memory)?)
+            memory.change_settings([Setting::ActiveProfile.to(profile)?])?;
+            put(memory, 0x5_1000 + profile.offset(), &menus)
         })
         .await?;
-        let found = shown_destination(&emulated, Port::PanelUsb).await;
-        findings.equal(&destination, found, &shown.to_owned());
+        let found = shown_destination(&emulated).await;
+        findings.equal(format!("{profile} of a new radio"), found, &new.to_owned());
+
+        for (destination, shown) in &destinations {
+            change(&emulated, &mut memory, |memory| {
+                let mut stored = GatewayDestinations::read(memory, profile)?;
+                set(&mut stored, destination);
+                Ok(stored.store(memory)?)
+            })
+            .await?;
+            let found = shown_destination(&emulated).await;
+            let what = format!("{profile}: {destination}");
+            findings.equal(what, found, &(*shown).to_owned());
+        }
     }
     let stored = read_memory(&emulated).await?;
-    let stored = GatewayDestinations::read(&stored, PROFILE)?;
-    assert_eq!(stored, GatewayDestinations::read(&memory, PROFILE)?);
-
-    change(&emulated, &mut memory, |memory| {
-        put(memory, 0x5_1000, &[2, 0, 1])?; // Terminal Mode, Repeater TERM Mode
-        let mut destinations = GatewayDestinations::read(memory, PROFILE)?;
-        destinations.set_repeater_terminal(&link("REF030C")?);
-        Ok(destinations.store(memory)?)
-    })
-    .await?;
-    // The USB port of the panel is a modem now. The kind is always the same.
-    let found = shown_destination(&emulated, Port::Bluetooth).await;
-    findings.equal("Repeater TERM Mode", found, &"9 REF030CL".to_owned());
+    for (profile, ..) in MODES {
+        assert_eq!(
+            GatewayDestinations::read(&stored, profile)?,
+            GatewayDestinations::read(&memory, profile)?,
+            "{profile}"
+        );
+    }
     findings.conclude()
 }
 

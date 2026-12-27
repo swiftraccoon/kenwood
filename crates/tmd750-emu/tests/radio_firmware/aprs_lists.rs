@@ -1,6 +1,7 @@
 //! The APRS stations and messages that the radio received: the firmware decodes
 //! and stores the packets, and the library reads the lists and changes them.
 
+use std::iter;
 use std::time::Duration;
 
 use ax25_codec::Ax25Packet;
@@ -49,9 +50,8 @@ async fn listening_radio() -> Result<EmulatedRadio, Failure> {
     Ok(emulated)
 }
 
-/// Set the clock and turn on APRS mode. After a programming session, neither is
-/// as it was.
-async fn listen(emulated: &EmulatedRadio) -> TestResult {
+/// Set the clock, which every start sets back, and turn on APRS mode.
+pub(crate) async fn listen(emulated: &EmulatedRadio) -> TestResult {
     let mut radio = connect(emulated, Port::PanelUsb).await?;
     radio.set_real_time_clock(clock(0)?).await?;
     radio.set_tnc_mode(SelectableTncMode::Aprs, Band::A).await?;
@@ -59,7 +59,7 @@ async fn listen(emulated: &EmulatedRadio) -> TestResult {
 }
 
 /// Let the radio receive packets, one after the other.
-async fn hear<'a>(
+pub(crate) async fn hear<'a>(
     emulated: &EmulatedRadio,
     packets: impl IntoIterator<Item = &'a str>,
 ) -> TestResult {
@@ -72,7 +72,7 @@ async fn hear<'a>(
 }
 
 /// The packets that the radio has transmitted since the last call.
-fn transmitted(emulated: &EmulatedRadio) -> Result<Vec<String>, Failure> {
+pub(crate) fn transmitted(emulated: &EmulatedRadio) -> Result<Vec<String>, Failure> {
     let packets = emulated.take_sent_packets()?;
     packets
         .iter()
@@ -92,7 +92,7 @@ async fn read(emulated: &EmulatedRadio, regions: &[Region]) -> Result<Configurat
 }
 
 /// Read both lists.
-async fn read_lists(emulated: &EmulatedRadio) -> Result<Configuration, Failure> {
+pub(crate) async fn read_lists(emulated: &EmulatedRadio) -> Result<Configuration, Failure> {
     let regions = [AprsStations::regions(), AprsMessages::regions()];
     read(emulated, &regions.concat()).await
 }
@@ -754,7 +754,7 @@ async fn a_new_entry_drops_the_oldest_of_a_full_list() -> TestResult {
     let messages = AprsMessages::read(&found)?;
     let texts: Vec<String> = messages.iter().map(AprsMessage::text).collect();
     let expected = (0..99).map(|number| format!("M{number}"));
-    let expected = std::iter::once("new".to_owned()).chain(expected);
+    let expected = iter::once("new".to_owned()).chain(expected);
     assert_eq!(texts, expected.collect::<Vec<_>>(), "the messages");
 
     // The oldest is a message to this station now, and nobody has read it.

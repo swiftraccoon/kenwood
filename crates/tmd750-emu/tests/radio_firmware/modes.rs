@@ -1,24 +1,27 @@
 //! The modes that a setting turns on, and which ports take commands in them.
 
 use std::fmt::Debug;
+use std::time::Duration;
 
 use kenwood_tmd750::settings::Difference;
 use kenwood_tmd750::transport::Interface;
 use kenwood_tmd750::types::{
-    BandControl, BandDisplay, MemoryChannelAddress, PowerLevel, SelectableMode, SquelchLevel,
-    StepCount, StepDirection, TuningMode,
+    BandControl, BandDisplay, CurrentMemorySelector, Frequency, MemoryChannelAddress, PowerLevel,
+    SelectableMode, SquelchLevel, StepCount, StepDirection, TuningMode,
 };
 use kenwood_tmd750::{Band, DvGatewayMode, Error, ProtocolError, Radio, Setting, TmD750};
-use tmd750_emu::radio::{EmulatedRadio, Port};
+use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
+use tokio::time::{sleep, timeout};
 
 use crate::checks::commands::BANDS;
 use crate::checks::random::settled;
 use crate::checks::tuning::fm;
 use crate::engine::{ON_BAND_A, SHORT, terminal_mode};
 use crate::one_call::BothPorts;
+use crate::settings::prepared_radio;
 use crate::support::{
     Failure, Findings, PORTS_VANISH, TestResult, change_settings, connect, find_radio, paired,
-    switch_off_and_on, switch_on,
+    read_memory, switch_off_and_on, switch_on,
 };
 
 /// Each port, and the interface that it is.
@@ -39,7 +42,7 @@ async fn takes_commands(emulated: &EmulatedRadio, port: Port) -> Result<bool, Fa
 
 /// Compare what [`port_taken_by`](kenwood_tmd750::Settings::port_taken_by) says
 /// about both ports with what the radio does.
-async fn check_ports(emulated: &EmulatedRadio, what: &str) -> TestResult {
+pub(crate) async fn check_ports(emulated: &EmulatedRadio, what: &str) -> TestResult {
     let settings = find_radio(emulated).await?.read_settings().await?;
     // The emulated radio takes commands there also while the menu says Off.
     let plan = settings.plan([Setting::Bluetooth.to("On")?])?;
@@ -70,6 +73,49 @@ async fn direct_mode_takes_no_port() -> TestResult {
     check_ports(&emulated, "Direct Mode").await
 }
 
+/// Check that the radio itself has refused a command.
+fn refused<T: Debug>(findings: &mut Findings, what: &str, result: &Result<T, Error>) {
+    let is_refused = matches!(
+        result,
+        Err(Error::Protocol(ProtocolError::NotAvailable { .. }))
+    );
+    findings.holds(is_refused, format!("{what}: {result:?}"));
+}
+
+/// Check that a program can read the bands and the channels, but not change
+/// them.
+async fn check_nothing_changes(
+    radio: &mut Radio<Connection>,
+    what: &str,
+    findings: &mut Findings,
+) -> TestResult {
+    let (channel, tuning) = (MemoryChannelAddress::regular(21)?, fm(145_500_000)?);
+    let before = radio.read_status().await?;
+    for band in BANDS {
+        let what = format!("{what}, band {band}");
+        let _record = findings.value(&what, radio.get_channel_record(band).await);
+        refused(findings, &what, &radio.tune(band, &tuning).await);
+        let changed = radio.set_frequency(band, tuning.frequency).await;
+        refused(findings, &what, &changed);
+        let changed = radio.set_tuning_mode(band, TuningMode::Vfo).await;
+        refused(findings, &what, &changed);
+        let changed = radio.set_operating_mode(band, SelectableMode::Fm).await;
+        refused(findings, &what, &changed);
+        let changed = radio.set_power_level(band, PowerLevel::Low).await;
+        refused(findings, &what, &changed);
+        let changed = radio.set_attenuator(band, true).await;
+        refused(findings, &what, &changed);
+    }
+    let written = radio.write_memory_channel(channel, tuning).await;
+    refused(findings, what, &written);
+    let cleared = radio.clear_memory_channel(channel).await;
+    refused(findings, what, &cleared);
+    findings.equal(what, radio.get_memory_channel(channel).await, &None);
+    let after = radio.read_status().await.map(|status| settled(&status));
+    findings.equal(what, after, &settled(&before));
+    Ok(())
+}
+
 /// The radio refuses to tune its bands and to change its channels while the DV
 /// Gateway is on. The mode goes on, and everything can be read.
 #[tokio::test(start_paused = true)]
@@ -80,18 +126,9 @@ async fn the_dv_gateway_refuses_changes_of_bands_and_channels() -> TestResult {
         ptt: Band::B,
     };
 
-    fn refused<T: Debug>(findings: &mut Findings, what: &str, result: &Result<T, Error>) {
-        let is_refused = matches!(
-            result,
-            Err(Error::Protocol(ProtocolError::NotAvailable { .. }))
-        );
-        findings.holds(is_refused, format!("{what}: {result:?}"));
-    }
-
     let direct = switch_on()?;
     change_settings(&direct, [Setting::DvGatewayMode.to("Direct Mode")?]).await?;
     let terminal = terminal_mode().await?;
-    let (channel, tuning) = (MemoryChannelAddress::regular(21)?, fm(145_500_000)?);
     let mut findings = Findings::default();
     for (emulated, gateway) in [
         (direct, DvGatewayMode::Direct),
@@ -100,29 +137,12 @@ async fn the_dv_gateway_refuses_changes_of_bands_and_channels() -> TestResult {
         let mut radio = connect(&emulated, Port::Bluetooth).await?;
         let before = radio.read_status().await?;
         assert_eq!(before.gateway(), gateway);
+        let what = format!("{gateway:?}");
+        check_nothing_changes(&mut radio, &what, &mut findings).await?;
         for band in BANDS {
-            let what = format!("{gateway:?}, band {band}");
-            let _record = findings.value(&what, radio.get_channel_record(band).await);
-            refused(&mut findings, &what, &radio.tune(band, &tuning).await);
-            let changed = radio.set_frequency(band, tuning.frequency).await;
-            refused(&mut findings, &what, &changed);
-            let changed = radio.set_tuning_mode(band, TuningMode::Vfo).await;
-            refused(&mut findings, &what, &changed);
-            let changed = radio.set_operating_mode(band, SelectableMode::Fm).await;
-            refused(&mut findings, &what, &changed);
-            let changed = radio.set_power_level(band, PowerLevel::Low).await;
-            refused(&mut findings, &what, &changed);
             let changed = radio.set_squelch(band, SquelchLevel::new(3)?).await;
             refused(&mut findings, &what, &changed);
-            let changed = radio.set_attenuator(band, true).await;
-            refused(&mut findings, &what, &changed);
         }
-        let what = format!("{gateway:?}");
-        let written = radio.write_memory_channel(channel, tuning).await;
-        refused(&mut findings, &what, &written);
-        let cleared = radio.clear_memory_channel(channel).await;
-        refused(&mut findings, &what, &cleared);
-        findings.equal(&what, radio.get_memory_channel(channel).await, &None);
         refused(&mut findings, &what, &radio.transmit(Band::A).await);
         let after = radio.read_status().await.map(|status| settled(&status));
         findings.equal(&what, after, &settled(&before));
@@ -171,6 +191,62 @@ async fn the_band_of_the_dv_gateway_stays_hidden_until_a_restart() -> TestResult
     let _done = findings.value("band A", radio.set_band_control(ON_BAND_A).await);
     let shown = radio.set_band_display(BandDisplay::Dual).await;
     let _done = findings.value("both bands", shown);
+    findings.conclude()
+}
+
+/// Wait until band B is on the priority channel, or no longer on it.
+async fn band_b_goes(radio: &mut Radio<Connection>, to_priority: bool) -> TestResult {
+    let priority = CurrentMemorySelector::Address(MemoryChannelAddress::Priority);
+    let gone = async {
+        while (radio.get_current_channel(Band::B).await? == Some(priority)) != to_priority {
+            sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    };
+    timeout(Duration::from_secs(10), gone).await?
+}
+
+/// Priority Scan takes band B to the channel Pri while that is busy. Until it
+/// is back, the radio refuses to change either band.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_busy_priority_channel_refuses_changes_of_both_bands() -> TestResult {
+    let (emulated, _settings) = prepared_radio().await?;
+    change_settings(&emulated, [Setting::PriorityScan.to("On")?]).await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    radio
+        .set_frequency(Band::B, Frequency::new(446_000_000)?)
+        .await?;
+    let before = radio.read_status().await?;
+    let mut findings = Findings::default();
+
+    // An open squelch makes every channel busy.
+    radio.set_squelch(Band::B, SquelchLevel::OPEN).await?;
+    band_b_goes(&mut radio, true).await?;
+    let on_priority = radio.read_status().await?;
+    assert_eq!(on_priority.control_band(), Band::B, "the control band");
+    check_nothing_changes(&mut radio, "on Pri", &mut findings).await?;
+
+    radio
+        .set_squelch(Band::B, before.band(Band::B).squelch())
+        .await?;
+    band_b_goes(&mut radio, false).await?;
+    let after = radio.read_status().await.map(|status| settled(&status));
+    findings.equal("afterwards", after, &settled(&before));
+    for band in BANDS {
+        let changed = radio.set_operating_mode(band, SelectableMode::Nfm).await;
+        let _done = findings.value(format!("afterwards, band {band}"), changed);
+    }
+
+    // Band B loses its frequency when the radio starts again meanwhile.
+    radio.set_squelch(Band::B, SquelchLevel::OPEN).await?;
+    band_b_goes(&mut radio, true).await?;
+    drop(radio);
+    let _memory = read_memory(&emulated).await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let found = radio.get_frequency(Band::B).await;
+    let lowest = Frequency::new(440_000_000)?;
+    findings.equal("after programming mode", found, &lowest);
     findings.conclude()
 }
 
@@ -270,7 +346,7 @@ async fn mass_storage_is_ended_over_bluetooth() -> TestResult {
     let drive = Setting::UsbFunction.to("Mass Storage")?.allow_disconnect();
     change_settings(&emulated, [drive]).await?;
     // The call has not waited for the radio, which starts again.
-    tokio::time::sleep(PORTS_VANISH).await;
+    sleep(PORTS_VANISH).await;
     drop(emulated.connect(Port::Bluetooth).await?);
 
     let mut radio = TmD750::with_host(emulated.host(), paired()?);

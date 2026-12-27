@@ -7,7 +7,7 @@ use std::time::Duration;
 use kenwood_tmd750::types::{
     Band, Frequency, MemoryChannelAddress, SelectableTncMode, StepCount, StepDirection, TuningMode,
 };
-use kenwood_tmd750::{Error, Radio};
+use kenwood_tmd750::{Error, Radio, Setting};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::{Connection, EmulatedRadio, Key, Port};
 use tokio::time::{Instant, sleep, timeout};
@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep, timeout};
 use crate::checks::tuning::fm;
 use crate::engine::ON_BAND_A;
 use crate::support::{
-    Failure, Findings, TestResult, connect, received, switch_off_and_on, switch_on,
+    Failure, Findings, TestResult, change_settings, connect, received, switch_off_and_on, switch_on,
 };
 
 /// The answer to `ID`.
@@ -185,6 +185,56 @@ async fn a_click_of_the_dial_before_a_command_ends_all_answers() -> TestResult {
         sleep(Duration::from_millis(10)).await;
         assert_eq!(ask(&mut usb, line).await?, b"", "{line}");
         assert_eq!(ask(&mut usb, "ID").await?, b"", "{line}");
+    }
+    Ok(())
+}
+
+/// Send a line, and after each answer the one that undoes it, with a growing
+/// pause between them. Returns how many times the radio has answered when it
+/// stops, and `None` when it still does after `rounds`.
+async fn rounds_until_silence(
+    connection: &mut Connection,
+    [line, undo]: [&str; 2],
+    rounds: u64,
+) -> Result<Option<u64>, Failure> {
+    for round in 0..rounds {
+        sleep(Duration::from_millis(round % 200)).await;
+        if answer(connection, line).await.is_err() {
+            return Ok(Some(round));
+        }
+        let _undone = answer(connection, undo).await?;
+    }
+    Ok(None)
+}
+
+/// With WX Alert on, the radio leaves the frequency of band B for a moment
+/// again and again, to listen to a weather channel. No reply tells about that
+/// moment. Each of these commands can end all answers then, when band B is the
+/// control band. With band A as the control band none does, and band B can
+/// still transmit.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_command_during_a_watch_of_band_b_can_end_all_answers() -> TestResult {
+    let channel = format!("ME 025,{}", record(145_000_000));
+    for lines in [["TX", "RX"], ["TN 1,0", "TN 0,0"], ["ME 025,", &channel]] {
+        let [line, _undo] = lines;
+        let emulated = switch_on()?;
+        change_settings(&emulated, [Setting::WxAlert.to("On")?]).await?;
+        let mut usb = emulated.connect(Port::PanelUsb).await?;
+        expect_echoes(&mut usb, &[&channel, "BC 0,1"]).await?;
+        let with_a = rounds_until_silence(&mut usb, lines, 200).await?;
+        assert_eq!(with_a, None, "{line} with band A as the control band");
+
+        expect_echoes(&mut usb, &["BC 1,1"]).await?;
+        let with_b = rounds_until_silence(&mut usb, lines, 400).await?;
+        let rounds = with_b.ok_or_else(|| format!("{line} is always answered"))?;
+        println!("{line}: no answer after {rounds} rounds");
+        assert_eq!(ask(&mut usb, "ID").await?, b"", "{line}");
+        drop(usb);
+
+        let emulated = switch_off_and_on(emulated)?;
+        let mut usb = emulated.connect(Port::PanelUsb).await?;
+        assert_eq!(ask(&mut usb, "ID").await?, ALIVE, "{line}");
     }
     Ok(())
 }
