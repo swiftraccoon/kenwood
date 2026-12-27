@@ -10,7 +10,7 @@ use std::time::Duration;
 use kenwood_tmd750::memory::MenuFieldId;
 use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
 use kenwood_tmd750::radio::readiness::ControlHost;
-use kenwood_tmd750::transport::SerialCandidate;
+use kenwood_tmd750::transport::{Endpoint, SerialCandidate};
 use kenwood_tmd750::types::{
     Address, Band, BandControl, BandDisplay, BeaconMethod, CatChannelRecord,
     CatMemoryChannelRecord, CurrentMemorySelector, Frequency, MemoryChannelAddress, OperatingMode,
@@ -18,17 +18,18 @@ use kenwood_tmd750::types::{
     StepSize, Tuning, TuningMode, VolumeLevel,
 };
 use kenwood_tmd750::{
-    CatLine, Error, McpError, ProtocolError, Radio, Response, StatusEvent, TmD750, regions, tm_d750,
+    CatLine, Error, McpError, ProtocolError, Radio, Response, Setting, StatusEvent, TmD750,
+    regions, tm_d750,
 };
 use kenwood_transport::{Transport, TransportError};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Key, Port};
 use tokio::time::Instant;
 
-use crate::channels::plain;
-use crate::lists::repeater;
+use crate::checks::lists::repeater;
+use crate::checks::records::plain;
 use crate::support::{
-    Failure, Findings, TestResult, connect, find_radio, read_memory, received, switch_on,
-    write_memory,
+    Failure, Findings, TestResult, change_settings, connect, find_radio, read_memory, received,
+    switch_on, write_memory,
 };
 
 /// Band A has both roles.
@@ -574,6 +575,21 @@ async fn refused_transmissions_leave_the_radio_receiving() -> TestResult {
     findings.conclude()
 }
 
+/// Menu 110 keeps the radio from transmitting, whatever the command.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn tx_inhibit_refuses_every_transmission() -> TestResult {
+    let emulated = switch_on()?;
+    change_settings(&emulated, [Setting::TxInhibit.to("On")?]).await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    radio.set_band_control(ON_BAND_A).await?;
+    let mut findings = Findings::default();
+    for hz in [145_000_000, 223_500_000, 440_000_000] {
+        check_transmission(&mut findings, &mut radio, &plain(hz)?, false).await?;
+    }
+    findings.conclude()
+}
+
 /// The next call ends the transmission of a dropped one.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
@@ -784,13 +800,14 @@ impl ControlHost for OpenPort {
 
     fn open(
         &mut self,
-        endpoint: &SerialCandidate,
+        endpoint: &Endpoint,
         _baud: NonZeroU32,
-    ) -> Result<Connection, TransportError> {
-        self.connection.take().ok_or_else(|| TransportError::Open {
-            path: endpoint.path.clone(),
+    ) -> impl Future<Output = Result<Connection, TransportError>> + Send {
+        let connection = self.connection.take();
+        std::future::ready(connection.ok_or_else(|| TransportError::Open {
+            path: endpoint.name().to_owned(),
             source: io::ErrorKind::NotFound.into(),
-        })
+        }))
     }
 
     fn now(&self) -> Duration {

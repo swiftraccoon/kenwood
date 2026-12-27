@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use kenwood_tmd750::memory::MenuFieldId;
+use kenwood_tmd750::memory::{ChangedPage, MenuFieldId};
 use kenwood_tmd750::protocol::mcp::{ACK, FILL};
 use kenwood_tmd750::types::{
     Address, Band, Frequency, PowerLevel, SelectableMode, SquelchLevel, TuningMode, VolumeLevel,
@@ -11,6 +11,7 @@ use kenwood_tmd750::{DvGatewayMode, McpProbeOutcome, PageReplacement, Profile, R
 use kenwood_transport::Transport;
 use tmd750_emu::radio::Port;
 
+use crate::checks::one_call::SQUELCH_LEVELS;
 use crate::support::{
     PORTS_VANISH, TestResult, connect, differences, read_memory, received, switch_off_and_on,
     switch_on, write, write_memory,
@@ -192,6 +193,27 @@ async fn the_knobs_set_squelch_and_volume_at_every_start() -> TestResult {
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
     assert_eq!(radio.get_squelch(Band::A).await?, by_knob, "from the knob");
     assert_eq!(radio.get_volume(Band::B).await?, loud, "from the knob");
+    Ok(())
+}
+
+/// The memory has the squelch levels that the knobs set, and not the volume.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn the_knobs_change_the_squelch_levels_in_the_memory() -> TestResult {
+    let emulated = switch_on()?;
+    let before = read_memory(&emulated).await?;
+    let radio = connect(&emulated, Port::PanelUsb).await?;
+    for band in [Band::A, Band::B] {
+        emulated.turn_squelch_knob(band, SquelchLevel::new(17)?)?;
+        emulated.turn_volume_knob(band, VolumeLevel::new(123)?)?;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(radio);
+    let after = read_memory(&emulated).await?;
+    let changed = before.diff(&after)?;
+    let changed = changed.pages().iter().flat_map(ChangedPage::changes);
+    let addresses: Vec<u32> = changed.map(|byte| byte.address().as_u32()).collect();
+    assert_eq!(addresses, SQUELCH_LEVELS);
     Ok(())
 }
 

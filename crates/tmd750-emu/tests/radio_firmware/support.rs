@@ -1,24 +1,24 @@
-//! What the tests share: a radio, its memory, and a list of differences.
+//! What the tests share: a radio and its memory.
 
-use std::fmt::{Debug, Display};
+use std::convert::Infallible;
+use std::io;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use ax25_codec::Ax25Packet;
 use kenwood_tmd750::memory::ChangedPage;
 use kenwood_tmd750::radio::McpSession;
+use kenwood_tmd750::transport::Endpoint;
 use kenwood_tmd750::types::Region;
 use kenwood_tmd750::{
     Change, Configuration, McpCompareExchangeReport, PageReplacement, Radio, TmD750, regions,
 };
-use kenwood_transport::Transport;
+use kenwood_transport::{Transport, TransportError};
+use nmea_codec::RawSentence;
 use tmd750_emu::radio::{Connection, EmulatedHost, EmulatedRadio, Port};
 use tmd750_fw::release::{FirmwareFile, FirmwareVersion, Part};
 
-/// Why a test failed.
-pub(crate) type Failure = Box<dyn std::error::Error + Send + Sync>;
-/// What a test returns.
-pub(crate) type TestResult = Result<(), Failure>;
+pub(crate) use crate::checks::{Failure, Findings, TestResult};
 
 /// The firmware of the main unit, read once for all tests.
 fn image() -> Result<&'static [u8], Failure> {
@@ -57,7 +57,7 @@ pub(crate) fn switch_off_and_on(emulated: EmulatedRadio) -> Result<EmulatedRadio
 }
 
 /// What a port sends within a fifth of a second.
-pub(crate) async fn received(connection: &mut Connection) -> Result<Vec<u8>, Failure> {
+pub(crate) async fn received<T: Transport>(connection: &mut T) -> Result<Vec<u8>, Failure> {
     let mut all = Vec::new();
     let mut buffer = [0; 256];
     while let Ok(length) =
@@ -75,7 +75,73 @@ pub(crate) fn packet(information: impl Into<Vec<u8>>) -> Result<Vec<u8>, Failure
     Ok(Ax25Packet::from_text(&text)?.to_bytes())
 }
 
-/// The API with one call for each task, on a radio at a USB port.
+/// The emulated radio, for a connection over Bluetooth. It has no address, so any is
+/// right.
+pub(crate) fn paired() -> Result<Endpoint, Failure> {
+    Ok(Endpoint::Bluetooth {
+        address: "00:11:22:33:44:55".parse()?,
+        channel: None,
+    })
+}
+
+/// A port of a radio that has a serial number, by which [`TmD750`] knows that two
+/// ports are of the same radio. The emulated radio has none, so this answers for it.
+#[derive(Debug)]
+pub(crate) struct Numbered {
+    port: Connection,
+    /// What was not read of the answer.
+    answer: &'static [u8],
+}
+
+impl Numbered {
+    pub(crate) const fn new(port: Connection) -> Self {
+        Self { port, answer: b"" }
+    }
+}
+
+impl Transport for Numbered {
+    fn uses_bluetooth(&self) -> bool {
+        self.port.uses_bluetooth()
+    }
+
+    fn uses_usb_serial(&self) -> bool {
+        self.port.uses_usb_serial()
+    }
+
+    async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        if data == b"AE\r" {
+            self.answer = b"AE A1234567,K01\r";
+            return Ok(());
+        }
+        self.port.write(data).await
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        if self.answer.is_empty() {
+            return self.port.read(buf).await;
+        }
+        io::Read::read(&mut self.answer, buf).map_err(TransportError::Read)
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
+        self.port.close().await
+    }
+}
+
+/// A GPS receiver that sends its data once a second, without end.
+pub(crate) async fn gps_receiver(emulated: &EmulatedRadio) -> Result<Infallible, Failure> {
+    loop {
+        for body in [
+            "GNGGA,120000.000,4807.0380,N,01131.0000,E,1,08,0.9,545.4,M,46.9,M,,",
+            "GNRMC,120000.000,A,4807.0380,N,01131.0000,E,022.4,084.4,010126,,,A",
+        ] {
+            emulated.receive_gps_sentence(RawSentence::new(body)?.as_str())?;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The API with one call for each task, at the USB port of the panel.
 pub(crate) async fn find_radio(emulated: &EmulatedRadio) -> Result<TmD750<EmulatedHost>, Failure> {
     // The port appears when the radio has started.
     drop(emulated.connect(Port::PanelUsb).await?);
@@ -184,71 +250,17 @@ pub(crate) fn differences(
         .collect())
 }
 
-/// What a test found. It goes through all its cases, so that one run shows
-/// every difference.
-#[derive(Debug, Default)]
-pub(crate) struct Findings {
-    checks: usize,
-    differences: Vec<String>,
+/// Makes a test of each check, on a radio of its own.
+macro_rules! run_on {
+    ($radio:expr => $module:ident::{ $($check:ident),+ $(,)? }) => { $(
+        #[tokio::test(start_paused = true)]
+        #[ignore = "requires a TM-D750 deck image"]
+        async fn $check() -> $crate::support::TestResult {
+            let mut radio = $radio.await?;
+            let mut findings = $crate::support::Findings::default();
+            $module::$check(&mut radio, &mut findings).await?;
+            findings.conclude()
+        }
+    )+ };
 }
-
-impl Findings {
-    /// Check a condition.
-    pub(crate) fn holds(&mut self, condition: bool, what: impl Display) {
-        self.checks += 1;
-        if !condition {
-            self.differences.push(what.to_string());
-        }
-    }
-
-    /// Check that a call succeeds, and take its result.
-    pub(crate) fn value<T, E: Display>(
-        &mut self,
-        what: impl Display,
-        result: Result<T, E>,
-    ) -> Option<T> {
-        self.checks += 1;
-        result
-            .inspect_err(|error| self.differences.push(format!("{what}: {error}")))
-            .ok()
-    }
-
-    /// Check that a call succeeds with this result.
-    pub(crate) fn equal<T: PartialEq + Debug, E: Display>(
-        &mut self,
-        what: impl Display,
-        result: Result<T, E>,
-        expected: &T,
-    ) {
-        if let Some(value) = self.value(&what, result)
-            && value != *expected
-        {
-            self.differences
-                .push(format!("{what}: {value:?} instead of {expected:?}"));
-        }
-    }
-
-    /// Check that the radio refuses something.
-    pub(crate) fn refused<T: Debug, E>(&mut self, what: impl Display, result: Result<T, E>) {
-        self.checks += 1;
-        if let Ok(value) = result {
-            self.differences
-                .push(format!("{what}: {value:?} instead of a refusal"));
-        }
-    }
-
-    /// Fail when there are differences, or when nothing was checked.
-    pub(crate) fn conclude(self) -> TestResult {
-        assert!(
-            self.differences.is_empty(),
-            "{} of {} checks differ:\n{}",
-            self.differences.len(),
-            self.checks,
-            self.differences.join("\n")
-        );
-        if self.checks == 0 {
-            return Err("nothing was checked".into());
-        }
-        Ok(())
-    }
-}
+pub(crate) use run_on;

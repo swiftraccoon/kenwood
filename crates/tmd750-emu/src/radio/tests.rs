@@ -3,7 +3,7 @@
 use std::io;
 
 use kenwood_tmd750::radio::readiness::ControlHost;
-use kenwood_tmd750::transport::UsbRole;
+use kenwood_tmd750::transport::{DEFAULT_BAUD, Endpoint, UsbRole};
 use kenwood_transport::{Transport, TransportError};
 
 use super::test_image::{ANSWERING, release};
@@ -246,10 +246,11 @@ async fn a_computer_finds_the_usb_port() -> TestResult {
         return Err(format!("{ports:?}").into());
     };
     assert_eq!(port.usb_role(), Some(UsbRole::OperationPanel), "its ids");
-    let baud = std::num::NonZeroU32::new(9_600).ok_or("zero")?;
-    let mut connection = host.open(port, baud)?;
+    let endpoint = Endpoint::from(port.clone());
+    let mut connection = host.open(&endpoint, DEFAULT_BAUD).await?;
+    assert!(connection.uses_usb_serial(), "a USB port");
     assert_eq!(ask(&mut connection).await?[0], 0, "it answers");
-    let taken = host.open(port, baud);
+    let taken = host.open(&endpoint, DEFAULT_BAUD).await;
     assert!(
         matches!(&taken, Err(TransportError::Open { source, .. })
             if source.kind() == io::ErrorKind::ResourceBusy),
@@ -258,7 +259,7 @@ async fn a_computer_finds_the_usb_port() -> TestResult {
     host.close(connection).await?;
     let mut other = port.clone();
     other.path = "/dev/null".to_owned();
-    let missing = host.open(&other, baud);
+    let missing = host.open(&other.into(), DEFAULT_BAUD).await;
     assert!(
         matches!(&missing, Err(TransportError::Open { source, .. })
             if source.kind() == io::ErrorKind::NotFound),
@@ -270,6 +271,34 @@ async fn a_computer_finds_the_usb_port() -> TestResult {
         matches!(host.enumerate(), Err(TransportError::Disconnected(_))),
         "switched off"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_computer_is_paired_with_the_radio() -> TestResult {
+    let endpoint = Endpoint::Bluetooth {
+        address: "00:11:22:33:44:55".parse()?,
+        channel: None,
+    };
+    let radio = EmulatedRadio::power_on(&image())?;
+    let mut host = radio.host();
+    let early = host.open(&endpoint, DEFAULT_BAUD).await;
+    assert!(
+        matches!(&early, Err(TransportError::RfcommConnect(error))
+            if error.kind() == io::ErrorKind::HostUnreachable),
+        "it is starting: {early:?}"
+    );
+    host.wait(Duration::from_secs(4)).await;
+    let connection = host.open(&endpoint, DEFAULT_BAUD).await?;
+    assert!(connection.uses_bluetooth(), "over Bluetooth");
+    let taken = host.open(&endpoint, DEFAULT_BAUD).await;
+    assert!(
+        matches!(&taken, Err(TransportError::RfcommConnect(error))
+            if error.kind() == io::ErrorKind::ResourceBusy),
+        "{taken:?}"
+    );
+    host.close(connection).await?;
+    let _again = host.open(&endpoint, DEFAULT_BAUD).await?;
     Ok(())
 }
 

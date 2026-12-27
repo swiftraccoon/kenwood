@@ -510,7 +510,8 @@ impl EmulatedRadio {
     }
 
     /// A computer with this radio at its USB port, for
-    /// `kenwood_tmd750::TmD750::find_with`.
+    /// `kenwood_tmd750::TmD750::find_with`. It is paired with the radio, too, for
+    /// `kenwood_tmd750::TmD750::with_host`.
     #[must_use]
     pub fn host(&self) -> EmulatedHost {
         EmulatedHost::new(self.clone())

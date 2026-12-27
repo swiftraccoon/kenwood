@@ -2,7 +2,9 @@
 //!
 //! Every test switches on a factory-new
 //! [`EmulatedRadio`](tmd750_emu::radio::EmulatedRadio), lets the library work
-//! on it, and compares that with what the firmware answers and stores.
+//! on it, and compares that with what the firmware answers and stores. The
+//! tests in [`checks`] also run with a connected radio, in the suite `hardware`
+//! of `kenwood-tmd750`.
 //!
 //! Supply one image per run. The tests check its header before starting.
 //! Use a 1.02 release or its deck image, or a standalone 1.03 deck image.
@@ -27,13 +29,17 @@ use tmd750_panel as _;
 use unicorn_engine as _;
 
 mod aprs_lists;
+mod bluetooth;
 mod channels;
+#[path = "../../../tmd750/tests/checks/mod.rs"]
+mod checks;
 mod commands;
 mod dstar_lists;
 mod engine;
 mod kiss;
 mod lists;
 mod losses;
+mod modes;
 mod one_call;
 mod output;
 mod packets;
@@ -43,4 +49,3 @@ mod settings;
 mod support;
 mod tm_d750;
 mod tuning;
-mod values;

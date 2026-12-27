@@ -19,7 +19,7 @@ use kenwood_tmd750::{Configuration, Profile, Setting};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
-use crate::lists::repeater;
+use crate::checks::lists::{position_of_a_call, put, received_call, repeater, sent_call};
 use crate::support::{
     Failure, TestResult, change_settings, connect, switch_off_and_on, switch_on, write_memory,
 };
@@ -64,56 +64,6 @@ fn other_pages(expected: &Configuration, found: &Configuration) -> Vec<String> {
         .collect()
 }
 
-/// A received call as the radio stores it, at this second of a minute.
-fn received_call(callsign: [u8; 8], second: u8) -> Vec<u8> {
-    let mut call = vec![0x7F, 0, 0, 0];
-    call.extend(145_670_000_u32.to_le_bytes());
-    call.extend(callsign);
-    call.extend(b"D750CQCQCQ  DIRECT  DIRECT  ");
-    call.extend([26, 12, 26, 1, 23, second]);
-    call.extend(b"Hello               ");
-    call.extend([0, 0, 0, 0, 0, 0xFF, 0]);
-    call.resize(128, 0);
-    call
-}
-
-/// The position of a received call: 33 degrees 45.5 minutes south and 71 degrees
-/// 12.25 minutes west.
-fn position() -> Vec<u8> {
-    let mut position = 1_000_001_u32.to_le_bytes().to_vec();
-    position.extend([33, 45, 0x88, 0x13, 71, 12, 0xC4, 0x09]);
-    position.extend([0xFF, 0xFF, 0xFF, 0xFF, 0x30]);
-    position.extend(b"FF46JF");
-    position.resize(50, 0);
-    position.extend([b'/', b'-', 3, 0, 0, 0]);
-    position.resize(64, 0xFF);
-    position
-}
-
-/// A sent call as the radio stores it.
-fn sent_call(ur: [u8; 8], second: u8) -> Vec<u8> {
-    let mut call = vec![0x7F, 0, 0, 0];
-    call.extend(147_990_000_u32.to_le_bytes());
-    call.extend(b"N0CALL  ");
-    call.extend(ur);
-    call.extend(b"W1AW   CW1AW   G");
-    call.extend([26, 12, 26, 1, 23, second]);
-    call.extend(147_390_000_u32.to_le_bytes());
-    call.extend(600_000_u32.to_le_bytes());
-    call.extend([0x22, 0x41, 0xF5]);
-    call.resize(64, 0);
-    call
-}
-
-/// Put bytes into the memory.
-fn put(memory: &mut Configuration, address: u32, bytes: &[u8]) -> TestResult {
-    let end = address + u32::try_from(bytes.len())?;
-    memory
-        .bytes_mut(Region::new(address, end)?)?
-        .copy_from_slice(bytes);
-    Ok(())
-}
-
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn the_histories_are_stored_as_written_and_emptied_by_a_reset() -> TestResult {
@@ -133,9 +83,9 @@ async fn the_histories_are_stored_as_written_and_emptied_by_a_reset() -> TestRes
         (0x2_0000, received_call(*b"N0CALL  ", 30)),
         (0x2_0080, received_call(*b"W1AW    ", 10)),
         (0x2_0100, received_call(*b"K1ZZ    ", 20)),
-        (0x2_3400, position()),
+        (0x2_3400, position_of_a_call()),
         (0x2_3440, vec![0xFF; 64]),
-        (0x2_3480, position()),
+        (0x2_3480, position_of_a_call()),
         (0x1_FB00, sent_call(*b"CQCQCQ  ", 1)),
         (0x1_FB40, sent_call(*b"REF001CL", 2)),
         (0x2_3200, b"REF001CLXRF012AL".to_vec()),

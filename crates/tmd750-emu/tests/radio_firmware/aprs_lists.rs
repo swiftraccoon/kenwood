@@ -17,6 +17,7 @@ use kenwood_tmd750::types::{
 use kenwood_tmd750::{Configuration, MemoryPart};
 use tmd750_emu::radio::{EmulatedRadio, Port};
 
+use crate::checks::lists::put;
 use crate::support::{Failure, Findings, TestResult, connect, find_radio, switch_on};
 
 /// From the end of a programming session until the ports have vanished.
@@ -116,14 +117,6 @@ async fn write(
     let regions: Vec<Region> = after.regions().collect();
     assert!(read(emulated, &regions).await? == *after, "as written");
     listen(emulated).await
-}
-
-/// Put bytes into the memory, as if the radio had written them.
-fn put(memory: &mut Configuration, address: u32, bytes: &[u8]) -> TestResult {
-    let end = address + u32::try_from(bytes.len())?;
-    let region = Region::new(address, end)?;
-    memory.bytes_mut(region)?.copy_from_slice(bytes);
-    Ok(())
 }
 
 /// What the library reads of a station, without the time. A field that is not

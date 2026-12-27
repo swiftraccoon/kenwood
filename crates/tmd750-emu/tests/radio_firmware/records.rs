@@ -14,14 +14,14 @@ use kenwood_tmd750::types::{
 use kenwood_tmd750::{Channels, Configuration, Radio, Setting, regions};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
-use crate::channels::plain;
-use crate::lists::{repeater, write};
+use crate::checks::commands::BANDS;
+use crate::checks::lists::repeater;
+use crate::checks::records::plain;
+use crate::lists::write;
 use crate::support::{
     Failure, Findings, TestResult, change_settings, connect, find_radio, read_memory, switch_on,
     write_memory,
 };
-
-const BANDS: [Band; 2] = [Band::A, Band::B];
 
 /// What the library makes of a record that a command takes.
 fn stored(record: &CatChannelRecord) -> Result<StoredChannel, Failure> {

@@ -20,7 +20,7 @@ use kenwood_tmd750::{
 };
 use tmd750_emu::radio::{Connection, Port};
 
-use crate::channels::plain;
+use crate::checks::records::plain;
 use crate::support::{
     Failure, TestResult, connect, differences, find_radio, read_memory, switch_off_and_on,
     switch_on,

@@ -18,7 +18,7 @@ use tmd750_emu::radio::Direction::{self, ToComputer, ToRadio};
 use tmd750_emu::radio::{Fault, Port};
 use tokio::time::{Instant, sleep};
 
-use crate::channels::plain;
+use crate::checks::records::plain;
 use crate::support::{
     Failure, Findings, PORTS_VANISH, TestResult, connect, read_memory, stored_regions,
     switch_off_and_on, switch_on, write, write_memory,

@@ -10,15 +10,12 @@ use kenwood_tmd750::memory::mic_e::{MicEFamily, MicETypeCode, MicETypeCodeTables
 use kenwood_tmd750::memory::position::{
     PositionMemory, PositionNumber, PositionSymbol, StoredPosition,
 };
-use kenwood_tmd750::memory::repeater_list::{
-    CountryIndex, GroupIndex, RegionIndex, RepeaterFrequency, RepeaterList, RepeaterListKind,
-    RepeaterOffset, RepeaterPlace, RepeaterRecord, RepeaterShift,
-};
+use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
 use kenwood_tmd750::memory::vfo::VfoMemory;
 use kenwood_tmd750::memory::voice_message::{
     VoiceMessageNumber, VoiceMessages, VoiceRepeat, VoiceRepeatInterval,
 };
-use kenwood_tmd750::memory::{CallChannel, MemoryGroup, StoredText};
+use kenwood_tmd750::memory::{CallChannel, MemoryGroup};
 use kenwood_tmd750::types::{
     Band, CatMemoryChannelRecord, ClockComponents, DstarCallsign, Frequency, MemoryChannelAddress,
     OperatingMode, Place, Profile, RealTimeClock, Region, SelectableMode, ShiftDirection,
@@ -28,7 +25,8 @@ use kenwood_tmd750::{Channels, Configuration, Error, ProtocolError};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::{EmulatedRadio, Port};
 
-use crate::channels::plain;
+use crate::checks::lists::{put, repeater, text};
+use crate::checks::records::plain;
 use crate::support::{
     Failure, Findings, TestResult, connect, differences, read_memory, received, switch_on,
     write_memory,
@@ -48,10 +46,6 @@ pub(crate) async fn write<E: Into<Failure>>(
     let differences = differences(&expected, &after)?;
     assert_eq!(differences, Vec::<String>::new(), "stored as written");
     Ok(after)
-}
-
-fn text<const LENGTH: usize>(text: &str) -> Result<StoredText<LENGTH>, Failure> {
-    Ok(StoredText::new(text)?)
 }
 
 /// A position in the north-west, or in the south-east.
@@ -102,14 +96,6 @@ async fn positions_and_target_points_are_stored_as_written() -> TestResult {
     assert_eq!(stored.len(), 1, "one is left");
     assert_eq!(stored.target(Profile::PmOff), Some(first));
     assert_eq!(stored.target(Profile::Pm5), None, "it went");
-    Ok(())
-}
-
-/// Bytes that only the radio writes otherwise.
-fn put(memory: &mut Configuration, address: u32, bytes: &[u8]) -> Result<(), Failure> {
-    let end = address + u32::try_from(bytes.len())?;
-    let region = Region::new(address, end)?;
-    memory.bytes_mut(region)?.copy_from_slice(bytes);
     Ok(())
 }
 
@@ -336,7 +322,7 @@ async fn channels_with_names_and_groups_are_stored_and_recalled() -> TestResult 
     // The commands do not reach the priority channel.
     let priority = MemoryChannelAddress::Priority;
     let stored = radio.get_memory_channel(priority).await;
-    findings.equal(priority, stored, &None);
+    findings.refused(priority, stored);
     let recalled = radio.recall_channel(Band::B, priority).await;
     findings.refused(priority, recalled);
     findings.conclude()
@@ -389,29 +375,6 @@ async fn the_stored_vfo_frequencies_are_those_after_a_start() -> TestResult {
     assert_eq!(radio.get_frequency(Band::A).await?, on_a, "band A");
     assert_eq!(radio.get_frequency(Band::B).await?, on_b, "band B");
     Ok(())
-}
-
-/// A repeater whose input is 0.6 or 5 MHz away.
-pub(crate) fn repeater(name: &str, callsign: &str, hz: u32) -> Result<RepeaterRecord, Failure> {
-    let (offset, shift) = if hz < 300_000_000 {
-        (600_000, RepeaterShift::Minus)
-    } else {
-        (5_000_000, RepeaterShift::Plus)
-    };
-    let mut record = RepeaterRecord::repeater(
-        DstarCallsign::new(callsign)?,
-        RepeaterFrequency::new(hz)?,
-        shift,
-        RepeaterOffset::new(offset)?,
-        RepeaterPlace {
-            region: RegionIndex::new(0)?,
-            country: CountryIndex::new(0)?,
-            group: GroupIndex::new(0)?,
-        },
-    )?;
-    record.set_name(text(name)?);
-    record.set_gateway(Some(DstarCallsign::with_module("W1AW", 'G')?));
-    Ok(record)
 }
 
 #[tokio::test(start_paused = true)]

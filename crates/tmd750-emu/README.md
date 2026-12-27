@@ -75,6 +75,9 @@ radio does with its other parts.
   start-up pictures. A storage can hold callsigns and passwords.
 - `connect` opens the USB port or the Bluetooth port. Everything in
   `kenwood-tmd750` that talks to a radio can use the connection.
+- `host` is a computer with this radio, for the calls of `TmD750`.
+  `TmD750::find_with` finds the USB port, and `TmD750::with_host` takes an
+  `Endpoint::Bluetooth`.
 - `receive_packet` and `receive_gps_sentence` give the radio something to
   receive, and `take_sent_packets` returns the packets that it has sent.
 - `add_fault` loses, damages or delays a message between a computer and the
