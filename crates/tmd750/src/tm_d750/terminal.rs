@@ -23,7 +23,7 @@ use crate::radio::readiness::{
 };
 use crate::settings::{Change, ChangeReport, Setting, Settings};
 use crate::transport::{Endpoint, Interface};
-use crate::types::DvGatewayMode;
+use crate::types::{Band, DvGatewayMode};
 
 /// How long the modem may take for one answer.
 const ANSWER_BUDGET: Duration = Duration::from_secs(2);
@@ -38,8 +38,8 @@ pub struct Terminal<'a, H: ControlHost = SystemControlHost> {
     /// ([`TmD750::read_status`], [`TmD750::connect`]). A call that uses programming
     /// mode needs the port of the modem, too: close the modem before.
     pub radio: &'a mut TmD750<H>,
-    /// What was changed to make the radio a modem. When it was one already, that is
-    /// nothing, and the radio stays a modem at the end.
+    /// What was changed to make the radio a modem. When it was one at this port
+    /// already, that is nothing, and the radio stays a modem at the end.
     pub report: ChangeReport,
     /// Whether the radio has no callsign for this mode, and so does not transmit.
     /// The user can enter one in Menu 651
@@ -105,6 +105,16 @@ impl<H: ControlHost> TmD750<H> {
     /// holds is saved: in the new file `backup`, and at the end in a second new
     /// file beside it, `before-end.d750` for `before.d750`.
     ///
+    /// # What PTT calls
+    ///
+    /// The radio sends a call to the destination in its TO field. On a new radio
+    /// that is `Use Reflector`: whoever listens at the reflector to which the
+    /// program is linked. The other choices of the Reflector menu at the radio are
+    /// commands for the program, such as to link to another reflector. The radio
+    /// keeps the last choice, also from one run to the next. To choose in a
+    /// program, store it before this call:
+    /// [`GatewayDestinations::set_reflector_terminal`] has an example.
+    ///
     /// # How it ends
     ///
     /// The modem is closed and the settings are put back when `program`
@@ -123,7 +133,7 @@ impl<H: ControlHost> TmD750<H> {
     /// `radio.stop_when(tokio::time::sleep(time))`.
     ///
     /// If the radio was a modem already, because a program was killed for example,
-    /// nothing is changed, and it stays one. Turn the mode off with
+    /// it stays one, at the port where it was. Turn the mode off with
     /// `Setting::DvGatewayMode.to("Off")`.
     ///
     /// # Errors
@@ -138,6 +148,7 @@ impl<H: ControlHost> TmD750<H> {
     /// said.
     ///
     /// [`dstar-station`]: https://github.com/swiftraccoon/kenwood/tree/main/crates/dstar-station
+    /// [`GatewayDestinations::set_reflector_terminal`]: crate::memory::gateway_destination::GatewayDestinations::set_reflector_terminal
     pub async fn run_terminal(
         &mut self,
         backup: impl AsRef<Path>,
@@ -198,7 +209,8 @@ impl<H: ControlHost> TmD750<H> {
 
     /// Put the settings back after the radio did not become a modem.
     async fn not_started(&mut self, error: TmD750Error, backup: &Path) -> TerminalError {
-        let undo = error.undo();
+        let undo = error.undo().into_iter();
+        let undo: Vec<Change> = undo.map(Change::allow_all).collect();
         if error.needs_power_cycle() && !undo.is_empty() {
             // The radio answers nothing before that.
             return TerminalError::NotPutBack {
@@ -280,23 +292,36 @@ impl<H: ControlHost> TmD750<H> {
     /// |---|---|---|
     /// | 650 | [`Setting::DvGatewayMode`] | Terminal Mode |
     /// | 670 | [`Setting::DvGatewayTerminalMode`] | Reflector TERM Mode |
+    /// | 673 | [`Setting::DvGatewayDeviceName`] | TM-D750, by which programs know the modem |
     /// | 986 | [`Setting::DvGatewayInterface`] | the USB port of the modem |
+    /// | none | [`Setting::TncMode`] | Off, when the TNC uses band A (Menu 506) |
     ///
-    /// The mode uses band A, and sends the callsign of Menu 651. Without one there
-    /// ([`Settings::dv_gateway_callsign`]) the radio does not transmit. The mode
-    /// stays on until it is turned off, also when the program ends or the radio is
-    /// turned off. When it is on like this already, nothing is written, and the
-    /// report has nothing to undo: turn it off with
-    /// `Setting::DvGatewayMode.to("Off")`.
+    /// The mode uses band A, so a TNC on this band is off meanwhile: the radio
+    /// receives no packets and sends no beacons. A TNC on band B goes on. The mode
+    /// sends the callsign of Menu 651. Without one there
+    /// ([`Settings::dv_gateway_callsign`]) the radio does not transmit.
+    ///
+    /// The mode stays on until it is turned off, also when the program ends or the
+    /// radio is turned off. [`ChangeReport::undo`] has the changes that put
+    /// everything back, a TNC that sends beacons included. They need no permission.
+    /// When the mode is on like this already, nothing is written, and the report
+    /// has nothing to undo: turn it off with `Setting::DvGatewayMode.to("Off")`.
+    /// When it was on at another port, such as for a telephone with Bluetooth,
+    /// `undo` moves the modem back there.
+    ///
+    /// PTT calls the destination that the Reflector menu of the radio sets. A
+    /// program chooses it with [`GatewayDestinations::set_reflector_terminal`],
+    /// before this call.
     ///
     /// Close the modem before the next call that uses programming mode, such as the
     /// one that turns the mode off. It needs all USB ports of the radio.
     ///
-    /// For a modem over Bluetooth, or with only one port connected, change the
-    /// three settings yourself.
+    /// For a modem over Bluetooth, or with only one port connected, change these
+    /// settings yourself.
     ///
     /// [`dstar-station`]: https://github.com/swiftraccoon/kenwood/tree/main/crates/dstar-station
     /// [`mmdvm`]: https://github.com/swiftraccoon/kenwood/tree/main/crates/mmdvm
+    /// [`GatewayDestinations::set_reflector_terminal`]: crate::memory::gateway_destination::GatewayDestinations::set_reflector_terminal
     ///
     /// # Errors
     ///
@@ -307,31 +332,40 @@ impl<H: ControlHost> TmD750<H> {
         &mut self,
         backup: impl AsRef<Path>,
     ) -> Result<(H::Connection, ChangeReport), TmD750Error> {
-        let modem = self.find_modem_port().await?;
-        let changes = [
+        let (modem, band_of_tnc) = self.find_modem_port().await?;
+        let mut values = vec![
             (Setting::DvGatewayInterface, modem.menu_value()),
             (Setting::DvGatewayTerminalMode, "Reflector TERM Mode"),
+            (Setting::DvGatewayDeviceName, "TM-D750"),
             (Setting::DvGatewayMode, "Terminal Mode"),
-        ]
-        .map(|(setting, value)| {
+        ];
+        if band_of_tnc == Band::A {
+            // The radio turns it off by itself, and does not turn it on again after
+            // this mode.
+            values.push((Setting::TncMode, "Off"));
+        }
+        let changes = values.into_iter().map(|(setting, value)| {
             let change = setting.to(value);
             change
                 .unwrap_or_else(|_| unreachable!("{setting} has the value {value}"))
                 .allow_disconnect()
         });
         let report = self.change_settings(backup, changes).await?;
+        let report = report.with_allowed_undo();
         match self.open_modem(modem).await {
             Ok(modem) => Ok((modem, report)),
             Err(failure) => Err(TmD750Error::after(&report, failure)),
         }
     }
 
-    /// The USB port of this radio that can become the modem.
-    async fn find_modem_port(&mut self) -> Result<Interface, TmD750Error> {
+    /// The USB port of this radio that can become the modem, and the band that its
+    /// TNC uses.
+    async fn find_modem_port(&mut self) -> Result<(Interface, Band), TmD750Error> {
         // Menu 986 of a new radio names it.
         let first = Interface::PanelUsb;
         let (mut radio, _identity) = self.open(ControlStage::Commands).await?;
         let mode = radio.get_dv_gateway_mode().await;
+        let tnc = radio.get_tnc_mode().await;
         let port = if matches!(mode, Ok(DvGatewayMode::Terminal)) {
             // The port can be the modem already, which tells no serial number.
             self.close(radio.into_transport()).await?;
@@ -347,8 +381,9 @@ impl<H: ControlHost> TmD750<H> {
                 None => None,
             }
         };
+        let band_of_tnc = tnc.map_err(Failure::Radio)?.data_band;
         let found = port.as_ref().and_then(Endpoint::interface);
-        Ok(found.ok_or(Failure::OtherPortMissing)?)
+        Ok((found.ok_or(Failure::OtherPortMissing)?, band_of_tnc))
     }
 
     /// Open the USB port `modem`, and wait until the radio answers there as a

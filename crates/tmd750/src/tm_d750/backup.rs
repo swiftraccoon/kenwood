@@ -126,12 +126,10 @@ impl<H: ControlHost> TmD750<H> {
         let (report, backup) = self
             .session(request, move |identity, pages| {
                 let settings = Settings::new(captured(identity, pages))?;
-                let target = settings.hold_back(&wanted);
-                let held = settings.configuration();
-                let plan = RestorePlan::new(held, &target, &parts, OperatingModes::Keep)?;
-                let writes = writes(path, held, plan.replacements())?;
+                let plan = RestorePlan::new(&settings, &wanted, &parts, OperatingModes::Keep)?;
+                let writes = writes(path, settings.configuration(), plan.replacements())?;
                 let planned = Planned {
-                    value: RestoreReport::new(&settings, &wanted, plan.replacements()),
+                    value: RestoreReport::new(&settings, &plan),
                     undo: Vec::new(),
                     before: Some(settings),
                 };

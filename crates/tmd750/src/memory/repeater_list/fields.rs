@@ -6,7 +6,7 @@ use checked_newtype::{checked_integer_traits, forward_formats};
 
 use super::RepeaterListError;
 use crate::types::frequency::megahertz_text_hz;
-use crate::types::{Latitude, Longitude};
+use crate::types::{Latitude, Longitude, Place};
 
 /// The highest offset of a repeater below [`WIDE_OFFSETS_FROM_HZ`].
 const NARROW_OFFSET_HZ: u32 = 59_995_000;
@@ -268,6 +268,16 @@ pub struct RepeaterPosition {
     pub latitude: Latitude,
     /// The longitude.
     pub longitude: Longitude,
+}
+
+/// The position without its accuracy.
+impl From<RepeaterPosition> for Place {
+    fn from(position: RepeaterPosition) -> Self {
+        Self {
+            latitude: position.latitude,
+            longitude: position.longitude,
+        }
+    }
 }
 
 /// Which radios take the repeater from a list file, with the names of the three

@@ -5,20 +5,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use kenwood_schema::{CodecSpec, DecodedFieldValue};
 
 use super::*;
-use crate::memory::{MenuField, MenuWritePolicy, menu_field};
-use crate::settings::kind;
+use crate::memory::{FieldDescriptor, MenuField, MenuWritePolicy, menu_field};
 use crate::settings::numbers::SpeedDistance;
 use crate::settings::typed::squeeze;
+use crate::settings::{InvalidValue, kind};
 use crate::types::Profile;
+
+/// The fields of [`own`] that the registry has, too, with fewer values. The
+/// second name is the registry's.
+const WIDENED: [(&str, &str); 4] = [
+    ("radio.MicPf1Key", "radio.Pf1Mic"),
+    ("radio.MicPf2Key", "radio.Pf2Mic"),
+    ("radio.MicPf3Key", "radio.Pf3Mic"),
+    ("radio.MicPf4Key", "radio.Pf4Mic"),
+];
+
+/// The name that the registry has, or would have, for a field of a setting.
+fn registered_name(field: &FieldDescriptor) -> &'static str {
+    let widened = WIDENED.iter().find(|(own, _)| *own == field.name);
+    widened.map_or(field.name, |(_, name)| name)
+}
 
 /// The registry's entry for each stored part of a setting.
 fn registered(setting: Setting) -> impl Iterator<Item = &'static MenuField> {
-    setting
-        .spec()
-        .kind
-        .fields()
-        .iter()
-        .filter_map(|field| menu_field(field.name))
+    let fields = setting.spec().kind.fields().iter();
+    fields.filter_map(|field| menu_field(registered_name(field)))
 }
 
 /// The lowest and the highest number that a codec accepts for writing.
@@ -37,10 +48,15 @@ fn range(codec: CodecSpec) -> Option<(i64, i64)> {
 
 #[test]
 fn every_registered_field_belongs_to_one_setting() {
+    let place = |field: &FieldDescriptor| (field.base, field.stride, field.codec.encoded_len());
     let mut stored = BTreeSet::new();
     for setting in Setting::ALL {
         for field in setting.spec().kind.fields() {
-            assert!(stored.insert(field.name), "{setting} shares {}", field.name);
+            let name = registered_name(field);
+            assert!(stored.insert(name), "{setting} shares {name}");
+            if let Some(registered) = menu_field(name) {
+                assert_eq!(place(field), place(&registered.descriptor), "{name}");
+            }
         }
     }
     let registry: BTreeSet<&str> = MenuFieldId::ALL.iter().map(|id| id.name()).collect();
@@ -50,8 +66,11 @@ fn every_registered_field_belongs_to_one_setting() {
     assert_eq!(
         own,
         [
+            "aprs.BeaconTx",
             "aprs.MovingSpeed",
+            "aprs.ObjectTx",
             "aprs.StoppedSpeed",
+            "aprs.TncMode",
             "dv.AutoUpdateUrlList[1].Url",
             "dv.DataMode",
             "dv.MyCallsignList[0].Memo",
@@ -192,6 +211,15 @@ const UNOFFERED: [(&str, u64); 3] = [
     ("aprs.TncDataBand", 3),
 ];
 
+/// Stored values that the radio offers and the registry does not list: M.IN for
+/// the keys of the microphone.
+const UNLISTED: [(&str, i32); 4] = [
+    ("radio.Pf1Mic", 54),
+    ("radio.Pf2Mic", 54),
+    ("radio.Pf3Mic", 54),
+    ("radio.Pf4Mic", 54),
+];
+
 /// Whether the radio's `word` says what the registry's `label` does.
 fn agree(word: &str, label: &str) -> bool {
     let unit_added = word
@@ -283,7 +311,9 @@ fn domains_are_those_of_the_registry() {
                 }
                 _ => continue,
             };
-            let known = storable(field);
+            let mut known = storable(field);
+            let unlisted = UNLISTED.iter().filter(|(owner, _)| *owner == name);
+            known.extend(unlisted.map(|(_, code)| code));
             if field.write_policy() == MenuWritePolicy::UnresolvedDomain {
                 assert!(ours.is_subset(&known), "{name} stores {ours:?}");
             } else {
@@ -291,6 +321,20 @@ fn domains_are_those_of_the_registry() {
             }
         }
     }
+}
+
+/// The keys of the microphone have every function of the panel's keys, and
+/// more.
+#[test]
+fn a_microphone_key_can_do_what_a_panel_key_does() -> Result<(), InvalidValue> {
+    for word in labels::PANEL_KEYS {
+        let change = Setting::MicPf1Key.to(word)?;
+        assert_eq!(change.value().as_str(), *word);
+    }
+    let kind = &Setting::MicPf1Key.spec().kind;
+    let shown = kind.show(&[DecodedFieldValue::Unsigned(54)], None);
+    assert_eq!((shown.as_str(), shown.is_recognized()), ("M.IN", true));
+    Ok(())
 }
 
 #[test]

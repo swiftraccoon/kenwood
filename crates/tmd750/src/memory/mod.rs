@@ -65,7 +65,7 @@ pub use menu_policy::{MenuWritePolicy, MenuWritePolicyError};
 pub(crate) use my_callsigns::{
     MY_CALLSIGN_ENTRY_SIZE, MY_CALLSIGN_LIST_ADDRESS, MY_CALLSIGN_SELECTION_ADDRESS,
 };
-pub use my_callsigns::{MyCallsignError, MyCallsignList};
+pub use my_callsigns::{MyCallsign, MyCallsignError, MyCallsignList};
 pub use part::MemoryPart;
 pub use schema::{FieldDescriptor, PatchPlanner, PatchSet};
 pub use startup_picture::{StartupPicture, StartupPictureError};
@@ -103,6 +103,8 @@ pub mod startup_picture;
 mod stored_text;
 mod text;
 pub mod tx_history;
+#[cfg(test)]
+mod unchanged_tests;
 pub mod vfo;
 pub mod voice_message;
 

@@ -1,35 +1,59 @@
 # What was tried on a radio
 
-The tables cover one TM-D750 with firmware 1.02 and type `K,2,1` (its answers
-to `FV` and `TY`). The letters name the connection.
+One TM-D750 of type `K,2,1` (its answer to `TY`), first with firmware 1.02 and
+later with 1.03. The computer was a Mac. The letters name the connection.
 
 - **M**: the USB port of the main unit
 - **P**: the USB port of the operation panel
-- **B**: Bluetooth, on macOS
+- **B**: Bluetooth
 
 **Same** means that a full backup made afterwards was equal to the one from
 before, byte for byte.
 
 ## Firmware 1.03
 
-On firmware 1.03, type `K,2,1`, the operation panel USB port on macOS
-answered the identity and status commands. A standard backup completed,
-and the identity after restart matched. All settings read by CAT agreed
-with the backup in PM Off. A same-value band A volume write produced
-two replies to the first readback and one to the next read.
+Everything here went over P. Most of it is the test suite that
+[you can run, too](#try-it-with-your-radio). It gave the radio the settings of a
+new one and put everything back afterwards. The memory and every reading were
+then as before, but for the squelch levels, which the radio takes from its
+knobs, and one number that it changes by itself.
 
-One write of the Menu 984 page at `0x50500` got no answer and changed
-nothing. The radio had to be turned off and on. The same change was
-accepted later, and so were more than 3,000 other writes of pages. The
-cause is not known. A session now asks such a radio again, reads the
-page back and writes it once more.
+| Tried | Result |
+| --- | --- |
+| Every command that reads | twice the same value, and the one that is stored |
+| Every command that sets something, with each value it takes, but only six levels of the volume | set, and read back |
+| Tuning in each tuning mode: steps, offsets, tones, narrow FM and the ends of the ranges | as documented |
+| About 4,800 steps with `UP` and `DW` | the radio confirmed two that it did not make; the library sends such a one again |
+| Channels stored by command, with every field | the same in the memory |
+| Every setting in each of the six profiles, with eight sets of values | read back as written, by command too |
+| Every list of the memory: read, filled, saved, emptied and restored, also the Wi-Fi networks, the paired devices, the stored positions and a start-up picture | the bytes that were written |
+| DR mode with a repeater that was found in the list by its callsign | on its frequency |
+| `TmD750::watch` | a change made by command and the signal of a weather station came as events |
+| `TmD750::read_position` | the position |
+| `TmD750::enter_kiss`, its end, and the next call after a program had left it on | the radio took commands again. No packet was on the air |
+| Direct Mode turned on and off, and a setting changed in it | reported by `GW` |
+| Terminal Mode turned on and off while Menu 986 named the main unit, which was not connected | P took commands meanwhile |
+| A VFO reset | the settings and channels stayed |
+| The clock | goes on from the time that was set, until 2038-01-19 03:14:07 UTC |
+| A call that a signal stopped, and calls that were dropped while they read, saved, wrote and waited | nothing was half done, and the next call worked |
+| 170 starts after programming mode | P was away for 3.2 to 3.5 seconds each time |
 
-With Menu 984 set to USB (Panel) at the radio, `Radio::enter_kiss` on
-band A and `KissSession::exit` worked on panel USB. After a receive
-timeout the radio answered CAT again with the TNC off on band A and
-Gateway Off. No packets arrived during this check.
+What went wrong:
 
-## Commands
+- With WLAN on (Menu 710), 2 of 27 programming sessions ended while they read:
+  4.6 seconds after the beginning the radio answered nothing more, and 195
+  seconds later it switched itself off. Nothing had been written. None of about
+  175 sessions with WLAN off did that. The cause is not proven. Turn WLAN off at
+  the radio before a program reads or changes its memory, and on again
+  afterwards.
+- One write of a page got no answer and changed nothing, and the radio had to be
+  turned off and on. More than 3,000 others went through. The cause is not
+  known. A session now asks such a radio again, reads the page back and writes
+  it once more.
+
+## Firmware 1.02
+
+### Commands
 
 | Tried | Over | Same |
 | --- | --- | --- |
@@ -43,7 +67,7 @@ Gateway Off. No packets arrived during this check.
 | KISS mode on and off with `TN`, while Menu 984 named the port of the main unit: the panel's port went on answering | P | |
 | VFO reset: both USB ports gone at once and back within seconds, each answering `ID` | M, P | |
 
-## Status and position
+### Status and position
 
 | Tried | Over |
 | --- | --- |
@@ -52,7 +76,7 @@ Gateway Off. No packets arrived during this check.
 | `TmD750::read_position` with a fix; 16 GPS sentences received among 352 readings | M, which Menu 982 named |
 | `Error::NoGpsData`, because Menu 982 named the other port | P |
 
-## Programming mode
+### Programming mode
 
 | Tried | Over | Same |
 | --- | --- | --- |
@@ -68,9 +92,9 @@ Gateway Off. No packets arrived during this check.
 | A backup restored: a channel was cleared again; the new backup was equal to the restored one but for byte `0x5016B`, which the radio sets itself | P | |
 | The later backup restored: equal, byte for byte | P | |
 | A `.d750` file with the bytes of a backup restored: equal to that backup | P | |
-| Reflector Terminal started and ended in PM Off | modem over B, commands over P | |
+| Reflector Terminal started and ended in PM Off, once with six calls of a reflector passed on to the radio. Nobody noted whether they were heard | modem over B, commands over P | |
 
-## Channels and lists
+### Channels and lists
 
 All of them were written in programming mode, unless it says otherwise.
 
@@ -93,7 +117,7 @@ All of them were written in programming mode, unless it says otherwise.
 | Position memory, which a full backup leaves out: read while empty; a position written, which changed its record and its index byte only; removed, and all bytes as before | P | |
 | Start-up pictures: all six read; one stored for a profile not in use and turned on there, which changed nothing else, and put back. Nobody has looked at one on the radio | P | yes |
 
-## Files of the memory card
+### Files of the memory card
 
 | Tried | Result |
 | --- | --- |
@@ -144,30 +168,30 @@ Not known:
 ## Only tried in the emulator
 
 [`tmd750-emu`](https://github.com/swiftraccoon/kenwood/tree/main/crates/tmd750-emu)
-runs the main unit firmware without a radio. Its `radio_firmware` tests exercise
-commands and settings on 1.02 and 1.03. The following checks used the emulator.
+runs the firmware of the main unit, 1.02 and 1.03, without a radio. The program
+of the operation panel does not run in it. Its tests `radio_firmware` repeat
+most of the above, and tried this besides:
 
-- the writes of `TmD750::change_settings`, `TmD750::change_memory`,
-  `TmD750::restore` and `TmD750::change_startup_picture`; the changes in the
-  tables above write their pages in the same way
 - programming mode over a bad connection: requests, pages and confirmations that
   are lost, late, cut short or changed on their way, also when it begins and
   ends
-- writing the last Wi-Fi slot with `TmD750::change_memory_with` and reading it
-  after restart with `MemoryPart::AccessPoints`
-- listening in KISS mode on panel USB at both Menu 505 settings, including
-  the return to commands after a receive timeout
-- reading the history of received D-STAR calls from the radio, not from a file
-- a channel in narrow FM
+- a radio that was left in programming mode. It answers nothing for 15 minutes
+  and then starts again by itself
 - the answer that no memory card is ready
-- setting the clock, a partial reset and a full reset
-- most settings in the profiles PM1 to PM5, and most levels of the volume
+- a partial reset and a full reset
+- most levels of the volume
 - packets and waypoints that the radio passes on
-- packets in both directions during a KISS session, automatic selection
-  of the USB port by `TmD750::enter_kiss` and the refusal at a port
-  that Menu 984 does not name
-- the next call after a program was stopped in KISS mode, between two packets
-  and in the middle of one
+- what the settings for APRS do: when a beacon or an object goes out, which
+  messages come in and are answered, what is relayed and what is left out, and
+  which commands the locks of Menu 50A refuse
+- which destination PTT calls in each mode of the DV Gateway
+- `TmD750::run_terminal` with a station of `dstar-station` and a reflector on
+  the same computer: calls to the radio and from it, a link that was lost and
+  made again, and a link command that was dialed at the radio
+- packets in both directions during a KISS session, and the refusal of
+  `TmD750::enter_kiss` at a port that Menu 984 does not name
+- the next call after a program was stopped in the middle of a packet in KISS
+  mode
 - the data band of `TN`, which the radio keeps as Menu 506 and refuses while
   that band is in DV or AM mode
 - packets close together in KISS mode. Of what came at once, the radio lost all
@@ -184,6 +208,17 @@ commands and settings on 1.02 and 1.03. The following checks used the emulator.
   it does not receive. This library does not send them then. A click up to 16 ms
   after `TX`, `TN 1`, an `RA` that switches the attenuator or an `ME` that
   erases a channel does it as well
+- the same with WX Alert or Priority Scan on (Menus 107 and 134), for which the
+  radio leaves the frequency of band B for a moment again and again. No reply
+  shows that moment. With band B as the control band, the radio missed `TX`,
+  `TN 1` and an `ME` that erases a channel, sometimes the second one, sometimes
+  after more than a hundred, and transmitted nothing. With band A as the control
+  band it took 200 of each, also with band B as the PTT band. It missed an `RA`
+  that switches the attenuator of band B with either
+- the radio on a busy channel Pri with Priority Scan on: band B is the control
+  band, everything can be read, and of the commands that change something the
+  radio took only `AG`, `SQ`, `GP`, `TX` and `RX`. After programming mode
+  band B was on 440 MHz, and no longer on its own frequency
 - commands at one port while a program at another one sets the volume. The radio
   carried out some of them twice. Some that came within 15 ms were carried out
   only when the next command came, `RX` too, or not at all. A `TN 2` that was
@@ -192,12 +227,20 @@ commands and settings on 1.02 and 1.03. The following checks used the emulator.
 
 ## Not tried
 
+- with firmware 1.03: M and B, transmitting, a beacon, VOX, and a modem in
+  Terminal Mode
+- a packet or a D-STAR call over the air: none came while a program was
+  connected. The lists of what the radio has received were empty, or held
+  entries that this library had written
+- a call from the radio to a D-STAR reflector
 - `TmD750::enter_kiss` with both USB ports connected
+- two radios at one computer
 - firmware other than 1.02 and 1.03, and types other than `K,2,1`
 - importing a file written by this library, at the radio (Menus 810 and 812 to
   814) or in the program MCP-D750
 - restoring a file that the radio (Menu 800) or MCP-D750 wrote
-- writing the paired devices and the Wi-Fi networks
+- joining a Wi-Fi network, or connecting a paired device, that this library
+  stored
 
 ## Not known
 
@@ -211,8 +254,9 @@ commands and settings on 1.02 and 1.03. The following checks used the emulator.
 
 ## Try it with your radio
 
-These tests read every value that has a command, and the whole memory. They
-change nothing and do not transmit. The radio starts again a few times:
+Turn WLAN off first (Menu 710). These tests read every value that has a command,
+and the whole memory. They change nothing and do not transmit. The radio starts
+again a few times:
 
 ```sh
 TMD750_PORT=/dev/cu.usbmodem101 \

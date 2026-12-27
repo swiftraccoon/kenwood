@@ -58,7 +58,7 @@ pub(super) struct Gate {
     pub(super) values: &'static [&'static str],
 }
 
-/// Fields the radio stores outside the generated registry.
+/// Fields that the generated registry does not have, or has with fewer values.
 mod own {
     use kenwood_schema::{CodecSpec, FieldCodec, StringEncoding};
 
@@ -118,6 +118,10 @@ mod own {
     );
     pub(super) const CUSTOM_STARTUP_SCREEN: FieldDescriptor =
         per_profile("radio.CustomStartupScreen", 0x5_0002, CodecSpec::Bool);
+    pub(super) const TNC_MODE: FieldDescriptor =
+        per_profile("aprs.TncMode", 0x5_0198, CodecSpec::Byte { min: 0, max: 2 });
+    pub(super) const BEACON_TX: FieldDescriptor = whole_radio("aprs.BeaconTx", 12, CodecSpec::Bool);
+    pub(super) const OBJECT_TX: FieldDescriptor = whole_radio("aprs.ObjectTx", 33, CodecSpec::Bool);
     pub(super) const MOVING_SPEED: FieldDescriptor =
         whole_radio("aprs.MovingSpeed", 14, CodecSpec::Byte { min: 1, max: 255 });
     pub(super) const STOPPED_SPEED: FieldDescriptor = whole_radio(
@@ -133,6 +137,17 @@ mod own {
         CodecSpec::Byte { min: 0, max: 1 },
     );
     pub(super) const MUTE: FieldDescriptor = per_profile("radio.Mute", 0x5_1406, CodecSpec::Bool);
+
+    /// What a key of the microphone does. The registry has this byte, too, but
+    /// without the last function.
+    const fn microphone_key(name: &'static str, base: u32) -> FieldDescriptor {
+        per_profile(name, base, CodecSpec::Byte { min: 0, max: 54 })
+    }
+
+    pub(super) const MIC_PF_1: FieldDescriptor = microphone_key("radio.MicPf1Key", 0x5_0539);
+    pub(super) const MIC_PF_2: FieldDescriptor = microphone_key("radio.MicPf2Key", 0x5_053A);
+    pub(super) const MIC_PF_3: FieldDescriptor = microphone_key("radio.MicPf3Key", 0x5_053B);
+    pub(super) const MIC_PF_4: FieldDescriptor = microphone_key("radio.MicPf4Key", 0x5_053C);
 
     /// Whether a band offers a frequency range, one byte for each range.
     macro_rules! shown_ranges {
@@ -528,7 +543,11 @@ settings! {
 
     /// Watches band B for the 1050 Hz tone that NOAA sends before a weather
     /// warning; use band A for APRS and D-STAR meanwhile. Only on the TM-D750A.
-    /// It cannot be on together with Priority Scan.
+    /// It cannot be on together with Priority Scan. A program should make band A
+    /// the control band while this is on. With band B as the control band, the
+    /// radio can miss a command that transmits, turns on APRS mode or erases a
+    /// channel, and then it answers nothing until it is switched off and on. One
+    /// that switches the attenuator of band B can do that with either band.
     WxAlert "WX Alert" RADIO_WX_ALERT
         => "107" switch default "Off";
 
@@ -605,7 +624,14 @@ settings! {
     /// busy. The channel Pri has to be stored first, with a frequency that band B
     /// receives. The radio does not scan it while only band A is shown, or while
     /// band A and Pri are both in DV or DR mode. It cannot be on together with WX
-    /// Alert.
+    /// Alert. While the radio stays on Pri, band B is the control band, and nearly
+    /// every command that changes something is refused. If the radio starts again
+    /// then, as it does after programming mode, band B loses its frequency. At all
+    /// other times a program should make band A the control band. With band B as
+    /// the control band, the radio can miss a command that transmits, turns on APRS
+    /// mode or erases a channel, and then it answers nothing until it is switched
+    /// off and on. One that switches the attenuator of band B can do that with
+    /// either band.
     PriorityScan "Priority Scan" RADIO_PRIORITY_SCAN
         => "134" switch default "Off";
 
@@ -1039,6 +1065,16 @@ settings! {
     AprsPacketPathOthers3 "APRS Others3 Path" APRS_PACKET_PATH_OTHERS_3
         => "504" text(Path(8), 0 ..= 29, "callsigns or aliases, separated by commas, in at most 29 characters") default "";
 
+    /// What the built-in TNC does. In APRS mode the radio receives packets, answers
+    /// messages and sends beacons by itself. In KISS mode a program on the computer
+    /// receives and sends packets at the port of Menu 984, which takes no commands
+    /// then. The radio keeps the mode when it is switched off. It sets Off when the
+    /// data band goes to DV, DR or AM, as band A does in Direct Mode and Terminal
+    /// Mode. At the radio the APRS key changes the mode. The radio's menu does not
+    /// show it.
+    TncMode "TNC Mode" (own TNC_MODE)
+        => none choice(TNC_MODES) default "Off" needs allow_transmit for "APRS" "KISS";
+
     /// The packet speed of the built-in TNC. It has to match the APRS network.
     AprsDataSpeed "APRS Data Speed" APRS_TNC_DATA_SPEED
         => "505" choice(DATA_SPEEDS) default "1200 bps";
@@ -1064,23 +1100,34 @@ settings! {
         => "509" choice(TX_DELAYS) default "200 ms";
 
     /// Keeps the frequency, tone and mode of the data band from being changed at
-    /// the radio while APRS is on.
+    /// the radio while APRS is on. The radio then also refuses commands for the
+    /// mode, the step and the channels of this band; it takes a new frequency.
     AprsLockFrequency "APRS Lock Frequency" APRS_FREQUENCY
         => "50A" switch default "Off";
 
-    /// Keeps PTT from transmitting on the data band while APRS is on.
+    /// Keeps PTT from transmitting on the data band while APRS is on. The radio
+    /// then also refuses the command to transmit.
     AprsLockPtt "APRS Lock PTT" APRS_PTT
         => "50A" switch default "Off";
 
-    /// Keeps the APRS key from ending APRS mode.
+    /// Keeps the APRS key from ending APRS mode. The radio then also refuses each
+    /// command for the TNC, such as the one that starts KISS mode.
     AprsLockAprsKey "APRS Lock APRS Key" APRS_APRS_KEY
         => "50A" switch default "Off";
 
     /// What sends a beacon: the BCON key, the release of PTT, a fixed interval,
-    /// or the speed and course of the vehicle.
+    /// or the speed and course of the vehicle. The last three do so only while APRS
+    /// Beacon TX is on.
     AprsBeaconMethod "APRS Beacon Method" APRS_BEACON_TX_METHOD
         => "510" choice(BEACON_METHODS) default "Auto"
         needs allow_transmit for "Auto" "SmartBeaconing";
+
+    /// Whether the radio sends beacons in APRS mode with the methods PTT, Auto and
+    /// SmartBeaconing. At the radio the BCON key turns this on and off. With the
+    /// method Manual the key sends one beacon instead, and this has no effect. The
+    /// radio's menu does not show it.
+    AprsBeaconTx "APRS Beacon TX" (own BEACON_TX)
+        => none switch default "Off" needs allow_transmit for "On";
 
     /// The time between beacons with the method Auto, and the shortest time
     /// between them with the method PTT. 0.2 and 0.5 min load the APRS network; the
@@ -1106,9 +1153,10 @@ settings! {
         => "513" switch default "On";
 
     /// At or above this speed the station counts as moving, until it falls to the
-    /// stopped speed: proportional pathing then changes the path of its beacons.
-    /// Default is 3 knots. It has to be higher than the stopped speed. The radio's
-    /// menu does not show it.
+    /// stopped speed: its beacons then have the interval of Menu 511, and
+    /// proportional pathing. Default is 3 knots. It has to be higher than the
+    /// stopped speed. Both speeds count only while the decay algorithm is on. The
+    /// radio's menu does not show it.
     AprsMovingSpeed "APRS Moving Speed" (own MOVING_SPEED)
         => none beacon_speed(1 ..= 100) default "Default";
 
@@ -1124,6 +1172,13 @@ settings! {
     AprsObject "APRS Object" APRS_OBJECT_USED_NO
         => "516" choice(OBJECTS) default "Object1";
 
+    /// Whether the radio sends that object in APRS mode, as often as its method
+    /// says. At the radio the keys F and OBJ turn this on and off. The radio turns
+    /// it off after the last transmission with the method Temp. The radio's menu
+    /// does not show it.
+    AprsObjectTx "APRS Object TX" (own OBJECT_TX)
+        => none switch default "Off" needs allow_transmit for "On";
+
     /// The name under which other stations list this object.
     AprsObject1Name "APRS Object 1 Name" APRS_OBJECT_LIST_0_NAME,
     AprsObject2Name "APRS Object 2 Name" APRS_OBJECT_LIST_1_NAME,
@@ -1137,8 +1192,9 @@ settings! {
     AprsObject3Type "APRS Object 3 Type" APRS_OBJECT_LIST_2_OBJECT_TX_FORMAT
         => "516" choice(OBJECT_TYPES) default "Live Object";
 
-    /// How the object is repeated once it is started with the OBJ key: Off sends
-    /// nothing, Temp. stops after five ever longer pauses, Auto goes on.
+    /// How the object is repeated once APRS Object TX is on: Off sends nothing,
+    /// Temp. sends it eight times in 32 minutes, with ever longer pauses, and Auto
+    /// goes on.
     AprsObject1Method "APRS Object 1 Method" APRS_OBJECT_LIST_0_OBJECT_TX_INTERVAL,
     AprsObject2Method "APRS Object 2 Method" APRS_OBJECT_LIST_1_OBJECT_TX_INTERVAL,
     AprsObject3Method "APRS Object 3 Method" APRS_OBJECT_LIST_2_OBJECT_TX_INTERVAL
@@ -1271,7 +1327,8 @@ settings! {
     AprsPositionLimit "APRS Position Limit" APRS_FILTER_POSITION_LIMIT
         => "550" distance_limit default "Off";
 
-    /// Receives packets from stations of this type.
+    /// Receives packets from stations of this type. A packet of two types, such as
+    /// an object with the symbol of a car, is received while one of them is on.
     AprsFilterWeather "APRS Filter Weather" APRS_FILTER_TYPE_WEATHER,
     AprsFilterDigipeater "APRS Filter Digipeater" APRS_FILTER_TYPE_DIGIPEATER,
     AprsFilterMobile "APRS Filter Mobile" APRS_FILTER_TYPE_MOBILE,
@@ -1304,21 +1361,22 @@ settings! {
     AprsUserPhrase20 "APRS User Phrase 20" APRS_USER_PHRASE_LIST_19_USER_PHRASE
         => "560" text(Message, 0 ..= 32, "at most 32 ASCII characters, none of them {, | or ~") default "";
 
-    /// Answers each APRS message to this station with the text of Menu 564.
+    /// Answers APRS messages to this station with the text of Menu 564, if they
+    /// ask for an acknowledgment. An empty text answers nothing.
     AprsAutoReply "APRS Auto Reply" APRS_AUTO_REPLY_ON_OFF
         => "561" switch default "Off" needs allow_transmit for "On";
 
     /// Whose messages are answered: one callsign, every callsign that starts
-    /// with the letters before an asterisk, or everyone.
+    /// with the letters before an asterisk, or everyone. Nobody when it is empty.
     AprsAutoReplyTo "APRS Auto Reply To" APRS_AUTO_REPLY_TARGET_CALL
-        => "562" text(Recipient, 1 ..= 9, "a callsign, the start of one followed by an asterisk, or an asterisk") default "*";
+        => "562" text(Recipient, 0 ..= 9, "a callsign, the start of one followed by an asterisk, an asterisk, or nothing") default "*";
 
     /// How long the radio waits before it answers. Using the radio meanwhile
     /// cancels the answer.
     AprsAutoReplyDelay "APRS Auto Reply Delay Time" APRS_AUTO_REPLY_DELAY_TIME
         => "563" choice(REPLY_DELAYS) default "10 sec";
 
-    /// The text of the automatic answer.
+    /// The text of the automatic answer. While it is empty, there is no answer.
     AprsAutoReplyMessage "APRS Auto Reply Message Text" APRS_AUTO_REPLY_MESSAGE
         => "564" text(Message, 0 ..= 50, "at most 50 ASCII characters, none of them {, | or ~") default "";
 
@@ -1353,7 +1411,8 @@ settings! {
     AprsDigipeat "APRS Digipeat (My Call)" APRS_DIGIPEAT_MY_CALLSIGN
         => "580" switch default "Off" needs allow_transmit for "On";
 
-    /// How long the digipeater ignores a packet that it has already received.
+    /// How long UIdigipeat, UIflood and UItrace do not relay the same packet
+    /// again. Digipeat (My Call) always does.
     AprsUiCheck "APRS UIcheck" APRS_UICHECK
         => "581" number(0 ..= 250, "sec") default "28 sec";
 
@@ -1362,13 +1421,14 @@ settings! {
     AprsUiDigipeat "APRS UIdigipeat" APRS_UIDIGIPEAT
         => "582" switch default "Off" needs allow_transmit for "On";
 
-    /// The aliases that Menu 582 answers to. Without one it answers to this
-    /// station's callsign.
+    /// The aliases that Menu 582 answers to. Without one, firmware 1.02 and 1.03
+    /// relay nothing with that menu. Menu 580 answers to this station's callsign.
     AprsUiDigipeatAliases "APRS UIdigi Aliases" APRS_UIDIGI_ALIASES
         => "583" text(Path(4), 0 ..= 39, "at most 4 callsigns or aliases, separated by commas") default "";
 
     /// Relays packets whose path counts hops under the alias of Menu 585, such
-    /// as CA3-3, without recording who relayed them. Meant for regional paths.
+    /// as CA3-3, without recording every station on the way. Meant for regional
+    /// paths.
     AprsUiFlood "APRS UIflood" APRS_UIFLOOD
         => "584" switch default "Off" needs allow_transmit for "On";
 
@@ -1377,7 +1437,7 @@ settings! {
         => "585" text(Letters, 0 ..= 5, "at most 5 letters and digits") default "";
 
     /// Whether Menu 584 puts this station's callsign into the path: only when no
-    /// other is there (First), always (ID) or never (NOID).
+    /// other is there (First), in place of any other (ID) or never (NOID).
     AprsUiFloodSubstitution "APRS UIflood Substitution" APRS_UIFLOOD_SUBSTITUTION
         => "586" choice(SUBSTITUTIONS) default "First";
 
@@ -1416,11 +1476,15 @@ settings! {
         => "593" choice(CTCSS_TONES) default "100.0 Hz";
 
     /// The message groups whose messages are received. Messages to this
-    /// station's callsign always are.
+    /// station's callsign always are. An asterisk at the end of a code stands for
+    /// whatever follows, elsewhere for one character. Give at most five codes:
+    /// of six, firmware 1.02 and 1.03 ignore one or two.
     AprsMessageGroups "APRS Message Group Code" APRS_MESSAGE_GROUP
-        => "594" text(CodesOrStar(9), 0 ..= 59, "at most 6 codes of 9 characters, separated by commas") default "ALL,QST,CQ,KWD";
+        => "594" text(Patterns(9), 0 ..= 59, "at most 6 codes of 9 characters, separated by commas") default "ALL,QST,CQ,KWD";
 
-    /// The bulletin groups whose bulletins are received.
+    /// The bulletin groups whose bulletins are received. Without a code, all
+    /// bulletins are. With one, those to no group are not. Give at most five
+    /// codes: of six, firmware 1.02 and 1.03 ignore one or two.
     AprsBulletinGroups "APRS Bulletin Group Code" APRS_BULLETIN_GROUP
         => "595" text(Codes(5), 0 ..= 35, "at most 6 codes of 5 characters, separated by commas") default "";
 
@@ -1547,8 +1611,9 @@ settings! {
         => "631" switch default "Off";
 
     /// Transmits the position from GPS at this interval, without PTT, provided that
-    /// My Position (Menu 401) is GPS. Meant for DV mode only: leave it off in DR
-    /// mode.
+    /// Menu 630 is On and My Position (Menu 401) is GPS. Meant for DV mode only:
+    /// leave it off in DR mode. In Terminal Mode it calls everybody on the
+    /// reflector each time.
     DvGpsAutoTx "DV GPS Auto TX" DV_AUTO_TX_GPS_DATA_TX
         => "632" choice(GPS_AUTO_TIMES) default "Off"
         needs allow_transmit for "0.2 min" "0.5 min" "1 min" "2 min" "3 min" "5 min" "10 min"
@@ -1584,9 +1649,10 @@ settings! {
     /// Whether D-STAR runs over the internet instead of over the air: by the
     /// radio itself (Direct Mode), or through a computer or a phone (Terminal
     /// Mode, which turns the port of Menu 986 into a modem that takes no
-    /// commands). Both use band A, and in Menu 651 a callsign with a letter in the
-    /// eighth place. Direct Mode needs the wireless LAN of Menu 710 and the
-    /// gateway of Menus 660 and 661.
+    /// commands). Both use band A and send the callsign of Menu 651. If the TNC
+    /// uses band A too (Menu 506), the radio turns it off, and it stays off
+    /// afterwards. Direct Mode needs a letter in the eighth place of the callsign,
+    /// the wireless LAN of Menu 710 and the gateway of Menus 660 and 661.
     DvGatewayMode "DV Gateway Mode" DV_DV_GATEWAY_MODE_DV_GATEWAY
         => "650" choice(GATEWAY_MODES) default "Off"
         needs allow_disconnect for "Terminal Mode";
@@ -1670,19 +1736,20 @@ settings! {
     DvGatewayTerminalMode "DV Gateway TERM Mode Select" DV_SELECT_TERMINAL_MODE
         => "670" choice(TERMINAL_MODES) default "Reflector TERM Mode";
 
-    /// The first repeater callsign sent in Terminal Mode. DIRECT is right unless
-    /// an application asks for another.
+    /// Meant as the first repeater callsign of the calls in Terminal Mode. It has
+    /// no effect with firmware 1.02 and 1.03, which always send DIRECT.
     DvGatewayRpt1 "DV Gateway RPT1" DV_RPT_1_DV_GATEWAY
-        => "671" text(DstarCallsign, 1 ..= 8, "1 to 8 letters, digits, spaces and slashes") default "DIRECT";
+        => "671" text(DstarCallsign, 0 ..= 8, "at most 8 letters, digits, spaces and slashes") default "DIRECT";
 
-    /// The second repeater callsign sent in Terminal Mode. DIRECT is right unless
-    /// an application asks for another.
+    /// Meant as the second repeater callsign of the calls in Terminal Mode. It has
+    /// no effect with firmware 1.02 and 1.03, which always send DIRECT.
     DvGatewayRpt2 "DV Gateway RPT2" DV_RPT_2_DV_GATEWAY
-        => "672" text(DstarCallsign, 1 ..= 8, "1 to 8 letters, digits, spaces and slashes") default "DIRECT";
+        => "672" text(DstarCallsign, 0 ..= 8, "at most 8 letters, digits, spaces and slashes") default "DIRECT";
 
-    /// The name of this radio in Terminal Mode.
+    /// What the modem of Reflector TERM Mode answers when a program asks what it
+    /// is. Programs know this radio by the name TM-D750, and may refuse another.
     DvGatewayDeviceName "DV Gateway Device Name" DV_DEVICE_NAME_DV_GATEWAY
-        => "673" text(Ascii, 1 ..= 16, "1 to 16 ASCII characters") default "TM-D750";
+        => "673" text(Ascii, 0 ..= 16, "at most 16 ASCII characters") default "TM-D750";
 
     /// How long the radio listens to a distant repeater in Japan before the
     /// Repeater Monitor turns itself off. It has no effect elsewhere.
@@ -1884,19 +1951,19 @@ settings! {
         => "942" choice(POWER_KEYS) default "Power Key + Voice";
 
     /// What the PF1 key of the microphone does.
-    MicPf1Key "PF1 (Mic) Key" RADIO_PF_1_MIC
+    MicPf1Key "PF1 (Mic) Key" (own MIC_PF_1)
         => "943" choice(MICROPHONE_KEYS) default "A/B";
 
     /// What the PF2 key of the microphone does.
-    MicPf2Key "PF2 (Mic) Key" RADIO_PF_2_MIC
+    MicPf2Key "PF2 (Mic) Key" (own MIC_PF_2)
         => "944" choice(MICROPHONE_KEYS) default "MR";
 
     /// What the PF3 key of the microphone does.
-    MicPf3Key "PF3 (Mic) Key" RADIO_PF_3_MIC
+    MicPf3Key "PF3 (Mic) Key" (own MIC_PF_3)
         => "945" choice(MICROPHONE_KEYS) default "VFO";
 
     /// What the PF4 key of the microphone does.
-    MicPf4Key "PF4 (Mic) Key" RADIO_PF_4_MIC
+    MicPf4Key "PF4 (Mic) Key" (own MIC_PF_4)
         => "946" choice(MICROPHONE_KEYS) default "CALL";
 
     /// How long after a character is entered the cursor moves on by itself.
@@ -1924,9 +1991,10 @@ settings! {
     NtpAutoCorrection "NTP Auto Correction" RADIO_AUTO_CORRECTION
         => "951" switch default "Off";
 
-    /// The time server that sets the clock.
+    /// The time server that sets the clock. The menu of the radio shows the
+    /// default when it is empty.
     NtpServer "NTP Server Address" RADIO_NTP_SERVER_ADDRESS
-        => "952" text(Server, 1 ..= 50, "a host name or address of at most 50 characters") default "time.nist.gov";
+        => "952" text(Server, 0 ..= 50, "a host name or address of at most 50 characters") default "time.nist.gov";
 
     /// Makes the key lock block the keys of the panel. The controls, the power key
     /// and the microphone still work. At least one lock type has to stay on. This

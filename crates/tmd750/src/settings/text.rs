@@ -51,8 +51,8 @@ pub(super) enum Form {
     Path(usize),
     /// Up to six comma-separated codes of at most this many characters.
     Codes(usize),
-    /// Up to six comma-separated codes, in which `*` may stand for the rest.
-    CodesOrStar(usize),
+    /// The same, with `*` for other characters.
+    Patterns(usize),
     /// A D-STAR callsign: capital letters, digits, spaces and `/`.
     DstarCallsign,
     /// An own callsign for DV Gateway modes.
@@ -67,6 +67,10 @@ pub(super) enum Form {
 
 /// The most codes a message or bulletin group list holds.
 const MOST_CODES: usize = 6;
+
+/// The most names that the menu of the radio takes in a packet path or a list
+/// of aliases.
+const MOST_NAMES: usize = 8;
 
 impl Text {
     /// Texts of `shortest` to `longest` bytes in `form`; `about` describes
@@ -105,7 +109,7 @@ impl Text {
         let text = match self.form {
             Form::Name | Form::Latin | Form::Ascii | Form::Message | Form::Memo => typed.to_owned(),
             Form::Digits | Form::Server | Form::Url => typed.trim().to_owned(),
-            Form::Path(_) | Form::Codes(_) | Form::CodesOrStar(_) => typed
+            Form::Path(_) | Form::Codes(_) | Form::Patterns(_) => typed
                 .split_whitespace()
                 .collect::<String>()
                 .to_ascii_uppercase(),
@@ -117,12 +121,59 @@ impl Text {
             | Form::GatewayOwnCallsign
             | Form::GatewayCallsign => typed.trim().to_ascii_uppercase(),
         };
-        let fits = (self.shortest..=self.longest).contains(&encode_text(&text)?.len());
-        (fits && (text.is_empty() || self.form.accepts(&text))).then_some(text)
+        let accepted =
+            self.is_length(self.shortest, &text) && (text.is_empty() || self.form.accepts(&text));
+        accepted.then_some(text)
+    }
+
+    /// Whether the menu of the radio can have stored `text`.
+    ///
+    /// The menu keeps what was typed there. So it also stores texts that
+    /// [`Self::normalize`] tidies up, such as a callsign with a space after it, and
+    /// some that it refuses.
+    pub(super) fn holds(self, text: &str) -> bool {
+        let shortest = match self.form {
+            // The radio obeys no code of fewer digits.
+            Form::Digits => 0,
+            _ => self.shortest,
+        };
+        self.is_length(shortest, text) && (text.is_empty() || self.form.holds(text))
+    }
+
+    /// Whether `text` can be stored in `shortest` to [`Self::longest`] bytes.
+    fn is_length(self, shortest: usize, text: &str) -> bool {
+        encode_text(text).is_some_and(|stored| (shortest..=self.longest).contains(&stored.len()))
     }
 }
 
 impl Form {
+    /// Whether the menu of the radio can have stored nonempty `text` in this form.
+    ///
+    /// The menu also takes an address with other signs than [`is_address_byte`]
+    /// has. The radio cannot use such an address, so it is not passed on.
+    fn holds(self, text: &str) -> bool {
+        match self {
+            Self::Memo => Self::Latin.accepts(text),
+            Self::Recipient => {
+                self.accepts(text)
+                    || text
+                        .strip_suffix('*')
+                        .is_some_and(|start| start.bytes().all(is_code_byte))
+            }
+            Self::Path(_) => {
+                text.split(',').count() <= MOST_NAMES
+                    && Self::Path(MOST_NAMES).accepts(text.strip_suffix(',').unwrap_or(text))
+            }
+            Self::Codes(_) | Self::Patterns(_) => {
+                text.split(',').count() <= MOST_CODES
+                    && self.accepts(text.strip_prefix(',').unwrap_or(text))
+            }
+            Self::GatewayOwnCallsign | Self::Server => self.accepts(text.trim_end_matches(' ')),
+            Self::Url => text.bytes().all(is_address_byte),
+            _ => self.accepts(text),
+        }
+    }
+
     /// Whether nonempty `text` has this form.
     fn accepts(self, text: &str) -> bool {
         match self {
@@ -144,9 +195,12 @@ impl Form {
                 |start| start.is_empty() || is_callsign(start.strip_suffix('-').unwrap_or(start)),
             ),
             Self::Path(most) => is_list(text, most, is_callsign),
-            Self::Codes(longest) => is_list(text, MOST_CODES, |code| is_code(code, longest)),
-            Self::CodesOrStar(longest) => is_list(text, MOST_CODES, |code| {
-                code == "*" || is_code(code.strip_suffix('*').unwrap_or(code), longest)
+            Self::Codes(longest) => is_list(text, MOST_CODES, |code| {
+                (1..=longest).contains(&code.len()) && code.bytes().all(is_code_byte)
+            }),
+            Self::Patterns(longest) => is_list(text, MOST_CODES, |code| {
+                (1..=longest).contains(&code.len())
+                    && code.bytes().all(|byte| is_code_byte(byte) || byte == b'*')
             }),
             Self::DstarCallsign => text
                 .bytes()
@@ -191,11 +245,9 @@ fn is_list(text: &str, most: usize, item: impl Fn(&str) -> bool) -> bool {
     text.split(',').count() <= most && text.split(',').all(item)
 }
 
-fn is_code(code: &str, longest: usize) -> bool {
-    (1..=longest).contains(&code.len())
-        && code
-            .bytes()
-            .all(|byte| is_letter_or_digit(byte) || byte == b'-')
+/// The characters of a group code.
+const fn is_code_byte(byte: u8) -> bool {
+    is_letter_or_digit(byte) || byte == b'-'
 }
 
 /// Whether `text` names a gateway: a callsign filled up to seven characters
@@ -244,6 +296,7 @@ mod tests {
                 Some(*stored),
                 "{stored:?}"
             );
+            assert!(rule.holds(stored), "{stored:?} can be stored");
         }
         for typed in refused {
             assert_eq!(rule.normalize(typed), None, "{typed:?}");
@@ -377,14 +430,90 @@ mod tests {
             &["KENWOOD", "A,B,C,D,E,F,G", "AR*", ","],
         );
         check(
-            rule(Form::CodesOrStar(9), 0, 59),
+            rule(Form::Patterns(9), 0, 59),
             &[
                 ("all,qst,cq,kwd", "ALL,QST,CQ,KWD"),
                 ("*", "*"),
-                ("AR*", "AR*"),
+                ("AR*,a*b", "AR*,A*B"),
+                ("EIGHT-LE*", "EIGHT-LE*"),
             ],
-            &["A*B", "TENLETTERS"],
+            &["TENLETTERS", "NINELETTE*", ",ALL", "A,B,C,D,E,F,G"],
         );
+    }
+
+    /// The radio has a list of characters for each text, and its menu checks what
+    /// was typed. These are the texts for which that differs from
+    /// [`Text::normalize`], and the next ones that it does not take.
+    #[test]
+    fn a_text_that_the_menu_of_the_radio_stores_is_held() {
+        let of_the_radio: [(Text, &[&str], &[&str]); 14] = [
+            (
+                rule(Form::RepeaterId, 0, 12),
+                &[" N0CALL ", "    "],
+                &["n0call"],
+            ),
+            (rule(Form::Digits, 3, 3), &["", "0", "01"], &["0123", "1 "]),
+            (
+                rule(Form::Memo, 0, 4),
+                &["a,\u{e9}", ",,,,"],
+                &["\u{119}", "a\u{ad}"],
+            ),
+            (
+                rule(Form::Recipient, 0, 9),
+                &["", "N0CALLS*", "-*", "N0CALL-0*"],
+                &["N0CALLS", "N0*1", "**", "N0 *"],
+            ),
+            (
+                rule(Form::Path(4), 0, 39),
+                &["A,B,C,D,E,F,G,H", "A,B,C,D,E,F,G,", "WIDE1-1,"],
+                &["A,B,C,D,E,F,G,H,", "A,B,C,D,E,F,G,H,I", ",A", "A,,B", ","],
+            ),
+            (
+                rule(Form::Codes(5), 0, 35),
+                &[",A", ",A,B,C,D,E"],
+                &[",A,B,C,D,E,F", "A,", "A,,B", "*", ","],
+            ),
+            (
+                rule(Form::Patterns(9), 0, 59),
+                &[",ALL", ",A*,*B,**"],
+                &["ALL,", "NINELETTE*", ",A,B,C,D,E,F"],
+            ),
+            (
+                rule(Form::DstarCallsign, 0, 8),
+                &[" N0CALL ", "        "],
+                &["n0call"],
+            ),
+            (
+                rule(Form::GatewayOwnCallsign, 0, 8),
+                &["N0CALL  ", "K1A "],
+                &["  ", " N0CALL", "N0CALL G", "N0 CALL "],
+            ),
+            (
+                rule(Form::GatewayCallsign, 0, 8),
+                &[""],
+                &["N0CALL  ", "N0CALL"],
+            ),
+            (
+                rule(Form::Server, 0, 50),
+                &["time.nist.gov ", "  "],
+                &["time server", "a;b", "a.b $(c)"],
+            ),
+            (
+                rule(Form::Url, 0, 96),
+                &["example.com/hosts.txt", "http://"],
+                &["http://a/b;c", "http://a/b?c&d", "http://a -O b"],
+            ),
+            (rule(Form::Callsign, 1, 9), &[], &["", "N0CALL ", "N0CALLS"]),
+            (rule(Form::Name, 0, 8), &[" \u{fc} "], &["a\u{fffd}b"]),
+        ];
+        for (rule, held, not_held) in of_the_radio {
+            for text in held {
+                assert!(rule.holds(text), "{rule:?} holds {text:?}");
+            }
+            for text in not_held {
+                assert!(!rule.holds(text), "{rule:?} does not hold {text:?}");
+            }
+        }
     }
 
     #[test]

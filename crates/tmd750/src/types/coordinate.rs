@@ -18,6 +18,8 @@
 
 use std::fmt;
 
+use nmea_codec::Position;
+
 use crate::error::{SettingName, ValidationError};
 
 /// The most degrees of a latitude.
@@ -407,6 +409,28 @@ impl fmt::Display for Place {
     }
 }
 
+/// The same place in decimal degrees. [`Position::distance_km`] and
+/// [`Position::bearing_degrees`] lead from one place to another:
+///
+/// ```
+/// use kenwood_tmd750::types::Place;
+/// use nmea_codec::Position;
+///
+/// let here = Position::from(Place::from_degrees(41.7147, -72.7272)?);
+/// let there = Position::from(Place::from_degrees(41.7147, -72.0)?);
+/// assert_eq!(here.distance_km(there).round(), 60.0);
+/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// ```
+impl From<Place> for Position {
+    fn from(place: Place) -> Self {
+        let (latitude, longitude) = (place.latitude.degrees(), place.longitude.degrees());
+        match Self::new(latitude, longitude) {
+            Ok(position) => position,
+            Err(error) => unreachable!("both angles are within their limits: {error}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,6 +457,25 @@ mod tests {
         let place = Place::from_degrees(-12.345_678, 98.765_432)?;
         assert!((place.latitude.degrees() + 12.345_678).abs() < 1e-6);
         assert!((place.longitude.degrees() - 98.765_432).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn every_place_is_a_position() -> TestResult {
+        for (latitude, longitude) in [(90.0, -180.0), (-90.0, 180.0), (0.0, 0.0), (-12.5, 98.25)] {
+            let place = Place::from_degrees(latitude, longitude)?;
+            assert_eq!(
+                Position::from(place),
+                Position::new(latitude, longitude)?,
+                "{place}"
+            );
+        }
+        // The last places before the limits.
+        let edge = Place {
+            latitude: Latitude::new(LatitudeHemisphere::South, Coordinate::new(89, 59, 9999)?)?,
+            longitude: Longitude::new(LongitudeHemisphere::West, Coordinate::new(179, 59, 9999)?)?,
+        };
+        assert_eq!(Position::from(edge).to_string(), "-89.999998, -179.999998");
         Ok(())
     }
 

@@ -56,16 +56,16 @@
 //! [`Radio::set_volume`] and [`Radio::set_squelch`] have set lasts only until
 //! then.
 //!
-//! The radio stays in programming mode, and has to be turned off and on, when
-//! it gets no request for a second. So a call needs the thread of your runtime
-//! that often. Do slow work that blocks a thread in
-//! [`tokio::task::spawn_blocking`] meanwhile. What you give to
-//! [`TmD750::on_progress`] has a thread of its own.
+//! A radio that gets no request for a second in programming mode answers
+//! nothing more. So a call needs the thread of your runtime that often. Do slow
+//! work that blocks a thread in [`tokio::task::spawn_blocking`] meanwhile. What
+//! you give to [`TmD750::on_progress`] has a thread of its own.
 //!
 //! # Ending a call early
 //!
 //! A radio that is left in programming mode answers nothing until it is turned
-//! off and on. So a call has to leave that mode before it ends:
+//! off and on, or starts again by itself 15 minutes later. So a call has to
+//! leave that mode before it ends:
 //!
 //! - [`TmD750::stop_when`] stops it on a signal such as Ctrl-C, and
 //!   [`TmD750::stop_handle`] from another task. The call leaves programming

@@ -1,16 +1,15 @@
-use std::collections::BTreeMap;
-
 use super::*;
+use crate::Setting;
 use crate::error::ValidationError;
 use crate::file::{D750File, D750Header, D750Layout};
+use crate::memory::configuration::fixture::filled;
 use crate::radio::Identity;
+use crate::settings::Accepts;
+use crate::settings::fixture::{factory, stored};
 use crate::types::{FirmwareIdentity, Page, RadioModel, RadioType};
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-fn identity(firmware: &str) -> Result<Identity, ValidationError> {
-    identity_of(firmware, "K,2,1")
-}
+type TestError = Box<dyn std::error::Error>;
+type TestResult = Result<(), TestError>;
 
 fn identity_of(firmware: &str, radio_type: &str) -> Result<Identity, ValidationError> {
     Ok(Identity {
@@ -20,36 +19,37 @@ fn identity_of(firmware: &str, radio_type: &str) -> Result<Identity, ValidationE
     })
 }
 
-/// Every page of the standard schedule, zero except the patched bytes.
-fn standard(
-    firmware: &str,
-    patches: &[(u32, u8)],
-) -> Result<Configuration, Box<dyn std::error::Error>> {
-    let pages = menu_regions()
-        .into_iter()
-        .flat_map(Region::pages)
-        .map(|page| {
-            let mut data = vec![0; page.len()];
-            for (address, value) in patches {
-                if let Some(byte) = address
-                    .checked_sub(page.address().as_u32())
-                    .and_then(|offset| data.get_mut(usize::try_from(offset).ok()?))
-                {
-                    *byte = *value;
-                }
-            }
-            (page, data)
-        });
-    Ok(Configuration::from_pages(identity(firmware)?, pages)?)
+/// A standard backup and `parts`, with `fill` in every byte but two: the layout
+/// of the memory is the known one, and PM Off is in use.
+fn whole(fill: u8, parts: &[MemoryPart]) -> Result<Settings, TestError> {
+    let mut regions = menu_regions();
+    regions.extend(parts.iter().flat_map(|part| part.regions()));
+    let mut memory = filled(&regions, fill)?;
+    for address in [0xA, 0x4_F009] {
+        memory.put(address, &[0])?;
+    }
+    Ok(Settings::new(memory)?)
 }
 
-/// The field `name` of the menu, with the profile and the address of its value
-/// in PM Off, or of the one that all profiles share.
-fn located(name: &str) -> Result<(MenuFieldId, Option<Profile>, u32), Box<dyn std::error::Error>> {
+/// `settings` with these bytes at their addresses.
+fn with(settings: &Settings, bytes: &[(u32, u8)]) -> Result<Settings, TestError> {
+    let mut memory = settings.configuration().clone();
+    for &(address, value) in bytes {
+        memory.put(address, &[value])?;
+    }
+    Ok(Settings::new(memory)?)
+}
+
+/// A standard backup, zero except these bytes.
+fn standard(bytes: &[(u32, u8)]) -> Result<Settings, TestError> {
+    with(&whole(0, &[])?, bytes)
+}
+
+/// The address of the field `name` of the menu in PM Off.
+fn address_of(name: &str) -> Result<u32, TestError> {
     let id = MenuFieldId::from_name(name).ok_or("a registry field")?;
-    let descriptor = &id.field().descriptor;
-    let profile = descriptor.is_per_profile().then_some(Profile::PmOff);
-    Ok((id, profile, descriptor.address(profile)?.as_u32()))
+    let region = id.field().descriptor.region(Some(Profile::PmOff))?;
+    Ok(region.start())
 }
 
 /// The bytes the plan's replacements change: address, before, after.
@@ -65,16 +65,21 @@ fn changes(plan: &RestorePlan) -> Vec<(u32, u8, u8)> {
         .collect()
 }
 
+/// The settings that keep their value, as they are shown.
+fn kept(plan: &RestorePlan) -> Vec<String> {
+    plan.kept().iter().map(ToString::to_string).collect()
+}
+
 /// The plan of a restore as [`TmD750::restore`](crate::TmD750::restore) makes
 /// it.
-fn plan(current: &Configuration, saved: &Configuration) -> Result<RestorePlan, RestoreError> {
+fn plan(current: &Settings, saved: &Settings) -> Result<RestorePlan, RestoreError> {
     plan_with(current, saved, &[])
 }
 
 /// The same with `parts`.
 fn plan_with(
-    current: &Configuration,
-    saved: &Configuration,
+    current: &Settings,
+    saved: &Settings,
     parts: &[MemoryPart],
 ) -> Result<RestorePlan, RestoreError> {
     RestorePlan::new(current, saved, parts, OperatingModes::Keep)
@@ -82,9 +87,9 @@ fn plan_with(
 
 #[test]
 fn a_restore_writes_every_page_whose_bytes_differ() -> TestResult {
-    let current = standard("1.02", &[(0x40, 0x31)])?;
-    let target = standard("1.02", &[(0x41, 0x32), (0x1_0010, b'A'), (0x1_0110, b'B')])?;
-    let plan = plan(&current, &target)?;
+    let current = standard(&[(0x40, 0x31)])?;
+    let saved = standard(&[(0x41, 0x32), (0x1_0010, b'A'), (0x1_0110, b'B')])?;
+    let plan = plan(&current, &saved)?;
     let pages: Vec<u32> = plan
         .replacements()
         .iter()
@@ -101,7 +106,7 @@ fn a_restore_writes_every_page_whose_bytes_differ() -> TestResult {
         ],
         "the bytes that differ"
     );
-    assert_eq!(plan.kept(), [], "no setting of the operating modes differs");
+    assert_eq!(plan.kept(), [], "every setting gets the saved value");
     let nothing = RestorePlan::new(&current, &current, &[], OperatingModes::Restore)?;
     assert_eq!(nothing.replacements(), [], "the radio holds it already");
     Ok(())
@@ -111,15 +116,15 @@ fn a_restore_writes_every_page_whose_bytes_differ() -> TestResult {
 fn the_radio_keeps_its_own_bytes() -> TestResult {
     let own = [0x1A22, 0x4_CE00, 0x4_CE7F, 0x4_F002];
     let beside = [0x1A21, 0x1A23, 0x4_CDFF, 0x4_CE80, 0x4_F001, 0x4_F003];
-    let all = || own.into_iter().chain(beside);
-    let current = standard(
-        "1.02",
-        &all().map(|address| (address, 1)).collect::<Vec<_>>(),
-    )?;
-    let saved = standard(
-        "1.02",
-        &all().map(|address| (address, 2)).collect::<Vec<_>>(),
-    )?;
+    let all = |value: u8| {
+        let addresses = own.into_iter().chain(beside);
+        standard(
+            &addresses
+                .map(|address| (address, value))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (current, saved) = (all(1)?, all(2)?);
     // The last two hold settings of the operating modes.
     let [settings @ .., _, _] = beside;
     for (modes, restored) in [
@@ -143,34 +148,23 @@ fn the_radio_keeps_its_own_bytes() -> TestResult {
 
 #[test]
 fn the_operating_modes_keep_their_settings() -> TestResult {
-    let (bluetooth, bluetooth_profile, bluetooth_address) = located("radio.BluetoothOnOff")?;
-    let (gateway, gateway_profile, gateway_address) = located("dv.DvGatewayModeDvGateway")?;
-    let (_, _, beep) = located("radio.Beep")?;
-    let current = standard(
-        "1.02",
-        &[(bluetooth_address, 0), (gateway_address, 0), (beep, 1)],
-    )?;
-    let target = standard(
-        "1.02",
-        &[(bluetooth_address, 1), (gateway_address, 1), (beep, 0)],
-    )?;
-    let plan = plan(&current, &target)?;
+    let bluetooth = address_of("radio.BluetoothOnOff")?;
+    let gateway = address_of("dv.DvGatewayModeDvGateway")?;
+    let beep = address_of("radio.Beep")?;
+    let current = standard(&[(beep, 1)])?;
+    let saved = standard(&[(bluetooth, 1), (gateway, 1)])?;
+    let plan = plan(&current, &saved)?;
     assert_eq!(changes(&plan), [(beep, 1, 0)], "another setting changes");
-    let kept: Vec<(MenuFieldId, Option<Profile>)> = plan
-        .kept()
-        .iter()
-        .map(|kept| (kept.field(), kept.profile()))
-        .collect();
-    assert_eq!(kept.len(), 2, "{kept:?}");
-    assert!(kept.contains(&(bluetooth, bluetooth_profile)), "{kept:?}");
-    assert!(kept.contains(&(gateway, gateway_profile)), "{kept:?}");
+    assert_eq!(
+        kept(&plan),
+        [
+            "Menu 650 DV Gateway Mode: Off -> Direct Mode",
+            "Menu 930 Bluetooth: Off -> On",
+        ]
+    );
 
-    let plan = RestorePlan::new(&current, &target, &[], OperatingModes::Restore)?;
-    let mut expected = [
-        (bluetooth_address, 0, 1),
-        (gateway_address, 0, 1),
-        (beep, 1, 0),
-    ];
+    let plan = RestorePlan::new(&current, &saved, &[], OperatingModes::Restore)?;
+    let mut expected = [(bluetooth, 0, 1), (gateway, 0, 1), (beep, 1, 0)];
     expected.sort_unstable();
     assert_eq!(changes(&plan), expected, "they are restored when asked for");
     assert_eq!(plan.kept(), [], "none keeps its value");
@@ -179,62 +173,100 @@ fn the_operating_modes_keep_their_settings() -> TestResult {
 
 #[test]
 fn a_shared_byte_keeps_only_the_bits_of_the_operating_modes() -> TestResult {
-    let (_, _, byte) = located("aprs.Ptt")?;
-    assert_eq!(located("aprs.Frequency")?.2, byte, "two fields, one byte");
-    let current = standard("1.02", &[(byte, 0b00)])?;
+    let byte = address_of("aprs.Ptt")?;
+    assert_eq!(address_of("aprs.Frequency")?, byte, "two fields, one byte");
+    let current = standard(&[(byte, 0b00)])?;
     for (saved, kept) in [(0b11, 1), (0b01, 0)] {
-        let target = standard("1.02", &[(byte, saved)])?;
-        let plan = plan(&current, &target)?;
+        let plan = plan(&current, &standard(&[(byte, saved)])?)?;
         assert_eq!(
             changes(&plan),
             [(byte, 0b00, 0b01)],
             "the other bit changes"
         );
-        let fields = plan.kept();
-        assert_eq!(fields.len(), kept, "{saved:#b} differs in: {fields:?}");
+        let settings = plan.kept();
+        assert_eq!(settings.len(), kept, "{saved:#b} differs in: {settings:?}");
     }
     Ok(())
 }
 
 #[test]
 fn every_setting_of_the_operating_modes_is_kept_in_every_profile() -> TestResult {
-    let mut patches = Vec::new();
-    let mut partial = BTreeMap::new();
-    let mut kept = 0;
+    let current = standard(&[])?;
     for id in MenuFieldId::ALL {
         let field = id.field();
         if field.write_policy() != MenuWritePolicy::OperatingMode {
             continue;
         }
-        let profiles: &[Option<Profile>] = if field.descriptor.is_per_profile() {
-            &Profile::ALL.map(Some)
+        let profiles: &[Profile] = if field.descriptor.is_per_profile() {
+            &Profile::ALL
         } else {
-            &[None]
+            &[Profile::PmOff]
         };
         for profile in profiles.iter().copied() {
-            let start = field.descriptor.address(profile)?.as_u32();
-            let length = u32::try_from(field.descriptor.codec.encoded_len())?;
-            for address in start..start + length {
-                patches.push((address, 0xFF));
-            }
-            let mask = field.descriptor.mask();
-            if mask != 0xFF {
-                *partial.entry(start).or_insert(0) |= mask;
-            }
-            kept += 1;
+            let place = field.descriptor.region(Some(profile))?;
+            // PM5, or every bit of another field.
+            let value = if id.name() == "pm.PmSelect" {
+                5
+            } else {
+                field.descriptor.mask()
+            };
+            let bytes: Vec<_> = (place.start()..place.end())
+                .map(|address| (address, value))
+                .collect();
+            let plan = plan(&current, &with(&current, &bytes)?)?;
+            assert_eq!(plan.replacements(), [], "{} in {profile}", id.name());
+            let [kept] = plan.kept() else {
+                return Err(format!("{} in {profile}: {:?}", id.name(), plan.kept()).into());
+            };
+            let other = (profile != Profile::PmOff).then_some(profile);
+            assert_eq!(kept.profile(), other, "{kept}");
         }
     }
-    let current = standard("1.02", &[])?;
-    let target = standard("1.02", &patches)?;
-    let plan = plan(&current, &target)?;
-    assert_eq!(plan.kept().len(), kept, "each field in each profile");
-    let changed = changes(&plan);
-    assert_ne!(changed, [], "bits beside them change");
-    for (address, before, after) in changed {
-        let mask = partial
-            .get(&address)
-            .ok_or_else(|| format!("{address:#X} is no byte that fields share"))?;
-        assert_eq!(after & mask, before & mask, "{address:#X}");
+    Ok(())
+}
+
+/// The memory, and so a backup, holds what the keys APRS, BCON and OBJ have
+/// turned on: APRS mode here, KISS mode in PM3, beacons and the object.
+#[test]
+fn a_backup_of_a_radio_in_aprs_mode_turns_nothing_on() -> TestResult {
+    let radio = factory()?;
+    let saved = with(&radio, &[(0x5_0198, 1), (0x5_6198, 2), (0xC, 1), (0x21, 1)])?;
+    let plan = plan(&radio, &saved)?;
+    assert_eq!(plan.replacements(), [], "the radio stays as it is");
+    let expected = [
+        "TNC Mode: Off -> APRS",
+        "TNC Mode in PM3: Off -> KISS",
+        "APRS Beacon TX: Off -> On",
+        "APRS Object TX: Off -> On",
+    ];
+    assert_eq!(kept(&plan), expected);
+    Ok(())
+}
+
+/// A restore cannot ask for permission. So no value that needs it gets into the
+/// radio, in whichever setting and profile it was saved.
+#[test]
+fn a_value_that_needs_permission_is_not_restored() -> TestResult {
+    let radio = factory()?;
+    for setting in Setting::ALL {
+        let names: Vec<&str> = match setting.accepts() {
+            Accepts::Switch => vec!["Off", "On"],
+            Accepts::Choice(choices) => choices.iter().collect(),
+            _ => continue,
+        };
+        for (name, profile) in names.into_iter().zip(Profile::ALL.into_iter().cycle()) {
+            let change = setting.to(name)?.in_profile(profile);
+            if change.effect().is_none() || radio.get_in(*setting, profile) == name {
+                continue;
+            }
+            let saved = Settings::new(stored(radio.configuration(), &[change])?)?;
+            let plan = plan(&radio, &saved)?;
+            assert_eq!(plan.replacements(), [], "{setting}: {name} in {profile}");
+            let [kept] = plan.kept() else {
+                return Err(format!("{setting}: {name} in {profile}: {:?}", plan.kept()).into());
+            };
+            assert_eq!((kept.setting(), kept.after().as_str()), (*setting, name));
+        }
     }
     Ok(())
 }
@@ -245,7 +277,7 @@ fn d750(
     layout: D750Layout,
     radio_type: &str,
     patches: &[(u32, u8)],
-) -> Result<Configuration, Box<dyn std::error::Error>> {
+) -> Result<Settings, TestError> {
     let header = D750Header::new(layout, &identity_of("1.01", radio_type)?)?;
     let mut image = vec![0; layout.image_size()];
     for (address, value) in patches {
@@ -253,12 +285,13 @@ fn d750(
             *byte = *value;
         }
     }
-    Ok(Configuration::from_d750(&D750File::new(header, image)?)?)
+    let file = D750File::new(header, image)?;
+    Ok(Settings::new(Configuration::from_d750(&file)?)?)
 }
 
 #[test]
 fn a_file_restores_what_a_standard_backup_reads() -> TestResult {
-    let current = standard("1.02", &[])?;
+    let current = standard(&[])?;
     for (layout, version) in [(D750Layout::Program, "1.00"), (D750Layout::Radio, "1.01")] {
         let patches = [
             (0x40, 0x31),
@@ -269,7 +302,7 @@ fn a_file_restores_what_a_standard_backup_reads() -> TestResult {
         let saved = d750(layout, "K,2,1", &patches)?;
         assert_eq!(
             saved.identity(),
-            &identity(version)?,
+            &identity_of(version, "K,2,1")?,
             "{layout:?}: another version than that of the radio"
         );
         let plan = plan(&current, &saved)?;
@@ -281,9 +314,14 @@ fn a_file_restores_what_a_standard_backup_reads() -> TestResult {
 
 #[test]
 fn another_radio_or_firmware_is_refused() -> TestResult {
-    let current = standard("1.02", &[])?;
+    let current = standard(&[])?;
+    let memory = current.configuration().pages();
+    let updated = Configuration::from_pages(
+        identity_of("1.03", "K,2,1")?,
+        memory.map(|(page, bytes)| (page, bytes.to_vec())),
+    )?;
     for saved in [
-        standard("1.03", &[])?,
+        Settings::new(updated)?,
         d750(D750Layout::Program, "E,2,1", &[])?,
         d750(D750Layout::Radio, "K,2,2", &[])?,
     ] {
@@ -299,15 +337,6 @@ fn another_radio_or_firmware_is_refused() -> TestResult {
         );
     }
     Ok(())
-}
-
-/// A standard backup and `parts`, all of it `fill`.
-fn whole(fill: u8, parts: &[MemoryPart]) -> Result<Configuration, Box<dyn std::error::Error>> {
-    let mut regions = menu_regions();
-    regions.extend(parts.iter().flat_map(|part| part.regions()));
-    let pages = regions.into_iter().flat_map(Region::pages);
-    let pages = pages.map(|page| (page, vec![fill; page.len()]));
-    Ok(Configuration::from_pages(identity("1.02")?, pages)?)
 }
 
 const PARTS: [MemoryPart; 5] = [
@@ -328,13 +357,9 @@ fn a_part_is_restored_when_it_is_asked_for() -> TestResult {
         (0x1_5105, 0x1_5100),
         (905_300, 905_216),
     ];
-    let mut saved = current.clone();
-    saved.bytes_mut(Region::new(0x40, 0x41)?)?.fill(0x31);
-    for (address, _page) in places {
-        saved
-            .bytes_mut(Region::new(address, address + 1)?)?
-            .fill(0x77);
-    }
+    let mut bytes = vec![(0x40, 0x31)];
+    bytes.extend(places.map(|(address, _page)| (address, 0x77)));
+    let saved = with(&current, &bytes)?;
     let without = plan(&current, &saved)?;
     assert_eq!(changes(&without), [(0x40, 0, 0x31)], "none is asked for");
     for (part, (address, page)) in PARTS.into_iter().zip(places) {
@@ -347,11 +372,10 @@ fn a_part_is_restored_when_it_is_asked_for() -> TestResult {
         let last = plan.replacements().last().ok_or("a second page")?;
         assert_eq!(last.page().address().as_u32(), page, "{part}");
     }
-    let mut expected: Vec<(u32, u8, u8)> = places
+    let mut expected: Vec<(u32, u8, u8)> = bytes
         .iter()
-        .map(|(address, _page)| (*address, 0, 0x77))
+        .map(|&(address, value)| (address, 0, value))
         .collect();
-    expected.push((0x40, 0, 0x31));
     expected.sort_unstable();
     let all = plan_with(&current, &saved, &PARTS)?;
     assert_eq!(changes(&all), expected, "all of them, in address order");
@@ -367,7 +391,7 @@ fn a_part_is_restored_when_it_is_asked_for() -> TestResult {
 #[test]
 fn a_part_has_to_be_in_both() -> TestResult {
     let whole = whole(0, &PARTS)?;
-    let standard = standard("1.02", &[])?;
+    let standard = standard(&[])?;
     let filled = d750(D750Layout::Program, "K,2,1", &[])?;
     for (part, name) in PARTS.into_iter().zip([
         "the paired Bluetooth devices",
@@ -401,16 +425,16 @@ fn a_part_has_to_be_in_both() -> TestResult {
 fn the_target_points_are_restored_with_the_positions() -> TestResult {
     let parts = [MemoryPart::PositionMemory];
     let current = whole(0xFF, &parts)?;
-    let mut saved = current.clone();
-    let targets = PositionMemory::target_regions();
-    for (region, slot) in targets.into_iter().zip(1..) {
-        saved.bytes_mut(region)?.fill(slot);
-    }
+    let targets: Vec<(u32, u8)> = PositionMemory::target_regions()
+        .into_iter()
+        .map(Region::start)
+        .zip(1..)
+        .collect();
+    let saved = with(&current, &targets)?;
     assert_eq!(changes(&plan(&current, &saved)?), [], "they stay");
     let expected: Vec<(u32, u8, u8)> = targets
         .into_iter()
-        .zip(1..)
-        .map(|(region, slot)| (region.start(), 0xFF, slot))
+        .map(|(address, slot)| (address, 0xFF, slot))
         .collect();
     let plan = plan_with(&current, &saved, &parts)?;
     assert_eq!(changes(&plan), expected);
@@ -430,15 +454,11 @@ fn a_restored_message_is_not_sent_again() -> TestResult {
     let empty = whole(0xFF, &parts)?;
     // The messages in slots 2 and 0 were being sent. The one in slot 1 is not in
     // the list any more. The next message gets the number 7.
-    let mut saved = empty.clone();
     let mut bytes = vec![(ORDER, 2), (ORDER + 1, 0), (0x1_50E4, 7)];
     for record in RECORDS {
         bytes.extend([(record, SENT), (record + LEFT, 4)]);
     }
-    for &(address, value) in &bytes {
-        let place = Region::new(address, address + 1)?;
-        saved.bytes_mut(place)?.fill(value);
-    }
+    let saved = with(&empty, &bytes)?;
 
     let stopped = [RECORDS[0] + LEFT, RECORDS[2] + LEFT];
     let expected: Vec<(u32, u8, u8)> = bytes
@@ -452,11 +472,7 @@ fn a_restored_message_is_not_sent_again() -> TestResult {
     assert_eq!(changes(&plan), expected, "nothing is left to send");
 
     // The radio has sent the message in slot 2 once more, and lost the other one.
-    let mut radio = saved.clone();
-    for (address, value) in [(ORDER + 1, 0xFF), (RECORDS[2] + LEFT, 3)] {
-        let place = Region::new(address, address + 1)?;
-        radio.bytes_mut(place)?.fill(value);
-    }
+    let radio = with(&saved, &[(ORDER + 1, 0xFF), (RECORDS[2] + LEFT, 3)])?;
     let plan = plan_with(&radio, &saved, &parts)?;
     assert_eq!(
         changes(&plan),
@@ -468,13 +484,20 @@ fn a_restored_message_is_not_sent_again() -> TestResult {
 
 #[test]
 fn less_than_a_standard_backup_is_not_restored() -> TestResult {
-    let standard = standard("1.02", &[])?;
-    let page = |page: Page| (page, vec![0; page.len()]);
-    let pages = menu_regions().into_iter().flat_map(Region::pages);
-    let part = Configuration::from_pages(identity("1.02")?, pages.skip(1).map(page))?;
-    let missing = NotRead {
-        region: Region::new(8, 48)?,
-    };
+    let standard = standard(&[])?;
+    let pages = || menu_regions().into_iter().flat_map(Region::pages);
+    let absent = pages()
+        .find(|page| !Settings::pages().contains(page))
+        .ok_or("a page without settings")?;
+    let zero = |page: Page| (page, vec![0; page.len()]);
+    let others = pages().filter(|page| *page != absent).map(zero);
+    let identity = standard.identity().clone();
+    let part = Settings::new(Configuration::from_pages(identity, others)?)?;
+    let region = menu_regions()
+        .into_iter()
+        .find(|region| region.overlaps(absent.region()))
+        .ok_or("the region of the page")?;
+    let missing = NotRead { region };
     assert_eq!(
         plan(&standard, &part),
         Err(RestoreError::Incomplete(missing)),

@@ -1,8 +1,9 @@
 //! The own callsigns for D-STAR of one profile.
 
-use super::{Configuration, NotRead};
-use crate::error::ValidationError;
-use crate::types::{DstarCallsignEntry, DstarCallsignText, DstarSlot, Profile, Region};
+use std::fmt;
+
+use super::{Configuration, NotRead, StoredText};
+use crate::types::{DstarSlot, Profile, Region};
 
 #[cfg(test)]
 #[path = "my_callsigns_tests.rs"]
@@ -16,7 +17,6 @@ pub(crate) const MY_CALLSIGN_LIST_ADDRESS: u32 = 0x5_0004;
 pub(crate) const MY_CALLSIGN_ENTRY_SIZE: u32 = 12;
 
 const ENTRY_SIZE: usize = 12;
-const CALLSIGN_SIZE: usize = DstarCallsignEntry::MAX_CALLSIGN_LEN;
 /// The selection and the entries of PM Off.
 const REGION: Region = Region::const_new(
     MY_CALLSIGN_SELECTION_ADDRESS,
@@ -34,7 +34,7 @@ const REGION: Region = Region::const_new(
 /// fn print(memory: &Configuration) -> Result<(), NotRead> {
 ///     let list = MyCallsignList::read(memory, Profile::PmOff)?;
 ///     for entry in list.iter() {
-///         let in_use = list.selected() == Some(entry.slot);
+///         let in_use = list.selected() == Some(entry.slot());
 ///         println!("{} {entry}", if in_use { '*' } else { ' ' });
 ///     }
 ///     Ok(())
@@ -54,14 +54,15 @@ const REGION: Region = Region::const_new(
 /// | Address | Bytes | Field |
 /// |---|---|---|
 /// | `0x50003` | 1 | the entry in use, counted from 0 |
-/// | `0x50004` | 6 × 12 | the entries: callsign (8), memo (4), each filled with NUL |
+/// | `0x50004` | 6 × 12 | the entries: callsign (8) filled with NUL, memo (4), a [`StoredText`] |
 ///
 /// [`Setting::DvMyCallsign`]: crate::settings::Setting::DvMyCallsign
 /// [`Radio::set_dstar_callsign`]: crate::Radio::set_dstar_callsign
 /// [`Radio::set_dstar_slot`]: crate::Radio::set_dstar_slot
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MyCallsignList {
-    entries: [Result<DstarCallsignEntry, ValidationError>; 6],
+    /// The six entries, or the bytes of one that cannot be read.
+    entries: [Result<MyCallsign, [u8; ENTRY_SIZE]>; 6],
     /// The selected entry, or the stored number if there is no such entry.
     selected: Result<DstarSlot, u8>,
 }
@@ -80,30 +81,29 @@ impl MyCallsignList {
     ///
     /// Returns [`NotRead`] when the list was not read from the radio.
     pub fn read(memory: &Configuration, profile: Profile) -> Result<Self, NotRead> {
-        let [selected, entries @ ..] = memory.bytes(region(profile))? else {
-            unreachable!("the region has bytes")
-        };
-        let mut list = Self {
-            entries: [1, 2, 3, 4, 5, 6].map(|slot| Ok(DstarCallsignEntry::empty(slot_of(slot)))),
-            selected: DstarSlot::new(selected.saturating_add(DstarSlot::MIN))
-                .map_err(|_out_of_range| *selected),
-        };
-        let (stored, _none) = entries.as_chunks::<ENTRY_SIZE>();
-        for ((slot, entry), stored) in (1..).zip(&mut list.entries).zip(stored) {
-            *entry = stored_entry(slot_of(slot), stored);
-        }
-        Ok(list)
+        let [selected, stored @ ..]: [u8; 1 + 6 * ENTRY_SIZE] = memory.array(region(profile))?;
+        let (stored, _none) = stored.as_chunks::<ENTRY_SIZE>();
+        let mut stored = stored.iter().copied();
+        let entries = [1, 2, 3, 4, 5, 6].map(|slot| {
+            let bytes = stored.next().unwrap_or_default();
+            MyCallsign::from_bytes(slot_of(slot), bytes).ok_or(bytes)
+        });
+        let slot = DstarSlot::new(selected.saturating_add(DstarSlot::MIN));
+        Ok(Self {
+            entries,
+            selected: slot.map_err(|_out_of_range| selected),
+        })
     }
 
     /// The entries that can be read, slot 1 first. An entry without a callsign is
     /// there too.
-    pub fn iter(&self) -> impl Iterator<Item = &DstarCallsignEntry> {
+    pub fn iter(&self) -> impl Iterator<Item = &MyCallsign> {
         self.entries.iter().flatten()
     }
 
     /// The entry of `slot`, or `None` if it cannot be read.
     #[must_use]
-    pub fn entry(&self, slot: DstarSlot) -> Option<&DstarCallsignEntry> {
+    pub fn entry(&self, slot: DstarSlot) -> Option<&MyCallsign> {
         self.iter().find(|entry| entry.slot == slot)
     }
 
@@ -118,12 +118,76 @@ impl MyCallsignList {
     /// number of a selected entry that does not exist.
     pub fn unreadable(&self) -> impl Iterator<Item = MyCallsignError> {
         let entries = (1..).zip(&self.entries).filter_map(|(slot, entry)| {
-            let source = entry.as_ref().err()?.clone();
+            let bytes = *entry.as_ref().err()?;
             let slot = slot_of(slot);
-            Some(MyCallsignError::Entry { slot, source })
+            Some(MyCallsignError::Entry { slot, bytes })
         });
         let selection = self.selected.err();
         entries.chain(selection.map(|stored| MyCallsignError::Selection { stored }))
+    }
+}
+
+/// One of the six own callsigns of a [`MyCallsignList`], with its memo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MyCallsign {
+    slot: DstarSlot,
+    callsign: String,
+    memo: StoredText<4>,
+}
+
+impl MyCallsign {
+    /// Which of the six it is.
+    #[must_use]
+    pub const fn slot(&self) -> DstarSlot {
+        self.slot
+    }
+
+    /// The callsign as it is stored, with its spaces. It is empty when there is
+    /// none.
+    #[must_use]
+    pub fn callsign(&self) -> &str {
+        &self.callsign
+    }
+
+    /// The memo.
+    #[must_use]
+    pub const fn memo(&self) -> StoredText<4> {
+        self.memo
+    }
+
+    /// Whether there is a callsign.
+    #[must_use]
+    pub const fn is_set(&self) -> bool {
+        !self.callsign.is_empty()
+    }
+
+    /// The entry with these stored bytes, or `None` if they are none.
+    fn from_bytes(slot: DstarSlot, bytes: [u8; ENTRY_SIZE]) -> Option<Self> {
+        let (callsign, memo) = bytes.split_first_chunk::<8>()?;
+        let callsign = StoredText::from_bytes(*callsign).ok()?.to_string();
+        callsign.is_ascii().then_some(Self {
+            slot,
+            callsign,
+            memo: StoredText::from_bytes(memo.try_into().ok()?).ok()?,
+        })
+    }
+}
+
+/// `MY1 N0CALL (HOME)`, or `MY1 unset`.
+impl fmt::Display for MyCallsign {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            slot,
+            callsign,
+            memo,
+        } = self;
+        if callsign.is_empty() {
+            write!(formatter, "{slot} unset")
+        } else if memo.is_empty() {
+            write!(formatter, "{slot} {callsign}")
+        } else {
+            write!(formatter, "{slot} {callsign} ({memo})")
+        }
     }
 }
 
@@ -131,14 +195,14 @@ impl MyCallsignList {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MyCallsignError {
-    /// An entry holds bytes that no command could have stored.
-    #[error("{slot}: {source}")]
+    /// An entry is no callsign with a memo, but something that neither the menu of
+    /// the radio nor a command stores.
+    #[error("{slot} holds {bytes:02X?}, which is no callsign with a memo")]
     Entry {
         /// The slot.
         slot: DstarSlot,
-        /// What is wrong with it.
-        #[source]
-        source: ValidationError,
+        /// What is stored: the callsign (8 bytes) and the memo (4).
+        bytes: [u8; 12],
     },
     /// The selected entry is none of the six.
     #[error("entry {stored} of the own callsigns, counted from 0, is selected; the last one is 5")]
@@ -155,33 +219,4 @@ const fn region(profile: Profile) -> Region {
 
 fn slot_of(number: u8) -> DstarSlot {
     DstarSlot::new(number).unwrap_or_else(|_| unreachable!("the slots are 1 to 6"))
-}
-
-fn stored_entry(
-    slot: DstarSlot,
-    stored: &[u8; ENTRY_SIZE],
-) -> Result<DstarCallsignEntry, ValidationError> {
-    let (callsign, memo) = stored.split_at(CALLSIGN_SIZE);
-    let text = DstarCallsignText {
-        callsign: padded_text(callsign)?.into(),
-        memo: padded_text(memo)?.into(),
-    };
-    DstarCallsignEntry::new(slot, text)
-}
-
-/// The text of a field that is filled with NUL.
-fn padded_text(field: &[u8]) -> Result<&str, ValidationError> {
-    let length = field
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(field.len());
-    let (text, padding) = field.split_at(length);
-    if padding.iter().any(|&byte| byte != 0) || !text.is_ascii() {
-        return Err(ValidationError::InvalidCallsignText {
-            text: String::from_utf8_lossy(field).into_owned(),
-        });
-    }
-    std::str::from_utf8(text).map_err(|_| ValidationError::InvalidCallsignText {
-        text: String::from_utf8_lossy(field).into_owned(),
-    })
 }

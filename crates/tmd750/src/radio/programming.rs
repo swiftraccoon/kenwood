@@ -82,11 +82,11 @@
 //!   a part of a page.
 //!
 //! In all these cases turn the radio off and on if it does not answer commands
-//! again.
+//! again. Otherwise it starts again by itself after [`SESSION_RESTART_TIME`].
 
 pub use compare_exchange::{McpCompareExchangeReport, PageReplacement};
 pub use exchange::{ANSWER_LIMIT, LONE_ACK_ANSWER_TIME, PAGE_ANSWER_TIME};
-pub use idle::{KEEP_ALIVE_INTERVAL, SESSION_IDLE_LIMIT};
+pub use idle::{KEEP_ALIVE_INTERVAL, SESSION_IDLE_LIMIT, SESSION_RESTART_TIME};
 
 pub(super) use idle::may_have_expired;
 

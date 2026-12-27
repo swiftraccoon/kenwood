@@ -28,7 +28,7 @@ use kenwood_tmd750::memory::{
 };
 use kenwood_tmd750::protocol::mcp::regions::{ACCESS_POINT_LIST, PAIRED_DEVICE_LIST, menu_regions};
 use kenwood_tmd750::types::{FirmwareIdentity, RadioModel, RadioType, Region};
-use kenwood_tmd750::{Identity, PageReplacement};
+use kenwood_tmd750::{Identity, PageReplacement, Settings};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -332,8 +332,8 @@ fn a_d750_file_counts_as_a_standard_backup_with_the_radios_lists() -> TestResult
 
 #[test]
 fn a_restore_writes_the_radios_lists_when_it_is_asked_to() -> TestResult {
-    let current = radio(&[PAIRED_DEVICE_LIST, ACCESS_POINT_LIST], &[])?;
-    let saved = Configuration::from_d750(&file(
+    let current = Settings::new(radio(&[PAIRED_DEVICE_LIST, ACCESS_POINT_LIST], &[])?)?;
+    let saved = file(
         0,
         &[
             (0x40, &[0x31]),
@@ -341,7 +341,8 @@ fn a_restore_writes_the_radios_lists_when_it_is_asked_to() -> TestResult {
             (0x5_1480, &[0xBB]),
             (0x5_1A00, &[0xCC]),
         ],
-    )?)?;
+    )?;
+    let saved = Settings::from_d750(&saved.to_bytes())?;
     // 0x51A00 lies among the settings of PM Off.
     let always = [(0x40, 0x00, 0x31), (0x5_1A00, 0x00, 0xCC)];
     let devices = (0x5_1200, 0x00, 0xAA);

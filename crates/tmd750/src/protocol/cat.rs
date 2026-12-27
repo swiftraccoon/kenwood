@@ -401,8 +401,10 @@ pub enum Command {
     Transmit,
     /// `RX`: stop transmitting.
     Receive,
-    /// `BE`: transmit one APRS beacon.
-    SendAprsBeacon,
+    /// `BE`: do what the BCON key does. With the beacon method Manual the radio
+    /// transmits one APRS beacon, and with the others it turns the beacons on or
+    /// off.
+    PressBeaconKey,
     /// `SR <0|1|2>`: reset the radio, which then starts again. There is no reply.
     Reset {
         /// What is reset.
@@ -468,7 +470,7 @@ impl Command {
             Self::GetAprsCallsign | Self::SetAprsCallsign { .. } => CommandName::Cs,
             Self::Transmit => CommandName::Tx,
             Self::Receive => CommandName::Rx,
-            Self::SendAprsBeacon => CommandName::Be,
+            Self::PressBeaconKey => CommandName::Be,
             Self::Reset { .. } => CommandName::Sr,
             Self::Raw { ref line } => CommandName::Raw(line.mnemonic()),
         }
@@ -518,7 +520,7 @@ impl Command {
                 | Self::SetVox { .. }
                 | Self::Transmit
                 | Self::Receive
-                | Self::SendAprsBeacon
+                | Self::PressBeaconKey
                 | Self::Reset { .. }
                 | Self::Raw { .. }
         )
@@ -609,7 +611,7 @@ impl Command {
                 Self::Step { .. }
                     | Self::Transmit
                     | Self::Receive
-                    | Self::SendAprsBeacon
+                    | Self::PressBeaconKey
                     | Self::Reset { .. }
                     | Self::Raw { .. }
             )
@@ -673,7 +675,7 @@ impl Command {
             | Self::GetAprsCallsign
             | Self::Transmit
             | Self::Receive
-            | Self::SendAprsBeacon
+            | Self::PressBeaconKey
             | Self::Raw { .. } => None,
             Self::GetOperatingMode { band }
             | Self::GetFrequency { band }
@@ -835,7 +837,7 @@ impl Command {
             Self::PowerStatus => matches!(response, Response::PowerStatus { .. }),
             Self::Transmit => matches!(response, Response::TransmitAck { .. }),
             Self::Receive => matches!(response, Response::ReceiveAck),
-            Self::SendAprsBeacon => matches!(response, Response::AprsBeaconAck),
+            Self::PressBeaconKey => matches!(response, Response::BeaconKeyAck),
             Self::RealTimeClock | Self::SetRealTimeClock { .. } => matches!(
                 response,
                 Response::RealTimeClock(_) | Response::RealTimeClockUnavailable
@@ -1228,8 +1230,8 @@ pub enum Response {
     },
     /// `RX`: the radio does not transmit any more.
     ReceiveAck,
-    /// `BE`: the radio transmits a beacon.
-    AprsBeaconAck,
+    /// `BE`: the radio does what the BCON key does.
+    BeaconKeyAck,
     /// `?`: the radio does not take the command or the value.
     Rejected,
     /// `N`: the radio does not take the command in its present state.
@@ -1298,7 +1300,7 @@ impl Response {
             Self::AprsCallsign(_) => "CS",
             Self::TransmitAck { .. } => "TX",
             Self::ReceiveAck => "RX",
-            Self::AprsBeaconAck => "BE",
+            Self::BeaconKeyAck => "BE",
             Self::Rejected => "?",
             Self::NotAvailable => "N",
             Self::Other { mnemonic, .. } => mnemonic,
@@ -1739,7 +1741,7 @@ fn parse_transmit(mnemonic: &str, payload: &str) -> Result<Option<Response>, Pro
             return Ok(Some(Response::TransmitAck { control_band }));
         }
         "RX" => (CommandName::Rx, Response::ReceiveAck),
-        "BE" => (CommandName::Be, Response::AprsBeaconAck),
+        "BE" => (CommandName::Be, Response::BeaconKeyAck),
         _ => return Ok(None),
     };
     if payload.is_empty() {
@@ -2775,7 +2777,7 @@ mod tests {
         assert_encodings(vec![
             (Command::Transmit, b"TX\r"),
             (Command::Receive, b"RX\r"),
-            (Command::SendAprsBeacon, b"BE\r"),
+            (Command::PressBeaconKey, b"BE\r"),
             (Command::EnterKiss { data_band: Band::B }, b"TN 2,1\r"),
             (
                 Command::SetTncMode {
@@ -2792,7 +2794,7 @@ mod tests {
                 b"TN 0,0\r",
             ),
         ]);
-        for command in [Command::Transmit, Command::Receive, Command::SendAprsBeacon] {
+        for command in [Command::Transmit, Command::Receive, Command::PressBeaconKey] {
             assert!(command.is_write(), "{command:?}");
         }
         for (line, control_band) in [(b"TX 0", Band::A), (b"TX 1", Band::B)] {
@@ -2801,10 +2803,10 @@ mod tests {
             assert!(Command::Transmit.correlates(&reply), "{reply:?}");
         }
         assert_eq!(Response::from_bytes(b"RX")?, Response::ReceiveAck);
-        assert_eq!(Response::from_bytes(b"BE")?, Response::AprsBeaconAck);
+        assert_eq!(Response::from_bytes(b"BE")?, Response::BeaconKeyAck);
         assert!(!Command::Transmit.correlates(&Response::ReceiveAck));
         assert!(Command::Receive.correlates(&Response::ReceiveAck));
-        assert!(Command::SendAprsBeacon.correlates(&Response::AprsBeaconAck));
+        assert!(Command::PressBeaconKey.correlates(&Response::BeaconKeyAck));
         assert_eq!(
             Response::from_bytes(b"TN 2,1")?,
             Response::TncMode {
@@ -2953,7 +2955,7 @@ mod tests {
             (step(StepDirection::Up), [false; 4]),
             (step(StepDirection::Down), [false; 4]),
             (Command::Transmit, [false; 4]),
-            (Command::SendAprsBeacon, [false; 4]),
+            (Command::PressBeaconKey, [false; 4]),
             (reset, [false; 4]),
             (raw, [false; 4]),
         ] {
@@ -2994,7 +2996,7 @@ mod tests {
             (Command::EnterKiss { data_band: band }, false),
             (Command::GetTncMode, false),
             (Command::GetMemoryChannel { channel }, false),
-            (Command::SendAprsBeacon, false),
+            (Command::PressBeaconKey, false),
             (Command::Receive, false),
         ] {
             assert_eq!(command.needs_a_band_at_rest(), needs_it, "{command:?}");

@@ -85,10 +85,12 @@ impl Value {
         }
     }
 
-    /// Whether the setting accepts this value.
+    /// Whether the setting can be given this value.
     ///
     /// False for a stored value this crate has no name for, which reads
-    /// `unknown (7)`, and for stored text that breaks the setting's rule.
+    /// `unknown (7)`, and for a stored text that the menu of the radio does not
+    /// take. The menu takes some texts that [`Setting::to`](super::Setting::to)
+    /// refuses, such as a callsign with a space after it. These are recognized.
     #[must_use]
     pub const fn is_recognized(&self) -> bool {
         self.recognized

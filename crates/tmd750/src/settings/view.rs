@@ -8,7 +8,7 @@ use kenwood_schema::DecodedFieldValue;
 
 use super::Setting;
 use super::change::{Change, InvalidValue};
-use super::kind::Field;
+use super::kind::{Field, Kind};
 use super::numbers::SpeedDistance;
 use super::value::Value;
 use crate::error::{FileError, debug_is_message};
@@ -201,15 +201,16 @@ impl Settings {
 
     /// The callsign that the radio sends in Terminal Mode, in the profile in use:
     /// the one of the six that Menu 651 selects
-    /// ([`Setting::DvGatewayMyCallsign`]). `None` when that one is empty. The radio
-    /// does not transmit in this mode then.
+    /// ([`Setting::DvGatewayMyCallsign`]). `None` when that one is empty or has
+    /// spaces alone. The radio does not transmit in this mode then.
     #[must_use]
     pub fn dv_gateway_callsign(&self) -> Option<Value> {
         let selected = self.get(Setting::DvGatewayMyCallsign);
         let (_name, own) = DV_GATEWAY_CALLSIGNS
             .into_iter()
             .find(|(name, _own)| selected == *name)?;
-        Some(self.get(own)).filter(|callsign| !callsign.as_str().is_empty())
+        let callsign = self.get(own);
+        (!callsign.as_str().trim_end_matches(' ').is_empty()).then_some(callsign)
     }
 
     /// The radio, or the file's note of it, that the settings came from.
@@ -299,7 +300,7 @@ impl Settings {
     /// The memory of `wanted`, with the values of these settings wherever a
     /// [`Change`] to the value of `wanted` needs permission.
     ///
-    /// Menus 985 and 986 are not held back here, although a change of them can
+    /// Menus 984 to 986 are not held back here, although a change of them can
     /// need it to move a mode that is on. A restore keeps them in any case, as
     /// fields of the operating modes.
     pub(crate) fn hold_back(&self, wanted: &Self) -> Configuration {
@@ -433,10 +434,16 @@ impl Difference {
 
     /// [`Self::to_change`], or what the setting accepts instead.
     pub(super) fn change(&self) -> Result<Change, InvalidValue> {
-        if !self.after.is_recognized() {
-            return Err(InvalidValue(self.setting));
-        }
-        let change = self.setting.to(&self.after)?;
+        let refused = InvalidValue(self.setting);
+        let change = if let Kind::Text(..) = self.setting.spec().kind {
+            // As it is stored, without tidying it up like what a user types.
+            let text = DecodedFieldValue::Text(self.after.as_str().to_owned());
+            Change::restoring(self.setting, None, vec![text]).ok_or(refused)?
+        } else if self.after.is_recognized() {
+            self.setting.to(&self.after)?
+        } else {
+            return Err(refused);
+        };
         Ok(match self.profile {
             Some(profile) => change.in_profile(profile),
             None => change,

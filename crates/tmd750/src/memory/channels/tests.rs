@@ -458,6 +458,57 @@ fn an_edit_stores_a_dstar_channel_with_its_repeater() -> TestResult {
     Ok(())
 }
 
+/// A channel in DR mode has the kind of its destination in the place of the
+/// cross tone. The radio shows the destination by it.
+#[test]
+fn an_edit_gives_a_destination_its_kind() -> TestResult {
+    let mut channels = Channels::read(&empty_channels()?)?;
+    let address = regular(41)?;
+    let repeater = StoredCallsign::new("W1AW   B")?;
+    let gateway = StoredCallsign::new("W1AW   G")?;
+    let calls = |text: &str| -> Result<ChannelEdit, ValidationError> {
+        Ok(ChannelEdit {
+            ur_call: Some(UrCallsign::new(text)?),
+            ..ChannelEdit::default()
+        })
+    };
+    let link = ChannelEdit {
+        source: Some(stored()?),
+        mode: Some(OperatingMode::Dr),
+        repeater: Some(ChannelRepeater::Gateway { repeater, gateway }),
+        ..calls("REF030CL")?
+    };
+    let local = ChannelEdit {
+        repeater: Some(ChannelRepeater::Repeater(repeater)),
+        ..ChannelEdit::default()
+    };
+    let voice = ChannelEdit {
+        mode: Some(OperatingMode::Dv),
+        repeater: Some(ChannelRepeater::Gateway { repeater, gateway }),
+        ..calls("       E")?
+    };
+    let analog = ChannelEdit {
+        mode: Some(OperatingMode::Fm),
+        tone: Some(ChannelTone::DcsOff(DcsCode::new(0)?)),
+        ..ChannelEdit::default()
+    };
+    for (edit, kind, what) in [
+        (link, 0xA, "a link"),
+        (calls("W1AW")?, 0x8, "a station"),
+        (calls("CQCQCQ")?, 0x9, "a call by the gateway"),
+        (local, 0x8, "the same by the repeater alone"),
+        (voice, 0xC, "the echo test in DV mode"),
+        (analog, 0x0, "the cross tone of an analog channel"),
+        (calls("REF030CL")?, 0x0, "which a destination leaves alone"),
+    ] {
+        channels.edit(address, &edit)?;
+        let entry = channels.entry(address)?;
+        let record = entry.record().ok_or("empty")?;
+        assert_eq!(record.cross_tone.as_raw(), kind, "{what}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_channel_in_dr_mode_needs_a_repeater() -> TestResult {
     let mut channels = Channels::read(&empty_channels()?)?;

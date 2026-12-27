@@ -24,7 +24,8 @@
 //! ```
 //!
 //! [`card`](super::card) reads a list file of the microSD card into the memory,
-//! and writes one.
+//! and writes one. [`RepeaterList::nearest_to`] finds the repeaters around a
+//! place.
 //!
 //! A record keeps its slot when others come, go or are moved. The radio
 //! remembers the repeater that it uses in DR mode by its slot.
@@ -92,6 +93,7 @@
 use std::fmt;
 
 use checked_newtype::forward_formats;
+use nmea_codec::Position;
 
 pub use fields::{
     CountryIndex, GroupIndex, PositionAccuracy, RegionIndex, RepeaterArea, RepeaterFrequency,
@@ -104,7 +106,7 @@ pub use record::RepeaterRecord;
 use super::chain::{Chain, Entries, OrderFault};
 use super::{Configuration, NotRead};
 use crate::error::ValidationError;
-use crate::types::{PAGE_SIZE, Region};
+use crate::types::{PAGE_SIZE, Place, Region};
 
 pub(super) mod fields;
 #[cfg(test)]
@@ -344,6 +346,58 @@ impl RepeaterList {
         found.map(|(_, record)| record)
     }
 
+    /// The records whose [position](RepeaterRecord::position) is known, the nearest
+    /// to `here` first.
+    ///
+    /// At the radio this is the choice Nearby Repeaters of `FROM`, which has at most
+    /// 20 of them within 160 km. This puts band A in DR mode with the nearest
+    /// repeater that it can use:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::TmD750;
+    /// use kenwood_tmd750::memory::dr::DrSelection;
+    /// use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
+    /// use kenwood_tmd750::types::{Band, Profile};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut radio = TmD750::find()?;
+    /// let here = radio.read_position().await?.ok_or("no GPS fix yet")?.position();
+    /// let report = radio
+    ///     .change_memory("before.d750", move |memory| {
+    ///         let list = RepeaterList::read(memory, RepeaterListKind::Repeater)?;
+    ///         let mut nearest = list.nearest_to(here).into_iter();
+    ///         // An analog one, or one on a frequency that band A does not receive, is
+    ///         // refused and changes nothing.
+    ///         let used = nearest.find(|near| {
+    ///             let repeater = DrSelection::new(near.slot);
+    ///             repeater.activate(memory, Profile::PmOff, Band::A).is_ok()
+    ///         });
+    ///         let used = used.ok_or("no repeater for band A")?;
+    ///         Ok((used.record.callsign(), used.kilometers))
+    ///     })
+    ///     .await?;
+    /// let (callsign, kilometers) = report.into_value();
+    /// println!("{callsign}, {kilometers:.0} km");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A [`Place`] becomes a [`Position`] with [`Position::from`].
+    #[must_use]
+    pub fn nearest_to(&self, here: Position) -> Vec<NearRepeater<'_>> {
+        let placed = self.iter().filter_map(|(slot, record)| {
+            let place = Place::from(record.position()?);
+            Some(NearRepeater {
+                slot,
+                record,
+                kilometers: here.distance_km(place.into()),
+            })
+        });
+        let mut nearest: Vec<_> = placed.collect();
+        nearest.sort_by(|one, other| one.kilometers.total_cmp(&other.kilometers));
+        nearest
+    }
+
     /// Add a record at the end of the list, and return its slot.
     ///
     /// # Errors
@@ -498,6 +552,17 @@ impl<'a> IntoIterator for &'a RepeaterList {
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
+}
+
+/// A record of [`RepeaterList::nearest_to`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NearRepeater<'a> {
+    /// Its slot, which [`DrSelection::new`](super::dr::DrSelection::new) takes.
+    pub slot: RepeaterSlot,
+    /// The repeater or hotspot.
+    pub record: &'a RepeaterRecord,
+    /// How far away it is, in kilometers.
+    pub kilometers: f64,
 }
 
 /// The records of a [`RepeaterList`] in its order, each with its slot.

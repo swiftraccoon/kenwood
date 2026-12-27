@@ -46,6 +46,11 @@
 //! [`DrSelection::new`] makes the first of them, and
 //! [`DrSelection::through_gateway`] each of the others.
 //!
+//! The radio shows a call to a reflector and the commands to the repeater in
+//! the words of its Reflector menu, such as `Link to Reflector`. When PTT asks
+//! for a link, it adds the reflector to its
+//! [list of the last ones](super::tx_history::LinkHistory).
+//!
 //! # Stored format
 //!
 //! The addresses of PM Off; those of another profile are [`Profile::offset`]
@@ -60,12 +65,16 @@
 //!
 //! Slots are little-endian numbers. [`StoredChannel::tone`] of the DR record
 //! says which list is in use; a tone in its place stands for the repeater list.
-//! The record has the destination as its URCALL, and the route. When the band
-//! goes to DR mode, the radio takes everything else from the entry of the list,
-//! whatever is in the record. In DR mode the record in use is a copy of the DR
-//! record ([`vfo`](super::vfo) says where it is), and the radio reads the
-//! destination and the route from that copy.
+//! The record has the destination as its URCALL, which choice of the radio's
+//! menus that is ([`StoredChannel::cross_tone`]), the route, and the digital
+//! squelch with its code. When the band goes to DR mode, the radio takes
+//! everything else from the entry of the list, whatever is in the record.
+//!
+//! In DR mode the record in use is a copy of the DR record
+//! ([`vfo`](super::vfo) says where it is). It alone has what the operator
+//! changes there. The DR record gets it when DR mode ends or the radio starts.
 
+use super::gateway_destination::set_kind_of_destination;
 use super::repeater_list::{
     RepeaterList, RepeaterListKind, RepeaterMode, RepeaterRecord, RepeaterShift, RepeaterSlot,
 };
@@ -117,7 +126,8 @@ impl DrSelection {
     /// A call to everybody who hears the repeater in `entry`: the destination
     /// `CQCQCQ` and [`DrRoute::Repeater`].
     ///
-    /// [`RepeaterList::iter`] gives each repeater with its slot.
+    /// [`RepeaterList::iter`] gives each repeater with its slot, and
+    /// [`RepeaterList::nearest_to`] those around a place.
     #[must_use]
     pub const fn new(entry: RepeaterSlot) -> Self {
         Self {
@@ -206,12 +216,7 @@ impl DrSelection {
         profile: Profile,
         band: Band,
     ) -> Result<Option<Self>, DrError> {
-        let place = if in_dr_mode(memory, profile, band)? {
-            record_in_use(profile, band)
-        } else {
-            dr_record(profile, band)
-        };
-        let record = StoredChannel::from_bytes(&memory.array(place)?)
+        let record = StoredChannel::from_bytes(&memory.array(current(memory, profile, band)?)?)
             .map_err(|source| DrError::Record { band, source })?;
         let kind = list_of(&record);
         let slot = u16::from_le_bytes(memory.array(slot_word(profile, band, kind))?);
@@ -293,8 +298,7 @@ impl DrSelection {
         profile: Profile,
         band: Band,
     ) -> Result<(), DrError> {
-        let in_dr_mode = in_dr_mode(memory, profile, band)?;
-        self.write(memory, profile, band, in_dr_mode)
+        self.write(memory, profile, band, false)
     }
 
     /// Let `band` use this selection, and put it in DR mode.
@@ -315,19 +319,21 @@ impl DrSelection {
         Ok(())
     }
 
-    /// Write the slot and the DR record, and the record in use if `in_use`.
+    /// Write the slot and the DR record, and the record in use if the band is in
+    /// DR mode or `goes_there`.
     fn write(
         &self,
         memory: &mut Configuration,
         profile: Profile,
         band: Band,
-        in_use: bool,
+        goes_there: bool,
     ) -> Result<(), DrError> {
         memory.require(&Self::regions(profile))?;
         let entry = self.listed(memory)?;
+        let current = current(memory, profile, band)?;
         // What the selection does not decide stays.
-        let mut record = StoredChannel::from_bytes(&memory.array(dr_record(profile, band))?)
-            .unwrap_or_else(|_| new_record());
+        let mut record =
+            StoredChannel::from_bytes(&memory.array(current)?).unwrap_or_else(|_| new_record());
         self.fill(&mut record, &entry)?;
         if !band.receives(record.receive_frequency) {
             return Err(DrError::NotReceived {
@@ -347,7 +353,7 @@ impl DrSelection {
             &self.entry.index().to_le_bytes(),
         )?;
         put(dr_record(profile, band), &bytes)?;
-        if in_use {
+        if goes_there || current == record_in_use(profile, band) {
             put(record_in_use(profile, band), &bytes)?;
         }
         Ok(())
@@ -397,8 +403,11 @@ impl DrSelection {
         if list_of(record) != entry.kind() {
             record.tone = StoredTone::List(entry.kind());
         }
-        record.ur_call = self.destination;
-        (record.rpt1, record.rpt2, record.route) = (rpt1, rpt2, route);
+        (record.rpt1, record.rpt2) = (rpt1, rpt2);
+        if (record.ur_call, record.route) != (self.destination, route) {
+            (record.ur_call, record.route) = (self.destination, route);
+            set_kind_of_destination(record);
+        }
         Ok(())
     }
 }
@@ -449,9 +458,15 @@ fn new_record() -> StoredChannel {
         .unwrap_or_else(|_| unreachable!("the record of a new radio is one"))
 }
 
-/// Whether `band` is in DR mode.
-fn in_dr_mode(memory: &Configuration, profile: Profile, band: Band) -> Result<bool, NotRead> {
-    Ok(memory.array(tuning(profile, band))? == [0, DR_MODE])
+/// The record that has the destination and the route of `band`: the one in use
+/// while it is in DR mode, else the DR record.
+fn current(memory: &Configuration, profile: Profile, band: Band) -> Result<Region, NotRead> {
+    let in_dr_mode = memory.array(tuning(profile, band))? == [0, DR_MODE];
+    Ok(if in_dr_mode {
+        record_in_use(profile, band)
+    } else {
+        dr_record(profile, band)
+    })
 }
 
 /// The DR record of `band`.

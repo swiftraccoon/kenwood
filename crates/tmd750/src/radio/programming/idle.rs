@@ -16,13 +16,22 @@ mod tests;
 /// mode.
 ///
 /// After it, firmware 1.02 shows "An error occurred during communication" and
-/// answers nothing, on either USB port, until it is turned off and on. The next
+/// answers nothing, on either USB port, until it starts again: when it is
+/// turned off and on, or by itself after [`SESSION_RESTART_TIME`]. The next
 /// request then fails with [`McpError::SessionExpired`]. This was measured with
 /// firmware 1.02 and 1.03 running in an emulator. A radio did not answer a
 /// request that came 1.2 seconds after the last one.
 ///
 /// [`McpError::SessionExpired`]: crate::McpError::SessionExpired
 pub const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(1);
+
+/// How long after it gave up a session the radio starts again by itself.
+///
+/// A program at a radio that nobody can turn off and on waits this long and
+/// opens a new connection. What it sends before that changes nothing. This was
+/// measured with firmware 1.02 and 1.03 running in an emulator, not with a
+/// radio.
+pub const SESSION_RESTART_TIME: Duration = Duration::from_mins(15);
 
 /// The pause that [`McpSession::keep_alive_while`] leaves between two requests,
 /// and that a session leaves while the radio stores a write.

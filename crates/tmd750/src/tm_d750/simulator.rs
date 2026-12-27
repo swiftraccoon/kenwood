@@ -90,10 +90,11 @@ const CONNECTING: Duration = Duration::from_secs(20);
 /// dropped.
 const BLUETOOTH_IS_LET_GO: Duration = Duration::from_millis(700);
 
-/// The addresses of Menus 930, 980, 986 and 650 in PM Off.
+/// The addresses of Menus 930, 980, 986, 673 and 650 in PM Off.
 const BLUETOOTH: usize = 0x5_0535;
 const USB_FUNCTION: usize = 0x5_0547;
 const GATEWAY_INTERFACE: usize = 0x5_054D;
+const DEVICE_NAME: usize = 0x5_0FD0;
 const GATEWAY_MODE: usize = 0x5_1000;
 
 /// How the test table stores USB Function Mass Storage.
@@ -312,6 +313,17 @@ impl Machine {
     /// Whether the radio is a modem at this port, and takes no commands.
     fn is_modem(&self, port: Interface) -> bool {
         self.gateway == TERMINAL && self.modem_port == port
+    }
+
+    /// What the modem answers when it is asked for its version: the name of Menu
+    /// 673. Only the name of a new radio gets a version.
+    fn modem_version(&self) -> Vec<u8> {
+        let name = (DEVICE_NAME..DEVICE_NAME + 16).map(|address| self.setting(address));
+        let mut version: Vec<u8> = name.take_while(|byte| *byte != 0).collect();
+        if version == b"TM-D750" {
+            version.extend(b" RTM1.00");
+        }
+        version
     }
 
     /// Whether the read of the page at `address` that was just heard breaks the

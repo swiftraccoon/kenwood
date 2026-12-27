@@ -61,6 +61,9 @@
 //! last byte of the first eight in a file of the radio, nor whether the header
 //! names a version and a type, which only [`D750Header::identity`] needs.
 //!
+//! The program keeps the comment of its user in the memory as well, in the 64
+//! bytes from the address `0x4E800`. A standard backup has them, too.
+//!
 //! A file does not say which of its bytes were read from a radio. A file that
 //! this crate makes therefore names in its comment what it holds besides a
 //! standard backup, such as `With networks, positions`. [`D750Header::parts`]

@@ -138,7 +138,8 @@ pub enum Failure {
     #[error("the USB port of the radio does not stay: {0}")]
     PortUnsteady(#[source] ReadinessError),
     /// The radio does not answer, because an earlier call left it in programming
-    /// mode. It stays there until it is turned off and on.
+    /// mode. It stays there until it is turned off and on, or starts again by
+    /// itself after [`SESSION_RESTART_TIME`](crate::radio::SESSION_RESTART_TIME).
     #[error(
         "the radio does not answer: an earlier call was cut off while it read or wrote the memory"
     )]

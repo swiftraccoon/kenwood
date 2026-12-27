@@ -415,6 +415,52 @@ fn an_area_is_locked_out_with_one_call() -> TestResult {
 }
 
 #[test]
+fn the_nearest_repeaters_come_first() -> TestResult {
+    let kind = RepeaterListKind::Repeater;
+    let mut somewhere = record(HAMACYO)?;
+    somewhere.set_position(None);
+    let hexes = [BUENOS_AIRES, HAMACYO, REYKJAVIK, OZONDJISSE, AKIHABARA];
+    let mut records = hexes.map(record).into_iter().collect::<Fixture<Vec<_>>>()?;
+    records.insert(1, somewhere);
+    let list = RepeaterList::from_records(kind, records)?;
+    let nearest = |latitude, longitude| -> Fixture<Vec<(u16, f64)>> {
+        let here = Position::from(Place::from_degrees(latitude, longitude)?);
+        let nearest = list.nearest_to(here);
+        for near in &nearest {
+            assert_eq!(list.get(near.slot), Some(near.record), "{}", near.slot);
+        }
+        let nearest = nearest.iter();
+        Ok(nearest
+            .map(|near| (near.slot.index(), near.kilometers.round()))
+            .collect())
+    };
+    // From Tokyo and from Cape Town. The record in slot 1 has no position.
+    assert_eq!(
+        nearest(35.6812, 139.7671)?,
+        [
+            (5, 2.0),
+            (2, 2.0),
+            (3, 8_813.0),
+            (4, 14_339.0),
+            (0, 18_363.0)
+        ]
+    );
+    assert_eq!(
+        nearest(-33.9249, 18.4241)?,
+        [
+            (4, 1_429.0),
+            (0, 6_870.0),
+            (3, 11_440.0),
+            (5, 14_739.0),
+            (2, 14_740.0)
+        ]
+    );
+    let here = Position::new(0.0, 0.0)?;
+    assert_eq!(RepeaterList::new(kind).nearest_to(here), []);
+    Ok(())
+}
+
+#[test]
 fn a_list_that_was_not_read_is_neither_read_nor_stored() -> TestResult {
     let kind = RepeaterListKind::Hotspot;
     let hotspots = filled(&RepeaterList::regions(kind), 0xFF)?;

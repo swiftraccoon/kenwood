@@ -59,8 +59,10 @@ impl Link {
         }
         if machine.is_modem(port) {
             if data == [0xE0, 3, 0] && machine.fault != Some(Fault::SilentModem) {
-                self.replies.extend([0xE0, 19, 0, 1]);
-                self.replies.extend(b"TM-D750 RTM1.00");
+                let version = machine.modem_version();
+                let length = u8::try_from(version.len() + 4).unwrap_or(u8::MAX);
+                self.replies.extend([0xE0, length, 0, 1]);
+                self.replies.extend(version);
             }
             return;
         }

@@ -192,7 +192,8 @@ impl PairedDeviceList {
         vec![PAIRED_DEVICE_LIST]
     }
 
-    /// Read the list.
+    /// Read the list. It has the devices after an empty slot too, which the radio
+    /// does not see.
     ///
     /// # Errors
     ///

@@ -149,7 +149,7 @@ async fn a_change_that_is_not_available_is_sent_again_once() -> TestResult {
 #[tokio::test(start_paused = true)]
 async fn what_does_more_the_second_time_is_sent_once() -> TestResult {
     let mut radio = identified(&[
-        ID,
+        ("PT", "PT 0\r"),
         ("BE", "N\r"),
         ID,
         ("BC", "BC 0,0\r"),
@@ -328,7 +328,7 @@ async fn a_command_without_an_answer_is_sent_again_if_it_can_be() -> TestResult 
         ("SQ 0", ""),
         ID,
         ("SQ 0", "SQ 0,7\r"),
-        ID,
+        ("PT", "PT 0\r"),
         ("BE", ""),
         ID,
         TYPE,
@@ -429,8 +429,8 @@ async fn a_late_answer_to_an_id_does_not_end_the_wait_for_the_next_command() -> 
         link.expect(b"TY\r", b"");
     }
     assert_eq!(radio.get_squelch(Band::A).await?.as_raw(), 7);
-    let beacon = radio.command(&Command::SendAprsBeacon).await?;
-    assert_eq!(beacon, Response::AprsBeaconAck);
+    let beacon = radio.command(&Command::PressBeaconKey).await?;
+    assert_eq!(beacon, Response::BeaconKeyAck);
     assert_all_sent(radio);
     Ok(())
 }

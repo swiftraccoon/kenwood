@@ -313,8 +313,9 @@ impl fmt::Display for CrossTone {
 /// The cross tone in a channel record: a [`CrossTone`], or another digit that
 /// the radio has reported.
 ///
-/// Make it from a [`CrossTone`] with [`From`]. The radio reports `8` for a
-/// repeater in DR mode.
+/// Make it from a [`CrossTone`] with [`From`]. In DR mode the radio reports `9`
+/// to `D` for a destination from its Reflector menu, and `8` for another one:
+/// [`StoredChannel::cross_tone`](crate::types::StoredChannel) lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CrossToneField(u8);
 

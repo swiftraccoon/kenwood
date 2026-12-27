@@ -30,7 +30,7 @@ const RESERVED: [&str; 8] = ["0G", "0M", "BE", "GE", "SR", "TN 2", "TX", "US"];
 /// | Line | What it does | Use instead |
 /// |---|---|---|
 /// | `0M` | begins programming mode | [`Radio::enter_mcp`](crate::Radio::enter_mcp) |
-/// | `BE` | transmits an APRS beacon | [`Radio::send_aprs_beacon`](crate::Radio::send_aprs_beacon) |
+/// | `BE` | transmits an APRS beacon, or turns the beacons on or off | [`Radio::send_aprs_beacon`](crate::Radio::send_aprs_beacon), [`Radio::toggle_aprs_beacons`](crate::Radio::toggle_aprs_beacons) |
 /// | `SR` | resets the radio, which then starts again | [`Radio::reset`](crate::Radio::reset) |
 /// | `TN 2` | begins KISS mode, in which one port carries packets | [`Radio::enter_kiss`](crate::Radio::enter_kiss), [`Radio::start_kiss_on_other_port`](crate::Radio::start_kiss_on_other_port) |
 /// | `TX` | begins to transmit | [`Radio::transmit_for`](crate::Radio::transmit_for), [`Radio::transmit_until`](crate::Radio::transmit_until) |

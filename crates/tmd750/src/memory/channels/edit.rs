@@ -5,6 +5,7 @@ use super::{
     record_region,
 };
 use crate::error::ValidationError;
+use crate::memory::gateway_destination::set_kind_of_destination;
 use crate::protocol::mcp::regions::pages_holding;
 use crate::types::{
     BandCode, ChannelName, ChannelRepeater, ChannelTone, ChannelTransmit, CrossTone, DigitalCode,
@@ -146,6 +147,7 @@ pub struct ChannelEdit {
 
 impl ChannelEdit {
     fn apply(&self, record: &mut StoredChannel) -> Result<(), ValidationError> {
+        let before = (record.mode, record.ur_call, record.route);
         if let Some(frequency) = self.frequency {
             record.receive_frequency = frequency;
         }
@@ -183,6 +185,12 @@ impl ChannelEdit {
         record.digital_squelch = self.digital_squelch.unwrap_or(record.digital_squelch);
         record.digital_code = self.digital_code.unwrap_or(record.digital_code);
         record.keep();
+        // A channel from DR mode has the kind of its destination for a cross tone.
+        let has_kind =
+            record.mode.mode() == OperatingMode::Dr || record.cross_tone.combination().is_none();
+        if has_kind && before != (record.mode, record.ur_call, record.route) {
+            set_kind_of_destination(record);
+        }
         Ok(())
     }
 }

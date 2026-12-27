@@ -261,6 +261,23 @@ pub enum Error {
         /// The PTT band.
         ptt: crate::types::Band,
     },
+    /// The radio sends a single beacon only with the beacon method Manual (Menu
+    /// 510), and has another one. It was not told to transmit.
+    ///
+    /// [`Radio::set_beacon_method`](crate::Radio::set_beacon_method) sets the
+    /// method.
+    #[error("the beacon method (Menu 510) is {method} and has to be Manual to send one beacon")]
+    BeaconsNotManual {
+        /// The method that the radio has.
+        method: crate::types::BeaconMethod,
+    },
+    /// With the beacon method Manual (Menu 510) the radio sends no beacons by
+    /// itself that could be turned on or off. Nothing was changed.
+    ///
+    /// [`Radio::set_beacon_method`](crate::Radio::set_beacon_method) sets the
+    /// method.
+    #[error("the beacon method (Menu 510) is Manual, so the radio sends no beacons by itself")]
+    BeaconsManual,
     /// DV Gateway Mode (Menu 650) is not off, so programming mode was not entered.
     #[error("DV Gateway Mode (Menu 650) is {observed} and has to be Off")]
     GatewayNotOff {
@@ -762,7 +779,8 @@ pub enum McpError {
     /// The radio left programming mode by itself, because nothing was sent for too
     /// long; see [`SESSION_IDLE_LIMIT`](crate::radio::SESSION_IDLE_LIMIT).
     ///
-    /// The request that showed it changed nothing. Turn the radio off and on.
+    /// The request that showed it changed nothing. Turn the radio off and on, or
+    /// wait [`SESSION_RESTART_TIME`](crate::radio::SESSION_RESTART_TIME).
     #[error(
         "the radio gave up programming mode, because nothing was sent to it for {silence:.1?}; \
          turn the radio off and on"

@@ -106,17 +106,18 @@ impl Kind {
 
     /// The value held in `stored`, one entry for each of [`Self::fields`].
     pub(super) fn show(&self, stored: &[DecodedFieldValue], units: Option<SpeedDistance>) -> Value {
-        let text = self.write(stored, units).unwrap_or_else(|| unknown(stored));
-        let recognized = self
-            .parse(&text)
-            .is_some_and(|parsed| parsed.stored == stored);
-        if matches!(self, Self::Text(..)) {
-            Value::text(text, recognized)
-        } else {
-            Value::word(text, recognized)
+        if let (Self::Text(_, rule), [DecodedFieldValue::Text(text)]) = (self, stored) {
+            return Value::text(text.clone(), rule.holds(text));
         }
+        let word = self.write(stored, units).unwrap_or_else(|| unknown(stored));
+        let recognized = self
+            .parse(&word)
+            .is_some_and(|parsed| parsed.stored == stored);
+        Value::word(word, recognized)
     }
 
+    /// The words for stored values. `None` for values that have none, and for a
+    /// text.
     fn write(&self, stored: &[DecodedFieldValue], units: Option<SpeedDistance>) -> Option<String> {
         match (self, stored) {
             (Self::Switch(_), [value]) => match code(value)? {
@@ -126,7 +127,6 @@ impl Kind {
             },
             (Self::Choice(_, choices), [value]) => choices.word(code(value)?).map(str::to_owned),
             (Self::Number(_, numbers), [value]) => numbers.show(code(value)?, units),
-            (Self::Text(..), [DecodedFieldValue::Text(text)]) => Some(text.clone()),
             (Self::Address(..), [DecodedFieldValue::Bytes(bytes)]) => {
                 let [last, third, second, first] = bytes.as_slice() else {
                     return None;

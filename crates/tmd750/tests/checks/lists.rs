@@ -190,6 +190,7 @@ fn fill_dstar(memory: &mut Configuration) -> TestResult {
         let mut destinations = GatewayDestinations::read(memory, profile)?;
         destinations.set_direct(&GatewayDestination::Link("REF030C".parse()?));
         destinations.set_repeater_terminal(&GatewayDestination::Callsign("W1AW".parse()?));
+        destinations.set_reflector_terminal(&GatewayDestination::EchoTest);
         destinations.store(memory)?;
     }
     Ok(())

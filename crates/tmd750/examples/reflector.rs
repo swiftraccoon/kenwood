@@ -7,7 +7,8 @@
 //! To talk, press PTT and speak. The Reflector menu of the radio says what PTT
 //! does (press and hold the key TO, and select Reflector): "Use Reflector" is
 //! to talk, "Link to Reflector" asks for another reflector, and "Unlink
-//! Reflector" for the end of the link.
+//! Reflector" for the end of the link. A program can change it before, with
+//! `memory::gateway_destination`.
 //!
 //! Name your callsign, a REF reflector with its module, and a new file for what
 //! the radio holds before:

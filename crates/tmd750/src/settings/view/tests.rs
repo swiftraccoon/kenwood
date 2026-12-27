@@ -1,3 +1,5 @@
+use kenwood_schema::FieldValue;
+
 use super::*;
 use crate::file::{D750Layout, UnreadFill};
 use crate::protocol::mcp::regions::menu_regions;
@@ -127,6 +129,9 @@ fn the_gateway_callsign_is_the_one_that_menu_651_selects() -> TestResult {
         let other = with(&[selected(number % 6 + 1)?, callsign])?;
         assert_eq!(other, None, "{own} is not the selected one");
     }
+    // The radio stores the spaces of its editor, and does not transmit with them.
+    let spaces = with_bytes(&new, 0x5_1008, b"        ")?;
+    assert_eq!(Settings::new(spaces)?.dv_gateway_callsign(), None);
     Ok(())
 }
 
@@ -215,6 +220,65 @@ fn stored_values_without_a_name_are_shown_as_they_are() -> TestResult {
         (value.as_str(), value.is_recognized()),
         ("A\u{FFFD}B\u{FF}C", false)
     );
+    Ok(())
+}
+
+/// The menu of the radio stores these as they were typed there. [`Setting::to`]
+/// tidies most of them up and refuses the others.
+const TYPED_AT_THE_RADIO: [(Setting, &str); 17] = [
+    // A space comes in when the cursor is moved beyond the end.
+    (Setting::DvMyCallsign1, "N0CALL "),
+    (Setting::DvGatewayMyCallsign1, "N0CALL  "),
+    (Setting::DvGatewayRpt1, " W1AW "),
+    (Setting::RepeaterId, " N0CALL/R "),
+    (Setting::NtpServer, "192.0.2.1 "),
+    // The command DC cannot carry the comma.
+    (Setting::DvMyCallsign1Memo, "a,\u{e9}"),
+    (Setting::AprsPacketPathOthers1, "WIDE1-1,"),
+    (Setting::AprsUiDigipeatAliases, "A,B,C,D,E"),
+    (Setting::AprsMessageGroups, ",ALL,C*1"),
+    (Setting::AprsBulletinGroups, ",WX"),
+    (Setting::AprsAutoReplyTo, "N0CALLS*"),
+    (Setting::AprsAutoReplyTo, ""),
+    (Setting::DvGatewayRpt2, ""),
+    (Setting::DvGatewayDeviceName, ""),
+    (Setting::NtpServer, ""),
+    (Setting::RemoteControlCode, "01"),
+    (Setting::ReflectorHostsUrl2, "example.com/hosts.txt"),
+];
+
+#[test]
+fn a_text_typed_at_the_radio_is_recognized_and_comes_back() -> TestResult {
+    let settings = factory()?;
+    let mut unknown = Vec::new();
+    for (setting, text) in TYPED_AT_THE_RADIO {
+        let [field] = setting.spec().kind.fields() else {
+            return Err("a text is one field".into());
+        };
+        let mut memory = settings.configuration().clone();
+        memory.set_field(field, Some(Profile::PmOff), FieldValue::Text(text))?;
+        let typed = Settings::new(memory)?;
+        let value = typed.get(setting);
+        assert_eq!(value, text, "{setting}");
+        if !value.is_recognized() {
+            unknown.push((setting, text));
+            continue;
+        }
+
+        let differences = settings.differences(&typed);
+        let [difference] = differences.as_slice() else {
+            return Err("one setting differs".into());
+        };
+        let change = difference.to_change().ok_or("it can be changed to that")?;
+        let changed = settings.plan([change])?;
+        assert!(*changed.after() == typed, "{setting} is set to {text:?}");
+
+        let plan = typed.plan([setting.to(settings.get(setting))?])?;
+        assert_eq!(plan.after().get(setting), settings.get(setting));
+        let back = plan.after().plan(plan.undo())?;
+        assert!(*back.after() == typed, "{setting} is {text:?} again");
+    }
+    assert_eq!(unknown, [], "the radio takes these");
     Ok(())
 }
 

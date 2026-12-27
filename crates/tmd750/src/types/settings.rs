@@ -594,13 +594,18 @@ impl fmt::Display for DstarSlot {
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DstarCallsignText<'input> {
-    /// At most eight printable ASCII characters, but no comma.
+    /// At most eight capital letters, digits, slashes and spaces.
     pub callsign: Cow<'input, str>,
     /// At most four printable ASCII characters, but no comma.
     pub memo: Cow<'input, str>,
 }
 
-/// One of the six callsigns MY for D-STAR, with its memo (`DC`).
+/// One of the six callsigns MY for D-STAR, with its memo, as the command `DC`
+/// has it.
+///
+/// The radio refuses other characters in a callsign. In a memo its menu can
+/// store more than these: [`MyCallsignList`](crate::memory::MyCallsignList)
+/// reads that.
 ///
 /// ```
 /// use kenwood_tmd750::types::{DstarCallsignEntry, DstarCallsignText, DstarSlot};
@@ -631,21 +636,18 @@ impl DstarCallsignEntry {
     /// # Errors
     ///
     /// Returns [`ValidationError::InvalidCallsignText`] for a text that is too
-    /// long, a character that is not printable ASCII, or a comma.
+    /// long, or has a character that [`DstarCallsignText`] does not name, such as a
+    /// small letter in the callsign.
     pub fn new(slot: DstarSlot, text: DstarCallsignText<'_>) -> Result<Self, ValidationError> {
         let DstarCallsignText { callsign, memo } = text;
-        let valid = |text: &str, max: usize| {
-            text.len() <= max
-                && text
-                    .bytes()
-                    .all(|byte| (byte.is_ascii_graphic() && byte != b',') || byte == b' ')
-        };
-        if !valid(&callsign, Self::MAX_CALLSIGN_LEN) {
+        let in_callsign = |byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'/' | b' ');
+        if callsign.len() > Self::MAX_CALLSIGN_LEN || !callsign.bytes().all(in_callsign) {
             return Err(ValidationError::InvalidCallsignText {
                 text: callsign.into_owned(),
             });
         }
-        if !valid(&memo, Self::MAX_MEMO_LEN) {
+        let in_memo = |byte| matches!(byte, b' '..=b'~') && byte != b',';
+        if memo.len() > Self::MAX_MEMO_LEN || !memo.bytes().all(in_memo) {
             return Err(ValidationError::InvalidCallsignText {
                 text: memo.into_owned(),
             });
@@ -802,6 +804,11 @@ impl fmt::Display for PacketDataRate {
 
 /// What makes the radio transmit an APRS beacon while the TNC is in APRS mode
 /// (Menu 510, `PT`).
+///
+/// All but [`Self::Manual`] do so only while the beacons are on
+/// ([`Setting::AprsBeaconTx`](crate::Setting::AprsBeaconTx)). With these the
+/// BCON key turns them on and off, and so does
+/// [`Radio::toggle_aprs_beacons`](crate::Radio::toggle_aprs_beacons).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BeaconMethod {
     /// The BCON key, or [`Radio::send_aprs_beacon`](crate::Radio::send_aprs_beacon)
@@ -1786,7 +1793,14 @@ mod tests {
         )?;
         assert_eq!(entry.callsign().as_ptr(), callsign_allocation);
         assert_eq!(entry.memo().as_ptr(), memo_allocation);
-        for (callsign, memo) in [("W1\rAW", ""), ("W1AW", "T,ST"), ("W1AW", "12345")] {
+        for (callsign, memo) in [
+            ("W1\rAW", ""),
+            ("w1aw", ""),
+            ("W1AW-9", ""),
+            ("W1AW", "T,ST"),
+            ("W1AW", "12345"),
+            ("W1AW", "é"),
+        ] {
             let result = DstarCallsignEntry::new(
                 DstarSlot::new(1)?,
                 DstarCallsignText {

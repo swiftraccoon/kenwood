@@ -136,6 +136,8 @@ fn a_plan_names_the_pages_it_relies_on() -> TestResult {
     }
     let data = settings.plan([Setting::DvInterface.to("Bluetooth")?])?;
     assert!(relies_on(&data, Setting::DvDataMode, Profile::PmOff));
+    let kiss = settings.plan([Setting::KissInterface.to("Bluetooth")?])?;
+    assert!(relies_on(&kiss, Setting::TncMode, Profile::PmOff));
     // The two share a page, so what a plan names does not show it.
     assert!(related(Setting::TrackLog).any(|setting| setting == Setting::BuiltInGps));
     let scan = settings.plan([Setting::PriorityScan.to("Off")?])?;
@@ -366,6 +368,22 @@ fn moving_a_mode_to_another_port_has_to_be_allowed() -> TestResult {
         "the radio transmits what a computer writes there"
     );
     let _allowed = data.plan([to_panel()?.allow_transmit()])?;
+
+    // In APRS mode the port of Menu 984 has no packets, so naming another is free.
+    let packets_to_panel = || Setting::KissInterface.to("USB (Panel)");
+    let kiss = holding(&factory, &[Setting::TncMode.to("KISS")?])?;
+    assert!(
+        matches!(
+            kiss.plan([packets_to_panel()?]),
+            Err(PlanError::NotAllowed {
+                setting: Setting::KissInterface,
+                ..
+            })
+        ),
+        "the port takes no commands then"
+    );
+    let aprs = holding(&factory, &[Setting::TncMode.to("APRS")?])?;
+    let _free = aprs.plan([packets_to_panel()?])?;
 
     // Data mode is on in every profile, and PM1 names another port for it.
     let elsewhere = holding(&data, &[to_panel()?.in_profile(Profile::Pm1)])?;

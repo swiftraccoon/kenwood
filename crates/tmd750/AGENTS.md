@@ -74,6 +74,12 @@
   changes a channel goes through `change_channel` or `require_bands_follow`,
   which return `Error::ChannelInUse`. An `N` can have ended a scan on that very
   channel, so the check comes again before the second try.
+- With WX Alert or Priority Scan on, the radio leaves the frequency of band B by
+  itself again and again, and can lose the same four commands then. `FQ` does
+  not show it, and no command tells that one of the two is on. With band A as
+  the control band it takes them all, except an `RA` for band B. While it stays
+  on a busy Pri, it answers `N` to every change but `AG`, `SQ`, `GP`, `TX` and
+  `RX`.
 - Every setter runs the firmware/type gate, requires an exact echo, then reads
   back. Wire domains were established by writing every value and observing the
   rejection of the next; a label the radio did not confirm is marked in the
@@ -96,9 +102,9 @@
   (`release_command`), and `transmit_until` sends it after every `TX` that
   failed, a refused one too. A `BT 1` echo takes up to 2.2 s and holds up both
   ports: hence `BLUETOOTH_WRITE_TIMEOUT` and the length of `DEFAULT_TIMEOUT`.
-- `radio/kiss.rs` is the only way into KISS mode. `TN 2,band` is answered; then
-  the port that Menu 984 names has the packets and takes no commands, while the
-  other ports go on. The panel's USB port was lost once right after it.
+- Only `radio/kiss.rs` sends `TN 2,band`. The radio answers it; then the port
+  that Menu 984 names has the packets and takes no commands, while the other
+  ports go on. The panel's USB port was lost once right after it.
 - In KISS mode every second `C0` ends a frame for the radio, and it keeps this
   count, with a part of a frame, until the next KISS mode. A `C0` too many, as
   in `C0 FF C0 FF C0`, puts it out of step: it transmits nothing in the next
@@ -113,6 +119,14 @@
   every connection that `TmD750` opens begins with `identify_or_end_kiss`.
   `Radio::identify` never ends KISS mode: it can be called on a port that
   belongs to another device.
+- The radio stores the TNC mode of each profile (`Setting::TncMode`) and what
+  the keys BCON and OBJ have turned on (`AprsBeaconTx`, `AprsObjectTx`), and
+  goes on with that after a start. `BE` is the BCON key: it sends one beacon
+  with the method Manual, and turns the beacons on or off with every other.
+- The locks of Menu 50A hold for commands, too. In APRS mode the radio answers
+  `N` to every `TN` with a value while the APRS key is locked, to `TX` while PTT
+  is, and to `MD`, `VM`, `SF`, `UP` and `DW` for the data band while the
+  frequency is. It takes `FQ` and `FO` then.
 - Transmit tests: PTT band Low (`PC band,2`), FM simplex 223.440 MHz once `FO`
   reports simplex and `BY` reads clear; one key-up of at most 0.3 s; `PT` Manual
   before APRS mode; restore every setting, then compare before/after backups.
@@ -174,8 +188,8 @@
   program scan `L0,U0,L1,...` from 1000 (`L05` = 1010), priority 1100, APRS
   1101, weather 1102-1111, CALL 1132-1137 (names 1136-1141), group names
   1152-1182. CALL mode `FO` reads it; `MD`/`FO` writes are `N`, so use MCP.
-- The band code is a receive-frequency segment, not bits (`BandCode`'s doc);
-  not established: non-ASCII names.
+- The band code is a receive-frequency segment, not bits (`BandCode`'s doc). A
+  name is a `StoredText`, so it can have letters such as `ü` and `ł`.
 
 ## API contracts
 

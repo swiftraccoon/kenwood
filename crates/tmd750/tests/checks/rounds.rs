@@ -68,32 +68,36 @@ pub(crate) fn changes(round: usize) -> Result<Vec<Change>, Failure> {
             changes.push(change(round % values.len())?);
         }
     }
-    fit_fast_rates(&mut changes)?;
+    // A slow rate of one minute (Menu 531) goes together with few fast rates
+    // (Menu 532): the shortest of them fits.
+    let shortest = Setting::AprsSmartBeaconingFastRate.to("10 sec")?;
+    fit(&mut changes, &shortest, |setting, value| {
+        setting == Setting::AprsSmartBeaconingSlowRate && *value == "1 min"
+    });
+    // In Direct Mode and in Terminal Mode the radio turns off a TNC on band A.
+    let no_tnc = Setting::TncMode.to("Off")?;
+    fit(&mut changes, &no_tnc, |setting, value| {
+        setting == Setting::DvGatewayMode && *value != "Off"
+    });
     Ok(changes)
 }
 
-/// A slow rate of one minute (Menu 531) goes together with few fast rates
-/// (Menu 532), so a profile that gets it gets the shortest of them too.
-fn fit_fast_rates(changes: &mut [Change]) -> Result<(), Failure> {
-    let one_minute = Setting::AprsSmartBeaconingSlowRate.to("1 min")?;
-    let shortest = Setting::AprsSmartBeaconingFastRate.to("10 sec")?;
-    let is_meant = |change: &&Change| {
-        change.setting() == one_minute.setting() && change.value() == one_minute.value()
-    };
+/// Make `fitting` the change of its setting in each profile that gets a value
+/// with which no other goes together.
+fn fit(changes: &mut [Change], fitting: &Change, demands_it: impl Fn(Setting, &Value) -> bool) {
     let profiles: Vec<_> = changes
         .iter()
-        .filter(is_meant)
+        .filter(|change| demands_it(change.setting(), change.value()))
         .map(Change::profile)
         .collect();
     for change in changes {
         let profile = change
             .profile()
             .filter(|_| profiles.contains(&change.profile()));
-        if let Some(profile) = profile.filter(|_| change.setting() == shortest.setting()) {
-            *change = shortest.clone().in_profile(profile);
+        if let Some(profile) = profile.filter(|_| change.setting() == fitting.setting()) {
+            *change = fitting.clone().in_profile(profile);
         }
     }
-    Ok(())
 }
 
 /// Plan those of the changes that go together, and with which the radio takes

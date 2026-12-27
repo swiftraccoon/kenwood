@@ -668,15 +668,19 @@ async fn vox_writes_echo_read_back_and_settle_before_returning() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_aprs_beacon_request_sends_be_and_requires_its_acknowledgement() -> TestResult {
+async fn one_beacon_is_sent_with_the_method_manual_alone() -> TestResult {
+    use kenwood_tmd750::types::BeaconMethod;
+
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
     // Another program has changed the volume, so the next command is carried out
     // twice.
-    mock.expect(b"ID\r", b"ID TM-D750\rID TM-D750\r");
+    mock.expect(b"PT\r", b"PT 0\rPT 0\r");
     mock.expect(b"BE\r", b"BE\r");
-    mock.expect(b"ID\r", b"ID TM-D750\r");
+    mock.expect(b"PT\r", b"PT 0\r");
     answered_otherwise(&mut mock, "BE", "N");
+    // The same command would turn the beacons on here.
+    mock.expect(b"PT\r", b"PT 2\r");
     let mut radio = Radio::new(mock);
     radio.send_aprs_beacon().await?;
     let refused = radio.send_aprs_beacon().await;
@@ -688,6 +692,35 @@ async fn an_aprs_beacon_request_sends_be_and_requires_its_acknowledgement() -> T
             }))
         ),
         "{refused:?}"
+    );
+    let not_sent = radio.send_aprs_beacon().await;
+    let auto = BeaconMethod::Auto;
+    assert!(
+        matches!(not_sent, Err(Error::BeaconsNotManual { method }) if method == auto),
+        "{not_sent:?}"
+    );
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_beacons_are_turned_on_or_off_with_every_method_but_manual() -> TestResult {
+    let mut mock = MockTransport::new();
+    scripted_live_identity(&mut mock);
+    for reply in [b"PT 1\r", b"PT 2\r", b"PT 3\r"] {
+        mock.expect(b"PT\r", reply);
+        mock.expect(b"BE\r", b"BE\r");
+    }
+    // The same command would send a beacon here.
+    mock.expect(b"PT\r", b"PT 0\r");
+    let mut radio = Radio::new(mock);
+    for _method in ["PTT", "Auto", "SmartBeaconing"] {
+        radio.toggle_aprs_beacons().await?;
+    }
+    let not_sent = radio.toggle_aprs_beacons().await;
+    assert!(
+        matches!(not_sent, Err(Error::BeaconsManual)),
+        "{not_sent:?}"
     );
     radio.into_transport().assert_complete();
     Ok(())

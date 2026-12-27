@@ -10,7 +10,8 @@ To use the radio from a terminal without writing a program, take
 ## Start
 
 Connect the main unit or the operation panel to the computer by USB, and turn
-the radio on. These examples find it and change nothing:
+the radio on. Turn its WLAN off (Menu 710), for the reason under
+[Limits](#limits). These examples find the radio and change nothing:
 
 ```sh
 # What it is doing; every change of that, until Ctrl-C; settings with "beep"
@@ -71,6 +72,7 @@ Each call of `TmD750` opens the port and checks that a TM-D750 answers. All but
 | know where it is | `read_position` | goes on receiving |
 | tune, recall a channel, transmit | `connect`, then a method of `Radio` | goes on receiving |
 | send and receive packets | `enter_kiss` | is a packet modem |
+| talk to D-STAR reflectors | `run_terminal`, `start_terminal` | is a D-STAR modem |
 | read or change settings | `read_settings`, `change_settings` | stops, and starts again |
 | read or change channels and lists | `read_memory`, `change_memory` | stops, and starts again |
 | save all of this, and put it back | `back_up`, `restore` | stops, and starts again |
@@ -176,11 +178,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Menu 984 has to name a port to which the computer is connected. The module
+In your `Cargo.toml` it needs `kiss-link` from the same repository, too. Menu
+984 has to name a port to which the computer is connected. The module
 `radio::kiss` says how to set it, and how to do this over Bluetooth. When the
 program is stopped, KISS mode stays on, and the next call ends it.
 [`aprs-station`](https://github.com/swiftraccoon/kenwood/tree/main/crates/aprs-station)
 makes an APRS station of the session, with messages, a digipeater and a gateway.
+
+## Talk to D-STAR reflectors
+
+In Terminal Mode the radio is a D-STAR modem: its calls go to your program and
+not over the air. `run_terminal` turns this mode on, runs your program, and puts
+the settings back when it ends, also when it fails or panics.
+[`dstar-station`](https://github.com/swiftraccoon/kenwood/tree/main/crates/dstar-station)
+links to a reflector and passes the calls on:
+
+```rust,no_run
+use dstar_station::{DstarStation, StationConfig};
+use kenwood_tmd750::TmD750;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut radio = TmD750::find()?;
+    let station = DstarStation::new(StationConfig::new("N0CALL".parse()?));
+    station.link(&"REF030C".parse()?).await?;
+
+    radio.stop_when(tokio::signal::ctrl_c());
+    let run = radio.run_terminal("before.d750", async |terminal| {
+        station.attach(terminal.modem).await?;
+        loop {
+            println!("{}", station.next_event().await?);
+        }
+    });
+    let ended = run.await;
+    station.stop().await;
+    Ok(ended?)
+}
+```
+
+It prints lines such as `W1AW/ID51 talks.` until Ctrl-C. To talk yourself, press
+PTT and speak. In your `Cargo.toml` it needs `dstar-station` from the same
+repository, too, and the feature `signal` of `tokio`.
+
+- Connect both USB ports of the radio: one becomes the modem, and the other one
+  goes on taking commands. For a paired radio, which `TmD750::bluetooth` finds,
+  one USB port is enough.
+- Enter your callsign in Menu 651. The radio does not transmit without one.
+- The radio starts again when this begins and when it ends. That takes about
+  half a minute each.
+- The Reflector menu of the radio says what PTT does (press and hold the key TO,
+  and select Reflector). "Use Reflector" is to talk. "Link to Reflector" and
+  "Unlink Reflector" reach your program as events, and the example `reflector`
+  follows them.
+- To leave the mode on after your program, take `start_terminal`.
+
+An earlier version passed the calls of a reflector on to a radio with firmware
+1.02. A call from the radio was tried only with its firmware in an emulator.
 
 ## Change channels and lists
 
@@ -263,14 +316,23 @@ meanwhile, and does not begin if another program has it.
 
 ## Limits
 
-- Tested with one TM-D750, type `K,2,1`. Checks on firmware 1.03 cover
-  fewer operations than those on 1.02.
-  [`HARDWARE.md`] lists what was tried on it, and what never was.
+- Tested with one TM-D750 of type `K,2,1`, on firmware 1.02 and 1.03, mostly at
+  the USB port of its operation panel. [`HARDWARE.md`] lists what was tried on
+  it, and what never was.
+- Turn WLAN off at the radio (Menu 710) before a program reads or changes its
+  settings, channels or lists. With WLAN on, 2 of 27 such calls ended because
+  the radio answered nothing more while it was read, and three minutes later it
+  switched itself off. With WLAN off, none of about 175 did. The cause is not
+  proven.
 - You are responsible for what you transmit.
 - Do not turn the tuning dial in the moment when a program begins to transmit,
   turns on APRS mode, switches the attenuator or erases a channel. The firmware,
   running in an emulator, then answered nothing until it was started again. The
   library waits until nobody tunes the radio, but cannot see what comes next.
+- With WX Alert or Priority Scan on (Menus 107 and 134), the radio itself leaves
+  the frequency of band B again and again. The same can happen then, so make
+  band A the control band with `Radio::set_band_control`. Band B can still be
+  the PTT band. Do not switch the attenuator of band B.
 - In D-STAR data mode (the keys F, then FROM), with a band in DV or DR mode, the
   radio transmits what a program sends to the port of Menu 985, commands too.
   Let that menu name a port that no program uses for commands.

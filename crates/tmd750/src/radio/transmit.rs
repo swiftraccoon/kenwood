@@ -5,7 +5,8 @@ use std::time::Duration;
 use crate::error::{Error, ProtocolError};
 use crate::protocol::cat::{Command, Response};
 use crate::types::{
-    Band, BandDisplay, SelectableTncMode, SelectableVoxMode, TncMode, TncState, VoxMode,
+    Band, BandDisplay, BeaconMethod, SelectableTncMode, SelectableVoxMode, TncMode, TncState,
+    VoxMode,
 };
 use kenwood_transport::Transport;
 
@@ -172,6 +173,10 @@ impl<T: Transport> Radio<T> {
     /// [`Self::set_my_position_selection`] selects, and goes out on the data band
     /// of the TNC.
     ///
+    /// The beacon method has to be Manual ([`Self::set_beacon_method`]). With
+    /// every other one the same command turns the automatic beacons on or off,
+    /// which [`Self::toggle_aprs_beacons`] does.
+    ///
     /// `Ok` means that the radio has taken the command. It also takes it when it
     /// then transmits nothing: while its callsign is `NOCALL`, while the GPS
     /// receiver has no position and is selected, and while TX Inhibit
@@ -182,16 +187,55 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns the [errors of every command](Self#errors).
+    /// Returns [`Error::BeaconsNotManual`] when the method is another one, and the
+    /// [errors of every command](Self#errors).
     ///
     /// [`Setting::TxInhibit`]: crate::Setting::TxInhibit
     pub async fn send_aprs_beacon(&mut self) -> Result<(), Error> {
         self.require_write_target().await?;
-        // The radio carries out the command after a change of the volume twice, also
-        // when another program made the change.
-        let _identity = self.command(&Command::Identify).await?;
-        self.query(Command::SendAprsBeacon, |response| {
-            matches!(response, Response::AprsBeaconAck).then_some(())
+        match self.get_beacon_method().await? {
+            BeaconMethod::Manual => self.press_beacon_key().await,
+            method => Err(Error::BeaconsNotManual { method }),
+        }
+    }
+
+    /// Turn the beacons that the radio sends by itself on, or off when they are on
+    /// (`BE`, the BCON key).
+    ///
+    /// These are the beacons of the methods PTT, Auto and `SmartBeaconing`
+    /// ([`Self::set_beacon_method`]). The radio sends them while the TNC is in
+    /// APRS mode, and keeps the state while it is switched off.
+    ///
+    /// No command says whether they are on now. [`Setting::AprsBeaconTx`] does,
+    /// and sets it to the one or the other.
+    ///
+    /// The radio refuses it ([`ProtocolError::NotAvailable`]) unless the TNC is in
+    /// APRS mode ([`Self::set_tnc_mode`]), and while it transmits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BeaconsManual`] when the method is Manual, and the
+    /// [errors of every command](Self#errors). After a
+    /// [`Timeout`](Error::Timeout) the beacons can be on or off.
+    ///
+    /// [`Setting::AprsBeaconTx`]: crate::Setting::AprsBeaconTx
+    pub async fn toggle_aprs_beacons(&mut self) -> Result<(), Error> {
+        self.require_write_target().await?;
+        match self.get_beacon_method().await? {
+            BeaconMethod::Manual => Err(Error::BeaconsManual),
+            BeaconMethod::Ptt | BeaconMethod::Auto | BeaconMethod::SmartBeaconing => {
+                self.press_beacon_key().await
+            }
+        }
+    }
+
+    /// Send `BE`, which does what the BCON key does.
+    ///
+    /// Call this right after a reading. The radio carries out the command after a
+    /// change of the volume twice, also when another program made the change.
+    async fn press_beacon_key(&mut self) -> Result<(), Error> {
+        self.query(Command::PressBeaconKey, |response| {
+            matches!(response, Response::BeaconKeyAck).then_some(())
         })
         .await
     }
@@ -211,9 +255,10 @@ impl<T: Transport> Radio<T> {
     /// In APRS mode the radio receives and transmits packets by itself. It answers
     /// a message that has a number and is addressed to its callsign with an
     /// acknowledgement, whatever the beacon method. With the methods Auto and
-    /// `SmartBeaconing` ([`Self::set_beacon_method`]) it also transmits beacons;
-    /// with Manual, only on [`Self::send_aprs_beacon`]. Turn on TX Inhibit
-    /// ([`Setting::TxInhibit`], Menu 110) when it must not transmit at all.
+    /// `SmartBeaconing` ([`Self::set_beacon_method`]) it also transmits beacons
+    /// while these are on ([`Self::toggle_aprs_beacons`]); with Manual, only on
+    /// [`Self::send_aprs_beacon`]. Turn on TX Inhibit ([`Setting::TxInhibit`],
+    /// Menu 110) when it must not transmit at all.
     ///
     /// # KISS mode
     ///

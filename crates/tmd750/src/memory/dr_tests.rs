@@ -132,11 +132,12 @@ fn each_route_has_its_rpt2() -> TestResult {
     let before = memory()?;
     let destination = callsign("REF030CL")?;
     let other = callsign("W1AW   C")?;
+    // Byte 14 has the kind of the destination, the route and the squelch.
     for (route, number, rpt2) in [
-        (DrRoute::Repeater, 0, "W1AW   B"),
-        (DrRoute::IntraZone(other), 1, "W1AW   C"),
-        (DrRoute::InterZone, 2, "W1AW   G"),
-        (DrRoute::DirectInput(other), 3, "W1AW   C"),
+        (DrRoute::Repeater, 0x80, "W1AW   B"),
+        (DrRoute::IntraZone(other), 0x84, "W1AW   C"),
+        (DrRoute::InterZone, 0xA8, "W1AW   G"),
+        (DrRoute::DirectInput(other), 0x8C, "W1AW   C"),
     ] {
         let selection = DrSelection {
             route,
@@ -145,7 +146,7 @@ fn each_route_has_its_rpt2() -> TestResult {
         };
         let after = with(&before, selection, Band::A)?;
         let mut record = W1AW_B;
-        record[14] |= number << 2;
+        record[14] = number;
         record[15..23].copy_from_slice(b"REF030CL");
         record[31..39].copy_from_slice(rpt2.as_bytes());
         assert_eq!(after.stored(RECORD_A, 40)?, record, "{route:?}");
@@ -164,6 +165,49 @@ fn each_route_has_its_rpt2() -> TestResult {
         },
         "the call for a link"
     );
+    Ok(())
+}
+
+/// By its kind the radio shows a destination in the words of the Reflector
+/// menu, and remembers the reflector of a link.
+#[test]
+fn a_destination_through_the_gateway_has_its_kind() -> TestResult {
+    let mut memory = memory()?;
+    let repeater = DrSelection::new(slot(0)?);
+    for (text, kind) in [
+        ("CQCQCQ", 0x9),
+        ("REF030CL", 0xA),
+        ("       U", 0xB),
+        ("       E", 0xC),
+        ("       I", 0xD),
+        ("W1AW", 0x8),
+        ("/W1AW  C", 0x8),
+    ] {
+        let destination = callsign(text)?;
+        memory = with(&memory, repeater.through_gateway(destination), Band::A)?;
+        let stored = memory.stored(RECORD_A + 14, 1)?;
+        assert_eq!(stored, [kind << 4 | 0x08], "{text:?} by the gateway");
+
+        let selection = DrSelection {
+            destination,
+            ..repeater
+        };
+        memory = with(&memory, selection, Band::A)?;
+        let stored = memory.stored(RECORD_A + 14, 1)?;
+        assert_eq!(stored, [0x80], "{text:?} by the repeater alone");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_selection_that_is_stored_again_changes_nothing() -> TestResult {
+    let link = DrSelection::new(slot(0)?).through_gateway(callsign("REF030CL")?);
+    let mut typed = with(&memory()?, link, Band::A)?;
+    // The operator has typed the callsign, and the radio shows it as it is.
+    typed.put(RECORD_A + 14, &[0x88])?;
+    let selection = DrSelection::read(&typed, PROFILE, Band::A)?;
+    assert_eq!(selection, Some(link), "the same destination");
+    assert!(with(&typed, link, Band::A)? == typed, "every byte stays");
     Ok(())
 }
 
@@ -262,6 +306,28 @@ fn a_band_in_dr_mode_uses_the_selection_at_once() -> TestResult {
         Some(selection),
         "in another mode the DR record counts"
     );
+    Ok(())
+}
+
+/// The DR record gets what the operator changes in DR mode only at its end.
+#[test]
+fn a_band_in_dr_mode_keeps_what_the_operator_has_changed() -> TestResult {
+    let mut before = memory()?;
+    before.put(MODE_A, &[0, 2])?;
+    before.put(IN_USE_A, &W1AW_B)?;
+    // The squelch opens for the code 42.
+    before.put(IN_USE_A + 14, &[0x81])?;
+    before.put(IN_USE_A + 39, &[42])?;
+    let selection = DrSelection::new(slot(1)?);
+    let mut activated = before.clone();
+    selection.activate(&mut activated, PROFILE, Band::A)?;
+    for after in [with(&before, selection, Band::A)?, activated] {
+        for record in [IN_USE_A, RECORD_A] {
+            assert_eq!(after.stored(record + 14, 1)?, [0x81], "{record:#x}");
+            assert_eq!(after.stored(record + 39, 1)?, [42], "{record:#x}");
+            assert_eq!(after.stored(record + 23, 8)?, b"W1AW   C");
+        }
+    }
     Ok(())
 }
 

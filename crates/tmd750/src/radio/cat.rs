@@ -1632,7 +1632,8 @@ impl<T: Transport> Radio<T> {
     /// Set when the radio transmits an APRS beacon (Menu 510, `PT`).
     ///
     /// With Auto and `SmartBeaconing` it transmits by itself while the TNC is in
-    /// APRS mode.
+    /// APRS mode and the beacons are on, which [`Self::toggle_aprs_beacons`]
+    /// changes. With Manual it does on [`Self::send_aprs_beacon`].
     ///
     /// # Errors
     ///

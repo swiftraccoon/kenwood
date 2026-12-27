@@ -325,7 +325,7 @@ forward_formats!(StoredMode, mode: Display);
 /// | 11 | | number of the tone, or the list of the repeater ([`StoredTone`]) |
 /// | 12 | | number of the CTCSS tone |
 /// | 13 | | number of the DCS code |
-/// | 14 | 7 to 4 | cross tone |
+/// | 14 | 7 to 4 | [cross tone](Self::cross_tone), or the kind of the destination |
 /// | 14 | 3 to 2 | [`route`](Self::route) |
 /// | 14 | 1 to 0 | digital squelch |
 /// | 15 to 22 | | URCALL |
@@ -375,6 +375,22 @@ pub struct StoredChannel {
     /// The DCS code, as in [`CatChannelRecord::dcs_code`].
     pub dcs_code: DcsCode,
     /// The cross tone, as in [`CatChannelRecord::cross_tone`].
+    ///
+    /// In DR mode and in a channel that was stored from it, this is the kind of
+    /// [`Self::ur_call`] instead: the choice of the radio's Reflector menu, or 8
+    /// for any other destination. The radio shows a choice in its own words.
+    ///
+    /// | Number | Choice | URCALL |
+    /// |---|---|---|
+    /// | 9 | Use Reflector | `CQCQCQ` |
+    /// | 10 | Link to Reflector | such as `REF030CL` |
+    /// | 11 | Unlink Reflector | [`StoredCallsign::UNLINK`] |
+    /// | 12 | Echo Test | [`StoredCallsign::ECHO_TEST`] |
+    /// | 13 | Reflector Info. | [`StoredCallsign::REFLECTOR_INFO`] |
+    ///
+    /// [`DrSelection`](crate::memory::dr::DrSelection) and
+    /// [`Channels::edit`](crate::memory::Channels::edit) set it with the
+    /// destination.
     pub cross_tone: CrossToneField,
     /// The D-STAR route. [`Self::set_repeater`] sets it together with the two
     /// repeaters.

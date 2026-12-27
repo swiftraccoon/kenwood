@@ -58,7 +58,9 @@ use kenwood_transport::Transport;
 
 pub use channel_batch::{ChannelBatchError, ChannelWrite, ProgrammedChannels};
 pub use position::POSITION_TIMEOUT;
-pub use programming::{KEEP_ALIVE_INTERVAL, McpJournal, McpSession, SESSION_IDLE_LIMIT};
+pub use programming::{
+    KEEP_ALIVE_INTERVAL, McpJournal, McpSession, SESSION_IDLE_LIMIT, SESSION_RESTART_TIME,
+};
 pub use transmit::VOX_SETTLE;
 
 pub mod backup;

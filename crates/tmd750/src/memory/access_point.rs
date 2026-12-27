@@ -169,6 +169,9 @@ impl AccessPoint {
 
     /// Change the password.
     ///
+    /// A WPA2 network has one of 8 to 63 characters, or a key of 64 hexadecimal
+    /// digits. This is not checked.
+    ///
     /// # Errors
     ///
     /// Returns [`AccessPointError::InvalidPassword`] for more than 64

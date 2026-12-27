@@ -72,8 +72,9 @@
 //!   The documentation of a [`Setting`] names these values.
 //! - USB Function Mass Storage and Terminal Mode can take the port that the
 //!   computer uses away from commands. So can DV Data Mode when Menu 985 names
-//!   that port, and Bluetooth Off for a computer that uses Bluetooth. They are
-//!   refused unless [`Change::allow_disconnect`] accepts them.
+//!   that port, KISS mode when Menu 984 does, and Bluetooth Off for a computer
+//!   that uses Bluetooth. They are refused unless [`Change::allow_disconnect`]
+//!   accepts them.
 //!   [`Settings::port_taken_by`] tells whether a port takes commands with these
 //!   settings.
 //!

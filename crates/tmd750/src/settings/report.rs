@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::change::Change;
 use super::view::{Difference, Settings};
-use crate::radio::programming::PageReplacement;
+use crate::memory::restore::RestorePlan;
 
 /// What a call changed, and the way back.
 ///
@@ -37,6 +37,12 @@ impl ChangeReport {
         }
     }
 
+    /// The same report. The changes of [`Self::undo`] need no permission any more.
+    pub(crate) fn with_allowed_undo(mut self) -> Self {
+        self.undo = self.undo.into_iter().map(Change::allow_all).collect();
+        self
+    }
+
     /// The settings that got another value. A setting that held the value
     /// already is left out.
     #[must_use]
@@ -47,10 +53,9 @@ impl ChangeReport {
     /// The changes that put the old values back.
     ///
     /// An old value that needs [`Change::allow_transmit`] or
-    /// [`Change::allow_disconnect`] needs it here too. An old value that the
-    /// setting does not accept, for which
-    /// [`Value::is_recognized`](super::Value::is_recognized) is false, is left
-    /// out: only a backup holds it.
+    /// [`Change::allow_disconnect`] needs it here too. An old value that is
+    /// [not recognized](super::Value::is_recognized) is left out: only a backup
+    /// holds it.
     #[must_use]
     pub fn undo(&self) -> Vec<Change> {
         self.undo.clone()
@@ -94,16 +99,12 @@ pub struct RestoreReport {
 }
 
 impl RestoreReport {
-    /// What writing `replacements` over `before` does towards `wanted`.
-    pub(crate) fn new(
-        before: &Settings,
-        wanted: &Settings,
-        replacements: &[PageReplacement],
-    ) -> Self {
-        let after = before.with_pages(replacements);
+    /// What `plan` does to a radio that holds `before`.
+    pub(crate) fn new(before: &Settings, plan: &RestorePlan) -> Self {
+        let after = before.with_pages(plan.replacements());
         Self {
             changed: before.differences(&after),
-            kept: after.differences(wanted),
+            kept: plan.kept().to_vec(),
             memory: before.differs_beyond_settings(&after),
             backup: None,
         }

@@ -134,11 +134,11 @@ impl Change {
     ///
     /// Four effects depend on more than the value, and are not told here:
     ///
-    /// - recalling a profile that holds such a value, and moving Terminal Mode or
-    ///   DV Data Mode to another port while it is on, which
+    /// - recalling a profile that holds such a value, and moving Terminal Mode, DV
+    ///   Data Mode or KISS mode to another port while it is on, which
     ///   [`Settings::plan`](super::Settings::plan) refuses without the permission,
-    /// - turning on DV Data Mode at the port that the computer uses, and turning
-    ///   Bluetooth off over Bluetooth, which
+    /// - turning on DV Data Mode or KISS mode at the port that the computer uses,
+    ///   and turning Bluetooth off over Bluetooth, which
     ///   [`TmD750::change_settings`](crate::TmD750::change_settings) refuses.
     ///   [`Radio::set_settings`](crate::Radio::set_settings) refuses the second.
     ///
@@ -177,15 +177,20 @@ impl Change {
 
     /// Allow a value that can end the connection to the computer until it is
     /// changed back at the radio: USB Function `Mass Storage`, DV Gateway Mode
-    /// `Terminal Mode`, DV Data Mode at the port that the computer uses, and
-    /// Bluetooth `Off` over Bluetooth. Without this call it is refused, and
-    /// nothing is written.
+    /// `Terminal Mode`, DV Data Mode and TNC Mode `KISS` at the port that the
+    /// computer uses, and Bluetooth `Off` over Bluetooth. Without this call it is
+    /// refused, and nothing is written.
     ///
     /// [`TmD750::change_memory`](crate::TmD750::change_memory) refuses them in any
     /// case.
     pub const fn allow_disconnect(mut self) -> Self {
         self.disconnect = true;
         self
+    }
+
+    /// Allow whatever the value does.
+    pub(crate) const fn allow_all(self) -> Self {
+        self.allow_transmit().allow_disconnect()
     }
 }
 

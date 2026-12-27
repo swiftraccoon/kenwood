@@ -84,6 +84,7 @@ labels! {
         "Off", "1/1", "1/2", "1/3", "1/4", "1/5", "1/6", "1/7", "1/8",
     ];
     PACKET_PATHS = ["New-N", "Relay", "Region", "Others1", "Others2", "Others3"];
+    TNC_MODES = ["Off", "APRS", "KISS"];
     DATA_SPEEDS = ["1200 bps", "9600 bps"];
     DCD_SENSES = ["Busy", "Detect Data", "Off (Ignore)"];
     TX_DELAYS = [
@@ -171,7 +172,7 @@ labels! {
         "WX Channel", "BAND", "CTRL", "MONITOR", "GRP.UP", "MENU", "MUTE", "DUAL",
         "Screen Capture", "MODE", "A/B", "VFO", "MR", "CALL", "MSG", "LIST", "BCON", "REV",
         "TONE", "MHz", "MARK", "APRS", "OBJ", "ATT", "POS", "LOCK", "ENTER", "REPLY",
-        "P.MONI", "WXi",
+        "P.MONI", "WXi", "M.IN",
     ];
     POWER_KEYS = ["Power Key", "Power Key + Voice"];
     CURSOR_SHIFTS = ["Off", "1.0 sec", "1.5 sec", "2.0 sec"];

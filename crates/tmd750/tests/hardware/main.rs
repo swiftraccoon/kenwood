@@ -47,6 +47,7 @@ use tracing as _;
 #[path = "../checks/mod.rs"]
 mod checks;
 mod commands;
+mod losses;
 mod reading;
 mod settings;
 mod support;

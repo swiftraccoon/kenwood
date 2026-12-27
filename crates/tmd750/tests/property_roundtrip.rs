@@ -332,7 +332,7 @@ fn arb_tuning() -> impl Strategy<Value = Tuning> {
 }
 
 fn arb_dstar_entry() -> impl Strategy<Value = DstarCallsignEntry> {
-    (arb_dstar_slot(), "[ -~]{0,8}", "[ -~]{0,4}").prop_filter_map(
+    (arb_dstar_slot(), "[A-Z0-9 /]{0,8}", "[ -~]{0,4}").prop_filter_map(
         "entry inside the accepted text domain",
         |(slot, callsign, memo)| {
             DstarCallsignEntry::new(

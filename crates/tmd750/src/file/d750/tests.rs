@@ -1,5 +1,4 @@
 use super::*;
-use crate::memory::restore::{OperatingModes, RestorePlan};
 use crate::memory::{ConfigurationError, NotRead};
 use crate::types::{Address, IMAGE_LENGTH_U32, Page, Profile};
 
@@ -557,8 +556,8 @@ fn a_new_file_can_be_read_and_restores_nothing() -> TestResult {
             assert_eq!(bytes.len(), layout.file_size(), "{layout:?}");
             assert_eq!(D750File::from_bytes(&bytes)?, file, "{layout:?}");
             let read = Configuration::from_d750(&file)?;
-            let plan = RestorePlan::new(&memory, &read, &[], OperatingModes::Restore)?;
-            assert_eq!(plan.replacements(), [], "{layout:?}: the radio holds it");
+            let changes = memory.replacements(&read)?;
+            assert_eq!(changes, [], "{layout:?}: the radio holds it");
         }
     }
     Ok(())

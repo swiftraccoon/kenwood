@@ -46,6 +46,14 @@ fn empty_channels(radio: &TmD750<Computer>) {
     }
 }
 
+/// Put `bytes` into the memory of `radio`, as its menu does.
+fn put(radio: &TmD750<Computer>, address: usize, bytes: &[u8]) {
+    let mut machine = radio.host().machine();
+    for (place, byte) in machine.memory.iter_mut().skip(address).zip(bytes) {
+        *place = *byte;
+    }
+}
+
 /// A radio that holds `changes` besides what it leaves the factory with.
 fn with(changes: &[Change]) -> Result<TmD750<Computer>, Box<dyn std::error::Error>> {
     let settings = Settings::new(stored(factory()?.configuration(), changes)?)?;
@@ -280,6 +288,36 @@ async fn a_byte_that_no_setting_accepts_is_refused() -> TestResult {
     }
     assert_eq!(radio.host().machine().writes(), 0, "nothing was written");
     assert_eq!(folder.files()?, 0, "nothing was worth a backup");
+    Ok(())
+}
+
+/// The menu of the radio stores a space after a callsign, a comma in its memo
+/// and an empty Reply To.
+#[tokio::test]
+async fn a_profile_is_copied_with_the_texts_that_the_radio_stored() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = fresh()?;
+    put(&radio, 0x5_0004, b"N0CALL \0a,\xE9\0");
+    put(&radio, 0x5_09F5, &[0; 9]);
+    let original = memory(&radio);
+    let backup = folder.file("before.d750");
+    let report = radio
+        .change_memory(&backup, |memory| {
+            Ok(memory.copy_profile(Profile::PmOff, Profile::Pm1)?)
+        })
+        .await?;
+    let changed: Vec<String> = report.changed().iter().map(ToString::to_string).collect();
+    assert_eq!(
+        changed,
+        [
+            "Menu 562 APRS Auto Reply To in PM1: \"*\" -> \"\"",
+            "Menu 610 DV My Callsign 1 in PM1: \"\" -> \"N0CALL \"",
+            "Menu 610 DV My Callsign 1 Memo in PM1: \"\" -> \"a,\u{e9}\"",
+            "Menu 902 Power-on Message in PM1: \"PM 1\" -> \"HELLO !!\"",
+        ]
+    );
+    let _report = radio.restore(folder.file("between.d750"), &backup).await?;
+    assert!(memory(&radio) == original, "every byte is back");
     Ok(())
 }
 

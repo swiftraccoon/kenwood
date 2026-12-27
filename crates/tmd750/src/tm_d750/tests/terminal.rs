@@ -64,6 +64,35 @@ async fn the_other_port_becomes_a_modem_and_is_a_port_again() -> TestResult {
     Ok(())
 }
 
+/// Programs know the modem by the name of Menu 673.
+#[tokio::test(start_paused = true)]
+async fn a_radio_with_another_name_is_a_tm_d750_meanwhile() -> TestResult {
+    let folder = Folder::new()?;
+    let renamed = Setting::DvGatewayDeviceName.to("SHACK")?;
+    let left_on = Setting::DvGatewayMode.to("Terminal Mode")?;
+    for (number, before, changes) in [
+        (0, &[renamed.clone()][..], 2),
+        // Terminal Mode was turned on at the radio.
+        (1, &[renamed.clone(), left_on], 1),
+    ] {
+        let file = |name: &str| folder.file(&format!("{number}{name}.d750"));
+        let settings = stored(factory()?.configuration(), before)?;
+        let mut computer = Computer::with(&Settings::new(settings)?);
+        computer.ports.push(port(PANEL, true));
+        let mut radio = found(computer)?;
+        let original = memory(&radio);
+        let (mut modem, report) = radio.start_terminal(file("before")).await?;
+        assert_eq!(version(&mut modem).await?, "TM-D750 RTM1.00", "{report}");
+        assert_eq!(report.changed().len(), changes, "{report}");
+        drop(modem);
+        let _undone = radio
+            .change_settings(file("between"), report.undo())
+            .await?;
+        assert!(memory(&radio) == original, "it has its own name again");
+    }
+    Ok(())
+}
+
 /// The port of the panel goes away once more after a restart, and ends the
 /// connections to it.
 #[tokio::test(start_paused = true)]
@@ -136,6 +165,74 @@ async fn a_mode_that_is_on_is_used_as_it_is() -> TestResult {
         matches!(error.failure(), Failure::OtherPortMissing),
         "{error}"
     );
+    Ok(())
+}
+
+/// Terminal Mode was on for a telephone. The modem goes back to its port,
+/// whether it has answered here or not.
+#[tokio::test(start_paused = true)]
+async fn a_modem_at_another_port_goes_back_there() -> TestResult {
+    let folder = Folder::new()?;
+    let before = [
+        Setting::DvGatewayMode.to("Terminal Mode")?,
+        Setting::DvGatewayInterface.to("Bluetooth")?,
+    ];
+    let settings = Settings::new(stored(factory()?.configuration(), &before)?)?;
+    for (number, fault) in [(0, None), (1, Some(Fault::SilentModem))] {
+        let file = |name: &str| folder.file(&format!("{number}{name}.d750"));
+        let mut computer = Computer::with(&settings);
+        computer.ports.push(port(PANEL, true));
+        let mut radio = found(computer)?;
+        radio.host().machine().fault = fault;
+        let original = memory(&radio);
+
+        let run = radio.run_terminal(file("run"), async |_terminal| Ok(()));
+        let ended = run.await;
+        assert_eq!(ended.is_err(), fault.is_some(), "{ended:?}");
+        assert!(memory(&radio) == original, "after a run: {ended:?}");
+
+        let undo = match radio.start_terminal(file("before")).await {
+            Ok((_modem, report)) => report.undo(),
+            Err(error) => error.undo(),
+        };
+        let old: Vec<String> = undo.iter().map(Change::to_string).collect();
+        assert_eq!(old, ["Menu 986 DV Gateway Interface in PM Off: Bluetooth"]);
+        let _undone = radio.change_settings(file("between"), undo).await?;
+        assert!(memory(&radio) == original, "after a start");
+    }
+    Ok(())
+}
+
+/// The radio turns off a TNC on band A in this mode, and would leave it off.
+#[tokio::test(start_paused = true)]
+async fn the_tnc_of_band_a_is_put_back() -> TestResult {
+    let folder = Folder::new()?;
+    let before = [Setting::TncMode.to("APRS")?];
+    let settings = Settings::new(stored(factory()?.configuration(), &before)?)?;
+    let mode = || (Setting::DvGatewayMode, "Terminal Mode".to_owned());
+    let tnc = || (Setting::TncMode, "Off".to_owned());
+    for (band, changes) in [(0, vec![mode(), tnc()]), (1, vec![mode()])] {
+        let file = |name: &str| folder.file(&format!("{band}{name}.d750"));
+        let mut computer = Computer::with(&settings);
+        computer.ports.push(port(PANEL, true));
+        let mut radio = found(computer)?;
+        radio.host().machine().tnc = (1, band);
+        let original = memory(&radio);
+
+        let run = radio.run_terminal(file("run"), async |terminal| {
+            assert_eq!(changed(&terminal.report), changes, "{}", terminal.report);
+            Ok(())
+        });
+        run.await?;
+        assert!(memory(&radio) == original, "after a run");
+
+        let (modem, report) = radio.start_terminal(file("before")).await?;
+        drop(modem);
+        let _undone = radio
+            .change_settings(file("between"), report.undo())
+            .await?;
+        assert!(memory(&radio) == original, "after a start");
+    }
     Ok(())
 }
 

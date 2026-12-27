@@ -42,8 +42,8 @@ impl Plan {
     ///
     /// They name their profile, and an old value that needs
     /// [`Change::allow_transmit`] or [`Change::allow_disconnect`] needs it here
-    /// too. An old value that the setting does not accept, for which
-    /// [`Value::is_recognized`] is false, is left out: only a backup holds it.
+    /// too. An old value that is [not recognized](Value::is_recognized) is left
+    /// out: only a backup holds it.
     #[must_use]
     pub fn undo(&self) -> Vec<Change> {
         self.undo.clone()

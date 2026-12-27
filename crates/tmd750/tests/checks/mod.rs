@@ -11,6 +11,7 @@ use std::fmt::{Debug, Display};
 
 pub(crate) mod commands;
 pub(crate) mod lists;
+pub(crate) mod losses;
 pub(crate) mod one_call;
 pub(crate) mod random;
 pub(crate) mod records;

@@ -7,11 +7,16 @@ use super::view::Settings;
 use crate::transport::Interface;
 use crate::types::Profile;
 
-/// The modes in which a port takes no commands, each with the menu that names
-/// the port. The mode is on while its value has an [`Effect`].
-const MODES: [(Setting, Setting); 2] = [
-    (Setting::DvGatewayMode, Setting::DvGatewayInterface),
-    (Setting::DvDataMode, Setting::DvInterface),
+/// The modes in which a port takes no commands: a setting, its value then, and
+/// the menu that names the port.
+const MODES: [(Setting, &str, Setting); 3] = [
+    (
+        Setting::DvGatewayMode,
+        "Terminal Mode",
+        Setting::DvGatewayInterface,
+    ),
+    (Setting::DvDataMode, "On", Setting::DvInterface),
+    (Setting::TncMode, "KISS", Setting::KissInterface),
 ];
 
 /// Menus 982 to 986.
@@ -24,12 +29,18 @@ const INTERFACES: [Setting; 5] = [
 ];
 
 /// The mode that takes the port which `interface` names, for a menu that names
-/// the port of such a mode.
-pub(super) fn mode_at(interface: Setting) -> Option<Setting> {
+/// the port of such a mode, and its value then.
+fn mode_and_value_at(interface: Setting) -> Option<(Setting, &'static str)> {
     MODES
         .into_iter()
-        .find(|(_, named_by)| *named_by == interface)
-        .map(|(mode, _)| mode)
+        .find(|(.., named_by)| *named_by == interface)
+        .map(|(mode, value, _)| (mode, value))
+}
+
+/// The mode that takes the port which `interface` names, for a menu that names
+/// the port of such a mode.
+pub(super) fn mode_at(interface: Setting) -> Option<Setting> {
+    mode_and_value_at(interface).map(|(mode, _)| mode)
 }
 
 /// What naming another port in `interface` does that a change has to allow: the
@@ -40,9 +51,11 @@ pub(super) fn effect_of_moving(
     before: (&Settings, Profile),
     after: (&Settings, Profile),
 ) -> Option<Effect> {
-    let mode = mode_at(interface)?;
-    let [before, after] =
-        [before, after].map(|(settings, profile)| settings.effect_of(mode, profile));
+    let (mode, value) = mode_and_value_at(interface)?;
+    let [before, after] = [before, after].map(|(settings, profile)| {
+        let is_on = settings.get_in(mode, profile) == value;
+        settings.effect_of(mode, profile).filter(|_| is_on)
+    });
     before.and(after)
 }
 
@@ -65,6 +78,7 @@ impl Settings {
     /// | [`Setting::Bluetooth`] is `Off` | over Bluetooth |
     /// | [`Setting::DvGatewayMode`] is `Terminal Mode` | where [`Setting::DvGatewayInterface`] says: it is a modem there |
     /// | [`Setting::DvDataMode`] is on | where [`Setting::DvInterface`] says, while a band is in DV or DR mode: the radio transmits what a computer writes there |
+    /// | [`Setting::TncMode`] is `KISS` | where [`Setting::KissInterface`] says: a program has the packets of the radio there |
     ///
     /// ```no_run
     /// use kenwood_tmd750::Settings;
@@ -80,8 +94,8 @@ impl Settings {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///
-    /// Where the radio has packets in [KISS mode](crate::radio::kiss) it takes no
-    /// commands either, but that mode is no setting.
+    /// [`TmD750`](crate::TmD750) ends [KISS mode](crate::radio::kiss) when it
+    /// connects to such a port. With the other settings the connection fails.
     #[must_use]
     pub fn port_taken_by(&self, interface: Interface) -> Option<Setting> {
         let (switch, no_commands) = switch_of(interface);
@@ -90,11 +104,10 @@ impl Settings {
         }
         MODES
             .into_iter()
-            .find(|(mode, named_by)| {
-                self.effect_of(*mode, self.active_profile()).is_some()
-                    && self.get(*named_by) == interface.menu_value()
+            .find(|(mode, value, named_by)| {
+                self.get(*mode) == *value && self.get(*named_by) == interface.menu_value()
             })
-            .map(|(mode, _)| mode)
+            .map(|(mode, ..)| mode)
     }
 
     /// Those of Menus 982 to 986 that name `interface` in the profile in use: what
@@ -176,9 +189,12 @@ mod tests {
         let gateway = |mode: &str| Setting::DvGatewayMode.to(mode);
         let modem_at = |port: Interface| Setting::DvGatewayInterface.to(port.menu_value());
         let data_at = |port: Interface| Setting::DvInterface.to(port.menu_value());
+        let packets_at = |port: Interface| Setting::KissInterface.to(port.menu_value());
         let data = Setting::DvDataMode.to("On")?;
+        let kiss = Setting::TncMode.to("KISS")?;
         let (terminal, by_gateway) = (gateway("Terminal Mode")?, Some(Setting::DvGatewayMode));
         let by_data = Some(Setting::DvDataMode);
+        let by_kiss = Some(Setting::TncMode);
         let by_switch = Some(Setting::Bluetooth);
         assert_eq!(
             taken(&[])?,
@@ -208,6 +224,16 @@ mod tests {
                 [None, None, by_data],
             ),
             (vec![data, terminal.clone()], [by_data, by_gateway, None]),
+            (vec![Setting::TncMode.to("APRS")?], [None, None, None]),
+            (vec![kiss.clone()], [by_kiss, None, None]),
+            (
+                vec![kiss.clone(), packets_at(Interface::PanelUsb)?],
+                [None, by_kiss, None],
+            ),
+            (
+                vec![kiss, packets_at(Interface::Bluetooth)?],
+                [None, None, by_kiss],
+            ),
             (
                 vec![Setting::UsbFunction.to("Mass Storage")?, terminal],
                 [Some(Setting::UsbFunction), Some(Setting::UsbFunction), None],
@@ -240,11 +266,18 @@ mod tests {
     #[test]
     fn a_change_that_takes_the_port_in_use_has_to_be_allowed() -> TestResult {
         let data_mode = || Ok::<_, TestError>(Setting::DvDataMode.to("On")?.allow_transmit());
+        let kiss = Setting::TncMode.to("KISS")?.allow_transmit();
         let at_panel = Setting::DvInterface.to("USB (Panel)")?;
         let bluetooth_off = Setting::Bluetooth.to("Off")?;
         let settings = set_to(&[Setting::Bluetooth.to("On")?])?;
-        // Menu 985 of a new radio names the port of the main unit.
+        // Menus 984 and 985 of a new radio name the port of the main unit.
         for (interface, changes, taken_by) in [
+            (
+                Interface::MainUnitUsb,
+                vec![kiss.clone()],
+                Some(Setting::TncMode),
+            ),
+            (Interface::PanelUsb, vec![kiss], None),
             (
                 Interface::MainUnitUsb,
                 vec![data_mode()?],
@@ -319,29 +352,26 @@ mod tests {
     #[test]
     fn a_restore_takes_no_port_away() -> TestResult {
         let bluetooth = Setting::Bluetooth.to("On")?;
-        let modes = [
-            Setting::DvDataMode.to("On")?,
-            Setting::DvGatewayMode.to("Terminal Mode")?,
-        ];
+        let terminal = Setting::DvGatewayMode.to("Terminal Mode")?;
+        let data = [Setting::DvDataMode.to("On")?, terminal.clone()];
+        let kiss = [Setting::TncMode.to("KISS")?, terminal];
         let away = [
             Setting::Bluetooth.to("Off")?,
             Setting::UsbFunction.to("Mass Storage")?,
         ];
         let elsewhere = [
             Setting::DvInterface.to("Bluetooth")?,
+            Setting::KissInterface.to("Bluetooth")?,
             Setting::DvGatewayInterface.to("Bluetooth")?,
         ];
+        let radio_with = |modes: &[Change]| [modes, std::slice::from_ref(&bluetooth)].concat();
         for (radio, file) in [
-            (vec![bluetooth.clone()], [&modes[..], &away].concat()),
-            (
-                [&modes[..], &[bluetooth]].concat(),
-                [&modes[..], &elsewhere].concat(),
-            ),
+            (radio_with(&[]), [&data[..], &kiss[..1], &away].concat()),
+            (radio_with(&data), [&data[..], &elsewhere].concat()),
+            (radio_with(&kiss), [&kiss[..], &elsewhere].concat()),
         ] {
             let (radio, file) = (set_to(&radio)?, set_to(&file)?);
-            let target = radio.hold_back(&file);
-            let held = radio.configuration();
-            let plan = RestorePlan::new(held, &target, &[], OperatingModes::Keep)?;
+            let plan = RestorePlan::new(&radio, &file, &[], OperatingModes::Keep)?;
             let after = radio.with_pages(plan.replacements());
             for interface in Interface::ALL {
                 assert_eq!(
