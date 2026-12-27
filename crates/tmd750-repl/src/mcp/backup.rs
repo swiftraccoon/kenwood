@@ -334,7 +334,7 @@ pub(super) async fn run(
     } = artifacts;
     let (result, signal_error) = finish_on_interrupt(
         run_workflow(
-            &mut SystemBackend::new(),
+            &mut SystemBackend::new(endpoint),
             endpoint,
             baud,
             request.scope(),
@@ -342,7 +342,7 @@ pub(super) async fn run(
             post_exit,
             &cancelled,
         ),
-        tokio::signal::ctrl_c(),
+        crate::end_signal::received(),
         &cancelled,
     )
     .await;

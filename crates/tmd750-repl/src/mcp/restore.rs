@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
-use kenwood_tmd750::Profile;
+use kenwood_tmd750::Settings;
 use kenwood_tmd750::file::{D750File, D750Layout};
 use kenwood_tmd750::memory::Configuration;
 use kenwood_tmd750::memory::restore::{OperatingModes, RestorePlan};
@@ -18,7 +18,7 @@ use kenwood_tmd750::transport::SerialCandidate;
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
-use super::profile::place;
+use super::settings;
 use super::snapshot::Snapshot;
 use crate::{AppResult, CommandError};
 
@@ -33,12 +33,12 @@ const LISTED_PAGES: usize = 16;
 /// Takes an older backup or a `.d750` file, compares it with a new backup, and
 /// writes only the pages that differ.
 ///
-/// Some settings stay as they are, and are listed by name when they differ: the
-/// profile in use, the network, Bluetooth, USB and the interfaces, DV Gateway
-/// and Terminal Mode, Auto Power Off, and what can make the radio transmit by
-/// itself. The D-STAR data mode and the list of the recorded voice messages
-/// stay too. The GPS position memory and the start-up pictures are not restored
-/// either.
+/// Some settings stay as they are, and are listed when they differ: the profile
+/// in use, the network, Bluetooth, USB and the interfaces, DV Gateway and
+/// Terminal Mode, Auto Power Off, and what can make the radio transmit by
+/// itself, such as APRS mode, its beacons and the D-STAR data mode. The list of
+/// the recorded voice messages stays too. The GPS position memory and the
+/// start-up pictures are not restored either.
 #[derive(Debug, Parser)]
 pub(crate) struct RestoreRequest {
     #[command(subcommand)]
@@ -117,18 +117,17 @@ impl RestoreSelection {
         }
     }
 
-    /// Work out what to write.
-    fn prepare(&self, current: &Snapshot) -> AppResult<RestorePlan> {
-        let saved = match self.source()? {
+    /// Work out what to write to a radio that holds `current`.
+    fn prepare(&self, current: &Settings) -> AppResult<RestorePlan> {
+        let saved = Settings::new(match self.source()? {
             Source::Backup(path) => Snapshot::load(path)?.configuration().clone(),
             Source::File(path) => read_d750(path)?,
-        };
-        let modes = OperatingModes::Keep;
+        })?;
         Ok(RestorePlan::new(
-            current.configuration(),
+            current,
             &saved,
             &[],
-            modes,
+            OperatingModes::Keep,
         )?)
     }
 }
@@ -169,7 +168,8 @@ async fn run_apply(
     request: &ApplyRequest,
 ) -> AppResult<()> {
     page_apply::admit_usb(endpoint, baud, PlanKind::Restore)?;
-    let current = Snapshot::load_for_usb_write(&request.selection.backup)?;
+    let backup = Snapshot::load_for_usb_write(&request.selection.backup)?;
+    let current = Settings::new(backup.configuration().clone())?;
     let plan = request.selection.prepare(&current)?;
     print_plan(&plan);
     if plan.replacements().is_empty() {
@@ -183,7 +183,7 @@ async fn run_apply(
         PlanKind::Restore,
         current.identity(),
         plan.replacements(),
-        description(&plan, &request.selection.source()?),
+        description(&current, &plan, &request.selection.source()?),
     );
     page_apply::run_usb(
         endpoint,
@@ -196,7 +196,8 @@ async fn run_apply(
 }
 
 fn preview(selection: &RestoreSelection) -> AppResult<()> {
-    let plan = selection.prepare(&Snapshot::load(&selection.backup)?)?;
+    let backup = Snapshot::load(&selection.backup)?;
+    let plan = selection.prepare(&Settings::new(backup.configuration().clone())?)?;
     print_plan(&plan);
     if plan.replacements().is_empty() {
         aprintln!(
@@ -245,30 +246,17 @@ fn print_plan(plan: &RestorePlan) {
         aprintln!("  and {more} more pages.");
     }
     for kept in plan.kept() {
-        aprintln!(
-            "Keeps the current {}{}.",
-            kept.field().name(),
-            place(kept.profile())
-        );
+        aprintln!("Keeps {}", settings::kept(kept));
     }
 }
 
-/// The restore in the journal: from where, how much, and what stays.
-fn description(plan: &RestorePlan, source: &Source<'_>) -> Map<String, Value> {
+/// The restore of a radio that holds `current` in the journal: from where, how
+/// much, and what stays.
+fn description(current: &Settings, plan: &RestorePlan, source: &Source<'_>) -> Map<String, Value> {
     let (kind, from) = match source {
         Source::Backup(path) => ("backup", path),
         Source::File(path) => ("d750", path),
     };
-    let kept: Vec<Value> = plan
-        .kept()
-        .iter()
-        .map(|kept| {
-            json!({
-                "field": kept.field().name(),
-                "slot": kept.profile().map(Profile::index),
-            })
-        })
-        .collect();
     let mut description = Map::new();
     let _previous = description.insert(
         "restore".to_owned(),
@@ -277,7 +265,7 @@ fn description(plan: &RestorePlan, source: &Source<'_>) -> Map<String, Value> {
             "from": from.display().to_string(),
             "pages": plan.replacements().len(),
             "changed_bytes": changed_bytes(plan),
-            "kept": kept,
+            "kept": settings::recorded(current, plan.kept()),
         }),
     );
     description

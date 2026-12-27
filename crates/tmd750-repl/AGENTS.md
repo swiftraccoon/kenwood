@@ -38,6 +38,10 @@
 - Ctrl-C ends a running `watch` and not the session: a session that takes
   commands waits for `watch::session_interrupt`, never for
   `tokio::signal::ctrl_c`.
+- What uses programming mode or transmits waits for `end_signal::received`, so
+  that a terminal window that is closed ends it like Ctrl-C. Otherwise that
+  kills the program, and the radio stays in programming mode or goes on
+  transmitting.
 - Every write and every action except `rx` goes through
   `CommandPolicy::admit_mode_write`, which over native Bluetooth needs a fresh
   Gateway Off reply. Never put a condition in front of `rx`: it stops a

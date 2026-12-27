@@ -6,13 +6,13 @@ use kenwood_tmd750::transport::TMD750_PANEL_PID;
 
 use super::*;
 
-/// The numbers of the ports in Menus 985 and 986.
+/// The numbers of the ports in Menus 984 to 986.
 const MAIN_UNIT: u8 = 0;
 const PANEL: u8 = 1;
 
 /// A radio with DV Gateway Mode at `gateway` in PM Off, the profile in use. The
 /// mode is Terminal in PM1. In both it has its modem at the panel, and the data
-/// of DV and DR mode at the main unit.
+/// of DV and DR mode and the packets of KISS mode at the main unit.
 fn radio(directory: &Path, gateway: DvGatewayMode) -> Result<String, TestError> {
     let [off, first] = [Some(Profile::PmOff), Some(Profile::Pm1)];
     let mode = MenuFieldId::DV_DV_GATEWAY_MODE_DV_GATEWAY;
@@ -25,6 +25,8 @@ fn radio(directory: &Path, gateway: DvGatewayMode) -> Result<String, TestError> 
             (MenuFieldId::RADIO_DV_GATEWAY_INTERFACE, first, PANEL),
             (MenuFieldId::RADIO_DIGITAL_MODE_INTERFACE, off, MAIN_UNIT),
             (MenuFieldId::RADIO_DIGITAL_MODE_INTERFACE, first, MAIN_UNIT),
+            (MenuFieldId::RADIO_KISS_MODE_INTERFACE, off, MAIN_UNIT),
+            (MenuFieldId::RADIO_KISS_MODE_INTERFACE, first, MAIN_UNIT),
         ],
     )?;
     Ok(report.display().to_string())
@@ -61,6 +63,8 @@ fn a_port_is_taken_only_when_that_is_allowed() -> TestResult {
     ][..];
     let data = &["--allow-transmit", "DV Data Mode=On"][..];
     let data_allowed = &["--allow-transmit", "--allow-disconnect", "DV Data Mode=On"][..];
+    let kiss = &["--allow-transmit", "TNC Mode=KISS"][..];
+    let kiss_allowed = &["--allow-transmit", "--allow-disconnect", "TNC Mode=KISS"][..];
     let [main_unit, panel] = [Interface::MainUnitUsb, Interface::PanelUsb];
     let directory = tempfile::tempdir()?;
     let off = radio(directory.path(), DvGatewayMode::Off)?;
@@ -78,11 +82,21 @@ fn a_port_is_taken_only_when_that_is_allowed() -> TestResult {
         ),
         (panel, data, Ok(Afterwards::SameMode)),
         (main_unit, data_allowed, by(Setting::DvDataMode)),
+        (panel, kiss, Ok(Afterwards::SameMode)),
+        (main_unit, kiss_allowed, by(Setting::TncMode)),
         (
             main_unit,
             data,
             refused(
                 "DV Data Mode: with On the port in use can stop taking commands; \
+                 --allow-disconnect accepts that",
+            ),
+        ),
+        (
+            main_unit,
+            kiss,
+            refused(
+                "TNC Mode: with KISS the port in use can stop taking commands; \
                  --allow-disconnect accepts that",
             ),
         ),

@@ -60,6 +60,8 @@ pub(super) enum PlanKind {
     ChannelNames,
     /// `mcp callsign-list apply`.
     CallsignList,
+    /// `mcp gateway-destination apply`.
+    GatewayDestination,
     /// `mcp call-channel set`.
     CallChannel,
     /// `mcp mic-e apply`.
@@ -94,6 +96,7 @@ impl PlanKind {
             Self::Repeater => "Repeater update",
             Self::ChannelNames => "Channel name update",
             Self::CallsignList => "Callsign list update",
+            Self::GatewayDestination => "Gateway destination update",
             Self::CallChannel => "CALL channel update",
             Self::MicE => "Mic-E type code update",
             Self::Vfo => "VFO memory update",
@@ -116,6 +119,7 @@ impl PlanKind {
             Self::Repeater => "repeater update",
             Self::ChannelNames => "channel name update",
             Self::CallsignList => "callsign list update",
+            Self::GatewayDestination => "gateway destination update",
             Self::CallChannel => "CALL channel update",
             Self::MicE => "Mic-E type code update",
             Self::Vfo => "VFO memory update",
@@ -138,6 +142,7 @@ impl PlanKind {
             Self::Repeater => "Repeater report",
             Self::ChannelNames => "Channel name report",
             Self::CallsignList => "Callsign list report",
+            Self::GatewayDestination => "Gateway destination report",
             Self::CallChannel => "CALL channel report",
             Self::MicE => "Mic-E type code report",
             Self::Vfo => "VFO memory report",
@@ -160,6 +165,7 @@ impl PlanKind {
             Self::Repeater => "repeater report",
             Self::ChannelNames => "channel name report",
             Self::CallsignList => "callsign list report",
+            Self::GatewayDestination => "gateway destination report",
             Self::CallChannel => "CALL channel report",
             Self::MicE => "Mic-E type code report",
             Self::Vfo => "VFO memory report",
@@ -182,6 +188,7 @@ impl PlanKind {
             Self::Repeater => "repeater_update",
             Self::ChannelNames => "channel_names_update",
             Self::CallsignList => "callsign_list_update",
+            Self::GatewayDestination => "gateway_destination_update",
             Self::CallChannel => "call_channel_update",
             Self::MicE => "mic_e_update",
             Self::Vfo => "vfo_update",
@@ -204,6 +211,7 @@ impl PlanKind {
             Self::Repeater => "repeater-journal.jsonl",
             Self::ChannelNames => "channel-names-journal.jsonl",
             Self::CallsignList => "callsign-list-journal.jsonl",
+            Self::GatewayDestination => "gateway-destination-journal.jsonl",
             Self::CallChannel => "call-channel-journal.jsonl",
             Self::MicE => "mic-e-journal.jsonl",
             Self::Vfo => "vfo-journal.jsonl",
@@ -244,6 +252,7 @@ impl PlanKind {
                 | Self::StartupPicture,
                 _,
             ) => 2,
+            (Self::GatewayDestination, _) => 1,
         }
     }
 }
@@ -363,6 +372,10 @@ pub(super) struct WorkflowResult {
     /// Whether a page differs from the backup, so that nothing was written.
     #[serde(skip)]
     pub(super) outdated_backup: bool,
+    /// Whether a request was damaged on its way, so that a page may have changed
+    /// that is not in the lists above.
+    #[serde(skip)]
+    pub(super) damaged_request: bool,
     /// The attempts to open; nothing over USB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) opening: Option<History>,
@@ -391,6 +404,7 @@ impl WorkflowResult {
             possible_pages: Vec::new(),
             verified_pages: Vec::new(),
             outdated_backup: false,
+            damaged_request: false,
             opening: None,
             open_error: None,
             operation_error: None,
@@ -437,6 +451,16 @@ impl WorkflowResult {
     /// do.
     pub(super) fn closing(&self, kind: PlanKind, captures: &Path) -> String {
         let (noun, captures) = (kind.noun(), captures.display());
+        if self.damaged_request {
+            let first = if matches!(self.exit, ExitDisposition::Acknowledged) {
+                ""
+            } else {
+                "The radio may still be in programming mode: turn it off and on. "
+            };
+            return format!(
+                "{noun} incomplete. The radio may have changed its memory in the wrong place. {first}Make a new backup, and put the old one back with mcp restore apply. Inspect {captures}"
+            );
+        }
         if !self.possible_pages.is_empty() {
             let pages = match self.possible_pages.as_slice() {
                 [one] => format!("Page {:#07X}", one.address),
@@ -695,7 +719,9 @@ async fn operate(
             .await
             .map_err(MenuUpdateError::from),
     };
-    result.outdated_backup = outcome.as_ref().is_err_and(is_mismatch);
+    let cause = outcome.as_ref().err().and_then(cause_of);
+    result.outdated_backup = matches!(cause, Some(McpError::CompareMismatch { .. }));
+    result.damaged_request = matches!(cause, Some(McpError::DamagedRequest { .. }));
     result.possible_pages = evidence(&session.journal().possibly_written);
     result.verified_pages = evidence(&session.journal().verified);
     if session.is_ready() {
@@ -726,13 +752,16 @@ async fn print_progress(progress: Progress) {
     }
 }
 
-/// Whether a page differs from the backup.
-fn is_mismatch(error: &MenuUpdateError) -> bool {
-    matches!(
-        error,
-        MenuUpdateError::Operation(Error::Mcp(McpError::Interrupted { source, .. }))
-            if matches!(**source, Error::Mcp(McpError::CompareMismatch { .. }))
-    )
+/// What ended the comparison or the writing of the pages, if it is an error of
+/// programming mode.
+fn cause_of(error: &MenuUpdateError) -> Option<&McpError> {
+    let MenuUpdateError::Operation(Error::Mcp(McpError::Interrupted { source, .. })) = error else {
+        return None;
+    };
+    match &**source {
+        Error::Mcp(cause) => Some(cause),
+        _ => None,
+    }
 }
 
 /// Open the connection, run the plan, close the connection and give the
@@ -943,7 +972,7 @@ pub(super) async fn run_usb(
     output: Option<&Path>,
     source_backup: &Path,
 ) -> AppResult<()> {
-    let mut backend = SystemBackend::new();
+    let mut backend = SystemBackend::new(endpoint);
     run_prepared(
         plan,
         &mut UsbLink::new(&mut backend, endpoint, baud),
@@ -992,7 +1021,7 @@ pub(super) async fn run_prepared(
             &mut journal,
             &cancelled,
         )),
-        tokio::signal::ctrl_c(),
+        crate::end_signal::received(),
         &cancelled,
     )
     .await;

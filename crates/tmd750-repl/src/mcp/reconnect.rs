@@ -18,6 +18,7 @@ use kenwood_tmd750::radio::readiness::{
     ReadinessError, SETTLE, SETTLE_BUDGET, SETTLE_QUIET, SettleOutcome,
     await_continuous_enumeration,
 };
+use kenwood_tmd750::transport::reenumeration::OtherRadios;
 use kenwood_tmd750::transport::{Endpoint, RadioPort, SerialCandidate, discover_serial};
 use kenwood_tmd750::{DvGatewayMode, Identity};
 use kenwood_transport::{Transport, TransportError};
@@ -112,13 +113,17 @@ pub(crate) trait Backend: Send {
 #[derive(Debug)]
 pub(crate) struct SystemBackend {
     started: Instant,
+    others: OtherRadios,
 }
 
 impl SystemBackend {
-    /// A backend whose time starts now.
-    pub(crate) fn new() -> Self {
+    /// A backend for the radio at `endpoint`, whose time starts now. It does not
+    /// list the ports of the other radios that are connected in the same way.
+    pub(crate) fn new(endpoint: &SerialCandidate) -> Self {
+        let ports = discover_serial().unwrap_or_default();
         Self {
             started: Instant::now(),
+            others: OtherRadios::beside(endpoint, &ports),
         }
     }
 }
@@ -135,7 +140,7 @@ impl Backend for SystemBackend {
     }
 
     fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError> {
-        discover_serial()
+        Ok(self.others.leave_out(discover_serial()?))
     }
 
     fn now(&self) -> Duration {

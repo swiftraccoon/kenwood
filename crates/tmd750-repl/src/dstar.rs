@@ -19,7 +19,7 @@ use kenwood_transport::bluetooth::BluetoothAddress;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::capture::{CaptureKind, create_directory};
-use crate::{AppResult, CommandError};
+use crate::{AppResult, CommandError, end_signal};
 use request::Task;
 use typed::LinkChange;
 
@@ -55,7 +55,7 @@ pub(crate) async fn run(request: &Request, commands: Commands<'_>) -> AppResult<
     };
     let mut radio = found.map_err(|error| CommandError(describe(&error)))?;
     check_ports(radio.endpoint().interface(), &discover_serial()?)?;
-    radio.stop_when(end_signal()?);
+    radio.stop_when(end_signal::listen()?);
     let directory = create_directory(CaptureKind::Dstar, request.output.as_deref())?;
 
     let (printer, printing) = Printer::start()?;
@@ -126,33 +126,6 @@ fn describe(error: &FindError) -> String {
         .to_string()
         .replace("TmD750::bluetooth_at", "--bluetooth-address")
         .replace("TmD750::at", "--port")
-}
-
-/// Wait for Ctrl-C, for the end of the terminal, or for a request to end the
-/// program. From this call on none of them ends it by itself.
-#[cfg(unix)]
-fn end_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut hangup = signal(SignalKind::hangup())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    Ok(async move {
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = hangup.recv() => {}
-            _ = terminate.recv() => {}
-        }
-    })
-}
-
-/// Wait for Ctrl-C. From this call on it does not end the program by itself.
-#[cfg(windows)]
-fn end_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
-    let mut interrupt = tokio::signal::windows::ctrl_c()?;
-    Ok(async move {
-        let _pressed = interrupt.recv().await;
-    })
 }
 
 /// Read what is typed, on a thread that nobody waits for: it can stay in a read

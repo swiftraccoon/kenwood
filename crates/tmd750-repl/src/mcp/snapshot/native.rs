@@ -273,9 +273,6 @@ impl Document {
             || workflow.fresh_endpoint != workflow.original_endpoint
             || !matches!(original.kind, OperationKind::ConfigurationBackup)
             || !original.backup.completed()
-            || identity.model != "TM-D750"
-            || identity.firmware != "1.02"
-            || identity.radio_type != "K,2,1"
             || !workflow.original_opening.validates(
                 &workflow.original_endpoint,
                 &original.transcript,

@@ -44,6 +44,7 @@ mod dtmf;
 mod eligibility_tests;
 mod export;
 pub(crate) mod fixed;
+mod gateway_destination;
 mod group_names;
 mod link;
 mod menu;
@@ -115,6 +116,7 @@ pub(crate) enum McpCommand {
     Vfo(vfo::VfoRequest),
     Repeater(repeater::RepeaterRequest),
     CallsignList(callsign_list::CallsignListRequest),
+    GatewayDestination(gateway_destination::GatewayDestinationRequest),
     Position(position::PositionRequest),
     Dtmf(dtmf::DtmfRequest),
     MicE(mic_e::MicERequest),
@@ -140,6 +142,7 @@ impl McpCommand {
             Self::ChannelGroups(request) => request.validate_endpoint_selection(explicit_port),
             Self::Position(request) => request.validate_endpoint_selection(explicit_port),
             Self::CallsignList(request) => request.validate_endpoint_selection(explicit_port),
+            Self::GatewayDestination(request) => request.validate_endpoint_selection(explicit_port),
             Self::CallChannel(request) => request.validate_endpoint_selection(explicit_port),
             Self::MicE(request) => request.validate_endpoint_selection(explicit_port),
             Self::Vfo(request) => request.validate_endpoint_selection(explicit_port),
@@ -178,6 +181,7 @@ pub(crate) fn run_offline(request: &McpCommand) -> Option<AppResult<()>> {
         McpCommand::ChannelGroups(request) => channel_groups::run_offline(request),
         McpCommand::Position(request) => position::run_offline(request),
         McpCommand::CallsignList(request) => callsign_list::run_offline(request),
+        McpCommand::GatewayDestination(request) => gateway_destination::run_offline(request),
         McpCommand::CallChannel(request) => call_channel::run_offline(request),
         McpCommand::MicE(request) => mic_e::run_offline(request),
         McpCommand::Vfo(request) => vfo::run_offline(request),
@@ -456,6 +460,9 @@ pub(crate) async fn run(
         McpCommand::CallsignList(request) => {
             callsign_list::run_selected(endpoint, baud, request).await
         }
+        McpCommand::GatewayDestination(request) => {
+            gateway_destination::run_selected(endpoint, baud, request).await
+        }
         McpCommand::CallChannel(request) => {
             call_channel::run_selected(endpoint, baud, request).await
         }
@@ -495,7 +502,7 @@ async fn run_probe(
         directory,
         transcript,
     } = artifacts;
-    let mut backend = SystemBackend::new();
+    let mut backend = SystemBackend::new(endpoint);
     let (result, signal_error) = finish_on_interrupt(
         run_workflow(
             &mut backend,
@@ -507,7 +514,7 @@ async fn run_probe(
             },
             &cancelled,
         ),
-        tokio::signal::ctrl_c(),
+        crate::end_signal::received(),
         &cancelled,
     )
     .await;

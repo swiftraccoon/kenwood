@@ -496,7 +496,7 @@ fn plan(settings: &Settings, changes: &[Change]) -> AppResult<Plan> {
 ///
 /// Unless `allow_disconnect` is set, a plan that ends commands at this port is
 /// refused. [`Settings::plan`] does not know the port, and lets DV Data Mode
-/// pass.
+/// and KISS mode pass.
 fn afterwards(
     settings: &Settings,
     plan: &Plan,
@@ -626,6 +626,18 @@ pub(super) fn changed(difference: &Difference) -> String {
     )
 }
 
+/// The setting, its profile, the value that it keeps and the one that it does
+/// not get.
+pub(super) fn kept(difference: &Difference) -> String {
+    let setting = difference.setting();
+    format!(
+        "{setting}{} at {}, not {}.",
+        place(difference.profile()),
+        shown(setting, difference.before()),
+        shown(setting, difference.after())
+    )
+}
+
 /// A value inside a sentence: free text stands in quotation marks, which also
 /// shows an empty one.
 fn shown(setting: Setting, value: &SettingValue) -> String {
@@ -636,28 +648,29 @@ fn shown(setting: Setting, value: &SettingValue) -> String {
     }
 }
 
-/// The changes in the journal: each setting with its text before and after, and
-/// in `slot` the number of the profile, or `null` for a value of the whole
-/// radio.
+/// The changes in the journal.
 fn description(settings: &Settings, plan: &Plan) -> Map<String, Value> {
-    let changes = plan
-        .changed()
-        .iter()
-        .map(|difference| {
-            let setting = difference.setting();
-            let slot = setting.is_per_profile().then(|| {
-                let profile = difference
-                    .profile()
-                    .unwrap_or_else(|| settings.active_profile());
-                profile.index()
-            });
-            json!({
-                "setting": setting.name(),
-                "slot": slot,
-                "before": difference.before().as_str(),
-                "after": difference.after().as_str(),
-            })
+    Map::from_iter([("settings".to_owned(), recorded(settings, plan.changed()))])
+}
+
+/// What differs from `settings`, in a journal: each setting with its text before
+/// and after, and in `slot` the number of the profile, or `null` for a value of
+/// the whole radio.
+pub(super) fn recorded(settings: &Settings, differences: &[Difference]) -> Value {
+    let recorded = differences.iter().map(|difference| {
+        let setting = difference.setting();
+        let slot = setting.is_per_profile().then(|| {
+            let profile = difference
+                .profile()
+                .unwrap_or_else(|| settings.active_profile());
+            profile.index()
+        });
+        json!({
+            "setting": setting.name(),
+            "slot": slot,
+            "before": difference.before().as_str(),
+            "after": difference.after().as_str(),
         })
-        .collect();
-    Map::from_iter([("settings".to_owned(), Value::Array(changes))])
+    });
+    recorded.collect()
 }

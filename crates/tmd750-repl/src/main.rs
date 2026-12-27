@@ -34,6 +34,7 @@ mod capture;
 mod cat;
 mod connection;
 mod dstar;
+mod end_signal;
 mod help;
 mod mcp;
 mod native;
@@ -330,7 +331,7 @@ async fn run_native_mcp(cli: &Cli, command: &mcp::McpCommand) -> AppResult<()> {
             return mcp::run_native_write(&endpoint, write).await;
         }
         _ => return Err(Box::new(CommandError(
-            "native Bluetooth supports mcp probe, backup and menu apply. The reentry probe, repeater set, channel-names apply, callsign-list apply, call-channel set, mic-e apply, vfo set, dtmf apply, group-names apply, channel-groups apply, channels apply, wifi apply, position apply, startup-picture apply, restore apply and settings apply require USB"
+            "native Bluetooth supports mcp probe, backup and menu apply. The reentry probe, repeater set, channel-names apply, callsign-list apply, gateway-destination apply, call-channel set, mic-e apply, vfo set, dtmf apply, group-names apply, channel-groups apply, channels apply, wifi apply, position apply, startup-picture apply, restore apply and settings apply require USB"
                 .to_owned(),
         ))),
     };

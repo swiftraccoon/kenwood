@@ -17,8 +17,9 @@ front of dstar: the commands go over Bluetooth then, and the USB port becomes th
 
 The radio starts again when this begins and when it ends, which takes about half a minute each \
 time, and longer over Bluetooth. The program sets the DV Gateway Mode (Menu 650), the TERM Mode \
-(Menu 670) and the interface of the modem (Menu 986), and at the end it puts them back. If that \
-fails, or if the program is killed, set Menu 650 to Off at the radio.";
+(Menu 670), the name of the modem (Menu 673) and its interface (Menu 986), and turns off APRS on \
+band A. At the end it puts them back. If that fails, or if the program is killed, set Menu 650 to \
+Off at the radio.";
 
 /// Use the radio as a D-STAR modem.
 ///
@@ -44,10 +45,10 @@ enum Words {
 /// The program passes the voice on between the radio and the reflector, and
 /// prints who talks. The radio sends nothing over the air meanwhile.
 ///
-/// To talk, set TO on band A of the radio to CQCQCQ, press PTT and speak. The
-/// radio sends the callsign of Menu 651, and does not transmit without one. The
-/// echo test in its reflector menu repeats what you say, also without a
-/// reflector.
+/// To talk, set the reflector menu of the radio to Use Reflector, press PTT and
+/// speak. The radio sends the callsign of Menu 651, and does not transmit
+/// without one. Echo Test in that menu repeats what you say, also without a
+/// reflector. Before a start, mcp gateway-destination sets the menu, too.
 ///
 /// To change the reflector, type link REF001C, or unlink to end the link. The
 /// radio can do that, too, with the reflector menu.
@@ -287,7 +288,14 @@ mod tests {
             (vec!["dstar", "--help"], vec!["start", "probe"]),
             (
                 vec!["dstar", "start", "--help"],
-                vec!["CQCQCQ", "Ctrl-C", "--address", "XRF012A", "unlink"],
+                vec![
+                    "Use Reflector",
+                    "Ctrl-C",
+                    "--address",
+                    "XRF012A",
+                    "unlink",
+                    "mcp gateway-destination",
+                ],
             ),
             (vec!["dstar", "probe", "--help"], vec!["dstar start"]),
         ] {

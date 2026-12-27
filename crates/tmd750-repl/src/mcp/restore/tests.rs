@@ -3,75 +3,57 @@
 
 use std::path::Path;
 
+use kenwood_tmd750::Identity;
 use kenwood_tmd750::file::D750Header;
-use kenwood_tmd750::memory::MenuFieldId;
 use kenwood_tmd750::types::{FirmwareIdentity, RadioModel, RadioType};
-use kenwood_tmd750::{Identity, Profile};
 
 use super::*;
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-/// A standard backup named `name` whose bytes are the fixture's except the
-/// patched ones.
+/// What the layout of the memory and the profile in use are in every backup and
+/// file here. The other bytes are the fixture's.
+const BASE: [(u32, u8); 2] = [(0xA, 0), (0x4_F009, 0)];
+
+/// A standard backup named `name` whose bytes are the fixture's except [`BASE`]
+/// and the patched ones.
 fn backup(directory: &Path, name: &str, patches: &[(u32, u8)]) -> Result<PathBuf, TestError> {
-    let mut document = crate::mcp::snapshot::tests::fixture();
-    let segments = document
-        .get_mut("backup")
-        .and_then(|backup| backup.get_mut("segments"))
-        .and_then(Value::as_array_mut)
-        .ok_or("fixture segments")?;
-    for segment in segments {
-        let address = segment
-            .get("address")
-            .and_then(Value::as_u64)
-            .ok_or("segment address")?;
-        let data = segment
-            .get_mut("data")
-            .and_then(Value::as_array_mut)
-            .ok_or("segment data")?;
-        for (offset, byte) in (u32::try_from(address)?..).zip(data.iter_mut()) {
-            if let Some((_, value)) = patches.iter().find(|(patched, _)| *patched == offset) {
-                *byte = Value::from(*value);
-            }
-        }
-    }
+    let patches = BASE.iter().chain(patches).copied().collect();
+    let document = crate::mcp::snapshot::tests::patched_fixture(&patches)?;
     let path = directory.join(name);
     crate::mcp::snapshot::tests::write_new(&path, &document)?;
     Ok(path)
 }
 
-/// Where `name` is stored for PM Off, or for the whole radio, and the number of
-/// the profile that a report names.
-fn located(name: &str) -> Result<(u32, Option<u8>), TestError> {
-    let descriptor = &MenuFieldId::from_name(name)
-        .ok_or("a registry field")?
-        .field()
-        .descriptor;
-    let profile = descriptor.is_per_profile().then_some(Profile::PmOff);
-    Ok((
-        descriptor.address(profile)?.as_u32(),
-        profile.map(Profile::index),
-    ))
+/// The settings in the backup `path`.
+fn settings_of(path: &Path) -> Result<Settings, TestError> {
+    Ok(Settings::new(
+        Snapshot::load(path)?.configuration().clone(),
+    )?)
 }
 
+/// Bluetooth is on and the radio in APRS mode in the restored backup, but
+/// nothing turns them on in the radio.
 #[test]
-fn a_restore_writes_the_changed_pages_and_keeps_lifecycle_settings() -> TestResult {
+fn a_restore_writes_the_changed_pages_and_keeps_the_operating_modes() -> TestResult {
+    const BLUETOOTH: u32 = 0x5_0535;
+    const TNC_MODE: u32 = 0x5_0198;
     let directory = tempfile::tempdir()?;
-    let (bluetooth, slot) = located("radio.BluetoothOnOff")?;
-    let current = backup(directory.path(), "current.json", &[])?;
+    let now = [(BLUETOOTH, 0), (TNC_MODE, 0)];
+    let current = backup(directory.path(), "current.json", &now)?;
     let target = backup(
         directory.path(),
         "target.json",
-        &[(0x40, 0x31), (bluetooth, 1)],
+        &[(0x40, 0x31), (BLUETOOTH, 1), (TNC_MODE, 1)],
     )?;
     let selection = RestoreSelection {
         backup: current.clone(),
         from: Some(target.clone()),
         from_file: None,
     };
-    let plan = selection.prepare(&Snapshot::load(&current)?)?;
+    let radio = settings_of(&current)?;
+    let plan = selection.prepare(&radio)?;
     let pages: Vec<u32> = plan
         .replacements()
         .iter()
@@ -80,27 +62,30 @@ fn a_restore_writes_the_changed_pages_and_keeps_lifecycle_settings() -> TestResu
     assert_eq!(pages, [0x38]);
     assert_eq!(changed_bytes(&plan), 1);
     assert_eq!(
-        description(&plan, &selection.source()?).get("restore"),
+        description(&radio, &plan, &selection.source()?).get("restore"),
         Some(&json!({
             "source": "backup",
             "from": target.display().to_string(),
             "pages": 1,
             "changed_bytes": 1,
-            "kept": [{"field": "radio.BluetoothOnOff", "slot": slot}],
+            "kept": [
+                {"setting": "TncMode", "slot": 0, "before": "Off", "after": "APRS"},
+                {"setting": "Bluetooth", "slot": 0, "before": "Off", "after": "On"},
+            ],
         }))
     );
     let unchanged = RestoreSelection {
         backup: current.clone(),
-        from: Some(current.clone()),
+        from: Some(current),
         from_file: None,
     }
-    .prepare(&Snapshot::load(&current)?)?;
+    .prepare(&radio)?;
     assert_eq!(unchanged.replacements(), []);
     Ok(())
 }
 
 /// A full `.d750` file for `radio_type` holding the fixture backup's bytes,
-/// `0xFF` elsewhere, and the patched bytes.
+/// `0xFF` elsewhere, [`BASE`] and the patched bytes.
 fn d750(directory: &Path, radio_type: &str, patches: &[(u32, u8)]) -> Result<PathBuf, TestError> {
     let mut image = vec![0xFF_u8; kenwood_tmd750::types::IMAGE_LENGTH];
     let document = crate::mcp::snapshot::tests::fixture();
@@ -124,7 +109,7 @@ fn d750(directory: &Path, radio_type: &str, patches: &[(u32, u8)]) -> Result<Pat
             }
         }
     }
-    for (address, value) in patches {
+    for (address, value) in BASE.iter().chain(patches) {
         if let Some(byte) = image.get_mut(usize::try_from(*address)?) {
             *byte = *value;
         }
@@ -150,10 +135,11 @@ fn a_d750_file_restores_the_bytes_it_holds_for_the_radio_type() -> TestResult {
         from: None,
         from_file: Some(file),
     };
-    let plan = selection.prepare(&Snapshot::load(&current)?)?;
+    let radio = settings_of(&current)?;
+    let plan = selection.prepare(&radio)?;
     assert_eq!(changed_bytes(&plan), 1);
     assert_eq!(
-        description(&plan, &selection.source()?)
+        description(&radio, &plan, &selection.source()?)
             .get("restore")
             .and_then(|restore| restore.get("source")),
         Some(&json!("d750"))
@@ -163,7 +149,7 @@ fn a_d750_file_restores_the_bytes_it_holds_for_the_radio_type() -> TestResult {
         from: None,
         from_file: Some(d750(directory.path(), "E,2,1", &[])?),
     }
-    .prepare(&Snapshot::load(&current)?);
+    .prepare(&radio);
     assert!(
         matches!(&other, Err(error) if error.to_string().contains("different radios")),
         "{:?}",

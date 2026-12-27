@@ -128,8 +128,8 @@ pub(crate) enum ConnectorWrite {
 /// echo and readback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyingWrite {
-    /// Select the TNC mode and its data band (`TN`); APRS mode beacons under
-    /// the `Auto` and `SmartBeaconing` beacon methods.
+    /// Select the TNC mode and its data band (`TN`). In APRS mode the radio
+    /// answers messages by itself, and sends the automatic beacons that are on.
     Tnc(SelectableTncMode, Band),
     /// Give the packets on this band to a program at another port (`TN 2`),
     /// which can then transmit whatever it wants.
@@ -146,8 +146,10 @@ pub(crate) enum Action {
     Transmit(TransmitHold),
     /// Release the transmitter (`RX`).
     Receive,
-    /// Transmit one APRS beacon (`BE`).
+    /// Transmit one APRS beacon (`BE` with the beacon method Manual).
     SendBeacon,
+    /// Turn the automatic beacons on or off (`BE` with every other method).
+    ToggleBeacons,
 }
 
 /// How long `tx` keeps the transmitter keyed: [`MIN_TRANSMIT_HOLD`] through
@@ -629,6 +631,7 @@ fn parse_action_word(word: &str, rest: &[&str]) -> WordResult {
         },
         "rx" | "receive" => bare(rest, word, Parsed::Action(Action::Receive)),
         "send-beacon" => bare(rest, word, Parsed::Action(Action::SendBeacon)),
+        "toggle-beacons" => bare(rest, word, Parsed::Action(Action::ToggleBeacons)),
         _ => return None,
     };
     Some(result)
@@ -1136,7 +1139,7 @@ async fn execute_keying_write<T: Transport>(
 /// Run one transmit-capable command and print what the radio acknowledged.
 ///
 /// A release the radio did not acknowledge ends with `send rx`; a refused
-/// beacon names the TNC mode it needs.
+/// beacon names what to set first.
 pub(crate) async fn execute_action<T: Transport>(
     radio: &mut Radio<T>,
     action: Action,
@@ -1147,28 +1150,40 @@ pub(crate) async fn execute_action<T: Transport>(
             radio.receive().await?;
             "Transmitter released (RX acknowledged).".to_owned()
         }
-        Action::SendBeacon => match radio.send_aprs_beacon().await {
-            Ok(()) => {
-                "APRS beacon requested (BE acknowledged). Nothing goes out without a callsign \
-                 and a position, or with TX Inhibit on."
-                    .to_owned()
-            }
-            Err(error @ Error::Protocol(ProtocolError::NotAvailable { .. })) => {
-                return Err(
-                    CommandError(format!("{error}; select APRS mode first with tnc aprs")).into(),
-                );
-            }
-            Err(error) => return Err(error.into()),
-        },
+        Action::SendBeacon => {
+            radio.send_aprs_beacon().await.map_err(beacon_refused)?;
+            "APRS beacon requested (BE acknowledged). Nothing goes out without a callsign and a \
+             position, or with TX Inhibit on."
+                .to_owned()
+        }
+        Action::ToggleBeacons => {
+            radio.toggle_aprs_beacons().await.map_err(beacon_refused)?;
+            "Automatic beacons turned on, or off if they were on (BE acknowledged).".to_owned()
+        }
     };
     aprintln!("{text}");
     Ok(())
 }
 
+/// The error of a beacon command, with what to enter first if that helps.
+fn beacon_refused(error: Error) -> Box<dyn std::error::Error + Send + Sync> {
+    let first = match &error {
+        Error::BeaconsNotManual { .. } => "enter beacon manual first",
+        Error::BeaconsManual => "enter beacon auto, smart or ptt first",
+        Error::Protocol(ProtocolError::NotAvailable { .. }) => {
+            "select APRS mode first with tnc aprs"
+        }
+        _ => return error.into(),
+    };
+    CommandError(format!("{error}; {first}")).into()
+}
+
 /// Key the PTT band for `hold` or until Ctrl-C, release, and describe the
 /// transmission.
 ///
-/// A Ctrl-C listener that fails to start leaves the full hold in place.
+/// A terminal window that is closed ends it like Ctrl-C: the radio would go on
+/// transmitting without the program. A listener that fails to start leaves the
+/// full hold in place.
 async fn transmit<T: Transport>(radio: &mut Radio<T>, hold: TransmitHold) -> AppResult<String> {
     let band = radio.get_band_control().await?.ptt;
     let mut keyed = Duration::ZERO;
@@ -1177,7 +1192,7 @@ async fn transmit<T: Transport>(radio: &mut Radio<T>, hold: TransmitHold) -> App
         let started = tokio::time::Instant::now();
         tokio::select! {
             () = tokio::time::sleep(hold.duration()) => {}
-            Ok(()) = tokio::signal::ctrl_c() => interrupted = true,
+            Ok(()) = crate::end_signal::received() => interrupted = true,
         }
         keyed = started.elapsed();
     };
@@ -1575,6 +1590,8 @@ mod tests {
         assert_eq!(parsed("rx")?, Parsed::Action(Action::Receive));
         assert_eq!(parsed("RECEIVE")?, Parsed::Action(Action::Receive));
         assert_eq!(parsed("send-beacon")?, Parsed::Action(Action::SendBeacon));
+        let toggle = Parsed::Action(Action::ToggleBeacons);
+        assert_eq!(parsed("toggle-beacons")?, toggle);
         Ok(())
     }
 
@@ -1701,6 +1718,43 @@ mod tests {
         Ok(())
     }
 
+    /// The radio transmits until it gets `RX`, also when the program has ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_window_that_is_closed_ends_a_transmission() -> TestResult {
+        use nix::sys::signal::{Signal, raise};
+
+        const NAME: &str = "cat::tests::a_terminal_window_that_is_closed_ends_a_transmission";
+
+        if !crate::end_signal::tests::is_alone(NAME)? {
+            return Ok(());
+        }
+        let mut mock = MockTransport::new();
+        script_before_tx(&mut mock);
+        mock.expect(b"TX\r", b"TX 0\r");
+        mock.expect(b"RX\r", b"RX\r");
+        let mut radio = Radio::new(mock);
+        // A signal that comes before the transmission does not end this program.
+        let _listening = crate::end_signal::listen()?;
+        let closed = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Err(error) = raise(Signal::SIGHUP) {
+                    return error;
+                }
+            }
+        };
+        let hold = TransmitHold::new(Duration::from_secs(30))?;
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            sent = execute_action(&mut radio, Action::Transmit(hold)) => sent?,
+            error = closed => return Err(error.into()),
+        }
+        assert!(started.elapsed() < hold.duration(), "it did not wait");
+        radio.into_transport().assert_complete();
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_unanswered_release_tells_the_operator_to_send_rx() -> TestResult {
         let mut mock = MockTransport::new();
@@ -1752,9 +1806,12 @@ mod tests {
         mock.expect(b"TX\r", b"N\r");
         mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"RX\r", b"RX\r");
-        mock.expect(b"ID\r", b"ID TM-D750\r");
-        mock.expect(b"BE\r", b"N\r");
-        mock.expect(b"ID\r", b"ID TM-D750\r");
+        for method in ["PT 0\r", "PT 2\r"] {
+            mock.expect(b"PT\r", method.as_bytes());
+            mock.expect(b"BE\r", b"N\r");
+            mock.expect(b"ID\r", b"ID TM-D750\r");
+            mock.expect(b"PT\r", method.as_bytes());
+        }
         let mut radio = Radio::new(mock);
         let hold = TransmitHold::new(Duration::from_millis(1))?;
         let refused = execute_action(&mut radio, Action::Transmit(hold)).await;
@@ -1764,13 +1821,20 @@ mod tests {
                 .is_err_and(|error| !error.to_string().contains("may still be keyed")),
             "a refused TX never keyed the transmitter: {refused:?}"
         );
-        let beacon = execute_action(&mut radio, Action::SendBeacon).await;
-        assert!(
-            beacon
-                .as_ref()
-                .is_err_and(|error| error.to_string().contains("tnc aprs")),
-            "{beacon:?}"
-        );
+        for (action, first) in [
+            (Action::SendBeacon, "tnc aprs"),
+            (Action::ToggleBeacons, "beacon auto"),
+            (Action::ToggleBeacons, "tnc aprs"),
+            (Action::SendBeacon, "beacon manual"),
+        ] {
+            let refused = execute_action(&mut radio, action).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains(first)),
+                "{action:?}: {refused:?}"
+            );
+        }
         radio.into_transport().assert_complete();
         Ok(())
     }
@@ -1779,29 +1843,22 @@ mod tests {
     fn callsign_text_keeps_its_typed_case_while_keywords_match_in_any_case() -> TestResult {
         let slot = DstarSlot::new(1)?;
         assert_eq!(
-            parsed("callsign 1 KQ4NIT TEST")?,
+            parsed("CALLSIGN 1 KQ4NIT Test")?,
             Parsed::Write(Write::Callsign(CallsignWrite::Store(
                 DstarCallsignEntry::new(
                     slot,
                     DstarCallsignText {
                         callsign: "KQ4NIT".into(),
-                        memo: "TEST".into(),
-                    }
-                )?
-            )))
-        );
-        assert_eq!(
-            parsed("CALLSIGN 1 kq4nit")?,
-            Parsed::Write(Write::Callsign(CallsignWrite::Store(
-                DstarCallsignEntry::new(
-                    slot,
-                    DstarCallsignText {
-                        callsign: "kq4nit".into(),
-                        memo: "".into(),
+                        memo: "Test".into(),
                     }
                 )?
             ))),
-            "the keyword matches in any case and the callsign keeps its case"
+            "the keyword matches in any case and the memo keeps its case"
+        );
+        let refused = parse(&["callsign", "1", "kq4nit"]);
+        assert!(
+            matches!(refused, Some(Err(ParseError::Validation(_)))),
+            "the radio refuses small letters in a callsign: {refused:?}"
         );
         assert_eq!(
             parsed("callsign 1 None")?,

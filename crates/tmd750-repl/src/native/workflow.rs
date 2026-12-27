@@ -579,7 +579,7 @@ pub(crate) async fn run(
             fresh,
             &cancelled,
         ),
-        tokio::signal::ctrl_c(),
+        crate::end_signal::received(),
         &cancelled,
     )
     .await;

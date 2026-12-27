@@ -795,6 +795,35 @@ async fn stale_later_before_image_prevents_every_write_and_fresh_open() -> TestR
     Ok(())
 }
 
+/// The request for a page became a fill on its way, so nothing was written and
+/// the page is not as it was.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_was_damaged_is_put_back_from_the_backup() -> TestResult {
+    let mut harness = Harness::new(false)?;
+    let page = harness.plan.replacements().first();
+    let page = page.ok_or("page missing")?.page();
+    let mut script = entry_script(b"GW 0\r");
+    script.pend_when_empty();
+    script.expect_hang(&Header::read_request(page));
+    script.expect(&[ACK], &[ACK]);
+    script.expect(&[ACK], &[NAK]);
+    read(&mut script, page, &vec![ACK; page.len()]);
+    script.expect(b"E", &[ACK]);
+    harness.connection(0)?.mock = script;
+    let result = harness.run().await?;
+    assert!(
+        matches!(result.exit, ExitDisposition::Acknowledged) && result.possible_pages.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.closing(PlanKind::Menu, Path::new("run")),
+        "menu update incomplete. The radio may have changed its memory in the wrong place. Make \
+         a new backup, and put the old one back with mcp restore apply. Inspect run"
+    );
+    assert_released(&harness.events()?, 1);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unconfirmed_exit_without_a_write_warns_against_a_retry() -> TestResult {
     for entered in [false, true] {
@@ -815,8 +844,12 @@ async fn an_unconfirmed_exit_without_a_write_warns_against_a_retry() -> TestResu
             }
             script
         } else {
+            // The radio does not answer, not even in the end.
             let mut script = fresh_script(b"FV 1.02\r", b"GW 0\r");
-            script.expect(b"0M PROGRAM\r", b"?\r");
+            script.expect_hang(b"0M PROGRAM\r");
+            script.expect_hang(b"E");
+            script.expect_any_write();
+            script.pend_when_empty();
             script
         };
         harness.connection(0)?.mock = script;
@@ -883,15 +916,15 @@ async fn a_missing_first_ack_names_the_page_and_stops_the_connection() -> TestRe
     let trigger = first_request(first)?;
     let mut script = compared_script(&harness.plan, b"GW 0\r");
     script.expect_hang(trigger.clone());
-    // The radio is asked for a sign of life every 300 ms, for ten seconds.
-    for _ in 0..33 {
-        script.expect_hang(&[ACK]);
-    }
+    // The radio is asked for a sign of life for ten seconds, and then for the exit.
+    script.expect_hang(b"E");
+    script.expect_any_write();
+    script.pend_when_empty();
     harness.connection(0)?.mock = script;
     let result = harness.run().await?;
     assert!(
         matches!(result.exit, ExitDisposition::RecoveryRequired),
-        "missing ACK prevents exit"
+        "nobody knows whether the radio has got the exit"
     );
     assert_eq!(result.possible_pages.len(), 1, "one uncertain page");
     assert!(result.verified_pages.is_empty(), "no readback");
@@ -905,13 +938,13 @@ async fn a_missing_first_ack_names_the_page_and_stops_the_connection() -> TestRe
         "show both the address and the recovery instruction"
     );
     let events = harness.events()?;
+    let sent = writes(&events, 0);
     assert_eq!(
-        writes(&events, 0)
-            .into_iter()
-            .rfind(|bytes| *bytes != [ACK]),
-        Some(trigger.as_slice()),
-        "write was the last request"
+        sent.iter().rfind(|bytes| bytes.first() == Some(&b'W')),
+        Some(&trigger.as_slice()),
+        "the write is not sent again"
     );
+    assert_eq!(sent.last(), Some(&b"E".as_slice()), "nothing follows it");
     assert_eq!(harness.backend.opens, 1, "no automatic reopen");
     assert_released(&events, 1);
     Ok(())

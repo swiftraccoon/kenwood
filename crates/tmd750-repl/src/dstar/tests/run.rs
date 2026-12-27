@@ -7,8 +7,6 @@ use kenwood_tmd750::transport::{
     Interface, KENWOOD_VID, SerialCandidate, TMD750_MAIN_PID, TMD750_MSC_PID, TMD750_PANEL_PID,
 };
 
-#[cfg(unix)]
-use super::TestResult;
 use crate::dstar::{Printer, asks_to_stop, check_ports, describe};
 
 fn port(product: u16) -> SerialCandidate {
@@ -109,41 +107,6 @@ fn three_words_end_a_run() {
     for word in ["", "stop it", "status"] {
         assert!(!asks_to_stop(word), "{word:?}");
     }
-}
-
-/// The settings of the radio go back after a signal, so it may not end the
-/// program. A copy of this test program gets the signals, because other tests
-/// wait for Ctrl-C, too.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_signal_ends_the_run_and_not_the_program() -> TestResult {
-    use std::env;
-    use std::process::Command;
-    use std::time::Duration;
-
-    use nix::sys::signal::{Signal, raise};
-
-    use crate::dstar::end_signal;
-
-    const COPY: &str = "TMD750_REPL_SIGNAL_TEST";
-    const NAME: &str = "dstar::tests::run::a_signal_ends_the_run_and_not_the_program";
-
-    if env::var_os(COPY).is_none() {
-        let copy = Command::new(env::current_exe()?)
-            .args(["--exact", NAME])
-            .env(COPY, "1")
-            .output()?;
-        assert!(copy.status.success(), "{copy:?}");
-        let text = String::from_utf8(copy.stdout)?;
-        assert!(text.contains("1 passed"), "{text}");
-        return Ok(());
-    }
-    for signal in [Signal::SIGINT, Signal::SIGHUP, Signal::SIGTERM] {
-        let ended = end_signal()?;
-        raise(signal)?;
-        tokio::time::timeout(Duration::from_secs(5), ended).await?;
-    }
-    Ok(())
 }
 
 #[test]

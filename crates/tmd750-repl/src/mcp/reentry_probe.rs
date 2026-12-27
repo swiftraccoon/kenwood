@@ -149,7 +149,7 @@ pub(super) async fn run(
     );
     let ((workflow, observer), signal_error) = finish_on_interrupt(
         run_observed(endpoint, baud, reserved, &cancelled),
-        tokio::signal::ctrl_c(),
+        crate::end_signal::received(),
         &cancelled,
     )
     .await;
@@ -205,7 +205,7 @@ async fn run_observed(
         Err(summary) => return (Workflow::empty(&journal), summary),
     };
     let result = workflow::run(
-        &mut SystemBackend::new(),
+        &mut SystemBackend::new(endpoint),
         endpoint,
         baud,
         sessions,

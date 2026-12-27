@@ -975,18 +975,18 @@ async fn original_open_failure_has_no_active_retry() -> TestResult {
     Ok(())
 }
 
-/// The radio answers with another page and then nothing more.
+/// The radio answers with another page and then nothing more. It gets the exit
+/// at last.
 #[tokio::test(start_paused = true)]
-async fn malformed_second_fragment_preserves_first_and_never_exits_or_reconnects() -> TestResult {
+async fn malformed_second_fragment_preserves_first_and_never_reconnects() -> TestResult {
     let mut original = MockTransport::new();
     identity(&mut original, b"FV 1.02\r");
     original.expect(b"0M PROGRAM\r", b"0M\r");
     read(&mut original, Page::new(Address::new(8)?, 40)?);
     original.expect_partial_then_hang(&[b'R', 5, 0, 1, 255], &[b'W', 5, 0, 2, 255]);
-    let signs_of_life = [0, 239, 0].map(|zeros| [vec![0; zeros], vec![ACK]].concat());
-    for sign in &signs_of_life {
-        original.expect_hang(sign);
-    }
+    original.expect_hang(b"E");
+    original.expect_any_write();
+    original.pend_when_empty();
     let mut harness = Harness::new(original, fresh_script(b"FV 1.02\r"))?;
     let result = harness.run().await?;
     let probe = result
@@ -1017,14 +1017,11 @@ async fn malformed_second_fragment_preserves_first_and_never_exits_or_reconnects
         }
     ));
     let observed = observations(&harness.log)?;
-    assert_eq!(
-        writes(&observed, 0),
-        expected_original_writes()
-            .into_iter()
-            .take(7)
-            .chain(signs_of_life)
-            .collect::<Vec<_>>()
-    );
+    let mut requests = writes(&observed, 0);
+    requests.retain(|written| written.last() != Some(&ACK));
+    let mut expected = expected_original_writes();
+    expected.retain(|written| *written != [ACK]);
+    assert_eq!(requests, expected);
     assert_no_fresh_open(&observed);
     assert!(!succeeded(result));
     Ok(())

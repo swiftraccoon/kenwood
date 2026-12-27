@@ -13,7 +13,6 @@ use kenwood_tmd750::memory::repeater_list::{
     CountryIndex, GroupIndex, REPEATER_RECORD_SIZE, RegionIndex, RepeaterList, RepeaterNames,
     RepeaterRecord, VoiceCode,
 };
-use kenwood_tmd750::memory::restore::{OperatingModes, RestorePlan};
 use kenwood_tmd750::protocol::mcp::regions::card_import;
 use kenwood_tmd750::types::{DstarCallsign, IMAGE_LENGTH};
 
@@ -374,12 +373,10 @@ fn both_layouts_round_trip_and_restore_nothing() -> TestResult {
             "the {layout} file parses back byte for byte"
         );
         let saved = crate::mcp::restore::read_d750(&out)?;
-        let current = snapshot.configuration();
-        let plan = RestorePlan::new(current, &saved, &[], OperatingModes::Restore)?;
         assert_eq!(
-            plan.replacements(),
+            snapshot.configuration().replacements(&saved)?,
             [],
-            "restoring the {layout} file onto its own backup changes no page"
+            "the {layout} file holds the bytes of the backup"
         );
     }
     assert_eq!(

@@ -355,17 +355,24 @@ fn identity_and_selected_endpoint_must_match_every_phase() -> TestResult {
         replace(&mut document, path, value)?;
         assert!(load(&document).is_err(), "admitted mismatch at {path}");
     }
-    let mut unsupported = source;
-    for path in [
-        "/workflow/original/backup/identity/firmware",
-        "/workflow/fresh_cat/identity/firmware",
-    ] {
-        replace(&mut unsupported, path, json!("1.03"))?;
+    Ok(())
+}
+
+/// Whether a radio can be written is for the library to say.
+#[test]
+fn a_backup_of_any_firmware_and_type_loads() -> TestResult {
+    for (field, value) in [("firmware", "1.03"), ("radio_type", "E,2,1")] {
+        let mut document = fixture()?;
+        for phase in ["original/backup", "fresh_cat"] {
+            let path = format!("/workflow/{phase}/identity/{field}");
+            replace(&mut document, &path, json!(value))?;
+        }
+        let snapshot = load(&document)?;
+        let identity = snapshot.identity();
+        let loaded = [identity.firmware.as_str(), identity.radio_type.as_str()];
+        assert!(loaded.contains(&value), "{loaded:?}");
+        assert!(snapshot.configuration().is_standard(), "{value}");
     }
-    assert!(
-        load(&unsupported).is_err(),
-        "matching tuples do not expand the native backup qualification target"
-    );
     Ok(())
 }
 

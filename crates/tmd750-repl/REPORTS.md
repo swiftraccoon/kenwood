@@ -115,6 +115,7 @@ can look the same. Transcripts have no spaces after colons and commas.
 | `vfo_update` | `mcp vfo set` | 3 | `vfo-journal.jsonl` |
 | `repeater_update` | `mcp repeater set`, `mcp repeater voice set` | 3 | `repeater-journal.jsonl` |
 | `callsign_list_update` | `mcp callsign-list apply` | 2 | `callsign-list-journal.jsonl` |
+| `gateway_destination_update` | `mcp gateway-destination apply` | 1 | `gateway-destination-journal.jsonl` |
 | `position_memory_update` | `mcp position apply` | 3 | `position-memory-journal.jsonl` |
 | `dtmf_memory_update` | `mcp dtmf apply` | 2 | `dtmf-journal.jsonl` |
 | `mic_e_update` | `mcp mic-e apply` | 2 | `mic-e-journal.jsonl` |
@@ -209,7 +210,7 @@ The journal has four kinds of lines:
 |---|---|---|
 | `mcp settings apply` | `settings` | A list of `{"setting", "slot", "before", "after"}` with the values as the radio shows them |
 | `mcp menu apply` | `assignments` | A list of `{"field", "slot", "value"}` with the stored value |
-| `mcp restore apply` | `restore` | `source` (`backup` or `d750`), `from` (the path), `pages`, `changed_bytes`, and `kept`: the `field` and `slot` of each setting that stays |
+| `mcp restore apply` | `restore` | `source` (`backup` or `d750`), `from` (the path), `pages`, `changed_bytes`, and `kept`: a list like `settings` of what stays, with the value of the radio in `before` and the other one in `after` |
 | `mcp channels apply` | `memory_channels` | A list of `{"channel", "before", "after", "record"}`. The two summaries include tuning, signaling, D-STAR fields with the repeaters, name, group and scan lockout. An empty channel is `empty`, and `before` starts with `undecodable:` for one whose bytes have no meaning. The `record` holds the new `ME` fields, or `null` for a clear. |
 | `mcp channel-names apply` | `channel_names` | A list of `{"channel", "name"}`, `null` for a cleared name. The channel is spelled as on the command line: `000` to `999`, `L00` to `L49`, `U00` to `U49`, `Pri`, `vhf-fm` to `uhf-dv`, or `wx1` to `wx10` |
 | `mcp channel-groups apply` | `channel_groups` | A list of `{"channel", "before", "after"}` |
@@ -220,6 +221,7 @@ The journal has four kinds of lines:
 | `mcp repeater set` | `repeater` | `list`, `slot` (here the number in the list), and the record in `before` and `after`. In version 2 `before` is `null` for an added record and `after` for a removed one, `shift` is `off`, `minus` or `plus`, `mode` is `dv`, `fm` or `nfm`, `locked_out` is there, and `gateway`, `region`, `country` and `group` are `null` for none; the last three count from 0 |
 | `mcp repeater voice set` | `voice` | `table` (`country` or `group`), `index`, `name`, `before`, `after` |
 | `mcp callsign-list apply` | `callsign_list` | The whole list in `before` and `after` |
+| `mcp gateway-destination apply` | `gateway_destination` | `slot`, and in `before` and `after` the destinations `reflector_terminal`, `repeater_terminal` and `direct`. The `kind` of each is `use_reflector`, `link` with the `module`, `unlink`, `echo_test`, `reflector_info`, or `callsign` with the `callsign`; `null` for one that cannot be read |
 | `mcp position apply` | `position_memory` | The whole list in `before` and `after`. In version 2 each position has its `number`, and `null` for what it does not have. `targets_before` and `targets_after` are the numbers of the target points of PM Off and PM1 to PM5, `null` for none |
 | `mcp dtmf apply` | `dtmf` | `memory`, `channel`, `before`, `after`; `null` for a channel that is empty or cannot be read |
 | `mcp mic-e apply` | `mic_e` | `family`, `position`, `before`, `after`; `null` for an entry that is empty or cannot be read |

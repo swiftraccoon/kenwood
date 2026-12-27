@@ -14,6 +14,7 @@ fn the_documentation_has_the_version_and_the_journal_of_each_report() {
         PlanKind::Repeater,
         PlanKind::ChannelNames,
         PlanKind::CallsignList,
+        PlanKind::GatewayDestination,
         PlanKind::CallChannel,
         PlanKind::MicE,
         PlanKind::Vfo,
