@@ -8,7 +8,7 @@ use super::exchange::LONG_ACK;
 use super::script::{Script, Step};
 use super::{ENTRY_ANSWER_TIME, McpSession};
 use crate::error::{Error, McpError, ProtocolError, TimeoutOperation};
-use crate::protocol::mcp::{ACK, ENTER, Header, NAK, regions};
+use crate::protocol::mcp::{ACK, ENTER, EXIT, Header, NAK, regions};
 use crate::radio::Radio;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -25,11 +25,13 @@ fn bytes(name: &str) -> Vec<u8> {
         "variant" => b"TY K,2,1\r".to_vec(),
         "0M" => b"0M\r".to_vec(),
         "?" => b"?\r".to_vec(),
+        "N" => b"N\r".to_vec(),
         "text" => b"Hello from W1AW\r".to_vec(),
         "position" => b"$GPGGA,000000,,,,,0,,,,,,,,*7A\r\n".to_vec(),
         "06" => vec![ACK],
         "long" => LONG_ACK.to_vec(),
         "15" => vec![NAK],
+        "E" => vec![EXIT],
         "read" => Header::read_request(regions::SMALLEST_PAGE).to_vec(),
         "page" => [&Header::write_request(regions::SMALLEST_PAGE)[..], &[7; 32]].concat(),
         _ => unreachable!("{name} has no bytes"),
@@ -77,6 +79,27 @@ async fn the_session_begins_when_the_radio_is_in_programming_mode() -> TestResul
             "the data of a D-STAR call stands in front of the reply",
             &[("enter", "3:text 970:0M")],
             970,
+        ),
+        (
+            "the answer to a line of another program stands in front of the reply",
+            &[("enter", "3:? 970:0M")],
+            970,
+        ),
+        (
+            "the same, and the reply was lost",
+            &[("enter", "3:N"), ("identify", ""), ("06", "3:15")],
+            1503,
+        ),
+        (
+            "the reply was lost, and another program goes on sending lines",
+            &[
+                ("enter", "3:?"),
+                ("identify", "3:?"),
+                ("identify", "3:?"),
+                ("identify", "3:?"),
+                ("06", "3:15"),
+            ],
+            2103,
         ),
         (
             "the entry was put aside until the next command",
@@ -155,53 +178,72 @@ async fn a_radio_that_only_answers_commands_has_ignored_the_entry() -> TestResul
     Ok(())
 }
 
+/// Nothing shows what the radio does. If only its answers do not arrive, the
+/// exit ends programming mode.
 #[tokio::test(start_paused = true)]
 async fn an_entry_without_an_answer_is_not_repeated() -> TestResult {
-    let steps: &[Step] = &[
-        ("enter", ""),
-        ("identify", ""),
-        ("06", ""),
-        ("long", ""),
-        ("06", ""),
-    ];
-    let mut radio = identified(steps).await?;
-    let started = Instant::now();
-    let result = radio.enter_mcp().await.map(drop);
-    assert!(
-        matches!(
-            result,
-            Err(Error::Timeout {
-                operation: TimeoutOperation::ProgrammingEntry,
-                timeout,
-            }) if timeout == started.elapsed()
-        ),
-        "{result:?}"
-    );
-    let session: Result<McpSession<'_, _>, _> = radio.mcp_session();
-    assert!(
-        matches!(session, Err(Error::Mcp(McpError::RecoveryRequired))),
-        "{session:?}"
-    );
-    let command = radio.identify().await;
-    assert!(
-        matches!(command, Err(Error::Mcp(McpError::RecoveryRequired))),
-        "{command:?}"
-    );
-    assert_eq!(radio.into_transport().left(), []);
+    for entry in [("enter", ""), ("enter", "3:?")] {
+        let steps: &[Step] = &[
+            entry,
+            ("identify", ""),
+            ("06", ""),
+            ("long", ""),
+            ("06", ""),
+            ("E", ""),
+        ];
+        let mut radio = identified(steps).await?;
+        let started = Instant::now();
+        let result = radio.enter_mcp().await.map(drop);
+        assert!(
+            matches!(
+                result,
+                Err(Error::Timeout {
+                    operation: TimeoutOperation::ProgrammingEntry,
+                    timeout,
+                }) if timeout == started.elapsed()
+            ),
+            "{entry:?}: {result:?}"
+        );
+        let session: Result<McpSession<'_, _>, _> = radio.mcp_session();
+        assert!(
+            matches!(session, Err(Error::Mcp(McpError::RecoveryRequired))),
+            "{entry:?}: {session:?}"
+        );
+        let command = radio.identify().await;
+        assert!(
+            matches!(command, Err(Error::Mcp(McpError::RecoveryRequired))),
+            "{entry:?}: {command:?}"
+        );
+        assert_eq!(radio.into_transport().left(), [], "{entry:?}");
+    }
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn another_reply_is_an_error() -> TestResult {
-    let mut radio = identified(&[("enter", "5:?")]).await?;
-    let result = radio.enter_mcp().await.map(drop);
-    assert!(
-        matches!(
-            &result,
-            Err(Error::Protocol(ProtocolError::EntryReply { expected, reply }))
-                if expected == "0M" && reply == "?"
-        ),
-        "{result:?}"
-    );
+async fn commands_go_on_after_a_refused_entry() -> TestResult {
+    let cases: [&[Step]; 2] = [
+        &[("enter", "5:?"), ("identify", "3:model")],
+        // The end of the request was lost, so the next command is a part of it.
+        &[("enter", ""), ("identify", "3:?"), ("identify", "3:model")],
+    ];
+    for steps in cases {
+        let mut radio = identified(&[steps, &IDENTIFY].concat()).await?;
+        let result = radio.enter_mcp().await.map(drop);
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Protocol(ProtocolError::EntryReply { expected, reply }))
+                    if expected == "0M" && reply == "?"
+            ),
+            "{steps:?}: {result:?}"
+        );
+        let session = radio.mcp_session().map(drop);
+        assert!(
+            matches!(session, Err(Error::Mcp(McpError::SessionNotActive))),
+            "{steps:?}: {session:?}"
+        );
+        let _identity = radio.identify().await?;
+        assert_eq!(radio.into_transport().left(), [], "{steps:?}");
+    }
     Ok(())
 }

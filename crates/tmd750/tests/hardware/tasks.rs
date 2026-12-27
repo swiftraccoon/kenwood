@@ -27,6 +27,7 @@ async fn every_task_is_done_in_one_call() -> TestResult {
                 tasks::a_startup_picture_is_changed,
                 tasks::a_vfo_reset_keeps_the_rest,
                 one_call::settings_are_changed_in_direct_mode,
+                one_call::a_slow_display_does_not_end_a_call,
             ]
         );
         Ok(())

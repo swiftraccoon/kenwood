@@ -8,13 +8,14 @@ use std::any::Any;
 use std::fmt;
 use std::future::ready;
 use std::path::PathBuf;
+use std::pin::Pin;
 
 use kenwood_transport::Transport;
 use tokio::task::spawn_blocking;
 
 use super::programming::{McpCompareExchangeReport, McpJournal, McpSession, PageReplacement};
 use super::{Identity, Progress, Radio};
-use crate::error::{Error, McpError};
+use crate::error::{Error, McpError, ProtocolError};
 use crate::types::{DvGatewayMode, Page};
 
 #[cfg(test)]
@@ -29,8 +30,8 @@ pub enum SessionExit {
     Acknowledged,
     /// The end was sent, but the radio did not take it. Turn the radio off and on.
     NotAcknowledged,
-    /// An exchange was not completed, so the end was not sent. Turn the radio off
-    /// and on.
+    /// An exchange was not completed, so it is not known whether the radio has left
+    /// it. Turn the radio off and on.
     RecoveryRequired,
 }
 
@@ -45,13 +46,14 @@ impl SessionExit {
     /// How a session ended that [`Radio::enter_mcp`] did not begin because of
     /// `error`.
     ///
-    /// After [`McpError::EntryIgnored`] the radio goes on taking commands:
-    /// [`Self::NotEntered`]. After any other error it may be in programming mode:
-    /// [`Self::RecoveryRequired`].
+    /// After [`McpError::EntryIgnored`] and [`ProtocolError::EntryReply`] the radio
+    /// goes on taking commands: [`Self::NotEntered`]. After any other error it may
+    /// be in programming mode: [`Self::RecoveryRequired`].
     #[must_use]
     pub const fn after_failed_entry(error: &Error) -> Self {
         match error {
-            Error::Mcp(McpError::EntryIgnored) => Self::NotEntered,
+            Error::Mcp(McpError::EntryIgnored)
+            | Error::Protocol(ProtocolError::EntryReply { .. }) => Self::NotEntered,
             _ => Self::RecoveryRequired,
         }
     }
@@ -163,12 +165,16 @@ pub(crate) struct Writes {
     pub(crate) replacements: Vec<PageReplacement>,
 }
 
+/// Is done when a step was shown.
+pub(crate) type Shown = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// What a session has to do with its program meanwhile.
 pub(crate) struct Attendant<'a> {
     /// Whether the session is to stop before it writes.
     pub(crate) stopped: &'a (dyn Fn() -> bool + Sync),
-    /// What gets each step.
-    pub(crate) progress: &'a mut (dyn FnMut(SessionStep) + Send),
+    /// What shows each step. The session goes on after that, and keeps the radio in
+    /// programming mode meanwhile.
+    pub(crate) progress: &'a mut (dyn FnMut(SessionStep) -> Shown + Send),
 }
 
 /// How a session went.
@@ -343,10 +349,7 @@ where
         .compare_exchange_pages(
             &finished.replacements,
             |_replacement| ready(Ok(())),
-            |done| {
-                (attendant.progress)(SessionStep::Writing(done));
-                ready(())
-            },
+            |done| (attendant.progress)(SessionStep::Writing(done)),
         )
         .await?;
     finished.report.compare_exchange = Some(written);
@@ -373,17 +376,30 @@ async fn read_all<T: Transport, R, E>(
             return Ok(None);
         }
         read.push((page, mcp.read_page(page).await?));
-        (attendant.progress)(SessionStep::Reading(Progress {
-            done: read.len(),
-            total,
-        }));
-        if read.len() == first
+        let done = read.len();
+        show(
+            mcp,
+            attendant,
+            SessionStep::Reading(Progress { done, total }),
+        )
+        .await?;
+        if done == first
             && let Some(further) = further.take()
         {
             pages.extend((further.pages)(&read));
         }
     }
     Ok((!finished.stops(attendant)).then_some(read))
+}
+
+/// Show `step`, however long that takes.
+async fn show<T: Transport>(
+    mcp: &mut McpSession<'_, T>,
+    attendant: &mut Attendant<'_>,
+    step: SessionStep,
+) -> Result<(), Error> {
+    let ((), alive) = mcp.keep_alive_while((attendant.progress)(step)).await;
+    alive
 }
 
 /// Save `file`, whose path `finished` then has, or why it was not saved.
@@ -393,7 +409,7 @@ async fn save<T: Transport, R, E: From<durable_file::Error>>(
     attendant: &mut Attendant<'_>,
     finished: &mut Finished<R, E>,
 ) -> Result<(), Error> {
-    (attendant.progress)(SessionStep::SavingBackup);
+    show(mcp, attendant, SessionStep::SavingBackup).await?;
     let save = move || {
         let BackupFile { path, contents } = file;
         durable_file::create_new(&path, contents, durable_file::Access::Private).map(|()| path)

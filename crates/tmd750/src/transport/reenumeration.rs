@@ -19,12 +19,75 @@
 //! assert_eq!(select_pinned(&port, &[moved.clone()]), Reenumeration::Ready(moved));
 //! ```
 //!
-//! The USB ids do not tell two radios of this kind apart. When several are
-//! connected, leave the ports of the others out of the list, and
-//! [identify](crate::Radio::identify) the radio after opening the port.
-//! [`TmD750`](crate::TmD750) does both and waits for the radio.
+//! The USB ids do not tell two radios of this kind apart, so the port of
+//! another radio would be found while this one is away. [`OtherRadios`] leaves
+//! it out. When another radio can have been connected meanwhile, also compare
+//! the [serial number](crate::Radio::get_serial_information) after opening the
+//! port. [`TmD750`](crate::TmD750) does both and waits for the radio.
 
 use super::SerialCandidate;
+
+/// The ports of other radios that are connected in the same way as this one.
+///
+/// Make it while this radio is there. While it is away, look for its port only
+/// in what [`Self::leave_out`] returns:
+///
+/// ```
+/// use kenwood_tmd750::transport::reenumeration::{OtherRadios, Reenumeration, select_pinned};
+/// use kenwood_tmd750::transport::{KENWOOD_VID, SerialCandidate, TMD750_MAIN_PID};
+///
+/// let port = SerialCandidate {
+///     path: "/dev/ttyACM0".to_owned(),
+///     vid: Some(KENWOOD_VID),
+///     pid: Some(TMD750_MAIN_PID),
+/// };
+/// let other = SerialCandidate { path: "/dev/ttyACM2".to_owned(), ..port.clone() };
+/// let mut others = OtherRadios::beside(&port, &[port.clone(), other.clone()]);
+///
+/// // The radio starts again.
+/// let ports = others.leave_out(vec![other]);
+/// assert_eq!(select_pinned(&port, &ports), Reenumeration::Absent);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OtherRadios {
+    ports: Vec<SerialCandidate>,
+}
+
+impl OtherRadios {
+    /// The radios in `candidates` besides the one at `port`: the ports with the
+    /// same USB ids and another path.
+    #[must_use]
+    pub fn beside(port: &SerialCandidate, candidates: &[SerialCandidate]) -> Self {
+        let others = candidates
+            .iter()
+            .filter(|other| are_alike(other, port) && other.path != port.path);
+        Self {
+            ports: others.cloned().collect(),
+        }
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.ports.is_empty()
+    }
+
+    /// The ports of a new list without those of the other radios.
+    ///
+    /// A port that is not in the list any more is forgotten, because this radio
+    /// can come back under its path.
+    #[must_use]
+    pub fn leave_out(&mut self, mut candidates: Vec<SerialCandidate>) -> Vec<SerialCandidate> {
+        self.ports.retain(|port| candidates.contains(port));
+        candidates.retain(|port| !self.ports.contains(port));
+        candidates
+    }
+}
+
+/// Whether two ports have the same USB ids.
+fn are_alike(one: &SerialCandidate, other: &SerialCandidate) -> bool {
+    one.vid == other.vid && one.pid == other.pid
+}
 
 /// What a new list of ports says about the port that was there before.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +115,7 @@ pub enum Reenumeration {
 pub fn select_pinned(original: &SerialCandidate, candidates: &[SerialCandidate]) -> Reenumeration {
     let same_ids: Vec<&SerialCandidate> = candidates
         .iter()
-        .filter(|candidate| candidate.vid == original.vid && candidate.pid == original.pid)
+        .filter(|candidate| are_alike(candidate, original))
         .collect();
     if let Some(port) = same_ids.iter().find(|port| port.path == original.path) {
         return Reenumeration::Ready((*port).clone());
@@ -148,6 +211,38 @@ mod tests {
         assert_eq!(
             select_pinned(&original, &candidates),
             Reenumeration::Ready(original)
+        );
+    }
+
+    /// Both radios start, and get each other's paths.
+    #[test]
+    fn the_port_of_another_radio_is_left_out_until_it_goes_away() {
+        let original = endpoint("/dev/ttyACM0", TMD750_MAIN_PID);
+        let other = endpoint("/dev/ttyACM1", TMD750_MAIN_PID);
+        let panel = endpoint("/dev/ttyACM2", TMD750_PANEL_PID);
+        let all = [original.clone(), other.clone(), panel.clone()];
+        let mut others = OtherRadios::beside(&original, &all);
+        assert!(!others.is_empty(), "{others:?}");
+        assert_eq!(
+            others.leave_out(all.to_vec()),
+            [original.clone(), panel.clone()]
+        );
+        assert_eq!(
+            others.leave_out(vec![other.clone(), panel.clone()]),
+            std::slice::from_ref(&panel)
+        );
+        assert_eq!(
+            others.leave_out(vec![panel.clone()]),
+            std::slice::from_ref(&panel)
+        );
+        let ports = others.leave_out(vec![other.clone(), panel.clone()]);
+        assert_eq!(
+            select_pinned(&original, &ports),
+            Reenumeration::Ready(other)
+        );
+        assert!(
+            OtherRadios::beside(&original, &[original.clone(), panel]).is_empty(),
+            "the panel is a part of the same radio, as far as is known"
         );
     }
 

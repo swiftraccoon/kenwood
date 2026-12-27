@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kenwood_tmd750::file::D750File;
 use kenwood_tmd750::radio::Progress;
@@ -165,6 +166,34 @@ fn two_settings() -> Result<[Change; 2], Failure> {
         Setting::KissInterface.to("USB (Panel)")?,
         Setting::AprsStatusText1.to("Hello")?,
     ])
+}
+
+/// A program may take longer to show how far a call is than the radio waits for
+/// a request. The [`two_settings`] have the values of a new radio before.
+pub(crate) async fn a_slow_display_does_not_end_a_call<H: ControlHost>(
+    radio: &mut TmD750<H>,
+    folder: &Path,
+    findings: &mut Findings,
+) -> TestResult {
+    let before = radio.read_settings().await?;
+    radio.on_progress(|step| {
+        if matches!(
+            step,
+            READING | SessionStep::SavingBackup | SessionStep::Writing(_)
+        ) {
+            std::thread::sleep(Duration::from_millis(1_500));
+        }
+    });
+    let slow = folder.join("slow.d750");
+    let report = radio.change_settings(slow, two_settings()?).await?;
+    findings.holds(report.changed().len() == 2, &report);
+    let undone = folder.join("undone.d750");
+    let _undone = radio.change_settings(undone, report.undo()).await?;
+    radio.on_progress(|_step| {});
+    let after = radio.read_settings().await?;
+    let differences = before.differences(&after);
+    findings.holds(differences.is_empty(), format!("changed: {differences:?}"));
+    Ok(())
 }
 
 /// The program does not wait for the end of a call, such as with a time limit.

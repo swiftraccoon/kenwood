@@ -188,7 +188,7 @@ async fn every_batch_element_is_revalidated_before_any_page_traffic() -> TestRes
         mock.expect(b"FV\r", b"FV 1.02\r");
         mock.expect(b"TY\r", b"TY K,2,1\r");
         mock.expect(b"0M PROGRAM\r", b"0M\r");
-        mock.expect(b"E", &[crate::protocol::mcp::ACK]);
+        mock.expect(b"E", &[ACK]);
         let mut radio = Radio::new(mock);
         let mut session = radio.enter_mcp().await?;
         let mut called = false;

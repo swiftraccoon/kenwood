@@ -3,11 +3,12 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::error::debug_is_message;
+use crate::error::{Error, McpError, debug_is_message};
 use crate::radio::session::SessionReport;
 use crate::settings::{Change, ChangeReport, Difference};
 
 pub use failure::Failure;
+pub(super) use failure::cause_of;
 use failure::with_causes;
 pub use find::FindError;
 pub use terminal::TerminalError;
@@ -26,7 +27,8 @@ pub enum Written {
     /// Nothing: the radio holds what it held.
     Nothing,
     /// Some of the changes, or possibly some. A radio may have been
-    /// [reset](crate::TmD750::reset).
+    /// [reset](crate::TmD750::reset). After a [`McpError::DamagedRequest`] another
+    /// part of the memory can have changed, also when the call was only to read it.
     Partly,
     /// All of the changes, or the radio was [reset](crate::TmD750::reset). What
     /// failed came afterwards.
@@ -40,9 +42,9 @@ pub enum Written {
 /// say it to a program.
 ///
 /// ```text
-/// the radio did not confirm the last change; Menu 921 Beep Volume holds its old or
-/// its new value; the backup is before.d750; turn the radio off and on, then read
-/// the settings or restore the backup
+/// the radio stopped answering before it confirmed the last change; Menu 921 Beep
+/// Volume holds its old or its new value; the backup is before.d750; turn the radio
+/// off and on, then read the settings or restore the backup
 /// ```
 pub struct TmD750Error(Box<Details>);
 
@@ -163,27 +165,44 @@ impl TmD750Error {
 
     /// What failed and why.
     fn write_reason(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if matches!(self.failure(), Failure::CutOff) {
-            return formatter.write_str(match self.written() {
-                Written::Nothing => "the radio stopped answering while its memory was read",
-                Written::Partly => "the radio did not confirm the last change",
-                Written::Everything => "the radio stopped answering after the last change",
-            });
+        if !matches!(self.failure(), Failure::CutOff) {
+            return formatter.write_str(&with_causes(self.failure()));
         }
-        formatter.write_str(&with_causes(self.failure()))
+        let session = self.session();
+        let error =
+            session.and_then(|session| session.error.as_ref().or(session.exit_error.as_ref()));
+        match error.map(cause_of) {
+            Some(Error::Transport(_)) => formatter.write_str("the connection to the radio broke"),
+            Some(Error::Mcp(McpError::SessionExpired { silence })) => write!(
+                formatter,
+                "the computer sent nothing for {silence:.1?}, so the radio stopped answering"
+            ),
+            _ => formatter.write_str("the radio stopped answering"),
+        }?;
+        let is_confirmed = session.is_some_and(|session| {
+            session.journal.verified.len() == session.journal.possibly_written.len()
+        });
+        formatter.write_str(match self.written() {
+            Written::Nothing => " while its memory was read",
+            Written::Partly if is_confirmed => " while its memory was written",
+            Written::Partly => " before it confirmed the last change",
+            Written::Everything => " after the last change",
+        })
     }
 
     /// What was changed, and what may have been.
     fn write_changes(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let confirmed = self.session().map(|session| &session.journal.verified);
+        let pages = self.session().map(|session| &session.journal);
         formatter.write_str(match self.written() {
             Written::Nothing => "; nothing was changed",
             Written::Everything if self.0.is_reset => "; the radio was reset",
             Written::Partly if self.0.is_reset => "; the radio may have been reset",
             Written::Everything => "; the changes were made",
-            Written::Partly => match confirmed {
-                Some(pages) if !pages.is_empty() => "; some of the changes were made",
+            Written::Partly => match pages {
+                Some(pages) if !pages.verified.is_empty() => "; some of the changes were made",
                 Some(_) if !self.uncertain().is_empty() => "",
+                // The reason says what a session that only read may have changed.
+                Some(pages) if pages.possibly_written.is_empty() => "",
                 _ => "; some of the changes may be made",
             },
         })?;

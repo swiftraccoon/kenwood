@@ -3,6 +3,7 @@
 //! firmware 1.02 and 1.03 do in an emulator.
 
 use std::io;
+use std::iter::once;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -17,6 +18,9 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// The page that the tests read and write.
 const PAGE: Page = Page::const_new(512, 256);
+
+/// The first byte after it.
+const BEHIND: Page = Page::const_new(768, 1);
 
 /// The bytes that a name in a script stands for.
 ///
@@ -53,6 +57,13 @@ fn bytes(name: &str) -> Vec<u8> {
         "begun" => page_with(half, "old").into_iter().take(100).collect(),
         // Every byte of the page is 7.
         "filled" => [&Header::fill_request(half)[..], &[7]].concat(),
+        // Every byte of the page is an ACK.
+        "acks" => [&Header::write_request(half)[..], &vec![ACK; half.len()]].concat(),
+        // The first byte after the page: the request for it, what it was before, and
+        // an ACK in its place.
+        "behind" => Header::read_request(BEHIND).to_vec(),
+        "before" => [&Header::write_request(BEHIND)[..], &[0]].concat(),
+        "ack" => [&Header::write_request(BEHIND)[..], &[ACK]].concat(),
         // The answer to a request in which a byte was missing at the end.
         "other" => page_with(Page::const_new(512, 6), "old"),
         "junk" => b"?".to_vec(),
@@ -291,10 +302,18 @@ async fn a_page_that_does_not_come_twice_is_an_error_and_the_session_goes_on() -
     Ok(())
 }
 
+/// A request, the lone ACKs after it, and the last exit, none of which the
+/// radio answers.
+fn unanswered(request: &'static str, lone_acks: usize) -> Vec<Step> {
+    let names = ["06", "long", "06"].into_iter().cycle().take(lone_acks);
+    let sent = once(request).chain(names).chain(once("E"));
+    sent.map(|name| (name, "")).collect()
+}
+
+/// The last exit ends programming mode when only the answers do not arrive.
 #[tokio::test(start_paused = true)]
 async fn a_radio_that_answers_nothing_more_ends_the_session() -> TestResult {
-    let steps = &[("R", ""), ("06", ""), ("long", ""), ("06", "")];
-    let mut radio = entered(steps).await?;
+    let mut radio = entered(&unanswered("R", 50)).await?;
     let mut session = radio.mcp_session()?;
     let started = Instant::now();
     let result = session.read_page(PAGE).await;
@@ -304,7 +323,7 @@ async fn a_radio_that_answers_nothing_more_ends_the_session() -> TestResult {
             Err(Error::Timeout {
                 operation: TimeoutOperation::McpPage,
                 timeout,
-            }) if timeout == started.elapsed() && timeout == Duration::from_secs(1)
+            }) if timeout == started.elapsed() && timeout == PAGE_ANSWER_TIME + ANSWER_LIMIT
         ),
         "{result:?}"
     );
@@ -318,9 +337,40 @@ async fn a_radio_that_answers_nothing_more_ends_the_session() -> TestResult {
     Ok(())
 }
 
+/// One changed bit makes a fill of the request for a page. The radio takes the
+/// lone ACK for the byte that the page is filled with.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_was_filled_by_a_damaged_request_is_told() -> TestResult {
+    let steps = [
+        ("R", ""),
+        ("06", "30:06"),
+        ("06", "3:15"),
+        ("R", "20:acks"),
+        ("06", "3:06"),
+    ];
+    let (result, _, ready) = read(&steps).await?;
+    assert!(
+        matches!(
+            result,
+            Err(Error::Mcp(McpError::DamagedRequest {
+                address: 512,
+                len: 256
+            }))
+        ),
+        "{result:?}"
+    );
+    assert!(ready, "the session can be ended");
+    // Nothing was damaged when such a page comes at once.
+    let (result, ..) = read(&[("R", "20:acks"), ("06", "3:06")]).await?;
+    assert_eq!(result?, [ACK; 256]);
+    Ok(())
+}
+
+/// The lone ACK shows that nothing else follows.
 #[tokio::test(start_paused = true)]
 async fn one_byte_can_stand_for_a_whole_page() -> TestResult {
-    let (result, ..) = read(&[("R", "20:filled"), ("06", "3:06")]).await?;
+    let steps = [("R", "20:filled"), ("06", "3:06"), ("06", "3:15")];
+    let (result, ..) = read(&steps).await?;
     assert_eq!(result?, [7; 256]);
     Ok(())
 }
@@ -332,8 +382,17 @@ fn an_answer_is_told_from_what_came_before_it() {
     let read = |after_ack, end| {
         PageAnswer::Page(ReadPage {
             data: vec![7, 8, 9],
+            is_fill: false,
             after_ack,
             end,
+        })
+    };
+    let fill = || {
+        PageAnswer::Page(ReadPage {
+            data: vec![7; 3],
+            is_fill: true,
+            after_ack: false,
+            end: 6,
         })
     };
     for incomplete in [
@@ -354,12 +413,19 @@ fn an_answer_is_told_from_what_came_before_it() {
     assert_eq!(answer(b"W\0\x02\0\x03\x07\x08\x09"), read(false, 8));
     assert_eq!(answer(b"\x15W\0\x02\0\x03\x07\x08\x09\x06"), read(false, 9));
     assert_eq!(answer(b"\x06\x15W\0\x02\0\x03\x07\x08\x09"), read(true, 10));
-    assert_eq!(
-        answer(b"R\0\x02\0\x03"),
-        PageAnswer::Other(ProtocolError::UnexpectedPageResponse {
-            command: HeaderCommand::Read
-        })
-    );
+    assert_eq!(answer(b"Z\0\x02\0\x03\x07"), fill());
+    assert_eq!(answer(b"Z\0\x02\0\x03\x07\x06"), fill());
+    for (unexpected, command) in [
+        (&b"R\0\x02\0\x03"[..], HeaderCommand::Read),
+        (b"Z\0\x02\0\x03\x07\x08\x09", HeaderCommand::Fill),
+        (b"Z\0\x02\0\x03\x07\x06\x09\x06", HeaderCommand::Fill),
+    ] {
+        assert_eq!(
+            answer(unexpected),
+            PageAnswer::Other(ProtocolError::UnexpectedPageResponse { command }),
+            "{unexpected:?}"
+        );
+    }
     assert_eq!(
         answer(b"W\0\x02\0\x04\x07\x08\x09\x0A"),
         PageAnswer::Other(ProtocolError::HeaderEcho {
@@ -405,84 +471,108 @@ async fn change(steps: &[Step]) -> Result<Changed, Box<dyn std::error::Error>> {
     Ok(changed)
 }
 
+/// What can get lost of the write of the first half: its name, the exchanges,
+/// and the milliseconds that they take.
+const LOSSES_OF_A_WRITE: &[(&str, &[Step], u64)] = &[
+    ("nothing", &[("W1", "9:06")], 9),
+    (
+        "nothing, but the confirmation comes just after the question",
+        &[("W1", "302:06"), ("06", "5:15")],
+        305,
+    ),
+    (
+        "nothing, but the confirmation comes while the half is read back",
+        &[
+            ("W1", "310:06"),
+            ("06", "3:15"),
+            ("R1", "20:new1"),
+            ("06", "3:06"),
+        ],
+        326,
+    ),
+    (
+        "nothing, but the radio takes five seconds",
+        &[
+            ("W1", "5000:06"),
+            ("06", "3:15"),
+            ("R1", "20:new1"),
+            ("06", "3:06"),
+            ("06*", "3:15"),
+        ],
+        5000,
+    ),
+    (
+        "the confirmation",
+        &[
+            ("W1", ""),
+            ("06", "3:15"),
+            ("R1", "20:new1"),
+            ("06", "3:06"),
+            ("06*", "3:15"),
+        ],
+        10_019,
+    ),
+    (
+        "the confirmation, and the first answer after it",
+        &[
+            ("W1", ""),
+            ("06", ""),
+            ("long", "3:15"),
+            ("R1", "20:new1"),
+            ("06", "3:06"),
+            ("06*", "3:15"),
+        ],
+        10_216,
+    ),
+    (
+        "the write",
+        &[
+            ("W1", ""),
+            ("06", "3:15"),
+            ("R1", "20:old1"),
+            ("06", "3:06"),
+            ("W1", "9:06"),
+        ],
+        335,
+    ),
+    (
+        "nothing, but the radio refused the write",
+        &[
+            ("W1", "2:15"),
+            ("R1", "20:old1"),
+            ("06", "3:06"),
+            ("W1", "9:06"),
+        ],
+        34,
+    ),
+    (
+        "the half that was read back",
+        &[
+            ("W1", "1000:06"),
+            ("06", "3:15"),
+            ("R1", ""),
+            ("06", "3:06"),
+            ("06", "3:15"),
+        ],
+        1000,
+    ),
+    (
+        "an unknown byte came instead of the confirmation",
+        &[
+            ("W1", "9:junk"),
+            ("06", "3:15"),
+            ("R1", "20:new1"),
+            ("06", "3:06"),
+        ],
+        35,
+    ),
+];
+
 #[tokio::test(start_paused = true)]
 async fn a_page_is_written_whatever_was_lost() -> TestResult {
     // The second half and the page that is read back.
     let rest: &[Step] = &[("W2", "9:06"), ("R", "20:new"), ("06", "3:06")];
-    let cases: &[(&str, &[Step], u64)] = &[
-        ("nothing", &[("W1", "9:06")], 9),
-        (
-            "nothing, but the confirmation comes just after the question",
-            &[("W1", "302:06"), ("06", "5:15")],
-            305,
-        ),
-        (
-            "nothing, but the confirmation comes while the half is read back",
-            &[
-                ("W1", "310:06"),
-                ("06", "3:15"),
-                ("R1", "20:new1"),
-                ("06", "3:06"),
-            ],
-            326,
-        ),
-        (
-            "nothing, but the radio takes five seconds",
-            &[
-                ("W1", "5000:06"),
-                ("06", "3:15"),
-                ("R1", "20:new1"),
-                ("06", "3:06"),
-                ("06*", "3:15"),
-            ],
-            5000,
-        ),
-        (
-            "the confirmation",
-            &[
-                ("W1", ""),
-                ("06", "3:15"),
-                ("R1", "20:new1"),
-                ("06", "3:06"),
-                ("06*", "3:15"),
-            ],
-            10_019,
-        ),
-        (
-            "the confirmation, and the first answer after it",
-            &[
-                ("W1", ""),
-                ("06", ""),
-                ("06", "3:15"),
-                ("R1", "20:new1"),
-                ("06", "3:06"),
-                ("06*", "3:15"),
-            ],
-            10_216,
-        ),
-        (
-            "the half that was read back",
-            &[
-                ("W1", "1000:06"),
-                ("06", "3:15"),
-                ("R1", ""),
-                ("06", "3:06"),
-                ("06", "3:15"),
-            ],
-            1000,
-        ),
-        (
-            "an unknown byte came instead of the confirmation",
-            &[
-                ("W1", "9:junk"),
-                ("06", "3:15"),
-                ("R1", "20:new1"),
-                ("06", "3:06"),
-            ],
-            35,
-        ),
-    ];
-    for (lost, steps, milliseconds) in cases {
+    for (lost, steps, milliseconds) in LOSSES_OF_A_WRITE {
         let changed = change(&[steps, rest].concat()).await?;
         let report = changed.result.map_err(|error| format!("{lost}: {error}"))?;
         assert_eq!(report.verified_pages, [PAGE], "{lost}");
@@ -537,14 +627,14 @@ fn cause(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_write_that_the_radio_did_not_take_is_not_sent_again() -> TestResult {
+async fn a_write_that_the_radio_does_not_take_twice_is_an_error() -> TestResult {
     let first: &[Step] = &[
         ("W1", ""),
         ("06", "3:15"),
         ("R1", "20:old1"),
         ("06", "3:06"),
     ];
-    let changed = change(first).await?;
+    let changed = change(&[first, first].concat()).await?;
     let error = cause(changed.result)?;
     assert!(
         matches!(
@@ -556,18 +646,17 @@ async fn a_write_that_the_radio_did_not_take_is_not_sent_again() -> TestResult {
         ),
         "{error:?}"
     );
-    assert_eq!(changed.time, Duration::from_millis(326));
+    assert_eq!(changed.time, Duration::from_millis(2 * 326));
     assert!(changed.ready, "the session can be ended");
     assert_eq!(changed.journal, McpJournal::default(), "nothing changed");
 
     let second: &[Step] = &[
-        ("W1", "9:06"),
         ("W2", ""),
         ("06", "3:15"),
         ("R2", "20:old2"),
         ("06", "3:06"),
     ];
-    let changed = change(second).await?;
+    let changed = change(&[&[("W1", "9:06")], second, second].concat()).await?;
     let error = cause(changed.result)?;
     assert!(
         matches!(
@@ -587,7 +676,7 @@ async fn a_write_that_the_radio_did_not_take_is_not_sent_again() -> TestResult {
     );
 
     let refusal: &[Step] = &[("W1", "2:15"), ("R1", "20:old1"), ("06", "3:06")];
-    let changed = change(refusal).await?;
+    let changed = change(&[refusal, refusal].concat()).await?;
     let error = cause(changed.result)?;
     assert!(
         matches!(
@@ -599,29 +688,67 @@ async fn a_write_that_the_radio_did_not_take_is_not_sent_again() -> TestResult {
         ),
         "{error:?}"
     );
-    assert_eq!(changed.time, Duration::from_millis(25));
+    assert_eq!(changed.time, Duration::from_millis(2 * 25));
     assert!(changed.ready);
     assert_eq!(changed.journal, McpJournal::default());
     Ok(())
 }
 
+/// A lone ACK every 300 ms keeps the radio in programming mode for ten seconds.
+/// The last exit ends that when only the answers do not arrive.
 #[tokio::test(start_paused = true)]
 async fn a_radio_that_is_silent_after_a_write_ends_the_session() -> TestResult {
-    let changed = change(&[("W1", ""), ("06*", "")]).await?;
+    let changed = change(&unanswered("W1", 33)).await?;
     let error = cause(changed.result)?;
     assert!(
         matches!(
             error,
             Error::Timeout {
                 operation: TimeoutOperation::Acknowledgement(AckStage::PageWrite),
-                timeout: WRITE_ANSWER_TIME,
-            }
+                timeout,
+            } if timeout == changed.time
         ),
         "{error:?}"
     );
     assert_eq!(changed.time, Duration::from_millis(10_200));
     assert!(!changed.ready);
     assert_eq!(changed.journal.possibly_written, [PAGE]);
+    Ok(())
+}
+
+/// When the length of a write arrives too long, the radio takes the lone ACK
+/// for a byte that is still missing, and puts it behind the page.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_goes_on_behind_the_page_is_told() -> TestResult {
+    for (behind, is_damaged) in [("20:before", false), ("20:ack", true)] {
+        let changed = change(&[
+            ("W1", "9:06"),
+            ("W2", ""),
+            ("06", "12:06"),
+            ("R", "20:new"),
+            ("06", "3:06"),
+            ("behind", behind),
+            ("06", "3:06"),
+        ])
+        .await?;
+        assert!(changed.ready, "{behind}");
+        assert_eq!(changed.journal.verified, [PAGE], "{behind}");
+        if is_damaged {
+            let error = cause(changed.result)?;
+            assert!(
+                matches!(
+                    error,
+                    Error::Mcp(McpError::DamagedRequest {
+                        address: 640,
+                        len: 128
+                    })
+                ),
+                "{error:?}"
+            );
+        } else {
+            assert_eq!(changed.result?.verified_pages, [PAGE]);
+        }
+    }
     Ok(())
 }
 
@@ -739,26 +866,10 @@ fn a_page_goes_out_in_parts_of_at_most_128_bytes() -> TestResult {
     Ok(())
 }
 
+/// The radio would carry out a fill whose length arrives too long.
 #[test]
-fn equal_bytes_go_out_as_one_except_in_the_pictures() -> TestResult {
-    let half = Page::const_new(512, 128);
-    assert_eq!(write_request(half, &[7; 128]), b"Z\0\x02\0\x80\x07");
-    let mut data = [7; 128];
-    data[127] = 8;
-    let request = write_request(half, &data);
+fn equal_bytes_are_not_sent_as_a_fill() {
+    let request = write_request(Page::const_new(512, 128), &[7; 128]);
     assert_eq!(request.first_chunk(), Some(b"W\0\x02\0\x80"));
-    assert_eq!(request.get(5..), Some(&data[..]));
-    let single = Page::const_new(512, 1);
-    assert_eq!(write_request(single, &[7]), b"Z\0\x02\0\x01\x07");
-    for (address, fills) in [
-        (393_215, true),
-        (393_216, false),
-        (1_929_215, false),
-        (1_929_216, true),
-    ] {
-        let page = Page::new(Address::new(address)?, 1)?;
-        let command = write_request(page, &[7]).first().copied();
-        assert_eq!(command == Some(b'Z'), fills, "{address}");
-    }
-    Ok(())
+    assert_eq!(request.get(HEADER_LEN..), Some(&[7; 128][..]));
 }

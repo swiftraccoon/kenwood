@@ -25,7 +25,9 @@ use std::time::Duration;
 
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header, NAK};
 use kenwood_tmd750::radio::Radio;
-use kenwood_tmd750::{AckStage, Address, Error, McpError, Page, ProtocolError, Region};
+use kenwood_tmd750::{
+    AckStage, Address, Error, McpError, Page, ProtocolError, Region, TimeoutOperation,
+};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 use tokio::time::timeout;
 
@@ -139,23 +141,37 @@ async fn a_session_can_be_taken_up_again_until_it_ends() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn an_unexpected_reply_to_the_entry_leaves_the_connection_unusable() -> TestResult {
+/// It gets the exit at last, because it may be in programming mode.
+#[tokio::test(start_paused = true)]
+async fn an_entry_without_any_answer_leaves_the_connection_unusable() -> TestResult {
     let mut mock = identified();
-    mock.expect(ENTER, b"0M PROGRAM\r");
+    mock.expect_hang(ENTER);
+    mock.expect_hang(&[EXIT]);
+    mock.expect_any_write();
+    mock.pend_when_empty();
     let mut radio = Radio::new(mock);
     {
         let entry = radio.enter_mcp().await;
+        let entry = entry.err().ok_or("the radio did not answer")?;
         assert!(
             matches!(
                 entry,
-                Err(Error::Protocol(ProtocolError::EntryReply { .. }))
+                Error::Timeout {
+                    operation: TimeoutOperation::ProgrammingEntry,
+                    ..
+                }
             ),
             "{entry:?}"
         );
     }
     assert_uncertain(&mut radio).await;
-    radio.into_transport().assert_complete();
+    let mock = radio.into_transport();
+    mock.assert_complete();
+    assert_eq!(
+        mock.writes().last(),
+        Some(&vec![EXIT]),
+        "and nothing after it"
+    );
     Ok(())
 }
 

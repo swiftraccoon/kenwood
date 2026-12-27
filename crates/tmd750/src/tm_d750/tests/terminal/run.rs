@@ -350,9 +350,10 @@ async fn a_radio_that_is_lost_at_the_end_is_in_doubt() -> TestResult {
     // It does not name the second backup, which is of a modem.
     assert_eq!(
         error.to_string(),
-        "the link has ended; the old settings of the radio were not put back: the radio did not \
-         confirm the last change; Menu 650 DV Gateway Mode holds its old or its new value; turn \
-         the radio off and on; set these at the radio: Menu 650 DV Gateway Mode in PM Off: Off"
+        "the link has ended; the old settings of the radio were not put back: the connection to \
+         the radio broke before it confirmed the last change; Menu 650 DV Gateway Mode holds its \
+         old or its new value; turn the radio off and on; set these at the radio: Menu 650 DV \
+         Gateway Mode in PM Off: Off"
     );
     Ok(())
 }

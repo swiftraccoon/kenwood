@@ -698,8 +698,9 @@ pub enum ProtocolError {
         /// The byte.
         command: u8,
     },
-    /// The radio sent the request for a page back, instead of the page.
-    #[error("MCP page response command {command:?} is not Write or Fill")]
+    /// The radio sent the request for a page back, instead of the page, or more
+    /// than the one byte that stands for a page of equal bytes.
+    #[error("the MCP answer with the command {command:?} is not a page")]
     UnexpectedPageResponse {
         /// The first byte of the answer.
         command: crate::protocol::mcp::HeaderCommand,
@@ -720,8 +721,10 @@ pub enum ProtocolError {
         /// The byte that came instead.
         byte: u8,
     },
-    /// The radio did not enter programming mode.
-    #[error("programming mode entry reply {reply:?} is not {expected:?}")]
+    /// The radio did not understand the request for programming mode, and goes on
+    /// taking commands. The request was damaged on its way, or came together with
+    /// a line of another program.
+    #[error("the radio answered {reply:?} to the request for programming mode, not {expected:?}")]
     EntryReply {
         /// The reply of a radio that enters it.
         expected: String,
@@ -774,14 +777,14 @@ pub enum McpError {
     /// Close it and open a new one.
     #[error("the radio has ended this connection; open a new one")]
     ConnectionRetired,
-    /// The radio answers commands, but does not enter programming mode. It does so
-    /// while it works as a cross-band repeater, or is under wireless remote
-    /// control.
+    /// The radio answers commands, but has not entered programming mode.
     ///
-    /// The connection goes on.
+    /// It does not enter it while it works as a cross-band repeater or is under
+    /// wireless remote control: end that at the radio. The request can also have
+    /// been lost on its way. The connection goes on, so it can be made again.
     #[error(
-        "the radio answers commands but does not enter programming mode; \
-         end the cross-band repeater or the wireless remote control at the radio"
+        "the radio answers commands but has not entered programming mode; it does not enter it as \
+         a cross-band repeater or under wireless remote control"
     )]
     EntryIgnored,
     /// The radio refused a request to read or to write a page. The page has not
@@ -793,8 +796,8 @@ pub enum McpError {
         /// The length in the request.
         len: usize,
     },
-    /// The radio did not get a write. The page was read back and has its old
-    /// bytes, and the session goes on.
+    /// The radio did not get a write, also when it was sent once more. The page was
+    /// read back and has its old bytes, and the session goes on.
     #[error(
         "the radio did not take the write at {address} (len {len}); the old bytes are still there"
     )]
@@ -890,6 +893,22 @@ pub enum McpError {
         address: u32,
         /// The place of the first byte that differs.
         offset: usize,
+    },
+    /// A request was damaged on its way inside the radio, which may have changed a
+    /// part of its memory because of that: the page itself, when it was to be read,
+    /// or another one, when it was to be written.
+    ///
+    /// The session goes on. A page that was to be written holds its new bytes.
+    /// Restore a backup to put the rest right.
+    #[error(
+        "a request was damaged on its way inside the radio, which may have changed its memory in \
+         the wrong place (address {address}, len {len})"
+    )]
+    DamagedRequest {
+        /// The address in the request.
+        address: u32,
+        /// The length in the request.
+        len: usize,
     },
     /// Writing pages failed. Some of them may hold their new bytes already;
     /// [`McpSession::journal`](crate::radio::McpSession::journal) lists them.

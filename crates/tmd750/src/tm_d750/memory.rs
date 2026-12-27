@@ -105,9 +105,7 @@ impl<H: ControlHost> TmD750<H> {
     /// ```
     ///
     /// Firmware 1.02 and 1.03 give everything that a standard backup reads and
-    /// every [`MemoryPart`]. A radio that refuses a page answers nothing after
-    /// that, and has to be turned off and on
-    /// ([`TmD750Error::needs_power_cycle`]).
+    /// every [`MemoryPart`].
     ///
     /// This uses programming mode: the radio stops receiving and starts again.
     ///
@@ -115,7 +113,8 @@ impl<H: ControlHost> TmD750<H> {
     ///
     /// Returns [`TmD750Error`]; reading changes nothing. The radio is not even
     /// asked for a region that it
-    /// [is known to refuse](crate::protocol::mcp::regions::REFUSED).
+    /// [is known to refuse](crate::protocol::mcp::regions::REFUSED). If it refuses
+    /// another one, this is [`McpError::Refused`](crate::McpError::Refused).
     pub async fn read_memory(&mut self, regions: &[Region]) -> Result<Configuration, TmD750Error> {
         let pages = pages_holding(regions);
         for page in &pages {

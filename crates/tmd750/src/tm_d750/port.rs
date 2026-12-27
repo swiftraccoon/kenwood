@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use kenwood_transport::TransportError;
 
+use super::neighbors::OwnPorts;
 use super::{Failure, TmD750, TmD750Error};
 use crate::error::{Error, ProtocolError};
 use crate::radio::readiness::{
@@ -160,7 +161,12 @@ impl<H: ControlHost> TmD750<H> {
             self.steady(endpoint).await?
         };
         let endpoint = self.endpoint.clone();
-        self.open_at(&endpoint).await
+        let (mut radio, identity) = self.open_at(&endpoint).await?;
+        if let Err(failure) = self.recognize(&mut radio).await {
+            let _closed = self.close(radio.into_transport()).await;
+            return Err(failure);
+        }
+        Ok((radio, identity))
     }
 
     /// Connect to the radio at `endpoint`, and check that a TM-D750 answers there.
@@ -253,7 +259,11 @@ impl<H: ControlHost> TmD750<H> {
         if endpoint.interface() == Some(Interface::PanelUsb) {
             self.observer.step(SessionStep::Settling);
         }
-        let report = await_settled(&mut self.host, port, self.stop.flag()).await;
+        let mut own = OwnPorts {
+            host: &mut self.host,
+            others: &mut self.others,
+        };
+        let report = await_settled(&mut own, port, self.stop.flag()).await;
         match report.outcome {
             SettleOutcome::Settled => {
                 self.is_steady = true;
@@ -301,14 +311,12 @@ impl<H: ControlHost> TmD750<H> {
         };
         self.observer.step(SessionStep::Restarting);
         self.host.stage(ControlStage::ReadinessAfterProgramming);
-        let mut report = await_answer(
-            &mut self.host,
-            &self.endpoint,
-            self.baud,
-            answer,
-            self.stop.flag(),
-        )
-        .await;
+        let mut own = OwnPorts {
+            host: &mut self.host,
+            others: &mut self.others,
+        };
+        let stop = self.stop.flag();
+        let mut report = await_answer(&mut own, &self.endpoint, self.baud, answer, stop).await;
         if let Some(endpoint) = report.endpoint() {
             self.endpoint = endpoint.clone();
             self.condition = Condition::Answers;
@@ -346,6 +354,9 @@ impl<H: ControlHost> TmD750<H> {
             (error @ (ReadinessError::Enumeration(_) | ReadinessError::Ambiguous { .. }), _) => {
                 Failure::NoAnswer(error)
             }
+            (ReadinessError::EndpointAbsent { .. }, _) if is_stuck => Failure::PortMissing {
+                port: self.endpoint.name().to_owned(),
+            },
             _ if is_stuck => Failure::InProgrammingMode,
             (error, _) => Failure::NoAnswer(error),
         }

@@ -18,12 +18,11 @@ and the identity after restart matched. All settings read by CAT agreed
 with the backup in PM Off. A same-value band A volume write produced
 two replies to the first readback and one to the next read.
 
-On this connection a write of the Menu 984 page at `0x50500` received
-no acknowledgement within 1.5 seconds. The session stopped without
-readback or an exit command. After operator recovery the standard backup
-matched the original byte for byte. The cause is unverified. Treat a
-missing acknowledgement as an incomplete exchange. Restore normal
-operation before sending further commands, then check the stored values.
+One write of the Menu 984 page at `0x50500` got no answer and changed
+nothing. The radio had to be turned off and on. The same change was
+accepted later, and so were more than 3,000 other writes of pages. The
+cause is not known. A session now asks such a radio again, reads the
+page back and writes it once more.
 
 With Menu 984 set to USB (Panel) at the radio, `Radio::enter_kiss` on
 band A and `KissSession::exit` worked on panel USB. After a receive
@@ -61,7 +60,7 @@ Gateway Off. No packets arrived during this check.
 | `radio::session::backup`, with the wait for the panel's port and a new identity check at the end | P | yes |
 | `TmD750::read_settings`, equal to the values in a full backup; the file of `TmD750::back_up`, equal to it byte for byte | M, P | |
 | `TmD750::read_memory` reads the paired devices and Wi-Fi networks that standard backups omit | P | |
-| A page asked for at each of the two places that the radio refuses to read: it answered nothing more until it was turned off and on. This library does not ask for them | M, P | |
+| A page asked for at each of the two places that the radio refuses to read: it answered one byte, `15`. The program waited two seconds for more, and after that the radio answered nothing until it was turned off and on. This library does not ask for them | M, P | |
 | One setting changed, which changed its byte only, and set back | M; back over P | yes |
 | A change worked out from an old backup, stopped before its first write | M | |
 | A field of each storage form; values of PM1 to PM5; a change on two pages | P; B: one byte | |
@@ -151,6 +150,9 @@ commands and settings on 1.02 and 1.03. The following checks used the emulator.
 - the writes of `TmD750::change_settings`, `TmD750::change_memory`,
   `TmD750::restore` and `TmD750::change_startup_picture`; the changes in the
   tables above write their pages in the same way
+- programming mode over a bad connection: requests, pages and confirmations that
+  are lost, late, cut short or changed on their way, also when it begins and
+  ends
 - writing the last Wi-Fi slot with `TmD750::change_memory_with` and reading it
   after restart with `MemoryPart::AccessPoints`
 - listening in KISS mode on panel USB at both Menu 505 settings, including

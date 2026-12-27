@@ -56,6 +56,12 @@
 //! [`Radio::set_volume`] and [`Radio::set_squelch`] have set lasts only until
 //! then.
 //!
+//! The radio stays in programming mode, and has to be turned off and on, when
+//! it gets no request for a second. So a call needs the thread of your runtime
+//! that often. Do slow work that blocks a thread in
+//! [`tokio::task::spawn_blocking`] meanwhile. What you give to
+//! [`TmD750::on_progress`] has a thread of its own.
+//!
 //! # Ending a call early
 //!
 //! A radio that is left in programming mode answers nothing until it is turned
@@ -108,9 +114,10 @@
 //!   if they are connected, and fails before it begins if another program has
 //!   one.
 //!
-//! No write is tried again, and only [`TmD750::run_terminal`] takes its changes
-//! back. When a call fails, [`TmD750Error`] says whether anything was written
-//! and what to do.
+//! A write that gets lost on the way is sent once more in the same session. No
+//! call begins another session to finish a change, and only
+//! [`TmD750::run_terminal`] takes its changes back. When a call fails,
+//! [`TmD750Error`] says whether anything was written and what to do.
 //!
 //! [`Change::allow_disconnect`]: crate::Change::allow_disconnect
 //! [`Change::allow_transmit`]: crate::Change::allow_transmit
@@ -123,8 +130,10 @@ use tokio::task::JoinHandle;
 
 use crate::radio::readiness::{ControlHost, ControlStage, SystemControlHost};
 use crate::radio::{Identity, Radio};
+use crate::transport::reenumeration::OtherRadios;
 use crate::transport::{DEFAULT_BAUD, Endpoint};
 
+use neighbors::Seen;
 use port::Condition;
 use stop::Observer;
 
@@ -140,6 +149,7 @@ mod error;
 mod find;
 mod kiss;
 mod memory;
+mod neighbors;
 mod others;
 mod port;
 mod reset;
@@ -158,7 +168,8 @@ mod tests;
 ///
 /// It keeps no connection open: each call opens one, checks that a TM-D750
 /// answers, and closes it. It follows the radio when the port gets another name
-/// at a restart.
+/// at a restart, and with several radios connected it does not go on with
+/// another one: it compares their serial numbers.
 ///
 /// A call that is dropped leaves the radio in order, but only in the
 /// background: see [how to end a call early](self#ending-a-call-early).
@@ -174,6 +185,9 @@ pub struct TmD750<H = SystemControlHost> {
     is_steady: bool,
     /// The radio that answered the last time.
     identity: Option<Identity>,
+    /// Which one that was and where, if it is on USB.
+    seen: Option<Seen>,
+    others: OtherRadios,
     /// The session of a call that may have been dropped.
     running: Option<JoinHandle<SessionExit>>,
 }
@@ -208,6 +222,8 @@ impl<H: ControlHost> TmD750<H> {
             condition: Condition::Answers,
             is_steady: true,
             identity: None,
+            seen: None,
+            others: OtherRadios::default(),
             running: None,
         }
     }

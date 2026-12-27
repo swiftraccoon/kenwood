@@ -1,13 +1,14 @@
 //! Writing pages that still hold what they are expected to hold.
 
+use std::ops::Range;
 use std::{fmt, io};
 
-use super::exchange::{halves, write_request};
+use super::exchange::{damaged, halves, write_request};
 use super::{McpSession, Progress};
 use crate::error::{Error, McpError, McpWriteOperation};
-use crate::protocol::mcp::regions;
+use crate::protocol::mcp::{ACK, regions};
 use crate::radio::menu::{MenuUpdateError, MenuUpdatePlan};
-use crate::types::Page;
+use crate::types::{Address, Page};
 use kenwood_transport::Transport;
 
 #[cfg(test)]
@@ -98,7 +99,7 @@ impl PageReplacement {
     }
 
     /// The requests that write it, in the order in which a session sends them. The
-    /// radio confirms each with [`ACK`](crate::protocol::mcp::ACK).
+    /// radio confirms each with [`ACK`].
     ///
     /// A page is divided at its byte 128, and only the parts that change go out.
     /// This is for tests that play the radio:
@@ -293,8 +294,11 @@ impl<T: Transport> McpSession<'_, T> {
     ///   the new ones. Nothing was written.
     /// - [`McpError::IntentJournal`]: `before_write` returned an error.
     /// - [`McpError::WriteNotTaken`], [`McpError::Refused`]: the radio did not take
-    ///   a write. That part of the page has its old bytes.
+    ///   a write, also when it was sent once more. That part of the page has its
+    ///   old bytes.
     /// - [`McpError::VerifyMismatch`]: a page holds other bytes than were written.
+    /// - [`McpError::DamagedRequest`]: a request was damaged on its way. It may
+    ///   have changed the page that it was for, or another part of the memory.
     ///
     /// After these, end the session with [`Self::exit`]. After any other one
     /// [`Self::is_ready`] says whether that is possible.
@@ -437,7 +441,11 @@ impl<T: Transport> McpSession<'_, T> {
             self.journal.possibly_written.push(page);
         }
         let mut again = false;
+        // A half whose bytes the radio may have put somewhere else.
+        let mut misplaced = None;
         loop {
+            // Whether the request for the end of the page took more than its bytes.
+            let mut went_on = false;
             for (half, range) in halves(page) {
                 let start = range.start;
                 let old = current.get(range.clone()).unwrap_or_default();
@@ -446,7 +454,10 @@ impl<T: Transport> McpSession<'_, T> {
                     continue;
                 };
                 match self.write_half(half, old, new).await {
-                    Ok(()) => untouched = false,
+                    Ok(with_an_ack) => {
+                        untouched = false;
+                        went_on = with_an_ack && half.end() == page.end();
+                    }
                     Err(error) if !is_not_taken(&error) => return Err(error),
                     Err(_) if again => return Err(mismatch(page, start + offset)),
                     Err(error) => {
@@ -457,17 +468,66 @@ impl<T: Transport> McpSession<'_, T> {
                     }
                 }
             }
-            current = self.read_page(page).await?;
+            let held = match self.read_page(page).await {
+                // The request to read the page back has changed it.
+                Err(Error::Mcp(McpError::DamagedRequest { .. })) if !again => {
+                    self.read_page(page).await?
+                }
+                held => held?,
+            };
+            let before = std::mem::replace(&mut current, held);
+            for (half, range) in halves(page) {
+                let bytes = [&before, &replacement.replacement, &current]
+                    .map(|bytes| bytes.get(range.clone()).unwrap_or_default());
+                let is_last = range.end == page.len();
+                if is_outside(page, &range, bytes)
+                    || went_on && is_last && self.is_ack_behind(page).await?
+                {
+                    misplaced = Some(half);
+                }
+            }
             match first_difference(&replacement.replacement, &current) {
                 None => {
                     self.journal.verified.push(page);
-                    return Ok(());
+                    return misplaced.map_or(Ok(()), |half| Err(damaged(half).into()));
                 }
                 Some(offset) if again => return Err(mismatch(page, offset)),
                 Some(_) => again = true,
             }
         }
     }
+
+    /// Whether the byte behind `page` is an [`ACK`].
+    ///
+    /// A write whose length arrives too long goes on there. The radio waits for
+    /// more bytes, so it does not confirm the write and takes the lone ACK that
+    /// follows for the first of them.
+    async fn is_ack_behind(&mut self, page: Page) -> Result<bool, Error> {
+        let next = Address::new(page.end()).and_then(|next| Page::new(next, 1));
+        match next {
+            Ok(next) if regions::is_refused_page(next) => Ok(true),
+            Ok(next) => Ok(self.read_page(next).await? == [ACK]),
+            Err(_) => Ok(false),
+        }
+    }
+}
+
+/// Whether bytes that were written to `range` of `page` can lie outside of the
+/// page.
+///
+/// The range held `old`, `new` was written, and it holds `held` now. When
+/// another bit arrives in the address of a write, the bytes lie some places
+/// further on or further back, or nowhere near.
+fn is_outside(page: Page, range: &Range<usize>, [old, new, held]: [&[u8]; 3]) -> bool {
+    let len = range.len();
+    old != new
+        && held != new
+        && (1..=len).any(|places| {
+            let further_on = old.iter().take(places).chain(new).take(len);
+            let further_back = new.iter().skip(places).chain(old.iter().skip(len - places));
+            range.end + places > page.len() && held.iter().eq(further_on)
+                || places > range.start && held.iter().eq(further_back)
+        })
 }
 
 /// Whether the radio has not taken a write, so that nothing changed.

@@ -12,8 +12,10 @@ impl<H: ControlHost> TmD750<H> {
     /// Call `observer` at each step of a call in programming mode, for a display
     /// of its progress. It takes the place of the observer set before.
     ///
-    /// The radio waits while `observer` runs, so it has to return at once. When it
-    /// panics, the call leaves programming mode before it panics too.
+    /// The call goes on when `observer` returns, however long that takes. While the
+    /// radio is in programming mode, `observer` runs on a thread of its own, and
+    /// the radio is kept there. When it panics, the call leaves programming mode
+    /// before it panics too.
     ///
     /// ```no_run
     /// # let mut radio = kenwood_tmd750::TmD750::find()?;
@@ -43,6 +45,28 @@ impl<H: ControlHost> TmD750<H> {
     /// let mut radio = TmD750::find()?;
     /// radio.stop_when(tokio::signal::ctrl_c());
     /// let _saved = radio.back_up("radio.d750").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// On Unix, a terminal window that is closed ends its programs, too, and so
+    /// does `kill`. The radio stays in programming mode then, unless the program
+    /// waits for these signals as well:
+    ///
+    /// ```no_run
+    /// # #[cfg(unix)]
+    /// # fn example(radio: &kenwood_tmd750::TmD750) -> std::io::Result<()> {
+    /// use tokio::signal::unix::{SignalKind, signal};
+    ///
+    /// let mut hangup = signal(SignalKind::hangup())?;
+    /// let mut terminate = signal(SignalKind::terminate())?;
+    /// radio.stop_when(async move {
+    ///     tokio::select! {
+    ///         _ = tokio::signal::ctrl_c() => {}
+    ///         _ = hangup.recv() => {}
+    ///         _ = terminate.recv() => {}
+    ///     }
+    /// });
     /// # Ok(())
     /// # }
     /// ```

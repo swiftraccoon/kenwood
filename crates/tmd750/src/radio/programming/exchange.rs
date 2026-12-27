@@ -18,13 +18,17 @@
 //! So a lone [`ACK`] shows whether the radio still listens and brings it to
 //! where it waits for a request, and only reading back shows what became of a
 //! write.
+//!
+//! The radio also stays in programming mode as long as it gets a lone [`ACK`]
+//! now and then. So a connection that holds the answers back for some seconds
+//! does not end the session.
 
 use std::ops::Range;
 use std::time::Duration;
 
-use super::{KEEP_ALIVE_INTERVAL, McpSession, SESSION_IDLE_LIMIT, may_have_expired};
+use super::{KEEP_ALIVE_INTERVAL, McpSession, SESSION_IDLE_LIMIT, may_have_expired, whole_millis};
 use crate::error::{AckStage, Error, McpError, ProtocolError, TimeoutOperation};
-use crate::protocol::mcp::{ACK, EXIT, HEADER_LEN, Header, HeaderCommand, NAK, regions};
+use crate::protocol::mcp::{ACK, EXIT, HEADER_LEN, Header, HeaderCommand, NAK};
 use crate::types::{Address, Page};
 use kenwood_transport::Transport;
 use tokio::time::{Instant, timeout_at};
@@ -42,20 +46,23 @@ pub const PAGE_ANSWER_TIME: Duration = Duration::from_millis(400);
 /// sends when an answer is missing.
 ///
 /// It answers at once, unless it waits for the rest of a request. The session
-/// gives up when three have no answer, but after a write it goes on asking for
-/// [`WRITE_ANSWER_TIME`].
+/// goes on asking for [`ANSWER_LIMIT`].
 pub const LONE_ACK_ANSWER_TIME: Duration = Duration::from_millis(200);
 
-/// How long the radio may take in all to confirm that it has stored a write.
+/// How long the radio may take in all to answer, before the session gives up.
 ///
-/// It takes some milliseconds, and now and then longer, because it tidies its
-/// memory: up to 540 ms in more than 4,000 writes to a radio. A lone [`ACK`]
-/// every [`KEEP_ALIVE_INTERVAL`] keeps the session alive meanwhile.
-pub const WRITE_ANSWER_TIME: Duration = Duration::from_secs(10);
+/// It confirms a write after some milliseconds, and now and then later, because
+/// it tidies its memory: after up to 540 ms in more than 4,000 writes to a
+/// radio. The connection can hold an answer back, too. The lone [`ACK`]s that
+/// the session sends keep the radio in programming mode meanwhile.
+pub const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 
-/// How many lone [`ACK`]s in a row the radio may leave without an answer. The
-/// second one is a [`LONG_ACK`].
+/// How many lone [`ACK`]s bring a radio back that hears them, whatever it waits
+/// for. The second of them is a [`LONG_ACK`].
 const LONE_ACKS: usize = 3;
+
+/// How long these take together.
+pub(super) const ROUND: Duration = Duration::from_millis(600);
 
 /// A lone [`ACK`] at the end of the longest message that the panel passes on.
 ///
@@ -67,8 +74,9 @@ pub(super) const LONG_ACK: [u8; 240] = {
     message
 };
 
-/// The most lone [`ACK`]s for one attempt to bring the radio back.
-const LONE_ACKS_IN_ALL: usize = 8;
+/// How often something else than the [`NAK`] of a radio that waits for a
+/// request may come while it is brought back.
+const UNCLEAR_ANSWERS: usize = 8;
 
 /// The pause after which an answer counts as complete.
 const QUIET: Duration = Duration::from_millis(50);
@@ -106,20 +114,21 @@ pub(super) fn halves(page: Page) -> impl Iterator<Item = (Page, Range<usize>)> {
 
 /// The request that writes `data` to `half`.
 ///
-/// Bytes that are all equal go out as one, except in the start-up pictures.
+/// This is never a [fill](Header::fill_request), also when all bytes are equal.
+/// The radio would carry out one whose length arrives too long, and say
+/// nothing. For a write it waits then until the bytes that are missing have
+/// come.
 pub(super) fn write_request(half: Page, data: &[u8]) -> Vec<u8> {
-    let is_picture = regions::STARTUP_BITMAP.overlaps(half.region());
-    match data {
-        [fill, rest @ ..] if !is_picture && rest.iter().all(|byte| byte == fill) => {
-            [&Header::fill_request(half)[..], &[*fill]].concat()
-        }
-        _ => [&Header::write_request(half)[..], data].concat(),
-    }
+    [&Header::write_request(half)[..], data].concat()
 }
 
 /// The lone [`ACK`] that follows `unanswered` others.
-const fn lone_ack(unanswered: usize) -> &'static [u8] {
-    if unanswered == 1 { &LONG_ACK } else { &[ACK] }
+pub(super) const fn lone_ack(unanswered: usize) -> &'static [u8] {
+    if unanswered % LONE_ACKS == 1 {
+        &LONG_ACK
+    } else {
+        &[ACK]
+    }
 }
 
 /// What came after a request for a page.
@@ -135,10 +144,22 @@ enum PageAnswer {
     Other(ProtocolError),
 }
 
+/// Whether a page holds the lone [`ACK`]s that were sent because no answer came
+/// to the first request for it.
+///
+/// With another first byte that is a request to write or to fill the page. The
+/// radio takes the lone ACKs after it for the bytes of the page.
+fn holds_lone_acks(data: &[u8]) -> bool {
+    let sent = (0..).flat_map(lone_ack).take(data.len());
+    data.iter().all(|byte| *byte == ACK) || data.iter().eq(sent)
+}
+
 /// A page that arrived.
 #[derive(Debug, PartialEq, Eq)]
 struct ReadPage {
     data: Vec<u8>,
+    /// Whether one byte came for all of them.
+    is_fill: bool,
     /// Whether an [`ACK`] came before it, which confirms an earlier write.
     after_ack: bool,
     /// Where it ends in the received bytes.
@@ -174,19 +195,20 @@ impl PageAnswer {
             }
             Err(error) => return Self::Other(error),
         };
-        let sent = match command {
-            HeaderCommand::Write => page.len(),
-            HeaderCommand::Fill => 1,
-            HeaderCommand::Read => {
-                return Self::Other(ProtocolError::UnexpectedPageResponse { command });
-            }
-        };
+        let is_fill = command == HeaderCommand::Fill;
+        let sent = if is_fill { 1 } else { page.len() };
         let end = start + HEADER_LEN + sent;
+        // One ACK follows a page. More bytes than that after a fill are those of a
+        // page whose first byte has changed on its way.
+        if command == HeaderCommand::Read || is_fill && received.len() > end + 1 {
+            return Self::Other(ProtocolError::UnexpectedPageResponse { command });
+        }
         received
             .get(start + HEADER_LEN..end)
             .map_or(Self::Incomplete, |bytes| {
                 Self::Page(ReadPage {
                     data: bytes.repeat(page.len() / sent),
+                    is_fill,
                     after_ack: before.contains(&ACK),
                     end,
                 })
@@ -207,37 +229,68 @@ fn is_waiting(answer: &[u8], asked: usize) -> bool {
 impl<T: Transport> McpSession<'_, T> {
     /// Ask for one page, and once more if it does not come properly.
     pub(super) async fn request_page(&mut self, page: Page) -> Result<Vec<u8>, Error> {
-        self.begin();
-        let read = match self.read_once(page).await {
-            Err(error) if self.is_ready() => {
-                tracing::debug!(%error, address = page.address().as_u32(), "asking for a page again");
-                self.begin();
-                self.read_once(page).await?
+        let mut is_second = false;
+        loop {
+            self.begin();
+            let sent = Instant::now();
+            // A radio that has given the session up does not come back.
+            let limit = if may_have_expired(self.radio.silence) {
+                ROUND
+            } else {
+                ANSWER_LIMIT
+            };
+            match self.read_once(page, limit).await {
+                Ok(Some(read)) if is_second && holds_lone_acks(&read.data) => {
+                    return Err(damaged(page).into());
+                }
+                Ok(Some(read)) => return Ok(read.data),
+                Ok(None) => return Err(self.give_up(TimeoutOperation::McpPage, sent).await),
+                Err(error) if self.is_ready() && !is_second => {
+                    tracing::debug!(%error, address = page.address().as_u32(), "asking for a page again");
+                    is_second = true;
+                }
+                Err(error) => return Err(error),
             }
-            answer => answer?,
-        };
-        Ok(read.data)
+        }
     }
 
     /// Write `data` to a `half` that holds `old`, and wait until the radio has
-    /// stored it.
+    /// stored it. If the radio does not get the bytes, they are sent once more.
     ///
-    /// The bytes are sent once. When the radio does not confirm them in time, the
-    /// half is read back: this is `Ok` if it does not hold `old` any more. So the
-    /// caller has to compare what it holds in any case.
+    /// `Ok` does not say what the half holds now, so the caller has to compare it.
+    /// The value is whether the radio may have taken lone [`ACK`]s for the last
+    /// bytes of the request.
     ///
-    /// After [`McpError::Refused`] and [`McpError::WriteNotTaken`] it holds `old`.
+    /// After [`McpError::Refused`] and [`McpError::WriteNotTaken`] the half holds
+    /// `old`.
     pub(super) async fn write_half(
         &mut self,
         half: Page,
         old: &[u8],
         data: &[u8],
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        match self.write_once(half, old, data).await {
+            Err(error @ Error::Mcp(McpError::Refused { .. } | McpError::WriteNotTaken { .. })) => {
+                tracing::debug!(%error, "writing once more");
+                self.write_once(half, old, data).await
+            }
+            written => written,
+        }
+    }
+
+    /// [`Self::write_half`] with one attempt.
+    ///
+    /// When the radio does not confirm the bytes in time, the half is read back:
+    /// this is `Ok` if it does not hold `old` any more.
+    async fn write_once(&mut self, half: Page, old: &[u8], data: &[u8]) -> Result<bool, Error> {
         self.begin();
         self.radio.write_all(&write_request(half, data)).await?;
-        let end = Instant::now() + WRITE_ANSWER_TIME;
-        // Lone ACKs that are not answered yet, and whether the last one is.
+        let sent = Instant::now();
+        let end = sent + ANSWER_LIMIT;
+        // Lone ACKs that are not answered yet, and how many of them were sent since
+        // the last answer.
         let mut asked: usize = 0;
+        let mut in_a_row = 0;
         let mut listens = false;
         let mut refused = false;
         let mut garbled = false;
@@ -248,17 +301,21 @@ impl<T: Transport> McpSession<'_, T> {
                 Some(NAK) => {
                     refused |= asked == 0;
                     asked = asked.saturating_sub(1);
+                    in_a_row = 0;
                     listens = true;
                 }
                 Some(_) => {
                     garbled = true;
-                    listens = self.resynchronize().await?;
+                    let left = end.saturating_duration_since(Instant::now());
+                    listens = self.resynchronize(left).await?;
                     self.radio.receive_buffer.clear();
                     asked = 0;
+                    in_a_row = 0;
                 }
                 None if Instant::now() < end => {
-                    self.radio.write_all(&[ACK]).await?;
+                    self.radio.write_all(lone_ack(in_a_row)).await?;
                     asked += 1;
+                    in_a_row += 1;
                     listens = false;
                 }
                 None if taken => {
@@ -268,22 +325,22 @@ impl<T: Transport> McpSession<'_, T> {
                     );
                     break;
                 }
-                None => {
-                    if listens {
-                        self.radio.mark_mcp_ready();
-                    }
-                    return Err(self.no_answer(WRITE_CONFIRMATION, WRITE_ANSWER_TIME));
+                None if listens => {
+                    self.radio.mark_mcp_ready();
+                    return Err(timed_out(WRITE_CONFIRMATION, sent));
                 }
+                None => return Err(self.give_up(WRITE_CONFIRMATION, sent).await),
             }
             if taken || !listens {
                 continue;
             }
             // The radio listens, but the write is not confirmed. Either it has not got
             // the request, or it is still storing the bytes, or the answer was lost.
-            match self.read_once(half).await {
-                Ok(read) if read.data == old => return Err(not_written(half, refused)),
-                Ok(read) if read.after_ack || garbled => break,
-                Ok(_) => taken = true,
+            match self.read_once(half, ROUND).await {
+                Ok(Some(read)) if read.data == old => return Err(not_written(half, refused)),
+                Ok(Some(read)) if read.after_ack || garbled => break,
+                Ok(Some(_)) => taken = true,
+                Ok(None) => listens = false,
                 Err(error @ Error::Transport(_)) => return Err(error),
                 Err(error) => tracing::debug!(%error, "could not read a write back yet"),
             }
@@ -293,7 +350,7 @@ impl<T: Transport> McpSession<'_, T> {
             asked -= 1;
         }
         self.radio.mark_mcp_ready();
-        Ok(())
+        Ok(asked > 0)
     }
 
     /// End programming mode. A radio that has not got the request is asked again.
@@ -341,8 +398,8 @@ impl<T: Transport> McpSession<'_, T> {
                     };
                 }
                 Ok(None) if may_have_expired(self.radio.silence) => {
-                    let exit = TimeoutOperation::Acknowledgement(AckStage::Exit);
-                    return Err(self.no_answer(exit, SESSION_IDLE_LIMIT));
+                    let silence = self.radio.silence;
+                    return Err(McpError::SessionExpired { silence }.into());
                 }
                 Ok(None) => {
                     tracing::debug!("the radio did not confirm the exit and fell silent");
@@ -353,26 +410,33 @@ impl<T: Transport> McpSession<'_, T> {
     }
 
     /// Bring the radio to where it waits for a request, and return whether it is
-    /// there.
+    /// there. It is given up when it answers nothing for `limit`, of which at least
+    /// a whole [`ROUND`] is taken.
     ///
     /// The radio takes a lone [`ACK`] for the confirmation of a page, or for a byte
     /// that is missing in a request. So this goes on until it answers [`NAK`]. That
     /// answer is taken out of the receive buffer, and everything else that came
     /// stays there.
-    pub(super) async fn resynchronize(&mut self) -> Result<bool, Error> {
+    pub(super) async fn resynchronize(&mut self, limit: Duration) -> Result<bool, Error> {
         let mut start = self.radio.receive_buffer.len();
-        let mut asked = 0;
-        for _ in 0..LONE_ACKS_IN_ALL {
-            self.radio.write_all(lone_ack(asked)).await?;
-            asked += 1;
-            let latest = Instant::now() + LONE_ACK_ANSWER_TIME;
-            let mut end = latest;
-            while self.received_until(end).await? {
-                let answer = self.received_from(start);
-                if answer.len() == asked && answer.iter().all(|byte| *byte == NAK) {
-                    break;
+        for _ in 0..=UNCLEAR_ANSWERS {
+            let mut asked = 0;
+            let given_up = Instant::now() + limit.max(ROUND);
+            while self.received_from(start).is_empty() {
+                if Instant::now() >= given_up {
+                    return Ok(false);
                 }
-                end = latest.min(Instant::now() + QUIET);
+                self.radio.write_all(lone_ack(asked)).await?;
+                asked += 1;
+                let latest = Instant::now() + LONE_ACK_ANSWER_TIME;
+                let mut end = latest;
+                while self.received_until(end).await? {
+                    let answer = self.received_from(start);
+                    if answer.len() == asked && answer.iter().all(|byte| *byte == NAK) {
+                        break;
+                    }
+                    end = latest.min(Instant::now() + QUIET);
+                }
             }
             let answer = self.received_from(start);
             if is_waiting(answer, asked) {
@@ -381,21 +445,35 @@ impl<T: Transport> McpSession<'_, T> {
                 self.radio.mark_mcp_ready();
                 return Ok(true);
             }
-            if !answer.is_empty() {
-                start = self.radio.receive_buffer.len();
-                asked = 0;
-            } else if asked == LONE_ACKS {
-                break;
-            }
+            start = self.radio.receive_buffer.len();
         }
         Ok(false)
     }
 
-    /// Ask for one page. After an error, [`Self::is_ready`] says whether the radio
-    /// waits for the next request.
+    /// End a session with a radio that has answered nothing since `sent`, and
+    /// return the error for that.
+    ///
+    /// The [`EXIT`] is sent without counting on an answer. The radio leaves
+    /// programming mode with it if only its answers do not arrive, and nobody has
+    /// to turn it off. It does not take the byte for a part of a request, because
+    /// the lone [`ACK`]s before it have completed any that was not whole.
+    pub(super) async fn give_up(&mut self, operation: TimeoutOperation, sent: Instant) -> Error {
+        if let Err(error) = self.radio.write_all(&[EXIT]).await {
+            tracing::debug!(%error, "the last exit was not sent");
+        }
+        let silence = self.radio.silence;
+        if may_have_expired(silence) {
+            return McpError::SessionExpired { silence }.into();
+        }
+        timed_out(operation, sent)
+    }
+
+    /// Ask for one page. Returns `None` when the radio answers nothing more; it is
+    /// asked for `limit`. After an error, [`Self::is_ready`] says whether it waits
+    /// for the next request.
     ///
     /// Bytes that came before stay, because they can confirm a write.
-    async fn read_once(&mut self, page: Page) -> Result<ReadPage, Error> {
+    async fn read_once(&mut self, page: Page, limit: Duration) -> Result<Option<ReadPage>, Error> {
         self.radio.write_all(&Header::read_request(page)).await?;
         let end = Instant::now() + PAGE_ANSWER_TIME;
         while self.page_answer(page) == PageAnswer::Incomplete && self.received_until(end).await? {}
@@ -403,25 +481,28 @@ impl<T: Transport> McpSession<'_, T> {
             self.radio.write_all(&[ACK]).await?;
             let end = Instant::now() + LONE_ACK_ANSWER_TIME;
             while self.radio.receive_buffer.len() == read.end && self.received_until(end).await? {}
-            if let Some(&(ACK | NAK)) = self.radio.receive_buffer.get(read.end) {
+            if !read.is_fill
+                && let Some(&(ACK | NAK)) = self.radio.receive_buffer.get(read.end)
+            {
                 drop(self.radio.receive_buffer.drain(..=read.end));
                 self.radio.mark_mcp_ready();
-                return Ok(read);
+                return Ok(Some(read));
             }
             true
         } else {
             false
         };
-        if !self.resynchronize().await? {
-            let time = PAGE_ANSWER_TIME + LONE_ACK_ANSWER_TIME * 3;
-            return Err(self.no_answer(TimeoutOperation::McpPage, time));
+        if !self.resynchronize(limit).await? {
+            return Ok(None);
         }
         let answer = self.page_answer(page);
         let received = std::mem::take(&mut self.radio.receive_buffer);
         match answer {
             // The answer to a lone ACK could be the last byte of a page of which one
             // is missing. So it has to come behind the page.
-            PageAnswer::Page(read) if confirmed || received.get(read.end) == Some(&ACK) => Ok(read),
+            PageAnswer::Page(read) if confirmed || received.get(read.end) == Some(&ACK) => {
+                Ok(Some(read))
+            }
             PageAnswer::Refused => Err(refused(page).into()),
             PageAnswer::Other(error) => Err(error.into()),
             PageAnswer::Page(_) | PageAnswer::Incomplete => Err(Error::Timeout {
@@ -433,6 +514,7 @@ impl<T: Transport> McpSession<'_, T> {
 
     /// Begin an exchange. What is left over from the one before is dropped.
     fn begin(&mut self) {
+        self.radio.silence = self.radio.last_mcp_exchange().elapsed();
         self.radio.mark_mcp_uncertain();
         self.radio.receive_buffer.clear();
     }
@@ -468,20 +550,26 @@ impl<T: Transport> McpSession<'_, T> {
             .await
             .map_or(Ok(false), |received| received.map(|()| true))
     }
+}
 
-    /// The error for a radio that answers nothing any more.
-    fn no_answer(&self, operation: TimeoutOperation, timeout: Duration) -> Error {
-        let silence = self.radio.silence;
-        if may_have_expired(silence) {
-            McpError::SessionExpired { silence }.into()
-        } else {
-            Error::Timeout { operation, timeout }
-        }
+/// The error for a request that has no answer since it was `sent`.
+fn timed_out(operation: TimeoutOperation, sent: Instant) -> Error {
+    Error::Timeout {
+        operation,
+        timeout: whole_millis(sent.elapsed()),
     }
 }
 
 const fn refused(page: Page) -> McpError {
     McpError::Refused {
+        address: page.address().as_u32(),
+        len: page.len(),
+    }
+}
+
+/// The error for a request for `page` that the radio got in another form.
+pub(super) const fn damaged(page: Page) -> McpError {
+    McpError::DamagedRequest {
         address: page.address().as_u32(),
         len: page.len(),
     }

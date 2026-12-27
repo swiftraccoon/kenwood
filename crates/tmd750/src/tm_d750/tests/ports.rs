@@ -81,6 +81,145 @@ async fn the_port_of_another_radio_is_left_alone() -> TestResult {
     Ok(())
 }
 
+/// The port of the main unit of a second radio.
+const OTHER_MAIN_UNIT: &str = "/dev/cu.usbmodem201";
+
+/// A second radio, connected by both of its ports, with VOX Gain 7.
+fn another() -> Result<Computer, Box<dyn std::error::Error>> {
+    let mut other = Computer::with(&factory()?);
+    other.ports = vec![
+        port(OTHER_MAIN_UNIT, false),
+        port("/dev/cu.usbmodem0x002", true),
+    ];
+    let mut machine = other.machine();
+    machine.panel_serial = "B7654321";
+    let _before = machine.readings.insert("AE", "AE B7654321,K01");
+    *machine.memory.get_mut(0x5_0516).ok_or("VOX Gain")? = 7;
+    drop(machine);
+    Ok(other)
+}
+
+/// A computer with two radios, each connected by both of its ports, and the
+/// second radio alone.
+fn two_radios() -> Result<(Computer, Computer), Box<dyn std::error::Error>> {
+    let other = another()?;
+    let mut computer = both()?;
+    computer.others.push(other.clone());
+    Ok((computer, other))
+}
+
+/// The ports of a radio are away while it starts, and those of the other one
+/// are not.
+#[tokio::test(start_paused = true)]
+async fn no_other_radio_is_taken_for_one_that_starts_again() -> TestResult {
+    let folder = Folder::new()?;
+    for (number, path) in [MAIN_UNIT, PANEL].into_iter().enumerate() {
+        let (computer, other) = two_radios()?;
+        let mut radio = TmD750::at_with(computer, path)?;
+        let _settings = radio.read_settings().await?;
+        assert_eq!(radio.endpoint().name(), path, "after a reading");
+        let file = folder.file(&format!("{number}.d750"));
+        let _report = radio.change_settings(file, two_pages()?).await?;
+        assert_eq!(radio.endpoint().name(), path, "after a change");
+
+        drop(radio.connect().await?);
+        radio.host().machine().restart();
+        assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+        assert_eq!(radio.endpoint().name(), path, "after a start by hand");
+
+        set_fault(&radio, Fault::ExitUnanswered);
+        let _error = failed(radio.read_settings().await)?;
+        radio.host().machine().fault = None;
+        radio.host().machine().restart();
+        assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+        assert_eq!(radio.endpoint().name(), path, "after a session went wrong");
+        assert_eq!(other.machine().heard, Vec::<String>::new(), "{path}");
+    }
+    Ok(())
+}
+
+/// The radio is turned off before the first call, so its serial number is not
+/// known.
+#[tokio::test(start_paused = true)]
+async fn no_other_radio_is_taken_for_one_that_has_not_answered_yet() -> TestResult {
+    let (computer, other) = two_radios()?;
+    let mut radio = TmD750::at_with(computer, PANEL)?;
+    set_fault(&radio, Fault::PortStaysAway);
+    radio.host().machine().restart();
+    let folder = Folder::new()?;
+    let changes = radio.change_settings(folder.file("a.d750"), two_pages()?);
+    let error = failed(changes.await)?;
+    assert_eq!(error.written(), Written::Nothing, "{error}");
+    assert_eq!(other.machine().heard, Vec::<String>::new(), "{error}");
+    Ok(())
+}
+
+/// Nobody knows yet that its port is one of another radio. Its answer shows it,
+/// and the call goes on waiting.
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_is_connected_meanwhile_is_not_taken_for_this_one() -> TestResult {
+    let mut radio = TmD750::at_with(both()?, MAIN_UNIT)?;
+    drop(radio.connect().await?);
+    radio.host().machine().restart();
+    let other = another()?;
+    radio.host.others.push(other.clone());
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+    assert_eq!(radio.endpoint().name(), MAIN_UNIT);
+    let heard = other.machine().heard.clone();
+    assert!(heard.contains(&"AE".to_owned()), "it was asked: {heard:?}");
+
+    // It stays the wrong one when the right one does not come back.
+    drop(radio.connect().await?);
+    set_fault(&radio, Fault::PortStaysAway);
+    radio.host().machine().restart();
+    let folder = Folder::new()?;
+    let changes = radio.change_settings(folder.file("a.d750"), two_pages()?);
+    let error = failed(changes.await)?;
+    assert_eq!(
+        error.to_string(),
+        "/dev/cu.usbmodem101 is not there; nothing was changed; \
+         check the cable, and that the radio is on"
+    );
+    assert_eq!(other.machine().writes(), 0);
+    Ok(())
+}
+
+/// As on Linux, when both have started at the same time.
+#[tokio::test(start_paused = true)]
+async fn two_radios_that_have_changed_places_are_told_apart() -> TestResult {
+    let (computer, other) = two_radios()?;
+    let mut radio = TmD750::at_with(computer, MAIN_UNIT)?;
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+    radio.host.ports = vec![port(OTHER_MAIN_UNIT, false)];
+    for neighbor in &mut radio.host.others {
+        neighbor.ports = vec![port(MAIN_UNIT, false)];
+    }
+    for _ in 0..2 {
+        let error = failed(radio.read_setting(Setting::VoxGain).await)?;
+        assert_eq!(
+            error.to_string(),
+            "another TM-D750 than before answers at /dev/cu.usbmodem101; nothing was changed; \
+             name the port of the radio with TmD750::at"
+        );
+    }
+    assert!(!other.machine().heard.contains(&"0M PROGRAM".to_owned()));
+    let mut radio = TmD750::at_with(radio.host().clone(), OTHER_MAIN_UNIT)?;
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+    Ok(())
+}
+
+/// Somebody has connected another radio with the same cable.
+#[tokio::test(start_paused = true)]
+async fn the_only_radio_is_the_right_one() -> TestResult {
+    let mut radio = fresh()?;
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+    let serial = "AE B7654321,K01";
+    let _before = radio.host().machine().readings.insert("AE", serial);
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+    let _settings = radio.read_settings().await?;
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn another_program_at_a_port_is_named() -> TestResult {
     let mut radio = found(both()?)?;

@@ -60,6 +60,14 @@ fn read(mock: &mut MockTransport, page: Page, byte: u8) {
     mock.expect(&[ACK], &[ACK]);
 }
 
+/// Let the radio answer nothing more. The session asks for a while whether it
+/// listens, and sends the exit then.
+fn fall_silent(mock: &mut MockTransport) {
+    mock.expect_hang(&[EXIT]);
+    mock.expect_any_write();
+    mock.pend_when_empty();
+}
+
 #[tokio::test]
 async fn a_probe_reads_two_parts_and_leaves_programming_mode() -> TestResult {
     let [global, profile] = parts()?;
@@ -171,9 +179,7 @@ async fn a_part_that_fails_keeps_the_one_before_it() -> TestResult {
         let request = Header::read_request(profile);
         if silent {
             mock.expect_partial_then_hang(&request, b"W\x05");
-            for zeros in [0, 239, 0] {
-                mock.expect_hang([vec![0; zeros], vec![ACK]].concat());
-            }
+            fall_silent(&mut mock);
         } else {
             for _ in 0..2 {
                 mock.expect(&request, &[NAK]);
@@ -204,17 +210,24 @@ async fn a_part_that_fails_keeps_the_one_before_it() -> TestResult {
     Ok(())
 }
 
+/// It ignores the request, refuses it, or answers nothing at all.
 #[tokio::test(start_paused = true)]
 async fn the_report_tells_a_radio_that_did_not_enter_from_one_that_may_have() -> TestResult {
     let mut ignored = identified();
     ignored.expect_hang(ENTER);
     ignored.expect(b"ID\r", b"ID TM-D750\r");
     ignored.pend_when_empty();
-    let mut unexpected = identified();
-    unexpected.expect(ENTER, b"N\r");
+    let mut refused = identified();
+    refused.expect(ENTER, b"N\r");
+    refused.expect(b"ID\r", b"ID TM-D750\r");
+    refused.pend_when_empty();
+    let mut silent = identified();
+    silent.expect_hang(ENTER);
+    fall_silent(&mut silent);
     for (mock, exit) in [
         (ignored, SessionExit::NotEntered),
-        (unexpected, SessionExit::RecoveryRequired),
+        (refused, SessionExit::NotEntered),
+        (silent, SessionExit::RecoveryRequired),
     ] {
         let mut radio = Radio::new(mock);
         let report = radio.probe_mcp(|| false).await;
@@ -225,7 +238,10 @@ async fn the_report_tells_a_radio_that_did_not_enter_from_one_that_may_have() ->
         else {
             return Err(format!("the entry failed: {report:?}").into());
         };
-        let did_not_enter = matches!(error, Error::Mcp(McpError::EntryIgnored));
+        let did_not_enter = matches!(
+            error,
+            Error::Mcp(McpError::EntryIgnored) | Error::Protocol(ProtocolError::EntryReply { .. })
+        );
         assert_eq!(did_not_enter, exit == SessionExit::NotEntered, "{error:?}");
         assert_eq!(report.exit, exit);
         assert_eq!(report.segments, []);

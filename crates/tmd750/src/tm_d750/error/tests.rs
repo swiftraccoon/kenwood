@@ -5,7 +5,7 @@ use std::time::Duration;
 use kenwood_transport::TransportError;
 
 use super::*;
-use crate::error::{Error, McpError, McpWriteOperation};
+use crate::error::{Error, McpError, McpWriteOperation, TimeoutOperation};
 use crate::memory::configuration::fixture::identity;
 use crate::radio::McpJournal;
 use crate::radio::readiness::ReadinessError;
@@ -113,9 +113,20 @@ fn a_text_says_what_was_changed_and_what_to_do() -> TestResult {
     ] {
         assert_eq!(
             partly(uncertain(count)?, verified)?,
-            format!("the radio did not confirm the last change; {middle}; {way_back}")
+            format!(
+                "the radio stopped answering before it confirmed the last change; \
+                 {middle}; {way_back}"
+            )
         );
     }
+    assert_eq!(
+        partly(Vec::new(), 2)?,
+        format!(
+            "the radio stopped answering while its memory was written; \
+             some of the changes were made; {way_back}"
+        ),
+        "it has confirmed what was written so far"
+    );
     assert_eq!(
         text(
             Failure::CutOff,
@@ -137,6 +148,109 @@ fn a_text_says_what_was_changed_and_what_to_do() -> TestResult {
         "the radio does not hold what was written to it; \
          Menu 921 Beep Volume holds its old or its new value; the backup is before.d750; \
          read the settings to see what the radio holds, or restore the backup"
+    );
+    Ok(())
+}
+
+/// The cable was pulled, the computer slept, or only the radio fell silent.
+#[test]
+fn a_text_says_what_cut_the_session_off() -> TestResult {
+    let broken = || TransportError::Read(io::ErrorKind::BrokenPipe.into());
+    let silence = Duration::from_millis(3210);
+    for (error, reason) in [
+        (
+            Error::Transport(broken()),
+            "the connection to the radio broke while its memory was read",
+        ),
+        (
+            McpError::SessionExpired { silence }.into(),
+            "the computer sent nothing for 3.2s, so the radio stopped answering while its memory \
+             was read",
+        ),
+        (
+            Error::Timeout {
+                operation: TimeoutOperation::McpPage,
+                timeout: Duration::from_secs(10),
+            },
+            "the radio stopped answering while its memory was read",
+        ),
+    ] {
+        let nothing = McpJournal::default();
+        let ended = SessionReport {
+            error: Some(error),
+            journal: nothing,
+            ..session(SessionExit::RecoveryRequired, 0)?
+        };
+        assert_eq!(
+            text(Failure::CutOff, Written::Nothing, Vec::new(), ended),
+            format!(
+                "{reason}; nothing was changed; the backup is before.d750; \
+                 turn the radio off and on, and try again"
+            )
+        );
+    }
+    let interrupted = McpError::Interrupted {
+        operation: McpWriteOperation::CompareExchange,
+        possibly_written: 2,
+        verified: 1,
+        source: Box::new(broken().into()),
+    };
+    let ended = SessionReport {
+        error: Some(interrupted.into()),
+        ..session(SessionExit::RecoveryRequired, 1)?
+    };
+    assert_eq!(
+        text(Failure::CutOff, Written::Partly, Vec::new(), ended),
+        "the connection to the radio broke before it confirmed the last change; \
+         some of the changes were made; the backup is before.d750; \
+         turn the radio off and on, then read the settings or restore the backup"
+    );
+    let ended = SessionReport {
+        exit_error: Some(broken().into()),
+        ..session(SessionExit::NotAcknowledged, 2)?
+    };
+    assert_eq!(
+        text(Failure::CutOff, Written::Everything, Vec::new(), ended),
+        "the connection to the radio broke after the last change; the changes were made; \
+         the backup is before.d750; turn the radio off and on"
+    );
+    Ok(())
+}
+
+/// A session that only reads can change the memory as well, when one of its
+/// requests is damaged.
+#[test]
+fn a_damaged_request_is_told_with_what_to_do() -> TestResult {
+    let damaged = || {
+        Failure::from(Error::from(McpError::DamagedRequest {
+            address: 0x2000,
+            len: 256,
+        }))
+    };
+    let reason = "a request was damaged on its way inside the radio, which may have changed its \
+                  memory in the wrong place (address 8192, len 256)";
+    let read = TmD750Error::from(Details {
+        session: Some(SessionReport {
+            journal: McpJournal::default(),
+            ..session(SessionExit::Acknowledged, 0)?
+        }),
+        ..Details::new(damaged(), Written::Partly)
+    });
+    assert_eq!(
+        read.to_string(),
+        format!("{reason}; restore a backup to put it right")
+    );
+    assert_eq!(
+        text(
+            damaged(),
+            Written::Partly,
+            Vec::new(),
+            session(SessionExit::Acknowledged, 1)?
+        ),
+        format!(
+            "{reason}; some of the changes were made; the backup is before.d750; \
+             restore a backup to put it right"
+        )
     );
     Ok(())
 }
@@ -163,7 +277,7 @@ fn a_radio_that_is_not_back_is_described_in_plain_words() -> TestResult {
             },
             "the port of the radio has another name after its restart, \
              and it can be any of COM5, COM6",
-            "; name it with TmD750::at",
+            "; name the port of the radio with TmD750::at",
         ),
         (
             ReadinessError::Enumeration(refused()),

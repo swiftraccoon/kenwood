@@ -12,6 +12,7 @@ use crate::radio::readiness::{ControlHost, SystemControlHost};
 use crate::transport::Endpoint;
 #[cfg(any(all(feature = "bluetooth", target_os = "macos"), test))]
 use crate::transport::bluetooth::{BluetoothSelectionError, select_paired_device};
+use crate::transport::reenumeration::OtherRadios;
 use crate::transport::{Interface, SerialCandidate, UsbRole, named_port};
 
 impl TmD750 {
@@ -176,7 +177,9 @@ impl<H: ControlHost> TmD750<H> {
         let mut ports = host.enumerate()?;
         ports.retain(|port| port.interface().is_some());
         if let Some(endpoint) = named_port(port, &ports) {
-            return Ok(Self::with_host(host, endpoint.clone().into()));
+            let mut radio = Self::with_host(host, endpoint.clone().into());
+            radio.others = OtherRadios::beside(endpoint, &ports);
+            return Ok(radio);
         }
         ports.retain(SerialCandidate::is_tmd750);
         Err(FindError::NotTmD750 {

@@ -135,11 +135,11 @@
   list of six own callsigns, each with a memo, and `DS` selects the one in use.
 - With PM Off active, `DC` slot N is image `0x50004 + 12 × (N − 1)` (8 callsign
   + 4 memo bytes, NUL padded) and `DS` is `0x50003` (zero-based), outside the
-  registry. The DV Gateway MY list (`dv.MyCallsignDvGatewayList`, written by
-  `My1CallsignUpdate`) is separate: an MCP write to it left `DC 1` unset.
-  `CS` is the registry field `aprs.MyCallsign` (`0x50700`): the radio stores the
-  callsign in six bytes and `-SSID` in the next three, both NUL padded, which
-  `FieldDescriptor` joins and splits.
+  registry. The DV Gateway MY list (`dv.MyCallsignDvGatewayList`) is separate:
+  an MCP write to it left `DC 1` unset. `CS` is the registry field
+  `aprs.MyCallsign` (`0x50700`): the radio stores the callsign in six bytes and
+  `-SSID` in the next three, both NUL padded, which `FieldDescriptor` joins and
+  splits.
 - Native Bluetooth holds a connection's first reply until about 5 s after the
   previous close, or 20 to 22 s after an MCP exit ACK. `Radio::new` gives it
   `BLUETOOTH_FIRST_REPLY_TIMEOUT`. After an exit, give the time from
@@ -218,15 +218,27 @@
   devices, access points, position memory, RX history, pictures) as read only
   when the file holds more than one value there. A file made from a backup holds
   a fill there, and restoring that would erase the radio's list.
-- `McpSession::exit` is the only exit API: one `E`/ACK retires the handle
-  (further traffic is `McpError::ConnectionRetired`) with no baud change,
-  reconnect, retry or CAT; the caller closes and drops it. An incomplete
-  exchange is `McpError::RecoveryRequired` instead and prohibits exit.
+- `McpSession::exit` is the only exit API. It retires the handle (further
+  traffic is `McpError::ConnectionRetired`) with no baud change, reconnect or
+  CAT; the caller closes and drops it. It sends `E` again only to a radio that
+  answers a lone ACK with NAK, and so has not got it.
+- A session asks a radio that answers nothing for `ANSWER_LIMIT`, with lone ACKs
+  that keep it in programming mode, and then sends one last `E`: a radio of
+  which only the answers get lost starts again by itself. After that every call
+  is `McpError::RecoveryRequired`. Never begin another session to get over it.
+- Requests can arrive damaged in the main unit, because nothing checks them on
+  the way from the panel. One changed byte makes a fill or a write of a read,
+  and the radio then takes the lone ACKs that follow for the bytes of the page
+  (`holds_lone_acks`). Another one sends a write to another address. Both have
+  to end in `McpError::DamagedRequest`. So never send a fill, compare every page
+  after a write, and look at what a wrong byte says about where the others went
+  (`is_outside`).
 - The radio gives up programming mode after `SESSION_IDLE_LIMIT` without a
   request and then needs a power cycle. Anything that can take long between two
   exchanges, planning included, runs through `McpSession::keep_alive_while` off
   the thread, and every new write path calls `confirm_alive` before it marks a
-  page as possibly written.
+  page as possibly written. What a caller of `TmD750` gives to `on_progress`
+  runs on a thread of its own, so that it may block.
 - `Radio::probe_mcp` is the one fixed read-until-exit operation: success is
   `McpProbeOutcome::AwaitingCatVerification`, it never sends CAT on the probed
   connection, never opens, closes, reopens or selects a transport, and cannot
@@ -235,57 +247,38 @@
   there is no second firmware gate. The registry's `MCP_D750_PROGRAM_VERSION`
   names its source program, not a firmware, and offline decoders take no
   firmware argument.
-- `McpSession::compare_exchange_pages` writes the menu, Terminal and raw page
-  plans; `PageReplacement` admits only canonical writable pages. Text field
-  updates write through the private fixed-text frame writer below.
+- Every write in programming mode goes through
+  `McpSession::compare_exchange_admitted`; `PageReplacement` admits only
+  canonical writable pages. It sends a half of a page that the radio has not
+  taken, or that differs afterwards, once more.
 - `BytePatch`, `PagePatch`, `D750Header` and `D750File` have private
   fields, validated constructors and read-only accessors; header failures use
   `FileError`, and there is no unchecked header constructor.
 - A page is applied or compared at its exact length. `PatchPlanner::set`
   validates the whole assignment first, so a rejected field changes no claim.
-- The private fixed-text frame writer admits exactly the PM1 page, the PM Off
-  MY1 page and the 69 channel name-table pages (256-byte grid from `0x10000`);
-  every other page is refused before a frame is built. `ChannelNameUpdate`
-  writes one channel's name through it; an unnamed channel is sixteen NUL bytes.
-- An MCP write ending `possibly_changed` after an acknowledged exit is resolved
-  by a fresh standard backup compared page by page with the one before the write
-  (`Configuration::diff`), never by re-running the session. The panel port
-  re-enumerates once more after `ID` first answers and an entry at that moment
-  fails with `ENXIO`: open an MCP session there only after `await_settled`.
+- A page that is in `McpJournal::possibly_written` and not in `verified` holds
+  its old bytes, its new ones, or half of each. The same pages in a later
+  session finish the change, and those of `PageReplacement::reversed` take it
+  back. No code does either by itself, except `TmD750::run_terminal`.
+- The panel port re-enumerates once more after `ID` first answers and an entry
+  at that moment fails with `ENXIO`: open an MCP session there only after
+  `await_settled`.
 - A menu field with a CAT mirror is qualified through that mirror; one without
   needs a backup comparison that changed the field's bytes only, then none.
-- `memory::TextFieldUpdate<V, G>` is the one text-field engine and
-  `Radio::set_text_field_session_until_exit` its one driver. A new field adds
-  a `TextField` variant, a sealed `TextValue` and a `prepare` constructor in
-  its own submodule; a new guard requirement adds a sealed `GuardPolicy` plus
-  its `SessionGuards` exchanges. Never add a parallel per-field engine, event
-  enum, error enum or driver.
 
-## Reflector Terminal lifecycle
+## Waiting for a radio that starts again
 
-- `radio::terminal::lifecycle::TerminalLifecycle` owns entry, the MMDVM handoff
-  and restoration; it sends CAT, MCP and MMDVM frames and enforces the order,
-  but opens no endpoint and writes no file. The caller implements three traits:
-  `ControlHost` (serial CAT/MCP endpoint), `ModemHost` (modem link open and
-  reopen), and `TerminalJournal` (synchronized records of the backup, plan,
-  pre-write intent and checkpoint). The two model MCP engines stay separate;
-  this is TM-D750 only.
-- Gateway Off writes the Terminal pages over the modem link; an active Terminal
-  route writes over the control endpoint and never sends the modem link CAT.
-  `program_terminal` refuses any identity that fails
-  `Identity::is_write_target`, requires the fresh Gateway to equal the observed
-  one, records intent before each write, and acknowledges exactly one exit. The
-  checkpoint records only a pass that entered MCP.
-- `TerminalRecovery::finish` rewrites the reverse plan only when the modem
-  connection was confirmed closed; otherwise the report is `Blocked`. It runs
-  `verify_readiness`, `await_settled` before programming entry, then
-  `verify_readiness` reading the restored `GW` on the connection whose identity
-  matched. `verify_readiness` waits `SETTLE`, re-enumerates the pinned
-  endpoint, and retries only an entirely silent `ID` timeout within its budget
-  and attempt cap; `observe_control` opens once. `await_settled` waits only on
-  the panel role; `await_continuous_enumeration` is the same wait on any role.
-- Nothing in `radio::readiness`, `radio::session` or the lifecycle reopens a
-  serial endpoint or retries; the host owns every open and close.
+- `verify_readiness` waits `SETTLE`, looks for the pinned port and asks which
+  radio is there. Within `READINESS_BUDGET` it tries again after every failure
+  but the answer of another radio or another DV Gateway Mode, and a failure of
+  the host itself. `await_settled` waits only for the panel's port;
+  `await_continuous_enumeration` is the same wait for any port.
+- `radio::readiness` and `radio::session` open and close connections only
+  through the `ControlHost`.
+- The USB ids of two radios are the same. So while a radio is away, look for its
+  port only in what `OtherRadios::leave_out` returns, and compare the answer to
+  `AE` with the one from before. `TmD750` does it through `tm_d750::neighbors`:
+  a new wait there takes an `OwnPorts` as its host.
 
 ## Commands
 

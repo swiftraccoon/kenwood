@@ -192,6 +192,8 @@ const fn name(port: Interface) -> &'static str {
 pub(in crate::tm_d750) struct Computer {
     machine: Arc<Mutex<Machine>>,
     pub(in crate::tm_d750) ports: Vec<SerialCandidate>,
+    /// The other radios that are connected, each with its own ports.
+    pub(in crate::tm_d750) others: Vec<Self>,
 }
 
 impl fmt::Debug for Computer {
@@ -265,28 +267,16 @@ impl Computer {
         Self {
             machine: Arc::new(Mutex::new(machine)),
             ports: vec![port("/dev/cu.usbmodem101", false)],
+            others: Vec::new(),
         }
     }
 
     pub(in crate::tm_d750) fn machine(&self) -> MutexGuard<'_, Machine> {
         lock(&self.machine)
     }
-}
 
-fn lock(machine: &Mutex<Machine>) -> MutexGuard<'_, Machine> {
-    machine.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Wait for `time`, which passes on the clock of the test, too.
-async fn pass(machine: &Mutex<Machine>, time: Duration) {
-    tokio::time::sleep(time).await;
-    lock(machine).pass(time);
-}
-
-impl ControlHost for Computer {
-    type Connection = Link;
-
-    fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError> {
+    /// The ports of the first radio that are there now.
+    fn listed(&self) -> Vec<SerialCandidate> {
         let as_listed = |port: &SerialCandidate| {
             let Some(interface) = port.interface() else {
                 return Some(port.clone());
@@ -297,20 +287,17 @@ impl ControlHost for Computer {
                 ..port.clone()
             })
         };
-        Ok(self.ports.iter().filter_map(as_listed).collect())
+        self.ports.iter().filter_map(as_listed).collect()
     }
 
-    async fn open(
-        &mut self,
-        endpoint: &Endpoint,
-        _baud: NonZeroU32,
-    ) -> Result<Link, TransportError> {
+    /// Open a port of the first radio.
+    async fn open_own(&self, endpoint: &Endpoint) -> Result<Link, TransportError> {
         let refused = |kind: io::ErrorKind| TransportError::Open {
             path: endpoint.to_string(),
             source: kind.into(),
         };
         let is_there = match endpoint {
-            Endpoint::Serial(port) => self.enumerate()?.contains(port),
+            Endpoint::Serial(port) => self.listed().contains(port),
             Endpoint::Bluetooth { address, .. } => address.as_str() == PAIRED,
         };
         let interface = endpoint.interface().filter(|_| is_there);
@@ -355,6 +342,38 @@ impl ControlHost for Computer {
             is_closed: false,
         })
     }
+}
+
+fn lock(machine: &Mutex<Machine>) -> MutexGuard<'_, Machine> {
+    machine.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Wait for `time`, which passes on the clock of the test, too.
+async fn pass(machine: &Mutex<Machine>, time: Duration) {
+    tokio::time::sleep(time).await;
+    lock(machine).pass(time);
+}
+
+impl ControlHost for Computer {
+    type Connection = Link;
+
+    fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError> {
+        let others = self.others.iter().flat_map(Self::listed);
+        Ok(self.listed().into_iter().chain(others).collect())
+    }
+
+    async fn open(
+        &mut self,
+        endpoint: &Endpoint,
+        _baud: NonZeroU32,
+    ) -> Result<Link, TransportError> {
+        let is_there = |radio: &&Self| {
+            let port = endpoint.serial();
+            port.is_some_and(|port| radio.listed().contains(port))
+        };
+        let radio = self.others.iter().find(is_there).unwrap_or(self);
+        radio.open_own(endpoint).await
+    }
 
     fn now(&self) -> Duration {
         self.machine().now
@@ -362,6 +381,9 @@ impl ControlHost for Computer {
 
     async fn wait(&mut self, duration: Duration) {
         self.machine().now += duration;
+        for other in &self.others {
+            other.machine().now += duration;
+        }
         tokio::task::yield_now().await;
     }
 

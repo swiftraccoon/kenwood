@@ -274,6 +274,12 @@ meanwhile, and does not begin if another program has it.
 - In D-STAR data mode (the keys F, then FROM), with a band in DV or DR mode, the
   radio transmits what a program sends to the port of Menu 985, commands too.
   Let that menu name a port that no program uses for commands.
+- On Linux, `ModemManager` opens the USB port of the operation panel each time
+  the radio starts, to see whether it is a modem. For some 20 seconds a call can
+  then fail because the port is in use. The line
+  `ATTRS{idVendor}=="2166", ENV{ID_MM_DEVICE_IGNORE}="1"` in a file in
+  `/etc/udev/rules.d` prevents that. This is what the documentation of
+  `ModemManager` says; nobody has tried it with the radio.
 - The API is experimental and changes without notice.
 
 [`HARDWARE.md`]: https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750/HARDWARE.md

@@ -2,7 +2,7 @@
 //! emulator, behind a connection that loses, cuts and delays messages. The
 //! tests go through every pair of these faults.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::ready;
 use std::io;
 use std::time::Duration;
@@ -40,6 +40,10 @@ enum Fault {
     Garbled,
     /// It takes this many milliseconds longer, and holds up those behind it.
     Late(u64),
+    /// It arrives twice. Nothing on the way is known to do this.
+    Doubled,
+    /// Bits of its byte `at` are changed.
+    Changed { at: usize, bits: u8 },
 }
 
 /// The bytes that the panel puts around those of a message.
@@ -73,6 +77,12 @@ impl Way {
             }
             Some(Fault::Cut) => drop(message.pop()),
             Some(Fault::Late(milliseconds)) => arrival += Duration::from_millis(milliseconds),
+            Some(Fault::Doubled) => message = message.repeat(2),
+            Some(Fault::Changed { at, bits }) => {
+                if let Some(byte) = message.get_mut(at) {
+                    *byte ^= bits;
+                }
+            }
             None => {}
         }
         let arrival = self.latest.map_or(arrival, |latest| latest.max(arrival));
@@ -94,7 +104,10 @@ enum State {
 
 #[derive(Debug)]
 struct Model {
+    /// What [`PAGE`] holds.
     memory: Vec<u8>,
+    /// What the rest holds, by the address. A byte that is not in here is zero.
+    elsewhere: BTreeMap<usize, u8>,
     state: State,
     /// The beginning of a request.
     request: Vec<u8>,
@@ -122,6 +135,7 @@ impl Model {
     fn new(memory: &[u8]) -> Self {
         Self {
             memory: memory.to_vec(),
+            elsewhere: BTreeMap::new(),
             state: State::Command,
             request: Vec::new(),
             active: Instant::now(),
@@ -182,6 +196,7 @@ impl Model {
         }
         if at - self.active > SESSION_IDLE_LIMIT {
             self.state = State::Nothing;
+            self.request.clear();
         }
         for byte in message {
             self.take(byte, at);
@@ -233,24 +248,32 @@ impl Model {
         }
     }
 
+    /// The byte at `address`.
+    fn byte_mut(&mut self, address: usize) -> &mut u8 {
+        address
+            .checked_sub(PAGE.address().as_usize())
+            .and_then(|place| self.memory.get_mut(place))
+            .unwrap_or_else(|| self.elsewhere.entry(address).or_default())
+    }
+
+    /// Whether anything outside [`PAGE`] has changed.
+    fn is_changed_elsewhere(&self) -> bool {
+        self.elsewhere.values().any(|byte| *byte != 0)
+    }
+
     fn execute(&mut self, header: Header, data: &[u8], at: Instant) {
         let page = header.page();
         let start = page.address().as_usize();
-        let places = (start..start + page.len()).map(|address| {
-            let place = address.checked_sub(PAGE.address().as_usize());
-            place.unwrap_or(usize::MAX)
-        });
+        let places = start..start + page.len();
         if header.command() == HeaderCommand::Read {
-            let bytes = places.map(|place| self.memory.get(place).copied().unwrap_or_default());
+            let bytes = places.map(|address| *self.byte_mut(address));
             let answer = Header::write_request(page).into_iter().chain(bytes);
             let answer = answer.collect();
             self.state = State::Confirmation;
             self.reply(answer, at + ANSWER);
         } else {
-            for (place, byte) in places.zip(data.iter().cycle()) {
-                if let Some(old) = self.memory.get_mut(place) {
-                    *old = *byte;
-                }
+            for (address, byte) in places.zip(data.iter().cycle()) {
+                *self.byte_mut(address) = *byte;
             }
             self.writes += 1;
             self.stored = self.stored.max(at) + self.storing;
@@ -307,11 +330,11 @@ fn old() -> Vec<u8> {
     (0..=u8::MAX).collect()
 }
 
-/// The first half becomes equal bytes, and the second half different ones.
+/// Another byte in every place. None of them is a request, so that the radio
+/// does nothing when it takes one for that.
 fn new() -> Vec<u8> {
-    let half = PAGE.len() / 2;
-    let second = old().into_iter().skip(half).map(|byte| !byte);
-    std::iter::repeat_n(7, half).chain(second).collect()
+    let bytes = old().into_iter();
+    bytes.map(|byte| byte.wrapping_add(1) | 0x80).collect()
 }
 
 /// A radio in programming mode, whose next messages have these faults.
@@ -340,9 +363,6 @@ async fn change(radio: &mut Radio<Model>) -> Result<Option<Error>, Box<dyn std::
     let ready = session.is_ready();
     let journal = session.journal().clone();
     let memory = radio.transport.memory.clone();
-    if journal.possibly_written.is_empty() {
-        assert_eq!(memory, old(), "{result:?}");
-    }
     if journal.verified == [PAGE] {
         assert_eq!(memory, new(), "{result:?}");
     }
@@ -350,6 +370,7 @@ async fn change(radio: &mut Radio<Model>) -> Result<Option<Error>, Box<dyn std::
         Ok(report) => {
             assert_eq!(report.verified_pages, [PAGE]);
             assert_eq!(journal.verified, [PAGE]);
+            assert!(!radio.transport.is_changed_elsewhere());
             assert!(ready);
             None
         }
@@ -371,8 +392,18 @@ async fn change(radio: &mut Radio<Model>) -> Result<Option<Error>, Box<dyn std::
         }
         // A page that did not come properly twice.
         Some(Error::Protocol(ProtocolError::HeaderEcho { .. })) => assert!(ready, "{error:?}"),
+        // The memory can have changed in the wrong place, which the journal does not
+        // have.
+        Some(Error::Mcp(McpError::DamagedRequest { .. })) => {
+            assert!(ready, "{error:?}");
+            radio.mcp_session()?.exit().await?;
+            return Ok(error);
+        }
         Some(Error::Timeout { .. } | Error::Mcp(McpError::SessionExpired { .. })) | None => {}
         Some(other) => return Err(format!("unexpected: {other:?}").into()),
+    }
+    if journal.possibly_written.is_empty() {
+        assert_eq!(memory, old(), "{error:?}");
     }
     if ready {
         let started = Instant::now();
@@ -382,6 +413,8 @@ async fn change(radio: &mut Radio<Model>) -> Result<Option<Error>, Box<dyn std::
         if radio.transport.state != State::Nothing && !was_silent {
             return Err("the radio is still in programming mode".into());
         }
+    } else if radio.transport.state != State::Nothing {
+        return Err("the radio was left in programming mode".into());
     }
     Ok(error)
 }
@@ -393,12 +426,32 @@ fn at(place: usize, fault: Fault) -> Vec<Option<Fault>> {
     faults
 }
 
-const FAULTS: [Fault; 5] = [
+/// The faults of `one` queue and of the `other`.
+fn both(one: &[Option<Fault>], other: &[Option<Fault>]) -> Vec<Option<Fault>> {
+    let fault = |faults: &[Option<Fault>], place| faults.get(place).copied().flatten();
+    (0..one.len().max(other.len()))
+        .map(|place| fault(one, place).or_else(|| fault(other, place)))
+        .collect()
+}
+
+/// A radio in programming mode, with a `fault` of the message `place` in one
+/// direction.
+async fn entered_with(fault: Fault, place: usize, to_radio: bool) -> Result<Radio<Model>, Error> {
+    let faults = at(place, fault);
+    if to_radio {
+        entered(&faults, &[]).await
+    } else {
+        entered(&[], &faults).await
+    }
+}
+
+const FAULTS: [Fault; 6] = [
     Fault::Lost,
     Fault::Cut,
     Fault::Garbled,
     Fault::Late(250),
     Fault::Late(600),
+    Fault::Doubled,
 ];
 
 /// How many messages in each direction the tests go through. A change without a
@@ -416,8 +469,7 @@ async fn a_change_without_faults_takes_seven_messages() -> TestResult {
     Ok(())
 }
 
-/// Only a write that did not arrive stops a change, and the session always ends
-/// in order.
+/// One fault stops no change, and the session always ends in order.
 #[tokio::test(start_paused = true)]
 async fn one_fault_is_never_taken_for_something_else() -> TestResult {
     for fault in FAULTS {
@@ -427,40 +479,132 @@ async fn one_fault_is_never_taken_for_something_else() -> TestResult {
                     continue;
                 }
                 let case = format!("{fault:?} of message {place}, to the radio: {to_radio}");
-                let faults = at(place, fault);
-                let mut radio = if to_radio {
-                    entered(&faults, &[]).await?
-                } else {
-                    entered(&[], &faults).await?
-                };
+                let mut radio = entered_with(fault, place, to_radio).await?;
                 let error = change(&mut radio)
                     .await
                     .map_err(|error| format!("{case}: {error}"))?;
+                assert!(error.is_none(), "{case}: {error:?}");
                 let radio = radio.into_transport();
                 assert!(radio.ended.is_some(), "{case}");
+                // The radio gets a write without its last byte once more.
                 let is_write = to_radio && matches!(place, 2 | 3);
-                let expected = if is_write && matches!(fault, Fault::Lost | Fault::Garbled) {
-                    let not_taken =
-                        matches!(error, Some(Error::Mcp(McpError::WriteNotTaken { .. })));
-                    assert!(not_taken, "{case}: {error:?}");
-                    // The second write is not sent when the first one is not taken.
-                    place - 2
-                } else {
-                    assert!(error.is_none(), "{case}: {error:?}");
-                    // A write without its last byte is sent once more.
-                    2 + usize::from(is_write && fault == Fault::Cut)
-                };
-                assert_eq!(radio.writes, expected, "{case}");
+                let is_third = is_write && matches!(fault, Fault::Cut | Fault::Doubled);
+                assert_eq!(radio.writes, 2 + usize::from(is_third), "{case}");
             }
         }
     }
     Ok(())
 }
 
+/// The connection can hold a message back, for example under load. The radio
+/// waits for a request for one second, and the session for an answer for ten.
+#[tokio::test(start_paused = true)]
+async fn a_late_message_ends_no_session() -> TestResult {
+    let to_the_radio = [850, 950].map(|late| (true, late));
+    let to_the_program = [850, 950, 1_500, 4_000, 9_000].map(|late| (false, late));
+    for (to_radio, late) in to_the_radio.into_iter().chain(to_the_program) {
+        for place in 0..7 {
+            let case = format!("message {place} by {late} ms, to the radio: {to_radio}");
+            let mut radio = entered_with(Fault::Late(late), place, to_radio).await?;
+            let error = change(&mut radio)
+                .await
+                .map_err(|error| format!("{case}: {error}"))?;
+            assert!(error.is_none(), "{case}: {error:?}");
+            let radio = radio.into_transport();
+            assert!(radio.ended.is_some(), "{case}");
+            assert_eq!(radio.writes, 2, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// The line inside the radio has no check value. Here one bit of each header is
+/// changed.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_changes_the_wrong_place_is_told() -> TestResult {
+    for (place, byte, bit) in (0..7).flat_map(|place| {
+        let bits = (0..HEADER_LEN).flat_map(|byte| (0..8).map(move |bit| (byte, bit)));
+        bits.map(move |(byte, bit)| (place, byte, bit))
+    }) {
+        for to_radio in [true, false] {
+            let case = format!("bit {bit} of byte {byte} of message {place}, {to_radio}");
+            let fault = Fault::Changed {
+                at: byte,
+                bits: 1 << bit,
+            };
+            let mut radio = entered_with(fault, place, to_radio).await?;
+            // This fails when the page is said to be written and another one has changed.
+            let error = change(&mut radio)
+                .await
+                .map_err(|error| format!("{case}: {error}"))?;
+            let is_told = matches!(error, Some(Error::Mcp(McpError::DamagedRequest { .. })));
+            assert!(error.is_none() || is_told, "{case}: {error:?}");
+            assert!(radio.into_transport().ended.is_some(), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// The request that reads the page back arrives as one to fill it, and the
+/// bytes that were just written are lost. They are written once more.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_is_lost_when_it_is_read_back_is_put_right() -> TestResult {
+    // The page is read, confirmed and written in two parts before that.
+    const READING_BACK: usize = 4;
+
+    let fault = Fault::Changed {
+        at: 0,
+        bits: READ ^ FILL,
+    };
+    let mut radio = entered_with(fault, READING_BACK, true).await?;
+    let error = change(&mut radio).await?;
+    assert!(error.is_none(), "{error:?}");
+    let radio = radio.into_transport();
+    assert_eq!(radio.memory, new());
+    assert!(radio.ended.is_some());
+    Ok(())
+}
+
+/// With another first byte the request for a page is one to write or to fill
+/// it, and its answer is one byte for the whole page. Here each byte of the two
+/// headers has each other value.
+#[tokio::test(start_paused = true)]
+async fn a_page_is_what_the_radio_holds() -> TestResult {
+    let held = old();
+    for len in [32, 128, PAGE.len()] {
+        let page = Page::new(PAGE.address(), len)?;
+        for (byte, bits) in
+            (0..HEADER_LEN).flat_map(|byte| (1..=u8::MAX).map(move |bits| (byte, bits)))
+        {
+            for to_radio in [true, false] {
+                let fault = Fault::Changed { at: byte, bits };
+                let mut radio = entered_with(fault, 0, to_radio).await?;
+                let read = radio.mcp_session()?.read_page(page).await;
+                let is_kept = radio.transport.memory == held;
+                let is_right = match &read {
+                    Ok(read) => is_kept && Some(read.as_slice()) == held.get(..len),
+                    // The bytes are lost, and the session can be ended.
+                    Err(Error::Mcp(McpError::DamagedRequest { .. })) => {
+                        !is_kept && radio.mcp_ready()
+                    }
+                    // The radio waited for the rest of a write, or left programming mode.
+                    Err(_) => is_kept,
+                };
+                let case = format!("{len} bytes, {fault:?}, to the radio: {to_radio}");
+                assert!(is_right, "{case}: {read:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Without [`Fault::Doubled`]: the second [`ACK`] of a write can be taken for
+/// the one of an exit that is lost, and that of a page for a byte that is
+/// missing.
 #[tokio::test(start_paused = true)]
 async fn two_faults_are_never_taken_for_something_else() -> TestResult {
     let mut single = Vec::new();
-    for fault in FAULTS {
+    for fault in FAULTS.into_iter().filter(|fault| *fault != Fault::Doubled) {
         for place in 0..MESSAGES {
             single.push((at(place, fault), Vec::new()));
             if fault != Fault::Garbled {
@@ -468,33 +612,30 @@ async fn two_faults_are_never_taken_for_something_else() -> TestResult {
             }
         }
     }
-    let both = |one: &[Option<Fault>], other: &[Option<Fault>]| -> Vec<Option<Fault>> {
-        (0..one.len().max(other.len()))
-            .map(|place| {
-                let fault = |faults: &[Option<Fault>]| faults.get(place).copied().flatten();
-                fault(one).or_else(|| fault(other))
-            })
-            .collect()
-    };
+    let mut failures = Vec::new();
     for (index, one) in single.iter().enumerate() {
         for other in single.iter().skip(index + 1) {
             let to_radio = both(&one.0, &other.0);
             let to_program = both(&one.1, &other.1);
             let mut radio = entered(&to_radio, &to_program).await?;
-            let _error = change(&mut radio)
-                .await
-                .map_err(|error| format!("{to_radio:?}, {to_program:?}: {error}"))?;
+            if let Err(error) = change(&mut radio).await {
+                failures.push(format!("{to_radio:?}, {to_program:?}: {error}"));
+            }
         }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
     Ok(())
 }
 
-/// The second part of the page gets lost, so that the page has a part of each.
+/// The second part of the page gets lost twice, so that the page has a part of
+/// each.
 #[tokio::test(start_paused = true)]
 async fn an_interrupted_change_can_be_finished_and_taken_back() -> TestResult {
     let change = PageReplacement::new(PAGE, &old(), &new())?;
     for (next, expected) in [(change.clone(), new()), (change.reversed(), old())] {
-        let mut radio = entered(&at(3, Fault::Lost), &[]).await?;
+        // Three messages between them find out that the first one was lost.
+        let lost = both(&at(3, Fault::Lost), &at(7, Fault::Lost));
+        let mut radio = entered(&lost, &[]).await?;
         let mut session = radio.mcp_session()?;
         let interrupted = session
             .compare_exchange_pages(

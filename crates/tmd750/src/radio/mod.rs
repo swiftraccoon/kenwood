@@ -782,9 +782,8 @@ impl<T: Transport> Radio<T> {
 
     /// Note that an exchange in programming mode begins. Until it is complete,
     /// nothing else may be sent.
-    pub(crate) fn mark_mcp_uncertain(&mut self) {
+    pub(crate) const fn mark_mcp_uncertain(&mut self) {
         self.protocol_state = ProtocolState::RecoveryRequired;
-        self.silence = self.last_mcp_exchange().elapsed();
     }
 
     /// When the last exchange in programming mode was complete; now, when there

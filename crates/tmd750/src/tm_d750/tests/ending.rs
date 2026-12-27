@@ -152,7 +152,7 @@ async fn a_radio_in_programming_mode_answers_after_it_was_turned_off_and_on() ->
     let error = failed(radio.read_settings().await)?;
     assert_eq!(
         error.to_string(),
-        "the radio stopped answering while its memory was read; nothing was changed; \
+        "the connection to the radio broke while its memory was read; nothing was changed; \
          turn the radio off and on, and try again"
     );
     assert!(error.needs_power_cycle(), "{error}");
@@ -176,6 +176,29 @@ async fn a_radio_in_programming_mode_answers_after_it_was_turned_off_and_on() ->
     radio.host().machine().restart();
     assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
     let _settings = radio.read_settings().await?;
+    Ok(())
+}
+
+/// The cable is out, or the radio is off, when the next call comes.
+#[tokio::test(start_paused = true)]
+async fn a_port_that_is_gone_after_a_session_went_wrong_is_named() -> TestResult {
+    let mut radio = fresh()?;
+    let address = Settings::pages().last().ok_or("pages")?.address().as_u32();
+    set_fault(&radio, Fault::BreakOnRead(address, 1));
+    let _error = failed(radio.read_settings().await)?;
+    set_fault(&radio, Fault::PortStaysAway);
+    radio.host().machine().restart();
+    let error = failed(radio.read_setting(Setting::VoxGain).await)?;
+    assert_eq!(
+        error.to_string(),
+        "/dev/cu.usbmodem101 is not there; nothing was changed; \
+         check the cable, and that the radio is on"
+    );
+
+    // The call after that waits again.
+    radio.host().machine().fault = None;
+    radio.host().machine().restart();
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
     Ok(())
 }
 

@@ -22,8 +22,9 @@ async fn a_break_while_writing_leaves_the_way_back() -> TestResult {
     assert_eq!(
         error.to_string(),
         format!(
-            "the radio did not confirm the last change; some of the changes were made; \
-             {} holds its old or its new value; the backup is {}; \
+            "the connection to the radio broke before it confirmed the last change; \
+             some of the changes were made; {} holds its old or its new value; \
+             the backup is {}; \
              turn the radio off and on, then read the settings or restore the backup",
             Setting::AprsStatusText1,
             backup.display()
@@ -88,6 +89,30 @@ async fn a_change_that_the_radio_does_not_keep_is_an_error() -> TestResult {
         2,
         "once more, and no other page"
     );
+    Ok(())
+}
+
+/// The request for a page arrives as another one, which overwrites it.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_only_reads_says_what_it_may_have_changed() -> TestResult {
+    let plan = factory()?.plan(two_pages()?)?;
+    let page = plan.replacements().first().ok_or("two pages")?.page();
+    let mut radio = fresh()?;
+    let before = memory(&radio);
+    set_fault(&radio, Fault::FillsOnRead(page));
+    let error = failed(radio.read_settings().await)?;
+    assert!(memory(&radio) != before, "the bytes of the page are lost");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "a request was damaged on its way inside the radio, which may have changed its memory \
+             in the wrong place (address {}, len {}); restore a backup to put it right",
+            page.address().as_u32(),
+            page.len()
+        )
+    );
+    assert_eq!(error.written(), Written::Partly);
+    assert!(!error.needs_power_cycle(), "the session ended in order");
     Ok(())
 }
 

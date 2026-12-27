@@ -446,10 +446,11 @@ async fn a_page_that_fails_keeps_those_before_it() -> TestResult {
         }
         let request = Header::read_request(failed_page);
         if silent {
+            // It gets lone ACKs for a while, and the exit then.
             mock.expect_hang(&request);
-            for zeros in [0, 239, 0] {
-                mock.expect_hang([vec![0; zeros], vec![ACK]].concat());
-            }
+            mock.expect_hang(b"E");
+            mock.expect_any_write();
+            mock.pend_when_empty();
         } else {
             for _ in 0..2 {
                 mock.expect(&request, &[NAK]);
@@ -494,11 +495,13 @@ async fn a_page_that_fails_keeps_those_before_it() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rejected_entry_keeps_identity_and_sends_no_page_or_exit() -> TestResult {
     let mut mock = MockTransport::new();
     identity(&mut mock);
-    mock.expect(b"0M PROGRAM\r", b"unexpected\r");
+    mock.expect(b"0M PROGRAM\r", b"N\r");
+    mock.expect(b"ID\r", b"ID TM-D750\r");
+    mock.pend_when_empty();
     let mut radio = Radio::new(DepartingEndpoint::new(mock));
     let report = radio.backup_mcp_until_exit(|| false, |_| async {}).await;
     assert!(matches!(
@@ -511,10 +514,13 @@ async fn rejected_entry_keeps_identity_and_sends_no_page_or_exit() -> TestResult
     assert!(report.identity.is_some());
     assert!(report.entry_reply.is_none());
     assert_eq!(report.segments, []);
-    assert_eq!(report.exit, SessionExit::RecoveryRequired);
-    assert_protocol_is_blocked(&mut radio).await;
+    assert_eq!(
+        report.exit,
+        SessionExit::NotEntered,
+        "it goes on taking commands"
+    );
     let transport = radio.into_transport();
-    assert_eq!(transport.mock.writes().len(), 4);
+    assert_eq!(transport.mock.writes().len(), 5);
     transport.mock.assert_complete();
     Ok(())
 }

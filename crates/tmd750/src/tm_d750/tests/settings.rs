@@ -93,6 +93,38 @@ async fn slow_planning_does_not_end_the_session() -> TestResult {
     Ok(())
 }
 
+/// Somebody has stopped the output of a terminal, for example.
+#[tokio::test]
+async fn a_slow_display_does_not_end_the_session() -> TestResult {
+    let folder = Folder::new()?;
+    for (number, slow) in [
+        SessionStep::Reading(Progress {
+            done: 3,
+            total: EVERYTHING,
+        }),
+        SessionStep::SavingBackup,
+        SessionStep::Writing(Progress { done: 1, total: 2 }),
+        SessionStep::Writing(Progress { done: 2, total: 2 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut radio = fresh()?;
+        radio.on_progress(move |step| {
+            if step == slow {
+                work_long();
+            }
+        });
+        let report = radio
+            .change_settings(folder.file(&format!("{number}.d750")), two_pages()?)
+            .await
+            .map_err(|error| format!("{slow}: {error}"))?;
+        assert_eq!(report.changed().len(), 2, "{slow}: {report:?}");
+        assert!(kept_alive(&radio) > 1, "{slow}: again and again");
+    }
+    Ok(())
+}
+
 /// Do `work` on a runtime whose only thread for files is busy for long when the
 /// backup is to be saved.
 fn with_a_slow_disk<R>(

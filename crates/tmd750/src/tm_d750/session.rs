@@ -9,20 +9,22 @@ use std::any::Any;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use kenwood_transport::{Transport, TransportError};
 use nmea_codec::Fix;
 use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
 
-use super::error::Details;
+use super::error::{Details, cause_of};
 use super::port::Condition;
 use super::stop::Observer;
 use super::{Failure, StopHandle, TmD750, TmD750Error, Written};
-use crate::error::Error;
+use crate::error::{Error, McpError};
 use crate::radio::readiness::{CLOSE_BUDGET, ControlHost, ControlStage, close_within};
 use crate::radio::session::{
-    Access, Attendant, Finished, Request, SessionExit, SessionReport, Writes, read_then_write,
+    Access, Attendant, Finished, Request, SessionExit, SessionReport, Shown, Writes,
+    read_then_write,
 };
 use crate::radio::{Identity, Radio};
 use crate::settings::{Change, Settings};
@@ -93,13 +95,21 @@ impl<C: Transport> Session<C> {
         } = self;
         // A panic of the observer that went on from here would leave the radio in
         // programming mode.
-        let panic = Mutex::new(None);
+        let panic = Arc::new(Mutex::new(None));
         let stopped = || stop.is_set() || call.is_closed() || lock(&panic).is_some();
-        let mut progress = |step| {
-            let mut panic = lock(&panic);
-            if panic.is_none() {
-                *panic = catch_unwind(AssertUnwindSafe(|| observer.step(step))).err();
-            }
+        let mut progress = |step| -> Shown {
+            let (observer, panic) = (observer.clone(), Arc::clone(&panic));
+            let shown = spawn_blocking(move || {
+                let has_panicked = lock(&panic).is_some();
+                if !has_panicked {
+                    let shown = catch_unwind(AssertUnwindSafe(|| observer.step(step)));
+                    *lock(&panic) = shown.err();
+                }
+            });
+            Box::pin(async move {
+                // It catches the panic itself, so only the end of the runtime fails here.
+                let _shown = shown.await;
+            })
         };
         let attendant = Attendant {
             stopped: &stopped,
@@ -126,13 +136,17 @@ impl<C: Transport> Session<C> {
 }
 
 /// What a session has written.
-const fn written(report: &SessionReport) -> Written {
-    if report.journal.possibly_written.is_empty() {
-        Written::Nothing
-    } else if report.compare_exchange.is_some() {
+fn written(report: &SessionReport) -> Written {
+    let is_damaged = matches!(
+        report.error.as_ref().map(cause_of),
+        Some(Error::Mcp(McpError::DamagedRequest { .. }))
+    );
+    if report.compare_exchange.is_some() && !report.journal.possibly_written.is_empty() {
         Written::Everything
-    } else {
+    } else if is_damaged || !report.journal.possibly_written.is_empty() {
         Written::Partly
+    } else {
+        Written::Nothing
     }
 }
 

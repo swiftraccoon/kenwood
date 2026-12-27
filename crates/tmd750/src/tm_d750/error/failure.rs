@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use kenwood_transport::TransportError;
 
-use crate::error::{Error, FileError, McpError};
+use crate::error::{Error, FileError, McpError, ProtocolError};
 use crate::memory::restore::RestoreError;
 use crate::radio::readiness::{CloseFailure, ReadinessError};
 use crate::radio::session::SessionExit;
@@ -62,7 +62,7 @@ pub enum Failure {
     Stopped,
     /// Another program is connected to the radio there, or this one is: a
     /// connection from [`TmD750::connect`](crate::TmD750::connect) that was not
-    /// dropped.
+    /// dropped. On Linux that program can be [`ModemManager`](crate#limits).
     #[error("{port} is in use by another program, or by a connection that is still open here")]
     PortInUse {
         /// The name of the port, or the address of the paired radio.
@@ -98,6 +98,13 @@ pub enum Failure {
     /// The port of the radio is not there.
     #[error("{port} is not there")]
     PortMissing {
+        /// The name of the port.
+        port: String,
+    },
+    /// Several radios are connected, and another one than before answers at the
+    /// port. Its serial number says so.
+    #[error("another TM-D750 than before answers at {port}")]
+    AnotherRadio {
         /// The name of the port.
         port: String,
     },
@@ -137,8 +144,9 @@ pub enum Failure {
     )]
     InProgrammingMode,
     /// The radio stopped answering, or the connection broke, while its memory was
-    /// read or written. [`TmD750Error::session`](super::TmD750Error::session) has
-    /// the error of the exchange that failed.
+    /// read or written. The text of the [`TmD750Error`](super::TmD750Error) says
+    /// which, and [`TmD750Error::session`](super::TmD750Error::session) has the
+    /// error of the exchange that failed.
     #[error("the radio stopped answering while its memory was read or written")]
     CutOff,
     /// The radio changed its memory after it was read, before anything was
@@ -190,6 +198,14 @@ fn reason_of(error: Error) -> Error {
     }
 }
 
+/// [`reason_of`] an error that stays where it is.
+pub(in crate::tm_d750) fn cause_of(error: &Error) -> &Error {
+    match error {
+        Error::Mcp(McpError::Interrupted { source, .. }) => source,
+        error => error,
+    }
+}
+
 /// What is wrong when the radio is not back, in words for the user.
 fn not_back(error: &ReadinessError) -> String {
     match error {
@@ -226,11 +242,7 @@ impl Failure {
     /// What `error` cut a session off with, before or after programming mode began.
     /// The error is given back unless the failure has it.
     pub(in crate::tm_d750) fn of_session(error: Error, exit: SessionExit) -> (Self, Option<Error>) {
-        let cause = match &error {
-            Error::Mcp(McpError::Interrupted { source, .. }) => &**source,
-            error => error,
-        };
-        match cause {
+        match cause_of(&error) {
             Error::Mcp(McpError::CompareMismatch { address, .. }) => {
                 (Self::MemoryChanged { page: *address }, Some(error))
             }
@@ -286,11 +298,17 @@ impl Failure {
                  that it is still paired",
             ),
             Self::Unpairs { .. } => Some("do it at a USB port of the radio"),
-            Self::MemoryChanged { .. } => Some("try again"),
+            Self::MemoryChanged { .. }
+            | Self::Radio(Error::Protocol(ProtocolError::EntryReply { .. })) => Some("try again"),
+            Self::Radio(Error::Mcp(McpError::DamagedRequest { .. })) => {
+                Some("restore a backup to put it right")
+            }
             Self::NoAnswer(ReadinessError::EndpointAbsent { .. }) => {
                 Some("check the cable, or turn the radio off and on")
             }
-            Self::NoAnswer(ReadinessError::Ambiguous { .. }) => Some("name it with TmD750::at"),
+            Self::NoAnswer(ReadinessError::Ambiguous { .. }) | Self::AnotherRadio { .. } => {
+                Some("name the port of the radio with TmD750::at")
+            }
             Self::NoAnswer(
                 ReadinessError::Enumeration(_)
                 | ReadinessError::IdentityMismatch { .. }

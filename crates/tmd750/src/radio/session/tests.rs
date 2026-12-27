@@ -76,11 +76,12 @@ async fn run(
     let stopped = AtomicBool::new(stop == Stop::Before);
     let is_stopped = || stopped.load(Ordering::Relaxed);
     let mut steps = Vec::new();
-    let mut progress = |step| {
+    let mut progress = |step| -> Shown {
         steps.push(step);
         if stop == Stop::At(step) {
             stopped.store(true, Ordering::Relaxed);
         }
+        Box::pin(ready(()))
     };
     let attendant = Attendant {
         stopped: &is_stopped,

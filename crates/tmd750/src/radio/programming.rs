@@ -42,16 +42,22 @@
 //! answer is missing, finds out what the radio has, and goes on:
 //!
 //! - A page that does not come is asked for once more.
-//! - A write that is not confirmed is read back. If the radio does not have it,
-//!   this is a [`McpError::WriteNotTaken`], and the page has its old bytes.
+//! - A write that is not confirmed is read back, and sent once more if the
+//!   radio does not have it.
 //! - Every page that was written is read back, and what differs is written once
 //!   more.
 //!
-//! The radio may take longer for a write while it tidies its memory. The
-//! session waits up to [`WRITE_ANSWER_TIME`] and stays open meanwhile.
+//! The radio may take longer for a write while it tidies its memory, and the
+//! connection can hold an answer back. The session waits up to
+//! [`ANSWER_LIMIT`], and keeps the radio in programming mode meanwhile.
 //!
 //! After an error [`McpSession::is_ready`] says whether the session can go on.
 //! If it can, end it with [`McpSession::exit`].
+//!
+//! The bytes have no check value on their way inside the radio. A request of
+//! which another byte arrives can change the memory in the wrong place, which
+//! is a [`McpError::DamagedRequest`]. Nobody notices when a byte of a page
+//! changes on the way to the computer.
 //!
 //! # After a session
 //!
@@ -68,17 +74,23 @@
 //! - **Another program.** The radio takes what arrives on any of its ports for
 //!   a part of the transfer. A command that another program sends can end the
 //!   session, even over the other USB port or over Bluetooth.
-//! - **A radio that answers nothing more, or a future that was dropped** before
-//!   the radio had answered. The session then sends nothing more, not even the
-//!   exit, which the radio could take for a part of a page.
+//! - **A radio that answers nothing more.** The session sends the exit once
+//!   more and does not wait for an answer. If only the answers of the radio
+//!   were lost, it starts again with that.
+//! - **A future that was dropped** before the radio had answered. The session
+//!   then sends nothing more, not even the exit, which the radio could take for
+//!   a part of a page.
 //!
-//! In all three cases turn the radio off and on.
+//! In all these cases turn the radio off and on if it does not answer commands
+//! again.
 
 pub use compare_exchange::{McpCompareExchangeReport, PageReplacement};
-pub use exchange::{LONE_ACK_ANSWER_TIME, PAGE_ANSWER_TIME, WRITE_ANSWER_TIME};
+pub use exchange::{ANSWER_LIMIT, LONE_ACK_ANSWER_TIME, PAGE_ANSWER_TIME};
 pub use idle::{KEEP_ALIVE_INTERVAL, SESSION_IDLE_LIMIT};
 
 pub(super) use idle::may_have_expired;
+
+use exchange::ROUND;
 
 use std::time::Duration;
 
@@ -113,6 +125,26 @@ pub const ENTRY_ANSWER_TIME: Duration = Duration::from_millis(1200);
 /// How long the radio may take to answer the command that finds this out.
 const IDENTITY_ANSWER_TIME: Duration = Duration::from_millis(300);
 
+/// How often this command is sent when only a line comes that answers something
+/// else.
+const IDENTITY_QUESTIONS: usize = 3;
+
+/// What came after the request for programming mode, or after the `ID` that
+/// follows it.
+#[derive(Debug)]
+enum EntryAnswer {
+    /// `0M`: the radio is in programming mode.
+    Entered,
+    /// The answer to the `ID`: the radio takes commands.
+    Identity,
+    /// Only a line that is neither, such as `?`. The radio sends that for a request
+    /// that it does not understand, and now and then for the line of another
+    /// program at another port.
+    Other(Vec<u8>),
+    /// Nothing.
+    Silence,
+}
+
 /// The pages that a session has written.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpJournal {
@@ -133,12 +165,12 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`McpError::EntryIgnored`] when the radio answers commands but [does
-    /// not enter programming mode](self#what-keeps-a-session-from-starting); the
-    /// connection goes on. Returns [`ProtocolError::EntryReply`] when it answers
-    /// something else than `0M`, and the [errors of every command](Self#errors). If
-    /// the radio shows that it is in programming mode after one of these, turn it
-    /// off and on.
+    /// Returns [`McpError::EntryIgnored`] when the radio answers commands but
+    /// [does not enter programming mode](self#what-keeps-a-session-from-starting),
+    /// and [`ProtocolError::EntryReply`] when it has refused the request. The
+    /// connection goes on after both. Also returns the
+    /// [errors of every command](Self#errors): turn the radio off and on if it
+    /// shows that it is in programming mode after one of them.
     pub async fn enter_mcp(&mut self) -> Result<McpSession<'_, T>, Error> {
         self.ready().await?;
         if self.identity().is_none() {
@@ -149,53 +181,57 @@ impl<T: Transport> Radio<T> {
         self.mark_mcp_uncertain();
         self.set_baud(BAUD)?;
         self.write_all(ENTER).await?;
-        match self.entry_reply_within(ENTRY_ANSWER_TIME, false).await? {
-            Some(reply) if reply == ENTER_RESPONSE => {}
-            Some(reply) => {
-                return Err(ProtocolError::EntryReply {
-                    expected: String::from_utf8_lossy(ENTER_RESPONSE).into_owned(),
-                    reply: String::from_utf8_lossy_owned(reply),
-                }
-                .into());
+        let sent = Instant::now();
+        match self.entry_answer_within(ENTRY_ANSWER_TIME, false).await? {
+            EntryAnswer::Entered => {}
+            EntryAnswer::Other(line) => self.find_out_about_entry(sent, Some(line)).await?,
+            EntryAnswer::Identity | EntryAnswer::Silence => {
+                self.find_out_about_entry(sent, None).await?;
             }
-            None => self.find_out_about_entry().await?,
         }
         self.record_mcp_entry_reply(ENTER_RESPONSE.to_vec());
         self.mark_mcp_ready();
         self.mcp_session()
     }
 
-    /// The reply to [`ENTER`], or to the `ID` after it if `id_follows`, when one
-    /// comes within `time`. A late answer to an earlier command is discarded.
-    async fn entry_reply_within(
+    /// Wait up to `time` for the reply to [`ENTER`], or for the one to the `ID`
+    /// after it if `id_follows`.
+    ///
+    /// No other line ends this, because the reply can come after it: the radio
+    /// sends the answer to a line of another program to this port when it gets the
+    /// two within some milliseconds.
+    async fn entry_answer_within(
         &mut self,
         time: Duration,
         id_follows: bool,
-    ) -> Result<Option<Vec<u8>>, Error> {
+    ) -> Result<EntryAnswer, Error> {
         let mut wait = Wait::new(TimeoutOperation::ProgrammingEntry, time);
+        let mut other = None;
         loop {
             let line = match self.reply_line(&mut wait).await {
+                Ok(line) if line == ENTER_RESPONSE => return Ok(EntryAnswer::Entered),
                 Ok(line) => line,
-                Err(Error::Timeout { .. }) => return Ok(None),
+                Err(Error::Timeout { .. }) => break,
                 Err(error) => return Err(error),
             };
-            if line.starts_with(ENTER_RESPONSE) {
-                return Ok(Some(line));
-            }
             match Response::from_bytes(&line) {
                 read if is_dv_data(&read) => self.keep(PcOutput::DvData(line)),
-                Ok(Response::Rejected | Response::NotAvailable) | Err(_) => return Ok(Some(line)),
-                Ok(Response::Identity { .. }) if id_follows => return Ok(Some(line)),
+                Ok(Response::Identity { .. }) if id_follows => return Ok(EntryAnswer::Identity),
+                Ok(Response::Rejected | Response::NotAvailable) | Err(_) => {
+                    discarded(&line);
+                    let _first = other.get_or_insert(line);
+                }
                 Ok(_) => discarded(&line),
             }
             if wait.go_on().is_err() {
-                return Ok(None);
+                break;
             }
         }
+        Ok(other.map_or(EntryAnswer::Silence, EntryAnswer::Other))
     }
 
-    /// Return an error unless the radio has entered programming mode although its
-    /// reply did not come.
+    /// Return an error unless the radio has entered programming mode although no
+    /// reply has come since the request was `sent`. `reply` is what came instead.
     ///
     /// It answers `ID` when it has not, and ignores it in programming mode. A lone
     /// [`ACK`](crate::protocol::mcp::ACK) comes only after that: a radio that takes
@@ -204,20 +240,21 @@ impl<T: Transport> Radio<T> {
     /// When another program has just set the volume, the radio can have put the
     /// entry aside until this `ID` came. Then it enters as long after that as
     /// usual, and can answer the `ID` before.
-    async fn find_out_about_entry(&mut self) -> Result<(), Error> {
-        let confirms = |reply: &[u8]| reply == ENTER_RESPONSE;
-        self.write_all(&Command::Identify.encode()).await?;
-        let latest = Instant::now() + ENTRY_ANSWER_TIME;
-        if let Some(reply) = self.entry_reply_within(IDENTITY_ANSWER_TIME, true).await? {
-            if confirms(&reply) {
-                return Ok(());
+    async fn find_out_about_entry(
+        &mut self,
+        sent: Instant,
+        mut reply: Option<Vec<u8>>,
+    ) -> Result<(), Error> {
+        let mut latest = sent;
+        for _ in 0..IDENTITY_QUESTIONS {
+            self.write_all(&Command::Identify.encode()).await?;
+            latest = Instant::now() + ENTRY_ANSWER_TIME;
+            match self.entry_answer_within(IDENTITY_ANSWER_TIME, true).await? {
+                EntryAnswer::Entered => return Ok(()),
+                EntryAnswer::Identity => return self.enters_late(reply).await,
+                EntryAnswer::Other(line) => reply = reply.or(Some(line)),
+                EntryAnswer::Silence => break,
             }
-            let reply = self.entry_reply_within(ENTRY_ANSWER_TIME, false).await?;
-            if reply.as_deref().is_some_and(confirms) {
-                return Ok(());
-            }
-            self.mark_cat_ready();
-            return Err(McpError::EntryIgnored.into());
         }
         self.receive_buffer.clear();
         let mut session = McpSession {
@@ -225,18 +262,35 @@ impl<T: Transport> Radio<T> {
             journal: McpJournal::default(),
             entry_reply: Vec::new(),
         };
-        let mut has_entered = session.resynchronize().await?;
+        let mut has_entered = session.resynchronize(ROUND).await?;
         if !has_entered && session.received_until(latest).await? {
-            has_entered = session.resynchronize().await?;
+            has_entered = session.resynchronize(ROUND).await?;
+        }
+        if !has_entered {
+            let entry = TimeoutOperation::ProgrammingEntry;
+            return Err(session.give_up(entry, sent).await);
         }
         self.receive_buffer.clear();
-        if has_entered {
+        Ok(())
+    }
+
+    /// Return an error unless a radio that has just answered an `ID` still enters
+    /// programming mode. `reply` is what it answered to the request for that.
+    async fn enters_late(&mut self, reply: Option<Vec<u8>>) -> Result<(), Error> {
+        let answer = self.entry_answer_within(ENTRY_ANSWER_TIME, false).await?;
+        if matches!(answer, EntryAnswer::Entered) {
             return Ok(());
         }
-        Err(Error::Timeout {
-            operation: TimeoutOperation::ProgrammingEntry,
-            timeout: ENTRY_ANSWER_TIME * 2,
-        })
+        self.mark_cat_ready();
+        Err(reply.map_or_else(
+            || McpError::EntryIgnored.into(),
+            |reply| {
+                Error::Protocol(ProtocolError::EntryReply {
+                    expected: String::from_utf8_lossy(ENTER_RESPONSE).into_owned(),
+                    reply: String::from_utf8_lossy_owned(reply),
+                })
+            },
+        ))
     }
 
     /// Go on with a session whose [`McpSession`] was dropped, for example to end
@@ -379,7 +433,8 @@ impl<T: Transport> McpSession<'_, T> {
     /// Returns [`McpError::PageNotReadable`] for a page that touches one of
     /// [`regions::REFUSED`], and sends nothing then. A page that does not come
     /// properly is asked for once more; the error of the second try is returned,
-    /// such as [`McpError::Refused`].
+    /// such as [`McpError::Refused`]. After [`McpError::DamagedRequest`] the radio
+    /// has lost the bytes of the page.
     pub async fn read_page(&mut self, page: Page) -> Result<Vec<u8>, Error> {
         self.radio.require_mcp_ready()?;
         require_readable(page)?;
@@ -433,6 +488,11 @@ impl<T: Transport> McpSession<'_, T> {
             })
         }
     }
+}
+
+/// `time` without the fractions of a millisecond, for a message.
+const fn whole_millis(time: Duration) -> Duration {
+    Duration::new(time.as_secs(), time.subsec_millis() * 1_000_000)
 }
 
 /// Refuse a page that the radio refuses, before anything is sent.

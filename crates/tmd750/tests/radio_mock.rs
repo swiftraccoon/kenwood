@@ -18,7 +18,7 @@ use tokio_serial as _;
 use tracing as _;
 
 use kenwood_tmd750::error::SettingName;
-use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header};
+use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header, NAK};
 use kenwood_tmd750::radio::Radio;
 use kenwood_tmd750::{
     Address, Band, CommandName, DvGatewayMode, Error, McpError, OperatingMode, Page, ProtocolError,
@@ -543,6 +543,8 @@ async fn read_regions_handles_data_and_fill_replies() -> TestResult {
     mock.expect(&[ACK], &[ACK]);
     mock.expect(&Header::read_request(second), fill_reply(second, 0xEE));
     mock.expect(&[ACK], &[ACK]);
+    // Nothing else follows the byte.
+    mock.expect(&[ACK], &[NAK]);
     mock.expect(&[EXIT], &[ACK]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;

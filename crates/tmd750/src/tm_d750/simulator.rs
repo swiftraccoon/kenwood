@@ -17,6 +17,7 @@ use crate::protocol::mcp::{ACK, HEADER_LEN, Header, HeaderCommand, NAK};
 use crate::radio::session::SessionStep;
 use crate::radio::{Progress, SESSION_IDLE_LIMIT};
 use crate::transport::Interface;
+use crate::types::Page;
 
 pub(super) use computer::{Computer, PAIRED, port};
 
@@ -51,6 +52,8 @@ pub(super) enum Fault {
     BreakOnRead(u32, usize),
     /// The radio refuses to read this page.
     Refuses(u32),
+    /// The next request to read this page arrives as one to fill it.
+    FillsOnRead(Page),
     /// The port vanishes when KISS mode begins.
     BreakEnteringKiss,
     /// The radio transmits, and refuses to change its TNC and to be reset.
@@ -372,6 +375,19 @@ impl Machine {
             self.heard.push(heard);
         }
         if data == b"E" && self.fault == Some(Fault::ExitUnanswered) {
+            return None;
+        }
+        if let Some(Fault::FillsOnRead(page)) = self.fault
+            && data == Header::read_request(page)
+        {
+            // The radio waits for the byte, takes the next lone ACK for it and confirms
+            // it.
+            mode.sent_page = true;
+            self.fault = None;
+            let bytes = page.address().as_usize()..page.address().as_usize() + page.len();
+            if let Some(held) = self.memory.get_mut(bytes) {
+                held.fill(ACK);
+            }
             return None;
         }
         Some(self.frame(data).unwrap_or_default())

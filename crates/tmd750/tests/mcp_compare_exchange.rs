@@ -212,6 +212,7 @@ async fn all_pages_are_compared_before_the_first_one_is_saved_and_written() -> T
     session.exit().await?;
 
     let second_half = last_byte.get(128..).unwrap_or_default();
+    let equal = &[0x5A; 128][..];
     let expected: Vec<Vec<u8>> = [
         &b"ID\r"[..],
         b"FV\r",
@@ -224,8 +225,8 @@ async fn all_pages_are_compared_before_the_first_one_is_saved_and_written() -> T
         b"R\0\x02\0\0",
         &[ACK],
         b"save 768",
-        b"Z\0\x03\0\x80\x5A",
-        b"Z\0\x03\x80\x80\x5A",
+        &[b"W\0\x03\0\x80", equal].concat(),
+        &[b"W\0\x03\x80\x80", equal].concat(),
         b"R\0\x03\0\0",
         &[ACK],
         b"1 of 3",
@@ -524,9 +525,10 @@ async fn a_page_that_holds_other_bytes_than_were_written_is_an_error() -> TestRe
     Ok(())
 }
 
-/// The beginning of a page arrives, and then nothing more.
+/// The beginning of a page arrives, and then nothing more. The session asks for
+/// a while whether the radio listens.
 #[tokio::test(start_paused = true)]
-async fn a_radio_that_falls_silent_gets_nothing_more() -> TestResult {
+async fn a_radio_that_falls_silent_gets_the_exit_at_last() -> TestResult {
     for after_write in [false, true] {
         let change = change(512)?;
         let mut mock = entering("1.02");
@@ -537,9 +539,9 @@ async fn a_radio_that_falls_silent_gets_nothing_more() -> TestResult {
             }
         }
         mock.expect_partial_then_hang(&Header::read_request(change.page()), b"W\0");
-        for zeros in [0, 239, 0] {
-            mock.expect_hang([vec![0; zeros], vec![ACK]].concat());
-        }
+        mock.expect_hang(b"E");
+        mock.expect_any_write();
+        mock.pend_when_empty();
         let mut radio = Radio::new(mock);
         let mut session = radio.enter_mcp().await?;
         let error = session
@@ -556,11 +558,15 @@ async fn a_radio_that_falls_silent_gets_nothing_more() -> TestResult {
             "{exit:?}"
         );
         assert_closed(&mut radio).await;
-        radio.into_transport().assert_complete();
+        let mock = radio.into_transport();
+        mock.assert_complete();
+        let last = mock.writes().last().ok_or("the exit")?;
+        assert_eq!(last, b"E", "nothing follows it");
     }
     Ok(())
 }
 
+/// The radio refuses the write, and once more when it comes again.
 #[tokio::test]
 async fn a_page_that_is_written_again_is_not_verified_until_it_is_read_back() -> TestResult {
     let first = change(512)?;
@@ -570,10 +576,12 @@ async fn a_page_that_is_written_again_is_not_verified_until_it_is_read_back() ->
     written(&mut mock, &first);
     read(&mut mock, second.page(), second.expected());
     let requests = second.requests();
-    mock.expect(requests.first().ok_or("two halves")?, &[NAK]);
     let first_half = Page::new(second.page().address(), 128)?;
     let (old, _) = second.expected().split_at(128);
-    read(&mut mock, first_half, old);
+    for _ in 0..2 {
+        mock.expect(requests.first().ok_or("two halves")?, &[NAK]);
+        read(&mut mock, first_half, old);
+    }
     mock.expect(b"E", &[ACK]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;

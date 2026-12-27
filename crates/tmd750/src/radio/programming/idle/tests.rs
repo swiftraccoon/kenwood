@@ -5,7 +5,7 @@ use std::time::Duration;
 use kenwood_transport::MockTransport;
 use tokio::time::{Instant, advance, sleep};
 
-use super::super::exchange::LONG_ACK;
+use super::super::exchange::lone_ack;
 use super::{KEEP_ALIVE_INTERVAL, SESSION_IDLE_LIMIT};
 use crate::PageReplacement;
 use crate::error::{Error, McpError, TimeoutOperation};
@@ -33,13 +33,18 @@ fn reads(mock: &mut MockTransport, page: Page, value: u8) {
     mock.expect(&[ACK], &[ACK]);
 }
 
-/// Script a radio that answers neither `request` nor the lone ACKs after it.
-fn silent(mock: &mut MockTransport, request: &[u8]) {
+/// Script a radio that answers neither `request` nor the `lone_acks` after it.
+fn silent(mock: &mut MockTransport, request: &[u8], lone_acks: usize) {
     mock.expect_hang(request);
-    mock.expect_hang(&[ACK]);
-    mock.expect_hang(&LONG_ACK);
-    mock.expect_hang(&[ACK]);
+    for unanswered in 0..lone_acks {
+        mock.expect_hang(lone_ack(unanswered));
+    }
 }
+
+/// How many lone ACKs a session sends before it gives up a radio that may still
+/// be in programming mode, and one that has left it because of a long pause.
+const LONE_ACKS_IN_ALL: usize = 50;
+const LONE_ACKS_AFTER_A_PAUSE: usize = 3;
 
 /// Work that takes longer than the radio waits.
 async fn slow_work() -> &'static str {
@@ -84,7 +89,9 @@ async fn quick_work_costs_nothing() -> TestResult {
 #[tokio::test(start_paused = true)]
 async fn work_ends_even_when_the_session_does_not_go_on() -> TestResult {
     let mut mock = entering();
-    silent(&mut mock, &Header::read_request(regions::SMALLEST_PAGE));
+    let request = Header::read_request(regions::SMALLEST_PAGE);
+    silent(&mut mock, &request, LONE_ACKS_IN_ALL);
+    mock.expect_hang(&[EXIT]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
     let (output, alive) = session.keep_alive_while(slow_work()).await;
@@ -117,9 +124,15 @@ async fn a_request_after_a_long_pause_says_that_the_session_ended() -> TestResul
         for exits in [false, true] {
             let mut mock = entering();
             if exits {
-                silent(&mut mock, &[EXIT]);
+                silent(&mut mock, &[EXIT], LONE_ACKS_AFTER_A_PAUSE);
             } else {
-                silent(&mut mock, &Header::read_request(page));
+                let lone_acks = if expired {
+                    LONE_ACKS_AFTER_A_PAUSE
+                } else {
+                    LONE_ACKS_IN_ALL
+                };
+                silent(&mut mock, &Header::read_request(page), lone_acks);
+                mock.expect_hang(&[EXIT]);
             }
             let mut radio = Radio::new(mock);
             let mut session = radio.enter_mcp().await?;
@@ -173,7 +186,9 @@ async fn a_blocking_callback_is_followed_by_a_page_read_before_the_write() -> Te
             }
             reads(&mut mock, page, 1);
         } else {
-            silent(&mut mock, &Header::read_request(regions::SMALLEST_PAGE));
+            let request = Header::read_request(regions::SMALLEST_PAGE);
+            silent(&mut mock, &request, LONE_ACKS_AFTER_A_PAUSE);
+            mock.expect_hang(&[EXIT]);
         }
         let mut radio = Radio::new(mock);
         let mut session = radio.enter_mcp().await?;

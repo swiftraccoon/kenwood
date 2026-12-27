@@ -636,7 +636,9 @@ pub enum ConfigurationError {
     FileHeader(#[source] ValidationError),
     /// The two configurations, or the configuration and the file, belong to
     /// different radios, or were read with different firmware.
-    #[error("the configurations are of different radios: {before} and {after}")]
+    #[error(
+        "the configurations are of different radios or firmware versions: {before} and {after}"
+    )]
     IdentityMismatch {
         /// The radio of the first.
         before: Identity,

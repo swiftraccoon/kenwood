@@ -588,9 +588,10 @@ async fn uncertain_read_refuses_even_an_empty_menu_request_without_more_traffic(
     let target = *pages.first().ok_or("repeater mode must occupy a page")?;
     let mut mock = entry_mock();
     mock.expect_hang(&Header::read_request(target));
-    for zeros in [0, 239, 0] {
-        mock.expect_hang([vec![0; zeros], vec![ACK]].concat());
-    }
+    // It gets lone ACKs for a while, and the exit then.
+    mock.expect_hang(b"E");
+    mock.expect_any_write();
+    mock.pend_when_empty();
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
     let silent = session
