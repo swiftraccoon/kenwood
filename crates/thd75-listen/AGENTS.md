@@ -49,7 +49,7 @@ echo status | cargo run -p thd75-listen 2>&1 | grep blocks   # without a termina
   Calls and messages go to stderr.
 - The decoder begins anew at each call and after each loss.
 - `--dstar-ref` only listens. It ends the link after the time and after each
-  error, and plays only headers that name the module of a `REF` reflector.
+  error. Which calls belong to the module is decided in `dstar-gateway-core`.
 - `--dstar-bt` is the only D-STAR source that opens a radio. It needs one that
   is in Reflector Terminal Mode already, and leaves the echo of `mmdvm` off.
 

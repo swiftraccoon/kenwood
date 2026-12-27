@@ -50,7 +50,6 @@ struct Receiver {
     calls: u64,
     frames: u64,
     losses: u64,
-    filtered: u64,
     history: VecDeque<(Callsign, u64)>,
 }
 

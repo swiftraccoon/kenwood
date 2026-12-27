@@ -6,12 +6,13 @@ use cli_console::accessibility::check_output;
 use dstar_gateway::auth::AuthPhase;
 use dstar_gateway_core::codec::{Link2Result, StreamEncoder, dplus};
 use dstar_gateway_core::hosts::HostDirectory;
-use dstar_gateway_core::{Callsign, DisconnectReason, ProtocolKind, SessionConfig, SessionCore};
+use dstar_gateway_core::{
+    Callsign, DisconnectReason, DstarHeader, ProtocolKind, SessionConfig, SessionCore,
+};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 20001);
-const REF: Callsign = Callsign::from_wire_bytes(*b"REF030 C");
 
 #[test]
 fn explicit_peers_and_status() -> Result<(), Failure> {
@@ -35,14 +36,10 @@ fn explicit_peers_and_status() -> Result<(), Failure> {
     Ok(())
 }
 
-fn start(stream_id: StreamId, route: Callsign) -> Event {
+fn start(stream_id: StreamId) -> Event {
     Event::VoiceStart {
         stream_id,
-        header: DstarHeader {
-            rpt1: Callsign::from_wire_bytes(*b"W1AW   C"),
-            rpt2: route,
-            ..header()
-        },
+        header: header(),
         diagnostics: Vec::new(),
     }
 }
@@ -56,20 +53,11 @@ fn data(stream_id: StreamId, seq: u8) -> Event {
 }
 
 #[test]
-fn downlink_isolates_module_stream_and_call_boundaries() -> Result<(), Failure> {
-    let mut stream = Downlink::new(Module::C);
+fn downlink_isolates_stream_and_call_boundaries() -> Result<(), Failure> {
+    let mut stream = Downlink::default();
     let sid = StreamId::new(34).ok_or("valid stream ID")?;
     let other = StreamId::new(42).ok_or("valid stream ID")?;
-    for route in [*b"REF030 D", *b"W1AW   C", *b"REF0XX C", *b"REF030CC"] {
-        let _header = stream.consume(&start(sid, Callsign::from_wire_bytes(route)))?;
-        assert!(
-            stream.consume(&data(sid, 0))?.is_none(),
-            "accepted {route:?}"
-        );
-    }
-    assert_eq!(stream.receiver.filtered, 4);
-    let _header = stream.consume(&start(sid, REF))?;
-    assert_eq!(stream.receiver.filtered, 4);
+    let _header = stream.consume(&start(sid))?;
     assert!(stream.consume(&data(other, 0))?.is_none(), "mixed streams");
     let _end = stream.consume(&Event::VoiceEnd {
         stream_id: other,
@@ -104,8 +92,8 @@ fn downlink_isolates_module_stream_and_call_boundaries() -> Result<(), Failure> 
 #[test]
 fn sequence_wrap_duplicate_gap_and_invalid_index_reset_history() -> Result<(), Failure> {
     let sid = StreamId::new(34).ok_or("valid stream ID")?;
-    let mut stream = Downlink::new(Module::C);
-    let _header = stream.consume(&start(sid, REF))?;
+    let mut stream = Downlink::default();
+    let _header = stream.consume(&start(sid))?;
     let first = stream
         .consume(&data(sid, 20))?
         .ok_or("missing first frame")?;
@@ -155,12 +143,12 @@ fn connected(now: Instant) -> Result<SessionCore, Failure> {
 fn reflector_wire_downlink_plays_exact_pcm_without_return_audio() -> Result<(), Failure> {
     let now = Instant::now();
     let mut core = connected(now)?;
-    let mut stream = Downlink::new(Module::C);
+    let mut stream = Downlink::default();
     let sent = StreamEncoder {
         protocol: ProtocolKind::DPlus,
         stream_id: StreamId::new(17).ok_or("valid stream ID")?,
         header: DstarHeader {
-            rpt1: REF,
+            rpt2: Callsign::from_wire_bytes(*b"REF030 C"),
             ..header()
         },
     };

@@ -8,7 +8,7 @@ use dstar_gateway::auth::AuthError;
 use dstar_gateway::tokio_shell::{AsyncSession, Connector, LinkTarget};
 use dstar_gateway_core::hosts::HostEndpoint;
 use dstar_gateway_core::{
-    ClientProtocol, DstarHeader, Event, FrameArrival, FrameOrder, FrameSequence, Module, StreamId,
+    ClientProtocol, Event, FrameArrival, FrameOrder, FrameSequence, Module, StreamId,
     VoiceEndReason,
 };
 use mbelib_rs::AmbeDecoder;
@@ -92,7 +92,7 @@ impl Reflector {
         controls: &mut Controls,
     ) -> Result<Receiver, Failure> {
         let end = tokio::time::Instant::now() + self.duration;
-        let mut stream = Downlink::new(self.target.reflector_module);
+        let mut stream = Downlink::default();
         while tokio::time::Instant::now() < end {
             if controls.stop_requested(&stream.receiver) {
                 break;
@@ -106,42 +106,19 @@ impl Reflector {
                 send(audio)?;
             }
         }
-        aeprintln!("Filtered {} other headers.", stream.receiver.filtered);
         Ok(stream.receiver)
     }
 }
 
-/// Whether the header names this module of a reflector in RPT1 or RPT2.
-///
-/// The letter alone is not enough, because a repeater can have the same one.
-fn selected(header: &DstarHeader, module: Module) -> bool {
-    [header.rpt1, header.rpt2].iter().any(|route| {
-        matches!(
-            route.as_bytes(),
-            [b'R', b'E', b'F', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b' ', letter]
-                if *letter == module.as_byte()
-        )
-    })
-}
-
-/// Picks the calls of the module out of everything that the reflector sends.
+/// Puts the calls that the reflector sends into order.
+#[derive(Default)]
 struct Downlink {
-    module: Module,
     active: Option<StreamId>,
     order: FrameOrder,
     receiver: Receiver,
 }
 
 impl Downlink {
-    fn new(module: Module) -> Self {
-        Self {
-            module,
-            active: None,
-            order: FrameOrder::new(),
-            receiver: Receiver::default(),
-        }
-    }
-
     /// End the call. `lost` says that its end did not come.
     const fn stop(&mut self, lost: bool) {
         if self.active.take().is_some() && lost {
@@ -165,12 +142,8 @@ impl Downlink {
                 stream_id, header, ..
             } => {
                 self.stop(true);
-                if selected(header, self.module) {
-                    self.active = Some(*stream_id);
-                    self.receiver.start(header);
-                } else {
-                    self.receiver.filtered = self.receiver.filtered.saturating_add(1);
-                }
+                self.active = Some(*stream_id);
+                self.receiver.start(header);
             }
             Event::VoiceFrame {
                 stream_id,

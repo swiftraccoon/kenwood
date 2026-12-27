@@ -37,8 +37,7 @@ cargo run -p thd75-listen -- --help
 
 The program logs in, links and plays. It sends no voice.
 
-- It plays only the calls on the module that you chose. At the end it says how
-  many others came.
+- It plays only the calls on the module that you chose.
 - If the login fails, it warns you and links all the same. A reflector accepts
   that if it knows you from an earlier login.
 - With `--controls` at the end of the command, you can type `volume 50`, `mute`,
