@@ -37,6 +37,7 @@ assert_eq!(start.to_string(), "/sbin/stm32_usbotg_msc_config.sh start");
 | `gpio` | The GPIO lines of the processor |
 | `head` | The command server `ex5240-head` on the serial ports, and a client |
 | `imgutil` | The program that copies boot snapshots |
+| `profile` | The login profile script that starts `ex5240-Head_main` |
 | `services` | The services with their programs, units and files |
 | `snapshot` | The script that makes boot snapshots, and the state of its driver |
 | `usb_gadget` | The USB functions and the scripts that switch them |
@@ -45,6 +46,21 @@ assert_eq!(start.to_string(), "/sbin/stm32_usbotg_msc_config.sh start");
 
 Text has `Display` and `FromStr`, binary data `from_bytes` and `to_bytes`. An
 error has no password.
+
+## Guard the panel profile
+
+`/etc/profile` sources `/etc/profile.d/ex5240-head.sh` for every login shell.
+The script starts `ex5240-Head_main`, so an interactive SSH login starts a
+second panel program unless the script checks for a running one.
+
+```rust
+use tmd750_panel::profile::guard_head_launch;
+
+let script = "/usr/bin/ex5240-Head_main -diSTM0 &\n";
+let guarded = guard_head_launch(script)?;
+assert!(guarded.contains("[e]x5240-Head_main"));
+# Ok::<(), tmd750_panel::Error>(())
+```
 
 ## `QuickBoot`
 
