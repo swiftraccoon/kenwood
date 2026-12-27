@@ -205,7 +205,8 @@ impl DstarStation {
     ///
     /// - [`StationError::UnknownModem`] for a modem that reports another name, or
     ///   another version of the protocol than these radios. It gets no
-    ///   configuration. Use [`attach_modem`](Self::attach_modem) for it.
+    ///   configuration. That can be a TM-D750 with another name in Menu 673. For a
+    ///   modem of another kind use [`attach_modem`](Self::attach_modem).
     /// - [`StationError::Modem`] if the modem has not answered after a few seconds,
     ///   or if the connection fails.
     /// - [`StationError::Ended`].
@@ -355,8 +356,12 @@ pub enum StationError {
     /// The modem has failed, or does not answer.
     #[error("the modem failed: {0}")]
     Modem(#[from] DstarError),
-    /// The modem is neither a TM-D750 nor a TH-D75.
-    #[error("the modem is neither a TM-D750 nor a TH-D75")]
+    /// The modem reports neither the name of a TM-D750 nor that of a TH-D75. A
+    /// TM-D750 takes the name from its Menu 673, which has to be `TM-D750`, as in a
+    /// new radio.
+    #[error(
+        "the modem names itself neither TM-D750 nor TH-D75; a TM-D750 has this name in Menu 673"
+    )]
     UnknownModem,
     /// The connection to the modem did not end as it should.
     #[error("the connection to the modem did not close: {0}")]
