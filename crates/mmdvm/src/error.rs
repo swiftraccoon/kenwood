@@ -53,10 +53,11 @@ pub enum ShellError {
         /// The version that the modem reported.
         got: ProtocolVersion,
     },
-    /// The configuration is for a TH-D75 and the modem is none, or the other way
-    /// round. It was not sent.
-    #[error("modem description does not match the selected D-STAR configuration")]
-    ConfigurationProfileMismatch,
+    /// The configuration is for a Kenwood radio and the modem is not that radio,
+    /// or the modem is a Kenwood radio and the configuration is not for it. It was
+    /// not sent.
+    #[error("the D-STAR configuration is for another modem than this one")]
+    ConfigurationModemMismatch,
     /// `SET_MODE` and `SET_CONFIG` cannot be sent as raw frames.
     #[error("command 0x{command:02X} cannot be sent as a raw frame")]
     ReservedCommand {

@@ -5,9 +5,7 @@ use std::time::Duration;
 
 use dstar_gateway_core::{Callsign, DstarHeader, HeaderFlags, Suffix, VoiceFrame};
 use mmdvm::dstar::{DstarEvent, DstarModem, DstarModemConfig, MAX_ECHO_RECORDING_FRAMES};
-use mmdvm::{
-    AsyncModem, ConfigurationProfile, DstarConfiguration, Event, SignalLevel, SignalLevels, TxDelay,
-};
+use mmdvm::{AsyncModem, DstarConfiguration, Event, SignalLevel, SignalLevels, TxDelay};
 use mmdvm_core::{Command, MmdvmFrame};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
@@ -185,14 +183,13 @@ impl Station {
             }
             .run(),
         );
-        let setup = DstarConfiguration::new(
-            ConfigurationProfile::MmdvmV2,
+        let setup = DstarConfiguration::mmdvm_v2(
             TxDelay::try_from(10)?,
             SignalLevels {
                 receive: SignalLevel::new(128),
                 transmit: SignalLevel::new(128),
             },
-        )?;
+        );
         let modem = DstarModem::initialize(AsyncModem::spawn(stream), config, setup)
             .await
             .map_err(|(_modem, error)| error)?;

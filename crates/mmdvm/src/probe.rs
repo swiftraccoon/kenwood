@@ -42,10 +42,6 @@ mod diagnostic_tests;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProbeError {
-    /// The callback of [`probe_diagnostics_until`] stopped the exchange before the
-    /// next question.
-    #[error("MMDVM diagnostic probe cancelled before its next request")]
-    Cancelled,
     /// The mode in the status is no [`ModemMode`](mmdvm_core::ModemMode).
     #[error("unknown MMDVM status mode: 0x{mode:02X}")]
     UnknownStatusMode {
@@ -114,35 +110,9 @@ pub async fn probe_diagnostics<T: Transport>(
     transport: &mut T,
     timeout: Duration,
 ) -> Result<DiagnosticResponse, ProbeError> {
-    probe_diagnostics_until(transport, timeout, || false).await
-}
-
-/// Like [`probe_diagnostics`], but stop when `should_cancel` returns `true`.
-///
-/// The callback is called before each of the two questions. A question that was
-/// sent is always followed by its answer or the end of the time, so nothing is
-/// left on the connection when the callback stops the exchange.
-///
-/// # Errors
-///
-/// Returns the errors of [`probe_diagnostics`], and [`ProbeError::Cancelled`]
-/// when the callback stops the first question. When it stops the second one,
-/// this error is in [`DiagnosticResponse::status`].
-pub async fn probe_diagnostics_until<T: Transport>(
-    transport: &mut T,
-    timeout: Duration,
-    should_cancel: impl Fn() -> bool,
-) -> Result<DiagnosticResponse, ProbeError> {
     let deadline = Deadline::new(timeout)?;
-    if should_cancel() {
-        return Err(ProbeError::Cancelled);
-    }
     let version = read_version(transport, deadline).await?;
-    let status = if should_cancel() {
-        Err(ProbeError::Cancelled)
-    } else {
-        read_status(transport, deadline, &version).await
-    };
+    let status = read_status(transport, deadline, &version).await;
     Ok(DiagnosticResponse { version, status })
 }
 

@@ -36,11 +36,10 @@ cargo nextest run -p mmdvm --no-default-features --features runtime --all-target
 - `set_mode` and `configure_dstar` have one limit of 2 seconds for everything.
   After a timeout or a dropped future, a written change blocks the next one
   until the modem has answered it.
-- `DstarConfiguration::th_d75_terminal` goes only to a modem with version 1 and
-  exactly the description `TH-D75 RTM1.00`. Compare the bytes as they came; the
-  parsed description has lost its padding.
-- `ConfigurationProfile::KenwoodTerminal` stays refused as long as nobody knows
-  its layout.
+- `DstarConfiguration::th_d75_terminal` and `tm_d750_terminal` go only to a
+  modem with version 1 and exactly the description `TH-D75 RTM1.00` or
+  `TM-D750 RTM1.00`. Compare the bytes as they came; the parsed description has
+  lost its padding. `mmdvm_v1` and `mmdvm_v2` never go to one of these radios.
 - `shutdown` returns the stream with a `ShutdownSummary`. Its `dropped_frames`
   is `None` when the task was stopped, which never means that no frame was lost.
 - The modem transmits only what the program sends. The echo of `dstar` also

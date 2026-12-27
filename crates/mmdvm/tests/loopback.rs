@@ -954,14 +954,13 @@ async fn configuration_deadline_includes_command_channel_backpressure() -> TestR
             "startup write must leave the request queue full"
         );
     }
-    let configuration = mmdvm::DstarConfiguration::new(
-        mmdvm::ConfigurationProfile::MmdvmV1,
+    let configuration = mmdvm::DstarConfiguration::mmdvm_v1(
         mmdvm::TxDelay::try_from(10)?,
         mmdvm::SignalLevels {
             receive: mmdvm::SignalLevel::new(128),
             transmit: mmdvm::SignalLevel::new(128),
         },
-    )?;
+    );
     let started = tokio::time::Instant::now();
     let result = timeout(Duration::from_secs(3), modem.configure_dstar(configuration)).await?;
     assert!(
@@ -981,14 +980,13 @@ async fn expired_unwritten_configuration_cannot_start_after_a_late_version() -> 
     let (client, mut peer) = duplex_pair();
     let mut modem = AsyncModem::spawn(client);
     let _initial = collect_frames_until(&mut peer, |_| None::<()>, Duration::from_millis(1)).await;
-    let configuration = mmdvm::DstarConfiguration::new(
-        mmdvm::ConfigurationProfile::MmdvmV1,
+    let configuration = mmdvm::DstarConfiguration::mmdvm_v1(
         mmdvm::TxDelay::try_from(10)?,
         mmdvm::SignalLevels {
             receive: mmdvm::SignalLevel::new(128),
             transmit: mmdvm::SignalLevel::new(128),
         },
-    )?;
+    );
     let started = tokio::time::Instant::now();
     let result = modem.configure_dstar(configuration).await;
     assert!(

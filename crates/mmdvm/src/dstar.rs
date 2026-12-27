@@ -1249,14 +1249,13 @@ mod tests {
     }
 
     fn test_wire_config() -> Result<DstarConfiguration, BoxTestErr> {
-        Ok(DstarConfiguration::new(
-            crate::ConfigurationProfile::MmdvmV2,
+        Ok(DstarConfiguration::mmdvm_v2(
             crate::TxDelay::try_from(10)?,
             crate::SignalLevels {
                 receive: crate::SignalLevel::new(128),
                 transmit: crate::SignalLevel::new(128),
             },
-        )?)
+        ))
     }
 
     fn test_header(my_call: &str, ur_call: [u8; 8]) -> Result<DstarHeader, BoxTestErr> {

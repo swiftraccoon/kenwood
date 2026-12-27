@@ -1,6 +1,5 @@
 //! Version and status together: the limit for the time, and what is sent.
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::future::{poll_fn, ready};
 use std::io;
@@ -203,31 +202,6 @@ async fn unknown_status_mode_must_not_be_reported_as_idle() -> TestResult {
         report.status,
         Err(ProbeError::UnknownStatusMode { mode: 0xFF })
     ));
-    transport.assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn cancelled_before_version_sends_nothing() {
-    let mut transport = MockTransport::new();
-    let result = probe_diagnostics_until(&mut transport, BUDGET, || true).await;
-    assert!(matches!(result, Err(ProbeError::Cancelled)));
-    assert_eq!(transport.writes(), Vec::<Vec<u8>>::new());
-}
-
-#[tokio::test]
-async fn a_stop_after_the_version_sends_no_second_question() -> TestResult {
-    let mut transport = MockTransport::new();
-    transport.expect(VERSION_REQUEST, VERSION);
-    let calls = Cell::new(0);
-    let report = probe_diagnostics_until(&mut transport, BUDGET, || {
-        let previous = calls.replace(calls.get() + 1);
-        previous != 0
-    })
-    .await?;
-    assert_eq!(report.version.description(), "TEST");
-    assert!(matches!(report.status, Err(ProbeError::Cancelled)));
-    assert_eq!(transport.writes(), [VERSION_REQUEST]);
     transport.assert_complete();
     Ok(())
 }

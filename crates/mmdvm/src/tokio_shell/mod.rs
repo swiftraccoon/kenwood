@@ -2,8 +2,7 @@
 
 pub(crate) use command::{Reply, Request};
 pub use configuration::{
-    ConfigurationError, ConfigurationProfile, DstarConfiguration, SignalLevel, SignalLevels,
-    TxDelay,
+    ConfigurationError, DstarConfiguration, SignalLevel, SignalLevels, TxDelay,
 };
 pub use event::Event;
 pub use handle::AsyncModem;

@@ -5,11 +5,12 @@ opened. A tokio task asks the modem for its status, sends voice when the modem
 has space for it, and returns what arrives as events. On top of that, the module
 `dstar` receives and transmits D-STAR calls.
 
-[`mmdvm-core`] has the frames of the protocol. For a TH-D75, use
-[`kenwood-thd75`], which also switches the radio to its modem mode.
+[`mmdvm-core`] has the frames of the protocol. Two crates make a radio a modem:
+[`kenwood-thd75`] a TH-D75, and [`kenwood-tmd750`] a TM-D750.
 
 [`mmdvm-core`]: https://github.com/swiftraccoon/kenwood/tree/main/crates/mmdvm-core
 [`kenwood-thd75`]: https://github.com/swiftraccoon/kenwood/tree/main/crates/thd75
+[`kenwood-tmd750`]: https://github.com/swiftraccoon/kenwood/tree/main/crates/tmd750
 
 ## Start
 
@@ -82,8 +83,9 @@ async fn listen<S: mmdvm::Transport + 'static>(
 }
 ```
 
-`DstarConfiguration::new` makes the configuration of other modems. The module
-`dstar` lists the events of a call in their order.
+A TM-D750 takes `DstarConfiguration::tm_d750_terminal`, and a modem that is no
+radio `mmdvm_v1` or `mmdvm_v2`. The module `dstar` lists the events of a call in
+their order.
 
 To transmit, call `send_header`, then `send_voice` every 20 ms and `send_eot` at
 the end. They return as soon as the frame waits in a queue.
@@ -112,8 +114,10 @@ Nothing else is transmitted, unless you switch the echo on:
 
 ## Limits
 
-- Tested with a modem: only the configuration of a TH-D75, without a
-  transmission. Those for version 1 and 2 of the protocol follow [`MMDVMHost`].
+- Tried with a radio: the configuration of a TH-D75, without a call, and that of
+  a TM-D750 with firmware 1.02, with calls to the radio. A call from a radio was
+  tried only with the firmware of the TM-D750, 1.02 and 1.03, in an emulator.
+- Not tried with a modem: `mmdvm_v1` and `mmdvm_v2`, which follow [`MMDVMHost`].
 - D-STAR is the only mode that it configures. `AsyncModem::send_raw` sends any
   other command, and frames of other modes arrive as `Event::UnhandledResponse`.
 - The API is experimental and changes without notice.

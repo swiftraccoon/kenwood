@@ -31,6 +31,7 @@ use tokio::time::Instant;
 use crate::error::ShellError;
 use crate::transport::Transport;
 
+use super::configuration::KenwoodRadio;
 use super::{DstarConfiguration, Event, QueuedFrame, Reply, Request, TaskCompletion, TxQueue};
 
 /// How often the task asks for the status, as `m_statusTimer(1000, 0, 250)` in
@@ -72,7 +73,7 @@ enum PendingConfiguration {
 #[derive(Clone, Copy)]
 struct ConfirmedVersion {
     protocol: ProtocolVersion,
-    th_d75: bool,
+    radio: Option<KenwoodRadio>,
 }
 
 /// The modem task.
@@ -365,8 +366,8 @@ impl<T: Transport> ModemLoop<T> {
                     expected,
                     got: version.protocol,
                 }));
-            } else if configuration.requires_th_d75() != version.th_d75 {
-                let _send_result = reply.send(Err(ShellError::ConfigurationProfileMismatch));
+            } else if configuration.radio() != version.radio {
+                let _send_result = reply.send(Err(ShellError::ConfigurationModemMismatch));
             } else {
                 let frame = MmdvmFrame::with_payload(
                     Command::SET_CONFIG,
@@ -496,7 +497,7 @@ impl<T: Transport> ModemLoop<T> {
                 // `parse` has removed zero bytes and spaces at the end.
                 self.version = Some(ConfirmedVersion {
                     protocol: v.protocol(),
-                    th_d75: payload == b"\x01TH-D75 RTM1.00",
+                    radio: KenwoodRadio::from_version(payload),
                 });
                 self.emit_event(Event::Version(v));
             }
@@ -654,23 +655,19 @@ impl<T: Transport> ModemLoop<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        ConfigurationError, ConfigurationProfile, SignalLevel, SignalLevels, TxDelay,
-    };
+    use super::super::{ConfigurationError, SignalLevel, SignalLevels, TxDelay};
     use super::*;
     use tokio::sync::oneshot;
 
-    fn configuration(
-        profile: ConfigurationProfile,
+    /// Make a configuration with one of the two public layouts.
+    fn public(
+        layout: fn(TxDelay, SignalLevels) -> DstarConfiguration,
     ) -> Result<DstarConfiguration, ConfigurationError> {
-        DstarConfiguration::new(
-            profile,
-            TxDelay::try_from(10)?,
-            SignalLevels {
-                receive: SignalLevel::new(128),
-                transmit: SignalLevel::new(128),
-            },
-        )
+        let levels = SignalLevels {
+            receive: SignalLevel::new(128),
+            transmit: SignalLevel::new(128),
+        };
+        Ok(layout(TxDelay::new(10)?, levels))
     }
 
     #[tokio::test(start_paused = true)]
@@ -683,7 +680,7 @@ mod tests {
         let (reply, response) = oneshot::channel();
         modem
             .apply_command(Request::ConfigureDstar {
-                configuration: configuration(ConfigurationProfile::MmdvmV2)?,
+                configuration: public(DstarConfiguration::mmdvm_v2)?,
                 deadline: Instant::now() + Duration::from_secs(2),
                 reply,
             })
@@ -720,20 +717,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn th_d75_layout_requires_exact_version_bytes_in_both_directions()
+    async fn a_radio_and_its_configuration_need_each_other()
     -> Result<(), Box<dyn std::error::Error>> {
         let (transport, mut peer) = tokio::io::duplex(128);
         let (_commands, receiver) = mpsc::channel(1);
         let (sender, _events) = broadcast::channel(8);
         let mut modem = ModemLoop::new(transport, receiver, sender);
-        let terminal = DstarConfiguration::th_d75_terminal();
-        let public = configuration(ConfigurationProfile::MmdvmV1)?;
+        let th_d75 = DstarConfiguration::th_d75_terminal();
+        let tm_d750 = DstarConfiguration::tm_d750_terminal();
+        let other_modem = public(DstarConfiguration::mmdvm_v1)?;
         for (version, selected) in [
-            (b"\x01TEST".as_slice(), terminal),
-            (b"\x01TM-D750 RTM1.00", terminal),
-            (b"\x01TH-D75 RTM1.01", terminal),
-            (b"\x01TH-D75 RTM1.00\0", terminal),
-            (b"\x01TH-D75 RTM1.00", public),
+            (b"\x01TEST".as_slice(), th_d75),
+            (b"\x01TEST", tm_d750),
+            (b"\x01TM-D750 RTM1.00", th_d75),
+            (b"\x01TH-D75 RTM1.00", tm_d750),
+            (b"\x01TH-D75 RTM1.01", th_d75),
+            (b"\x01TM-D750 RTM1.01", tm_d750),
+            (b"\x01TH-D75 RTM1.00\0", th_d75),
+            (b"\x01TM-D750 RTM1.00\0", tm_d750),
+            (b"\x01TH-D75 RTM1.00", other_modem),
+            (b"\x01TM-D750 RTM1.00", other_modem),
         ] {
             modem.handle_version(version);
             let (reply, response) = oneshot::channel();
@@ -749,7 +752,7 @@ mod tests {
             assert!(
                 matches!(
                     response,
-                    Ok(Ok(Err(ShellError::ConfigurationProfileMismatch)))
+                    Ok(Ok(Err(ShellError::ConfigurationModemMismatch)))
                 ),
                 "unexpected configuration result for {version:?}: {response:?}"
             );
@@ -772,7 +775,7 @@ mod tests {
         let (sender, _events) = broadcast::channel(8);
         let mut modem = ModemLoop::new(transport, receiver, sender);
         modem.handle_version(b"\x01TEST");
-        let configuration = configuration(ConfigurationProfile::MmdvmV1)?;
+        let configuration = public(DstarConfiguration::mmdvm_v1)?;
         let (reply, response) = oneshot::channel();
         modem
             .apply_command(Request::ConfigureDstar {

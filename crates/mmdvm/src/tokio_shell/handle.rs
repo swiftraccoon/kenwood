@@ -85,7 +85,7 @@ impl<T: Transport + 'static> AsyncModem<T> {
     /// | Error | Reason |
     /// | --- | --- |
     /// | [`ShellError::ConfigurationProtocolMismatch`] | The modem speaks the other version of the protocol. Nothing was sent. |
-    /// | [`ShellError::ConfigurationProfileMismatch`] | Only the configuration or only the modem is that of a TH-D75. Nothing was sent. |
+    /// | [`ShellError::ConfigurationModemMismatch`] | The configuration is for a Kenwood radio and the modem is not that radio, or the other way round. Nothing was sent. |
     /// | [`ShellError::ConfigurationPending`] | The modem has not answered an earlier configuration yet. |
     /// | [`ShellError::ResponseTimeout`] | No version or no answer came in time. |
     /// | [`ShellError::Nak`] | The modem refused the configuration. |

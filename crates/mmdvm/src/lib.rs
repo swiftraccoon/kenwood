@@ -8,8 +8,8 @@ pub use error::ShellError;
 pub use mmdvm_core as core;
 #[cfg(feature = "runtime")]
 pub use tokio_shell::{
-    AsyncModem, ConfigurationError, ConfigurationProfile, DstarConfiguration, Event, ModemShutdown,
-    ShutdownFailure, ShutdownSummary, SignalLevel, SignalLevels, TxDelay,
+    AsyncModem, ConfigurationError, DstarConfiguration, Event, ModemShutdown, ShutdownFailure,
+    ShutdownSummary, SignalLevel, SignalLevels, TxDelay,
 };
 pub use transport::Transport;
 
