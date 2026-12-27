@@ -1,7 +1,8 @@
 //! Finding the radio among the paired Bluetooth devices.
 //!
-//! On macOS, `BluetoothTransport::paired_devices` of `kenwood-transport` lists
-//! the paired devices. It needs the feature `native-bluetooth` of that crate.
+//! `TmD750::bluetooth` does this by itself on macOS. For a connection of your
+//! own, `BluetoothTransport::paired_devices` of `kenwood-transport` lists the
+//! paired devices there. It needs the feature `native-bluetooth` of that crate.
 //! [`select_paired_device`] picks the radio from such a list:
 //!
 //! ```
@@ -11,11 +12,8 @@
 //! assert_eq!(select_paired_device(paired), Ok("00:11:22:33:44:55"));
 //! ```
 //!
-//! `BluetoothTransport::open` connects to that address. Let
-//! `BluetoothService::SerialPort` look up the channel of the radio, because it
-//! is not always the same. Then give the connection to
-//! [`Radio::new_bluetooth`](crate::Radio::new_bluetooth), which waits longer
-//! for the first answer. Another device can have the same name, so
+//! [`RadioPort::connect`](super::RadioPort::connect) connects to that address.
+//! Another device can have the same name, so
 //! [identify](crate::Radio::identify) the radio first.
 
 use std::fmt;

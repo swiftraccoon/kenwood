@@ -1,8 +1,9 @@
 //! What a connected TM-D750 has to do with this library.
 //!
 //! No test runs without being asked to. `TMD750_PORT` names a USB port of the radio,
-//! the one of its operation panel or the one of its main unit. The tests in `reading`
-//! change nothing:
+//! the one of its operation panel or the one of its main unit. With
+//! `--features bluetooth` it can be the address of a paired radio instead. The tests in
+//! `reading` change nothing:
 //!
 //! ```text
 //! TMD750_PORT=<port> cargo test -p kenwood-tmd750 --test hardware -- \

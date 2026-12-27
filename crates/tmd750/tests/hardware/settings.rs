@@ -4,7 +4,8 @@ use kenwood_tmd750::{Change, Profile, Setting};
 
 use crate::checks::TestResult;
 use crate::checks::rounds::{changes, compare, compare_commands, plan, rounds};
-use crate::support::{on_a_radio_like_new, role};
+use crate::checks::tasks::interface;
+use crate::support::on_a_radio_like_new;
 
 /// How many of the [`rounds`] the radio gets. It starts again twice in each.
 const ROUNDS: usize = 8;
@@ -13,13 +14,13 @@ const ROUNDS: usize = 8;
 #[ignore = "changes a connected TM-D750, and puts it back"]
 async fn every_profile_keeps_its_settings() -> TestResult {
     on_a_radio_like_new("settings", &[], async |like_new, findings| {
-        let port = role(&like_new.tm_d750)?;
+        let interface = interface(&like_new.tm_d750)?;
         let mut settings = like_new.tm_d750.read_settings().await?;
         for round in (0..ROUNDS).map(|number| number * rounds() / ROUNDS) {
             println!("  round {round}");
             let mut changes = changes(round)?;
             changes.retain(|change| is_tried(change, settings.active_profile()));
-            let (changes, plan) = plan(&settings, changes, port)?;
+            let (changes, plan) = plan(&settings, changes, interface)?;
             let file = like_new.folder.join(format!("round {round}.d750"));
             let _report = like_new
                 .tm_d750
@@ -37,8 +38,8 @@ async fn every_profile_keeps_its_settings() -> TestResult {
     .await
 }
 
-/// Whether the radio stays as it is in use: silent, in its profile, and at this port.
-/// A profile that is not in use can have every value.
+/// Whether the radio stays as it is in use: silent, in its profile, and connected. A
+/// profile that is not in use can have every value.
 fn is_tried(change: &Change, in_use: Profile) -> bool {
     let keeps_the_radio = !matches!(
         change.setting(),

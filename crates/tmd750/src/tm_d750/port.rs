@@ -1,4 +1,4 @@
-//! Opening the ports of the radio, and waiting until it answers.
+//! Connecting to the radio, and waiting until it answers.
 
 use std::io;
 use std::time::Duration;
@@ -9,17 +9,23 @@ use super::{Failure, TmD750, TmD750Error};
 use crate::error::{Error, ProtocolError};
 use crate::radio::readiness::{
     Answer, CloseFailure, ConnectionAttempt, ControlHost, ControlStage, Expectation,
-    READINESS_BUDGET, ReadinessEnding, ReadinessError, ReadinessOutcome, SETTLE, SettleOutcome,
-    await_answer, await_settled,
+    READINESS_BUDGET, ReadinessEnding, ReadinessError, ReadinessOutcome, SettleOutcome,
+    await_answer, await_settled, settle_time, unless_cancelled,
 };
 use crate::radio::session::{SessionExit, SessionStep};
 use crate::radio::{Identity, Radio};
-use crate::transport::{SerialCandidate, UsbRole};
+use crate::transport::{Endpoint, Interface};
 use crate::types::DvGatewayMode;
 
 /// How long a call waits for a radio that an earlier one left in programming mode.
 /// One that is turned off and on answers within this time.
 const POWER_CYCLE_BUDGET: Duration = Duration::from_secs(30);
+
+/// How long a call waits for the end of the last connection over Bluetooth. A
+/// connection that was only dropped ends a moment later.
+const BLUETOOTH_RELEASE: Duration = Duration::from_secs(3);
+/// How often it tries meanwhile.
+const RELEASE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// What is known about the radio before a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +44,7 @@ pub(super) enum Condition {
 
 /// How to wait for the radio.
 struct Patience {
-    /// How long to wait before looking for its port.
+    /// How long to wait before looking for it.
     first_wait: Duration,
     /// How long to try after that.
     budget: Duration,
@@ -66,6 +72,10 @@ fn can_be_starting(failure: &Failure) -> bool {
         Failure::PortInUse { .. }
         | Failure::PortUnsteady(_)
         | Failure::Stopped
+        | Failure::Bluetooth {
+            source: TransportError::BluetoothUnsupported,
+            ..
+        }
         | Failure::Radio(
             Error::ModemOnThisPort | Error::Protocol(ProtocolError::UnexpectedIdentity { .. }),
         ) => false,
@@ -74,8 +84,24 @@ fn can_be_starting(failure: &Failure) -> bool {
     }
 }
 
+/// Whether another connection is the reason of `error`.
+fn is_in_use(error: &TransportError) -> bool {
+    match error {
+        // The system can report a port in use as one that is not there.
+        TransportError::Open { source, .. } => matches!(
+            source.kind(),
+            io::ErrorKind::ResourceBusy | io::ErrorKind::NotFound
+        ),
+        TransportError::BluetoothHelper { source, .. } => {
+            source.kind() == io::ErrorKind::WouldBlock
+        }
+        TransportError::RfcommConnect(source) => source.kind() == io::ErrorKind::ResourceBusy,
+        _ => false,
+    }
+}
+
 impl<H: ControlHost> TmD750<H> {
-    /// Open the port in use for what `stage` says, and check that a TM-D750 answers.
+    /// Connect to the radio for what `stage` says, and check that a TM-D750 answers.
     ///
     /// Before that it waits for the session of a call that was dropped, for a radio
     /// that is starting, and until the panel's port is steady if that is needed.
@@ -102,7 +128,7 @@ impl<H: ControlHost> TmD750<H> {
                     Patience::for_any_radio(READINESS_BUDGET)
                 }
                 Condition::Restarts => Patience {
-                    first_wait: SETTLE,
+                    first_wait: settle_time(&self.endpoint),
                     identity: self.identity.clone(),
                     ..Patience::for_any_radio(READINESS_BUDGET)
                 },
@@ -133,62 +159,84 @@ impl<H: ControlHost> TmD750<H> {
             self.steady(endpoint).await?
         };
         let endpoint = self.endpoint.clone();
-        self.open_port(&endpoint).await
+        self.open_at(&endpoint).await
     }
 
-    /// Open one of the radio's ports, and check that a TM-D750 answers there.
-    async fn open_port(
+    /// Connect to the radio at `endpoint`, and check that a TM-D750 answers there.
+    pub(super) async fn open_at(
         &mut self,
-        endpoint: &SerialCandidate,
+        endpoint: &Endpoint,
     ) -> Result<(Radio<H::Connection>, Identity), Failure> {
-        let mut radio = Radio::new(self.open_silently(endpoint)?);
-        match radio.identify_or_end_kiss().await {
-            Ok(identity) => Ok((radio, identity)),
-            Err(error) => {
-                let _closed = self.close(radio.into_transport()).await;
-                Err(Failure::Radio(error))
+        let mut radio = Radio::new(self.open_silently(endpoint).await?);
+        let asked = unless_cancelled(radio.identify_or_end_kiss(), self.stop.flag()).await;
+        let failure = match asked {
+            Some(Ok(identity)) => return Ok((radio, identity)),
+            Some(Err(error)) => Failure::Radio(error),
+            None => self.stopped(),
+        };
+        let _closed = self.close(radio.into_transport()).await;
+        Err(failure)
+    }
+
+    /// Connect to the radio at `endpoint`, and send nothing.
+    pub(super) async fn open_silently(
+        &mut self,
+        endpoint: &Endpoint,
+    ) -> Result<H::Connection, Failure> {
+        let mut waited = Duration::ZERO;
+        loop {
+            let opening = self.host.open(endpoint, self.baud);
+            let Some(opened) = unless_cancelled(opening, self.stop.flag()).await else {
+                return Err(self.stopped());
+            };
+            match opened {
+                Err(error)
+                    if endpoint.uses_bluetooth()
+                        && is_in_use(&error)
+                        && waited < BLUETOOTH_RELEASE =>
+                {
+                    self.host.wait(RELEASE_INTERVAL).await;
+                    waited += RELEASE_INTERVAL;
+                }
+                Err(error) => return Err(self.not_opened(endpoint, error)),
+                Ok(connection) => return Ok(connection),
             }
         }
     }
 
-    /// Open one of the radio's ports, and send nothing.
-    pub(super) fn open_silently(
-        &mut self,
-        endpoint: &SerialCandidate,
-    ) -> Result<H::Connection, Failure> {
-        let opened = self.host.open(endpoint, self.baud);
-        opened.map_err(|error| self.not_opened(endpoint, error))
-    }
-
-    /// Why the port `endpoint` did not open.
-    fn not_opened(&mut self, endpoint: &SerialCandidate, error: TransportError) -> Failure {
-        let port = endpoint.path.clone();
+    /// Why the radio was not reached at `endpoint`.
+    fn not_opened(&mut self, endpoint: &Endpoint, error: TransportError) -> Failure {
+        let port = endpoint.name().to_owned();
+        let is_missing = endpoint.serial().is_some_and(|port| {
+            let listed = self.host.enumerate();
+            listed.is_ok_and(|listed| !listed.contains(port))
+        });
+        if is_missing {
+            return Failure::PortMissing { port };
+        }
+        if is_in_use(&error) {
+            return if endpoint.interface() == self.endpoint.interface() {
+                Failure::PortInUse { port }
+            } else {
+                Failure::OtherPortInUse { port }
+            };
+        }
+        if endpoint.uses_bluetooth() {
+            return Failure::Bluetooth {
+                radio: port,
+                source: error,
+            };
+        }
         let source = match error {
             TransportError::Open { source, .. } => source,
             error => io::Error::other(error),
         };
-        let is_listed = self
-            .host
-            .enumerate()
-            .map_or(true, |ports| ports.contains(endpoint));
-        let is_other = endpoint.usb_role() != self.endpoint.usb_role();
-        match source.kind() {
-            _ if !is_listed => Failure::PortMissing { port },
-            // The system can report a port in use as one that is not there.
-            io::ErrorKind::ResourceBusy | io::ErrorKind::NotFound if is_other => {
-                Failure::OtherPortInUse { port }
-            }
-            io::ErrorKind::ResourceBusy | io::ErrorKind::NotFound => Failure::PortInUse { port },
-            _ => Failure::Port { port, source },
-        }
+        Failure::Port { port, source }
     }
 
     /// `endpoint`, after waiting until it stays if the radio has started since the
     /// last time.
-    pub(super) async fn steady(
-        &mut self,
-        endpoint: SerialCandidate,
-    ) -> Result<SerialCandidate, Failure> {
+    pub(super) async fn steady(&mut self, endpoint: Endpoint) -> Result<Endpoint, Failure> {
         if self.is_steady {
             return Ok(endpoint);
         }
@@ -197,15 +245,18 @@ impl<H: ControlHost> TmD750<H> {
 
     /// Wait until `endpoint` stays, if it is the panel's port, and return where it is
     /// then.
-    async fn settle(&mut self, endpoint: SerialCandidate) -> Result<SerialCandidate, Failure> {
-        if endpoint.usb_role() == Some(UsbRole::OperationPanel) {
+    async fn settle(&mut self, endpoint: Endpoint) -> Result<Endpoint, Failure> {
+        let Some(port) = endpoint.serial() else {
+            return Ok(endpoint);
+        };
+        if endpoint.interface() == Some(Interface::PanelUsb) {
             self.observer.step(SessionStep::Settling);
         }
-        let report = await_settled(&mut self.host, &endpoint, self.stop.flag()).await;
+        let report = await_settled(&mut self.host, port, self.stop.flag()).await;
         match report.outcome {
             SettleOutcome::Settled => {
                 self.is_steady = true;
-                Ok(report.endpoint)
+                Ok(report.endpoint.into())
             }
             SettleOutcome::NotRequired => Ok(endpoint),
             SettleOutcome::Cancelled => Err(self.stopped()),
@@ -224,7 +275,7 @@ impl<H: ControlHost> TmD750<H> {
         gateway: Option<DvGatewayMode>,
     ) -> Result<(), Failure> {
         let patience = Patience {
-            first_wait: SETTLE,
+            first_wait: settle_time(&self.endpoint),
             budget: READINESS_BUDGET,
             identity: Some(identity),
             gateway,
@@ -317,73 +368,6 @@ impl<H: ControlHost> TmD750<H> {
                 self.condition = Condition::Stuck;
             }
         }
-    }
-
-    /// Open the other USB port of the radio, so that no other program can send
-    /// anything there meanwhile. Nothing is sent on it here either.
-    ///
-    /// `None` when there is none, or when it can belong to another radio.
-    pub(super) fn hold_other_port(&mut self) -> Result<Option<H::Connection>, Failure> {
-        let ports = self.host.enumerate().unwrap_or_default();
-        let role = self.endpoint.usb_role();
-        let is_alone = ports.iter().filter(|port| port.usb_role() == role).count() <= 1;
-        let Some(other) = self.other_port_among(&ports).filter(|_| is_alone) else {
-            return Ok(None);
-        };
-        self.host.stage(ControlStage::OtherPort);
-        match self.open_silently(&other) {
-            Ok(connection) => Ok(Some(connection)),
-            Err(Failure::PortMissing { .. }) => Ok(None),
-            Err(failure) => Err(failure),
-        }
-    }
-
-    /// The only port that can be the radio's other USB port.
-    pub(super) fn other_port(&mut self) -> Option<SerialCandidate> {
-        let ports = self.host.enumerate().unwrap_or_default();
-        self.other_port_among(&ports)
-    }
-
-    /// The only port among `ports` that can be the other one of this radio.
-    fn other_port_among(&self, ports: &[SerialCandidate]) -> Option<SerialCandidate> {
-        let role = match self.endpoint.usb_role() {
-            Some(UsbRole::MainUnit) => UsbRole::OperationPanel,
-            _ => UsbRole::MainUnit,
-        };
-        let mut found = ports.iter().filter(|port| port.usb_role() == Some(role));
-        match (found.next(), found.next()) {
-            (Some(port), None) => Some(port.clone()),
-            _ => None,
-        }
-    }
-
-    /// Close `radio`, and open the other USB port of the same radio.
-    ///
-    /// `None` when there is no such port. The serial number tells whether the same
-    /// radio is there.
-    pub(super) async fn reopen_at_other_port(
-        &mut self,
-        mut radio: Radio<H::Connection>,
-    ) -> Result<Option<Radio<H::Connection>>, Failure> {
-        let other = self.other_port();
-        let serial = match &other {
-            Some(_) => radio.get_serial_information().await.ok(),
-            None => None,
-        };
-        self.close(radio.into_transport()).await?;
-        let (Some(other), Some(serial)) = (other, serial) else {
-            return Ok(None);
-        };
-        self.check_stop()?;
-        let other = self.steady(other).await?;
-        self.host.stage(ControlStage::Commands);
-        let (mut radio, _identity) = self.open_port(&other).await?;
-        let found = radio.get_serial_information().await;
-        if found.is_ok_and(|found| found == serial) {
-            return Ok(Some(radio));
-        }
-        self.close(radio.into_transport()).await?;
-        Ok(None)
     }
 
     /// Close a connection that is not needed any more.

@@ -22,22 +22,28 @@
 //! | To | Use |
 //! |---|---|
 //! | find the port | [`discover_serial`], [`named_port`] |
-//! | find the radio among the paired Bluetooth devices | [`bluetooth`] |
+//! | connect over Bluetooth | [`RadioPort::connect`] with an [`Endpoint`], and [`bluetooth`] to find the radio among the paired devices |
 //! | find the port again after the radio was gone from USB | [`readiness`](crate::radio::readiness), or [`reenumeration`] |
 //!
-//! The main unit and the operation panel each have a USB port, and the radio
-//! takes commands on both. The USB ids tell which port is which. That the radio
-//! is a TM-D750 is only certain after
+//! The main unit and the operation panel each have a USB port, and the panel has
+//! Bluetooth. The radio takes commands on all three. The USB ids tell which port is
+//! which. That the radio is a TM-D750 is only certain after
 //! [`Radio::identify`](crate::Radio::identify), which asks it.
 
 use std::num::NonZeroU32;
 
-use kenwood_transport::serial::{
-    CloseMode, FlowControl, LineState, SerialOptions, SerialTransport,
-};
-use kenwood_transport::{Transport, TransportError};
+use kenwood_transport::TransportError;
+
+pub use endpoint::{Endpoint, Interface};
+pub use port::RadioPort;
+#[cfg(all(feature = "bluetooth", target_os = "macos"))]
+pub(crate) use port::paired_devices;
 
 pub mod bluetooth;
+mod endpoint;
+#[cfg(test)]
+pub(crate) mod fixture;
+mod port;
 pub mod reenumeration;
 
 /// The USB vendor id of JVCKENWOOD.
@@ -189,69 +195,6 @@ pub fn prioritize(candidates: Vec<SerialCandidate>) -> Vec<SerialCandidate> {
     tmd750.into_iter().chain(kenwood).chain(other).collect()
 }
 
-/// An open serial port of the radio, with the settings that the radio needs: flow
-/// control with RTS and CTS, and DTR and RTS switched on.
-///
-/// [`TmD750`](crate::TmD750) opens the ports of the radio as this type.
-///
-/// [`Transport::reopen`] returns [`TransportError::ReopenUnsupported`]: when a
-/// port comes back, another device can have its path. Open it anew, and
-/// [identify](crate::Radio::identify) the radio again.
-#[derive(Debug)]
-pub struct RadioPort {
-    inner: SerialTransport,
-}
-
-impl RadioPort {
-    /// Open the port at `path`.
-    ///
-    /// This blocks the thread until the operating system has opened the port. It
-    /// sends nothing to the radio.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TransportError::Open`] when the port does not open or does not
-    /// take the settings, and outside a Tokio runtime.
-    ///
-    /// # Panics
-    ///
-    /// Panics in a Tokio runtime that was built without I/O.
-    pub fn open(path: &str, baud: NonZeroU32) -> Result<Self, TransportError> {
-        Ok(Self {
-            inner: SerialTransport::open(path, serial_options(baud))?,
-        })
-    }
-}
-
-impl Transport for RadioPort {
-    async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
-        self.inner.write(data).await
-    }
-
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
-        self.inner.read(buffer).await
-    }
-
-    async fn close(&mut self) -> Result<(), TransportError> {
-        self.inner.close().await
-    }
-
-    fn set_baud_rate(&mut self, baud: NonZeroU32) -> Result<(), TransportError> {
-        self.inner.set_baud_rate(baud)
-    }
-}
-
-/// The settings that the radio needs.
-const fn serial_options(baud: NonZeroU32) -> SerialOptions {
-    SerialOptions {
-        baud,
-        flow_control: FlowControl::Hardware,
-        dtr: LineState::Assert,
-        rts: LineState::Assert,
-        close_mode: CloseMode::Shutdown,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,25 +304,9 @@ mod tests {
     }
 
     #[test]
-    fn hardware_serial_settings_are_pinned() {
-        let options = serial_options(DEFAULT_BAUD);
-        assert_eq!(DEFAULT_BAUD.get(), 9600);
-        assert_eq!(options.baud, DEFAULT_BAUD);
-        assert!(matches!(options.flow_control, FlowControl::Hardware));
-        assert!(matches!(options.dtr, LineState::Assert));
-        assert!(matches!(options.rts, LineState::Assert));
-        assert!(matches!(options.close_mode, CloseMode::Shutdown));
+    fn the_product_ids_are_pinned() {
         assert_eq!(TMD750_MAIN_PID, 0x9030);
         assert_eq!(TMD750_PANEL_PID, 0x9032);
         assert_eq!(TMD750_MSC_PID, 0x9033);
-    }
-
-    #[test]
-    fn open_without_a_runtime_is_a_typed_error() {
-        let result = RadioPort::open("/dev/tmd750-test", DEFAULT_BAUD);
-        assert!(
-            matches!(result, Err(TransportError::Open { .. })),
-            "{result:?}"
-        );
     }
 }

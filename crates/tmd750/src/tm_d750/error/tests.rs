@@ -1,13 +1,18 @@
 use std::error::Error as _;
+use std::io;
 use std::time::Duration;
 
+use kenwood_transport::TransportError;
+
 use super::*;
-use crate::error::McpWriteOperation;
+use crate::error::{Error, McpError, McpWriteOperation};
 use crate::memory::configuration::fixture::identity;
 use crate::radio::McpJournal;
+use crate::radio::readiness::ReadinessError;
+use crate::radio::session::SessionExit;
 use crate::settings::fixture::{factory, stored};
 use crate::settings::{Setting, Settings};
-use crate::types::{Address, DvGatewayMode, Page, Profile};
+use crate::types::{Address, DvGatewayMode, Page, Profile, ResetKind};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -162,7 +167,7 @@ fn a_radio_that_is_not_back_is_described_in_plain_words() -> TestResult {
         ),
         (
             ReadinessError::Enumeration(refused()),
-            "the USB ports were not listed: failed to open serial port at COM5: \
+            "the ports of the computer were not listed: failed to open serial port at COM5: \
              permission denied",
             "",
         ),
@@ -228,6 +233,49 @@ fn a_port_that_does_not_open_is_named() {
         ),
     ] {
         assert_eq!(TmD750Error::from(failure).to_string(), text);
+    }
+}
+
+/// What to do depends on whether the program can connect over Bluetooth at all.
+#[test]
+fn a_radio_that_is_not_reached_over_bluetooth_is_named() {
+    let address = "00-11-22-33-44-55";
+    for (source, text) in [
+        (
+            TransportError::RfcommConnect(io::Error::other("the host is down")),
+            "the radio at 00-11-22-33-44-55 was not reached over Bluetooth: RFCOMM connection \
+             failed: the host is down; nothing was changed; check that the radio is on and near, \
+             that Bluetooth is on in its Menu 930, and that it is still paired",
+        ),
+        (
+            TransportError::BluetoothUnsupported,
+            "the radio at 00-11-22-33-44-55 was not reached over Bluetooth: this program has no \
+             Bluetooth connections; nothing was changed; the feature bluetooth of kenwood-tmd750 \
+             adds them on macOS and Linux, and on Windows the radio has a COM port for TmD750::at",
+        ),
+    ] {
+        let failure = Failure::Bluetooth {
+            radio: address.to_owned(),
+            source,
+        };
+        assert_eq!(TmD750Error::from(failure).to_string(), text);
+    }
+}
+
+#[test]
+fn a_reset_that_would_unpair_the_computer_says_where_to_do_it() {
+    for (kind, name) in [
+        (ResetKind::Partial, "partial reset"),
+        (ResetKind::Full, "full reset"),
+    ] {
+        assert_eq!(
+            TmD750Error::from(Failure::Unpairs { kind }).to_string(),
+            format!(
+                "a {name} also erases the paired devices of the radio, so this computer could not \
+                 reach it over Bluetooth any more; nothing was changed; do it at a USB port of the \
+                 radio"
+            )
+        );
     }
 }
 

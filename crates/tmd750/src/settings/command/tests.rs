@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
-use kenwood_transport::{MockTransport, TransportError};
+use kenwood_transport::MockTransport;
 
 use super::*;
 use crate::settings::fixture::factory;
+use crate::transport::fixture::Rfcomm;
 use crate::types::Profile;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -218,11 +219,13 @@ async fn what_the_radio_cannot_do_sends_nothing() -> TestResult {
     let cases = [
         (
             vec![Setting::VoxGain.to(1)?, Setting::BeepVolume.to(1)?],
-            "Menu 921 Beep Volume has no command; TmD750 reads and changes it in programming mode",
+            "the radio has no command for Menu 921 Beep Volume; \
+             use TmD750::change_settings or TmD750::read_settings, which use programming mode",
         ),
         (
             vec![Setting::VoxGain.to(1)?.in_profile(Profile::Pm1)],
-            "a command reaches the profile in use; TmD750 changes Menu 151 VOX Gain in another",
+            "a command changes Menu 151 VOX Gain only in the profile in use; \
+             use TmD750::change_settings for another one",
         ),
         (
             vec![Setting::Vox.to("On (Data)")?],
@@ -245,55 +248,18 @@ async fn what_the_radio_cannot_do_sends_nothing() -> TestResult {
     Ok(())
 }
 
-/// The same connection, given to the library as one over Bluetooth.
-fn over_bluetooth(radio: Radio<MockTransport>) -> [Radio<MockTransport>; 2] {
-    let since_exit = std::time::Duration::ZERO;
-    [
-        Radio::new_bluetooth(radio.into_transport()),
-        Radio::new_bluetooth_after_exit(MockTransport::new(), since_exit),
-    ]
-}
-
-/// A connection that says by itself that it uses Bluetooth.
-#[derive(Debug)]
-struct Rfcomm(MockTransport);
-
-impl Transport for Rfcomm {
-    fn uses_bluetooth(&self) -> bool {
-        true
-    }
-
-    async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
-        self.0.write(data).await
-    }
-
-    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
-        self.0.read(buffer).await
-    }
-
-    async fn close(&mut self) -> Result<(), TransportError> {
-        self.0.close().await
-    }
+/// The same connection as one over Bluetooth.
+fn over_bluetooth(radio: Radio<MockTransport>) -> Radio<Rfcomm> {
+    Radio::new(Rfcomm(radio.into_transport()))
 }
 
 #[tokio::test]
 async fn bluetooth_stays_on_while_it_carries_the_connection() -> TestResult {
     let off = || Setting::Bluetooth.to("Off");
-    for mut radio in over_bluetooth(radio(false, &[])) {
-        let refused = radio
-            .set_settings([Setting::VoxGain.to(5)?, off()?.allow_transmit()])
-            .await;
-        assert_eq!(
-            refused.map_err(|error| error.to_string()).err().as_deref(),
-            Some(
-                "Menu 930 Bluetooth: with Off the computer can lose the radio until this is \
-                 changed back at the radio; Change::allow_disconnect accepts that"
-            )
-        );
-        radio.into_transport().assert_complete();
-    }
-    let mut native = Radio::new(Rfcomm(MockTransport::new()));
-    let refused = native.set_settings([off()?]).await;
+    let mut refusing = over_bluetooth(radio(false, &[]));
+    let refused = refusing
+        .set_settings([Setting::VoxGain.to(5)?, off()?.allow_transmit()])
+        .await;
     assert!(
         matches!(
             refused,
@@ -304,7 +270,14 @@ async fn bluetooth_stays_on_while_it_carries_the_connection() -> TestResult {
         ),
         "{refused:?}"
     );
-    native.into_transport().0.assert_complete();
+    assert_eq!(
+        refused.map_err(|error| error.to_string()).err().as_deref(),
+        Some(
+            "Menu 930 Bluetooth: with Off the computer can lose the radio until this is \
+             changed back at the radio; Change::allow_disconnect accepts that"
+        )
+    );
+    refusing.into_transport().0.assert_complete();
 
     // With the permission it goes out, after what else is to be changed.
     let script = [
@@ -316,12 +289,12 @@ async fn bluetooth_stays_on_while_it_carries_the_connection() -> TestResult {
         ("BT 0", "BT 0"),
         ("BT", "BT 0"),
     ];
-    let [mut allowed, _] = over_bluetooth(radio(true, &script));
+    let mut allowed = over_bluetooth(radio(true, &script));
     let report = allowed
         .set_settings([off()?.allow_disconnect(), Setting::VoxGain.to(5)?])
         .await?;
     assert_eq!(report.changed().len(), 2, "{report}");
-    allowed.into_transport().assert_complete();
+    allowed.into_transport().0.assert_complete();
 
     // Over USB it needs none.
     let script = [("BT", "BT 1"), ("--", ""), ("BT 0", "BT 0"), ("BT", "BT 0")];

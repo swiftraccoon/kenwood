@@ -1,4 +1,4 @@
-use std::time::Duration;
+//! KISS mode in one call.
 
 use ax25_codec::Ax25Packet;
 use kiss_link::Received;
@@ -7,11 +7,8 @@ use tokio::time::timeout;
 use super::*;
 use crate::tm_d750::simulator::KISS;
 
-/// A radio at both of its USB ports, whose Menu 984 names `kiss_port`, or
-/// Bluetooth.
-fn with_both_ports(
-    kiss_port: Option<UsbRole>,
-) -> Result<TmD750<Computer>, Box<dyn std::error::Error>> {
+/// A radio at both of its USB ports, whose Menu 984 names `kiss_port`.
+fn with_both_ports(kiss_port: Interface) -> Result<TmD750<Computer>, Box<dyn std::error::Error>> {
     let computer = both()?;
     computer.machine().kiss_port = kiss_port;
     Ok(found(computer)?)
@@ -25,19 +22,19 @@ fn tnc(radio: &TmD750<Computer>) -> (u8, u8) {
 #[tokio::test(start_paused = true)]
 async fn packets_go_over_the_port_that_the_menu_names() -> TestResult {
     let sent = Ax25Packet::from_text(b"W1AW>APZ001:>Hello")?;
-    for (kiss_port, opens) in [(UsbRole::MainUnit, 1), (UsbRole::OperationPanel, 2)] {
-        let mut radio = with_both_ports(Some(kiss_port))?;
+    for (kiss_port, opens) in [(Interface::MainUnitUsb, 1), (Interface::PanelUsb, 2)] {
+        let mut radio = with_both_ports(kiss_port)?;
         let mut kiss = radio.enter_kiss(Band::B).await?;
-        assert_eq!(tnc(&radio), (KISS, 1), "{kiss_port:?}");
+        assert_eq!(tnc(&radio), (KISS, 1), "{kiss_port}");
         let counts = opens_and_closes(&radio);
-        assert_eq!(counts, (opens, opens - 1), "{kiss_port:?}: one is open");
+        assert_eq!(counts, (opens, opens - 1), "{kiss_port}: one is open");
         kiss.send_packet(&sent).await?;
         // The simulated radio repeats a packet, if it has it whole.
         let received = timeout(Duration::from_secs(1), kiss.receive()).await??;
-        assert_eq!(received, Received::Packet(sent.clone()), "{kiss_port:?}");
+        assert_eq!(received, Received::Packet(sent.clone()), "{kiss_port}");
 
         let mut control = kiss.exit().await?;
-        assert_eq!(tnc(&radio), (0, 0), "{kiss_port:?}: off, and band A again");
+        assert_eq!(tnc(&radio), (0, 0), "{kiss_port}: off, and band A again");
         let _identity = control.identify().await?;
     }
     Ok(())
@@ -46,8 +43,8 @@ async fn packets_go_over_the_port_that_the_menu_names() -> TestResult {
 #[tokio::test(start_paused = true)]
 async fn a_kiss_port_that_is_not_connected_is_an_error() -> TestResult {
     let mut only_main = fresh()?;
-    only_main.host().machine().kiss_port = Some(UsbRole::OperationPanel);
-    let mut bluetooth = with_both_ports(None)?;
+    only_main.host().machine().kiss_port = Interface::PanelUsb;
+    let mut bluetooth = with_both_ports(Interface::Bluetooth)?;
     for (radio, opens) in [(&mut only_main, 1), (&mut bluetooth, 2)] {
         let error = failed(radio.enter_kiss(Band::B).await)?;
         assert!(
@@ -63,7 +60,7 @@ async fn a_kiss_port_that_is_not_connected_is_an_error() -> TestResult {
 
 #[tokio::test(start_paused = true)]
 async fn a_radio_that_transmits_refuses_and_nothing_is_changed() -> TestResult {
-    let mut radio = with_both_ports(Some(UsbRole::MainUnit))?;
+    let mut radio = with_both_ports(Interface::MainUnitUsb)?;
     set_fault(&radio, Fault::Transmits);
     let _none = radio.host().machine().readings.insert("MD 0", "MD 0,0");
     let error = failed(radio.enter_kiss(Band::A).await)?;
@@ -82,7 +79,7 @@ async fn a_radio_that_transmits_refuses_and_nothing_is_changed() -> TestResult {
 async fn another_radio_at_the_other_port_is_left_alone() -> TestResult {
     let not_set = "AE \u{7f},\u{7f}";
     for (main, panel, opens) in [("AE A1234567,K01", "B7654321", 2), (not_set, "A1234567", 1)] {
-        let mut radio = with_both_ports(Some(UsbRole::OperationPanel))?;
+        let mut radio = with_both_ports(Interface::PanelUsb)?;
         radio.host().machine().panel_serial = panel;
         let _before = radio.host().machine().readings.insert("AE", main);
         let error = failed(radio.enter_kiss(Band::A).await)?;
@@ -98,7 +95,7 @@ async fn another_radio_at_the_other_port_is_left_alone() -> TestResult {
 
 #[tokio::test(start_paused = true)]
 async fn after_a_lost_connection_kiss_mode_may_be_on() -> TestResult {
-    let mut radio = with_both_ports(Some(UsbRole::MainUnit))?;
+    let mut radio = with_both_ports(Interface::MainUnitUsb)?;
     set_fault(&radio, Fault::BreakEnteringKiss);
     let error = failed(radio.enter_kiss(Band::A).await)?;
     assert!(
@@ -116,7 +113,7 @@ async fn after_a_lost_connection_kiss_mode_may_be_on() -> TestResult {
 /// since.
 #[tokio::test(start_paused = true)]
 async fn the_panel_has_to_be_steady_before_kiss_mode() -> TestResult {
-    let mut radio = with_both_ports(Some(UsbRole::OperationPanel))?;
+    let mut radio = with_both_ports(Interface::PanelUsb)?;
     let _settings = radio.read_settings().await?;
     let _status = radio.read_status().await?;
     let before = radio.host().now();

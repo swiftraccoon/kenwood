@@ -15,6 +15,7 @@ pub(crate) mod one_call;
 pub(crate) mod records;
 pub(crate) mod rounds;
 pub(crate) mod steps;
+pub(crate) mod tasks;
 pub(crate) mod tuning;
 pub(crate) mod values;
 

@@ -33,9 +33,8 @@
 //! port of the main unit, the USB port of the panel, or Bluetooth. All other
 //! ports go on to take commands.
 //!
-//! [`TmD750::enter_kiss`] opens the right USB port by itself. For Bluetooth,
-//! open the connection, give it to [`Radio::new_bluetooth`], and call
-//! [`Radio::enter_kiss`].
+//! [`TmD750::enter_kiss`] finds the right one of the ports that are connected. On a
+//! connection of your own, call [`Radio::enter_kiss`].
 //!
 //! To give the packets to another program, and go on with commands here, connect
 //! that program to the port of Menu 984, and call
@@ -173,7 +172,6 @@ pub struct KissSession<T: Transport + 'static = RadioPort> {
 struct Kept {
     timeout: Option<Duration>,
     identity: Option<Identity>,
-    over_bluetooth: bool,
     output: VecDeque<PcOutput>,
 }
 
@@ -457,7 +455,6 @@ impl<T: Transport + 'static> Radio<T> {
             kept: Kept {
                 timeout: self.timeout,
                 identity: self.identity,
-                over_bluetooth: self.over_bluetooth,
                 output: self.output,
             },
         })
@@ -649,8 +646,9 @@ impl<T: Transport> Radio<T> {
     fn after_kiss(transport: T, kept: Kept) -> Self {
         let mut radio = Self::new(transport);
         radio.timeout = kept.timeout;
+        // The connection is not new, and the radio has answered on it.
+        radio.next_reply_timeout = None;
         radio.identity = kept.identity;
-        radio.over_bluetooth = kept.over_bluetooth;
         radio.output = kept.output;
         radio.protocol_state = ProtocolState::CatUncertain;
         radio

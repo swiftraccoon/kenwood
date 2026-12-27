@@ -2,11 +2,13 @@
 
 use std::path::Path;
 
+use super::backup::pages_with;
 use super::port::Condition;
-use super::{Access, Failure, TmD750, TmD750Error, Written, pages_with};
+use super::{Failure, TmD750, TmD750Error, Written};
 use crate::error::{Error, ProtocolError};
 use crate::memory::{Configuration, MemoryPart};
 use crate::radio::readiness::{ControlHost, ControlStage};
+use crate::radio::session::Access;
 use crate::types::ResetKind;
 
 impl<H: ControlHost> TmD750<H> {
@@ -54,16 +56,23 @@ impl<H: ControlHost> TmD750<H> {
     /// leave the start-up pictures alone, but whether the panel of a radio does so too
     /// is not known.
     ///
+    /// Over Bluetooth only a VFO reset is possible. After the others this computer would
+    /// not be paired with the radio any more.
+    ///
     /// # Errors
     ///
     /// Returns [`TmD750Error`]. [`TmD750Error::written`] tells whether the radio was
     /// reset. It is [`Written::Partly`] when the radio did not answer the command and
-    /// its port stayed.
+    /// its port stayed. [`Failure::Unpairs`] refuses a reset over Bluetooth before
+    /// anything is sent.
     pub async fn reset(
         &mut self,
         backup: impl AsRef<Path>,
         kind: ResetKind,
     ) -> Result<Configuration, TmD750Error> {
+        if self.endpoint.uses_bluetooth() && kind != ResetKind::Vfo {
+            return Err(Failure::Unpairs { kind }.into());
+        }
         let file = backup.as_ref().to_owned();
         durable_file::check_new(&file).map_err(Failure::from)?;
         let parts: &[MemoryPart] = match kind {

@@ -12,6 +12,10 @@ repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
 description = "Async Rust library for the Kenwood TM-D750: settings by menu number and name, CAT control, memory channels, backup and restore, D-STAR and microSD files"
 
+[features]
+# Connecting to a paired radio over the Bluetooth of macOS and Linux.
+bluetooth = ["kenwood-transport/native-bluetooth"]
+
 [dependencies]
 # The packets that the radio passes on.
 ax25-codec = { path = "../ax25-codec" }
@@ -43,6 +47,10 @@ mcp-d75-extract = { path = "../mcp-d75-extract" }
 proptest = "1.12.0"
 # A clock that tests move, for deadlines and pauses, and Ctrl-C in the examples.
 tokio = { version = "1.54.1", features = ["signal", "test-util"] }
+
+[[example]]
+name = "over_bluetooth"
+required-features = ["bluetooth"]
 
 [lints]
 workspace = true

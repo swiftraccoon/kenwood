@@ -18,7 +18,7 @@ use kenwood_tmd750::memory::voice_message::VoiceMessages;
 use kenwood_tmd750::memory::{AccessPointList, MyCallsignList, PairedDeviceList, StartupPicture};
 use kenwood_tmd750::radio::readiness::{SystemControlHost, await_settled, verify_readiness};
 use kenwood_tmd750::settings::Settings;
-use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort, discover_serial};
+use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort};
 use kenwood_tmd750::types::{CatMemoryChannelRecord, DstarSlot, MemoryChannelAddress};
 use kenwood_tmd750::{
     Channels, Configuration, McpProbeOutcome, MemoryPart, Profile, Radio, StoredChannel,
@@ -190,17 +190,15 @@ fn every_list_is_readable(memory: &Configuration, findings: &mut Findings) -> Te
 #[ignore = "needs a connected TM-D750"]
 async fn the_radio_returns_after_a_probe() -> TestResult {
     let _turn = turn().await;
-    let port = connected()?.port().to_owned();
-    let mut ports = discover_serial()?.into_iter();
-    let port = ports
-        .find(|found| found.path == port)
-        .ok_or("the port is gone")?;
+    let endpoint = connected()?.endpoint().clone();
     let cancelled = AtomicBool::new(false);
     let mut host = SystemControlHost::new();
-    let settled = await_settled(&mut host, &port, &cancelled).await;
-    assert!(settled.settled(), "the port comes and goes: {settled:?}");
+    if let Some(port) = endpoint.serial() {
+        let settled = await_settled(&mut host, port, &cancelled).await;
+        assert!(settled.settled(), "the port comes and goes: {settled:?}");
+    }
 
-    let mut radio = Radio::new(RadioPort::open(&port.path, DEFAULT_BAUD)?);
+    let mut radio = Radio::new(RadioPort::connect(&endpoint, DEFAULT_BAUD).await?);
     let identity = radio.identify().await?;
     let probe = radio.probe_mcp(|| false).await;
     radio.into_transport().close().await?;
@@ -211,8 +209,15 @@ async fn the_radio_returns_after_a_probe() -> TestResult {
     );
     assert_eq!(probe.identity.as_ref(), Some(&identity), "the same radio");
 
-    let returned =
-        verify_readiness(&mut host, &port, DEFAULT_BAUD, &identity, None, &cancelled).await;
+    let returned = verify_readiness(
+        &mut host,
+        &endpoint,
+        DEFAULT_BAUD,
+        &identity,
+        None,
+        &cancelled,
+    )
+    .await;
     assert!(
         returned.succeeded() && returned.released(),
         "the radio did not return: {returned:?}"

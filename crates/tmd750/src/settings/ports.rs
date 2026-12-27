@@ -4,7 +4,7 @@ use super::Setting;
 use super::change::{Change, Effect};
 use super::plan::{Plan, PlanError};
 use super::view::Settings;
-use crate::transport::UsbRole;
+use crate::transport::Interface;
 use crate::types::Profile;
 
 /// The modes in which a port takes no commands, each with the menu that names
@@ -46,90 +46,101 @@ pub(super) fn effect_of_moving(
     before.and(after)
 }
 
-/// How Menus 982 to 986 call the port. They never name a drive.
-const fn interface(role: UsbRole) -> Option<&'static str> {
-    match role {
-        UsbRole::MainUnit => Some("USB (Main Unit)"),
-        UsbRole::OperationPanel => Some("USB (Panel)"),
-        UsbRole::MassStorage => None,
+/// The setting that ends commands at `interface`, and the value with which it does.
+const fn switch_of(interface: Interface) -> (Setting, &'static str) {
+    match interface {
+        Interface::MainUnitUsb | Interface::PanelUsb => (Setting::UsbFunction, "Mass Storage"),
+        Interface::Bluetooth => (Setting::Bluetooth, "Off"),
     }
 }
 
 impl Settings {
-    /// The setting because of which this USB port takes no commands, as the
-    /// radio is set in the profile in use. `None` for a port that takes them.
+    /// The setting because of which the radio takes no commands at `interface`, as it
+    /// is set in the profile in use. `None` when it takes them there.
     ///
-    /// | Setting | Which port takes no commands |
+    /// | Setting | Where it takes no commands |
     /// |---|---|
-    /// | [`Setting::UsbFunction`] is `Mass Storage` | both, and [`UsbRole::MassStorage`] in any case: the radio is a drive |
-    /// | [`Setting::DvGatewayMode`] is `Terminal Mode` | the one that [`Setting::DvGatewayInterface`] names: it is a modem |
-    /// | [`Setting::DvDataMode`] is on | the one that [`Setting::DvInterface`] names, while a band is in DV or DR mode: the radio transmits what a computer writes there |
+    /// | [`Setting::UsbFunction`] is `Mass Storage` | at both USB ports: the radio is a drive |
+    /// | [`Setting::Bluetooth`] is `Off` | over Bluetooth |
+    /// | [`Setting::DvGatewayMode`] is `Terminal Mode` | where [`Setting::DvGatewayInterface`] says: it is a modem there |
+    /// | [`Setting::DvDataMode`] is on | where [`Setting::DvInterface`] says, while a band is in DV or DR mode: the radio transmits what a computer writes there |
     ///
     /// ```no_run
-    /// use kenwood_tmd750::{Settings, UsbRole};
+    /// use kenwood_tmd750::Settings;
+    /// use kenwood_tmd750::transport::Interface;
     ///
     /// let settings = Settings::from_d750(&std::fs::read("radio.d750")?)?;
-    /// if let Some(setting) = settings.port_taken_by(UsbRole::OperationPanel) {
-    ///     let value = settings.get(setting);
-    ///     println!("the panel takes no commands, because of {setting}: {value}");
+    /// for interface in Interface::ALL {
+    ///     if let Some(setting) = settings.port_taken_by(interface) {
+    ///         let value = settings.get(setting);
+    ///         println!("{interface} takes no commands, because of {setting}: {value}");
+    ///     }
     /// }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///
-    /// A port that carries packets in [KISS mode](crate::radio::kiss) takes no
+    /// Where the radio has packets in [KISS mode](crate::radio::kiss) it takes no
     /// commands either, but that mode is no setting.
     #[must_use]
-    pub fn port_taken_by(&self, role: UsbRole) -> Option<Setting> {
-        let Some(name) = interface(role) else {
-            return Some(Setting::UsbFunction);
-        };
-        if self.get(Setting::UsbFunction) == "Mass Storage" {
-            return Some(Setting::UsbFunction);
+    pub fn port_taken_by(&self, interface: Interface) -> Option<Setting> {
+        let (switch, no_commands) = switch_of(interface);
+        if self.get(switch) == no_commands {
+            return Some(switch);
         }
         MODES
             .into_iter()
             .find(|(mode, named_by)| {
                 self.effect_of(*mode, self.active_profile()).is_some()
-                    && self.get(*named_by) == name
+                    && self.get(*named_by) == interface.menu_value()
             })
             .map(|(mode, _)| mode)
     }
 
-    /// Those of Menus 982 to 986 that name this USB port in the profile in use:
-    /// what the radio uses it for besides commands.
+    /// Those of Menus 982 to 986 that name `interface` in the profile in use: what the
+    /// radio uses it for besides commands.
     ///
     /// Such a menu says where the data goes, not whether any is sent:
     /// [`Setting::GpsPcOutput`] and [`Setting::AprsPcOutput`], for example, turn
     /// the output of the first two on.
-    pub fn port_use(&self, role: UsbRole) -> impl Iterator<Item = Setting> {
-        let name = interface(role);
+    pub fn port_use(&self, interface: Interface) -> impl Iterator<Item = Setting> {
         INTERFACES
             .into_iter()
-            .filter(move |menu| name.is_some_and(|name| self.get(*menu) == name))
+            .filter(move |menu| self.get(*menu) == interface.menu_value())
     }
 
-    /// [`Self::plan`] for a computer that is connected to the USB port `role`. The
-    /// changes also have to allow it when they take this port away from commands.
+    /// [`Self::plan`] for a computer that is connected to `interface`. The changes
+    /// also have to allow it when they end commands there.
     pub(crate) fn plan_at(
         &self,
-        role: Option<UsbRole>,
+        interface: Option<Interface>,
         changes: Vec<Change>,
     ) -> Result<Plan, PlanError> {
-        let effect = Effect::Disconnects;
-        let is_allowed = changes.iter().any(|change| change.allows(effect));
+        let is_allowed = changes
+            .iter()
+            .any(|change| change.allows(Effect::Disconnects));
         let plan = self.plan(changes)?;
-        let taken = |settings: &Self| settings.port_taken_by(role?);
-        if !is_allowed
-            && taken(self).is_none()
-            && let Some(setting) = taken(plan.after())
-        {
-            return Err(PlanError::NotAllowed {
-                setting,
-                value: plan.after().get(setting),
-                effect,
-            });
+        if !is_allowed {
+            self.check_port(interface, plan.after())?;
         }
         Ok(plan)
+    }
+
+    /// Check that the radio still takes commands at `interface` with the settings
+    /// `after`, if it does with these.
+    pub(crate) fn check_port(
+        &self,
+        interface: Option<Interface>,
+        after: &Self,
+    ) -> Result<(), PlanError> {
+        let taken = |settings: &Self| settings.port_taken_by(interface?);
+        match taken(after) {
+            Some(setting) if taken(self).is_none() => Err(PlanError::NotAllowed {
+                setting,
+                value: after.get(setting),
+                effect: Effect::Disconnects,
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// What the radio does with the value of `setting` in `profile` that a
@@ -142,7 +153,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{MenuWritePolicy, menu_field};
+    use crate::memory::restore::{OperatingModes, RestorePlan};
     use crate::settings::fixture::{factory, stored};
 
     type TestError = Box<dyn std::error::Error>;
@@ -153,43 +164,55 @@ mod tests {
         Ok(Settings::new(stored(factory()?.configuration(), changes)?)?)
     }
 
-    /// What takes the port of the main unit and the one of the panel.
-    fn taken(changes: &[Change]) -> Result<[Option<Setting>; 2], TestError> {
+    /// What takes each port, in the order of [`Interface::ALL`].
+    fn taken(changes: &[Change]) -> Result<[Option<Setting>; 3], TestError> {
         let settings = set_to(changes)?;
-        assert_eq!(
-            settings.port_taken_by(UsbRole::MassStorage),
-            Some(Setting::UsbFunction),
-            "a drive takes no commands"
-        );
-        Ok([UsbRole::MainUnit, UsbRole::OperationPanel].map(|role| settings.port_taken_by(role)))
+        Ok(Interface::ALL.map(|interface| settings.port_taken_by(interface)))
     }
 
     #[test]
     fn a_mode_takes_the_port_that_its_menu_names() -> TestResult {
         let gateway = |mode: &str| Setting::DvGatewayMode.to(mode);
-        let modem_at = |port: &str| Setting::DvGatewayInterface.to(port);
-        let data_at = |port: &str| Setting::DvInterface.to(port);
+        let modem_at = |port: Interface| Setting::DvGatewayInterface.to(port.menu_value());
+        let data_at = |port: Interface| Setting::DvInterface.to(port.menu_value());
         let data = Setting::DvDataMode.to("On")?;
         let (terminal, by_gateway) = (gateway("Terminal Mode")?, Some(Setting::DvGatewayMode));
         let by_data = Some(Setting::DvDataMode);
-        assert_eq!(taken(&[])?, [None, None], "a new radio takes commands");
+        let by_switch = Some(Setting::Bluetooth);
+        assert_eq!(
+            taken(&[])?,
+            [None, None, by_switch],
+            "a new radio takes commands on USB"
+        );
+        let bluetooth = Setting::Bluetooth.to("On")?;
         for (changes, expected) in [
-            (vec![terminal.clone()], [None, by_gateway]),
+            (vec![], [None, None, None]),
+            (vec![terminal.clone()], [None, by_gateway, None]),
             (
-                vec![terminal.clone(), modem_at("USB (Main Unit)")?],
-                [by_gateway, None],
+                vec![terminal.clone(), modem_at(Interface::MainUnitUsb)?],
+                [by_gateway, None, None],
             ),
-            (vec![terminal.clone(), modem_at("Bluetooth")?], [None, None]),
-            (vec![gateway("Direct Mode")?], [None, None]),
-            (vec![data.clone()], [by_data, None]),
-            (vec![data.clone(), data_at("USB (Panel)")?], [None, by_data]),
-            (vec![data.clone(), data_at("Bluetooth")?], [None, None]),
-            (vec![data, terminal.clone()], [by_data, by_gateway]),
+            (
+                vec![terminal.clone(), modem_at(Interface::Bluetooth)?],
+                [None, None, by_gateway],
+            ),
+            (vec![gateway("Direct Mode")?], [None, None, None]),
+            (vec![data.clone()], [by_data, None, None]),
+            (
+                vec![data.clone(), data_at(Interface::PanelUsb)?],
+                [None, by_data, None],
+            ),
+            (
+                vec![data.clone(), data_at(Interface::Bluetooth)?],
+                [None, None, by_data],
+            ),
+            (vec![data, terminal.clone()], [by_data, by_gateway, None]),
             (
                 vec![Setting::UsbFunction.to("Mass Storage")?, terminal],
-                [Some(Setting::UsbFunction); 2],
+                [Some(Setting::UsbFunction), Some(Setting::UsbFunction), None],
             ),
         ] {
+            let changes = [vec![bluetooth.clone()], changes].concat();
             assert_eq!(taken(&changes)?, expected, "{changes:?}");
         }
         Ok(())
@@ -197,12 +220,19 @@ mod tests {
 
     #[test]
     fn only_the_profile_in_use_counts() -> TestResult {
-        let terminal = Setting::DvGatewayMode
-            .to("Terminal Mode")?
-            .in_profile(Profile::Pm1);
-        assert_eq!(taken(std::slice::from_ref(&terminal))?, [None, None]);
-        let recalled = [terminal, Setting::ActiveProfile.to("PM1")?];
-        assert_eq!(taken(&recalled)?, [None, Some(Setting::DvGatewayMode)]);
+        let on = [
+            Setting::Bluetooth.to("On")?.in_profile(Profile::PmOff),
+            Setting::Bluetooth.to("Off")?.in_profile(Profile::Pm1),
+            Setting::DvGatewayMode
+                .to("Terminal Mode")?
+                .in_profile(Profile::Pm1),
+        ];
+        assert_eq!(taken(&on)?, [None; 3]);
+        let recalled = [on.to_vec(), vec![Setting::ActiveProfile.to("PM1")?]].concat();
+        assert_eq!(
+            taken(&recalled)?,
+            [None, Some(Setting::DvGatewayMode), Some(Setting::Bluetooth)]
+        );
         Ok(())
     }
 
@@ -210,53 +240,119 @@ mod tests {
     fn a_change_that_takes_the_port_in_use_has_to_be_allowed() -> TestResult {
         let data_mode = || Ok::<_, TestError>(Setting::DvDataMode.to("On")?.allow_transmit());
         let at_panel = Setting::DvInterface.to("USB (Panel)")?;
-        let settings = factory()?;
+        let bluetooth_off = Setting::Bluetooth.to("Off")?;
+        let settings = set_to(&[Setting::Bluetooth.to("On")?])?;
         // Menu 985 of a new radio names the port of the main unit.
-        for (role, changes, is_taken) in [
-            (UsbRole::MainUnit, vec![data_mode()?], true),
-            (UsbRole::OperationPanel, vec![data_mode()?], false),
+        for (interface, changes, taken_by) in [
             (
-                UsbRole::MainUnit,
-                vec![data_mode()?, at_panel.clone()],
-                false,
+                Interface::MainUnitUsb,
+                vec![data_mode()?],
+                Some(Setting::DvDataMode),
             ),
-            (UsbRole::OperationPanel, vec![at_panel, data_mode()?], true),
+            (Interface::PanelUsb, vec![data_mode()?], None),
+            (Interface::Bluetooth, vec![data_mode()?], None),
+            (
+                Interface::MainUnitUsb,
+                vec![data_mode()?, at_panel.clone()],
+                None,
+            ),
+            (
+                Interface::PanelUsb,
+                vec![at_panel, data_mode()?],
+                Some(Setting::DvDataMode),
+            ),
+            (
+                Interface::Bluetooth,
+                vec![bluetooth_off.clone()],
+                Some(Setting::Bluetooth),
+            ),
+            (Interface::PanelUsb, vec![bluetooth_off], None),
         ] {
-            let planned = settings.plan_at(Some(role), changes.clone());
-            assert_eq!(
-                planned.is_err(),
-                is_taken,
-                "{role:?}, {changes:?}: {planned:?}"
-            );
-            if let Err(refused) = planned {
-                assert_eq!(
-                    refused,
-                    PlanError::NotAllowed {
-                        setting: Setting::DvDataMode,
-                        value: data_mode()?.value().clone(),
-                        effect: Effect::Disconnects,
-                    }
-                );
-            }
+            let planned = settings.plan_at(Some(interface), changes.clone());
+            let refused = taken_by.map(|setting| PlanError::NotAllowed {
+                setting,
+                value: changes
+                    .iter()
+                    .find(|change| change.setting() == setting)
+                    .map_or_else(|| settings.get(setting), |change| change.value().clone()),
+                effect: Effect::Disconnects,
+            });
+            assert_eq!(planned.err(), refused, "{interface}, {changes:?}");
             let allowed = changes.into_iter().map(Change::allow_disconnect).collect();
-            let _plan = settings.plan_at(Some(role), allowed)?;
+            let _plan = settings.plan_at(Some(interface), allowed)?;
         }
         let _unknown_port = settings.plan_at(None, vec![data_mode()?])?;
 
         // A port that takes no commands already has nothing to lose.
         let taken = set_to(&[data_mode()?])?;
         let louder = Setting::BeepVolume.to("Level 7")?;
-        let _plan = taken.plan_at(Some(UsbRole::MainUnit), vec![louder])?;
+        for interface in [Interface::MainUnitUsb, Interface::Bluetooth] {
+            let _plan = taken.plan_at(Some(interface), vec![louder.clone()])?;
+        }
         Ok(())
     }
 
-    /// A restore cannot ask for permission, so it must not move a mode that is on.
+    /// Recalling a profile in which Bluetooth is off ends commands over Bluetooth.
     #[test]
-    fn a_restore_leaves_the_port_of_a_mode_alone() -> TestResult {
-        for (_, named_by) in MODES {
-            for field in named_by.spec().kind.fields() {
-                let policy = menu_field(field.name).ok_or(field.name)?.write_policy();
-                assert_eq!(policy, MenuWritePolicy::OperatingMode, "{named_by}");
+    fn a_recall_that_takes_the_port_in_use_has_to_be_allowed() -> TestResult {
+        let settings = set_to(&[Setting::Bluetooth.to("On")?.in_profile(Profile::PmOff)])?;
+        let recall = Setting::ActiveProfile.to("PM1")?;
+        let _plan = settings.plan_at(Some(Interface::PanelUsb), vec![recall.clone()])?;
+        let refused = settings.plan_at(Some(Interface::Bluetooth), vec![recall.clone()]);
+        assert!(
+            matches!(
+                &refused,
+                Err(PlanError::NotAllowed {
+                    setting: Setting::Bluetooth,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        let allowed = vec![recall.allow_disconnect()];
+        let _plan = settings.plan_at(Some(Interface::Bluetooth), allowed)?;
+        Ok(())
+    }
+
+    /// A restore cannot ask for permission, so it takes no port away.
+    #[test]
+    fn a_restore_takes_no_port_away() -> TestResult {
+        let bluetooth = Setting::Bluetooth.to("On")?;
+        let modes = [
+            Setting::DvDataMode.to("On")?,
+            Setting::DvGatewayMode.to("Terminal Mode")?,
+        ];
+        let away = [
+            Setting::Bluetooth.to("Off")?,
+            Setting::UsbFunction.to("Mass Storage")?,
+        ];
+        let elsewhere = [
+            Setting::DvInterface.to("Bluetooth")?,
+            Setting::DvGatewayInterface.to("Bluetooth")?,
+        ];
+        for (radio, file) in [
+            (vec![bluetooth.clone()], [&modes[..], &away].concat()),
+            (
+                [&modes[..], &[bluetooth]].concat(),
+                [&modes[..], &elsewhere].concat(),
+            ),
+        ] {
+            let (radio, file) = (set_to(&radio)?, set_to(&file)?);
+            let target = radio.hold_back(&file);
+            let held = radio.configuration();
+            let plan = RestorePlan::new(held, &target, &[], OperatingModes::Keep)?;
+            let after = radio.with_pages(plan.replacements());
+            for interface in Interface::ALL {
+                assert_eq!(
+                    after.port_taken_by(interface),
+                    radio.port_taken_by(interface),
+                    "{interface}"
+                );
+                assert_ne!(
+                    file.port_taken_by(interface),
+                    radio.port_taken_by(interface),
+                    "{interface} in the file"
+                );
             }
         }
         Ok(())
@@ -264,10 +360,11 @@ mod tests {
 
     #[test]
     fn the_menus_say_what_a_port_is_used_for() -> TestResult {
-        let uses = |settings: &Settings, role| settings.port_use(role).collect::<Vec<_>>();
+        let uses =
+            |settings: &Settings, interface| settings.port_use(interface).collect::<Vec<_>>();
         let settings = factory()?;
         assert_eq!(
-            uses(&settings, UsbRole::MainUnit),
+            uses(&settings, Interface::MainUnitUsb),
             [
                 Setting::GpsOutputInterface,
                 Setting::AprsOutputInterface,
@@ -277,14 +374,21 @@ mod tests {
             "a new radio uses the port of the main unit for all but Terminal Mode"
         );
         assert_eq!(
-            uses(&settings, UsbRole::OperationPanel),
+            uses(&settings, Interface::PanelUsb),
             [Setting::DvGatewayInterface]
         );
-        assert_eq!(uses(&settings, UsbRole::MassStorage), []);
-        let settings = set_to(&[Setting::KissInterface.to("USB (Panel)")?])?;
+        assert_eq!(uses(&settings, Interface::Bluetooth), []);
+        let settings = set_to(&[
+            Setting::KissInterface.to("USB (Panel)")?,
+            Setting::AprsOutputInterface.to("Bluetooth")?,
+        ])?;
         assert_eq!(
-            uses(&settings, UsbRole::OperationPanel),
+            uses(&settings, Interface::PanelUsb),
             [Setting::KissInterface, Setting::DvGatewayInterface]
+        );
+        assert_eq!(
+            uses(&settings, Interface::Bluetooth),
+            [Setting::AprsOutputInterface]
         );
         Ok(())
     }

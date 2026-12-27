@@ -1,29 +1,12 @@
 //! Print every change of frequency, mode, channel, signal and the rest of the
-//! radio's status as it happens.
+//! radio's status as it happens, until Ctrl-C.
 //!
-//! Finds the radio on USB. It stays in operation, and nothing is changed. When the
-//! radio is turned off, the program waits until it is back. Ctrl-C ends it.
+//! The radio stays in operation, and nothing is changed. When it is turned off, the
+//! program waits until it is back.
 //!
 //! Run: `cargo run -p kenwood-tmd750 --example watch`
 
-// Dev-dependencies visible to every kenwood-tmd750 example target but unused
-// here, acknowledged so `unused_crate_dependencies` stays silent.
-use ax25_codec as _;
-use checked_newtype as _;
-use durable_file as _;
-use encoding_rs as _;
-use kenwood_card as _;
-use kenwood_schema as _;
-use kenwood_transport as _;
-use kiss_link as _;
-use kiss_tnc as _;
-use mcp_d75_extract as _;
-use mmdvm as _;
-use nmea_codec as _;
-use proptest as _;
-use thiserror as _;
-use tokio_serial as _;
-use tracing as _;
+mod unused; // Leave this out of a program of your own.
 
 use std::time::Duration;
 

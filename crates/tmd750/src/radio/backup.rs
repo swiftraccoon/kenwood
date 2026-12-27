@@ -22,7 +22,7 @@
 //! }
 //! ```
 //!
-//! [`memory`](crate::memory) decodes what the pages hold. On USB,
+//! [`memory`](crate::memory) decodes what the pages hold.
 //! [`TmD750::back_up`](crate::TmD750::back_up) writes a backup to a `.d750`
 //! file, and waits until the radio answers again.
 

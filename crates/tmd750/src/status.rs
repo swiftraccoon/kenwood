@@ -27,8 +27,7 @@
 //! ```
 //!
 //! [`TmD750::read_status`] reads the status once. On a connection of your own,
-//! such as one over Bluetooth, [`Radio::read_status`] and [`Radio::watch`] do the
-//! same.
+//! [`Radio::read_status`] and [`Radio::watch`] do the same.
 //!
 //! # What it can and cannot show
 //!
@@ -45,7 +44,7 @@
 //!
 //! - Stop following before another program reads or writes the radio in programming
 //!   mode, as [`TmD750::read_settings`] and [`TmD750::back_up`] do, even if it uses
-//!   the radio's other USB port. A reading that arrives just as programming mode
+//!   another port of the radio. A reading that arrives just as programming mode
 //!   begins can take the answer that the other program waits for. That program fails
 //!   then, and the radio can stay in programming mode. Once it has begun, the radio
 //!   answers no reading and [`LiveStatus::next`] ends with a timeout. The few

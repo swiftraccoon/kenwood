@@ -3,13 +3,16 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use super::{Failure, Planned, TmD750, TmD750Error, captured, pages_with, writes};
+use super::backup::{captured, pages_with, writes};
+use super::session::Planned;
+use super::{Failure, TmD750, TmD750Error};
 use crate::memory::{Configuration, MemoryPart};
 use crate::protocol::mcp::regions::pages_holding;
 use crate::radio::programming::require_readable;
 use crate::radio::readiness::ControlHost;
 use crate::radio::session::{Access, Request, Writes};
 use crate::settings::{Difference, Settings};
+use crate::transport::Interface;
 use crate::types::Region;
 
 /// What a change of the memory did, and what the function that made it
@@ -237,21 +240,24 @@ impl<H: ControlHost> TmD750<H> {
         let path = backup.as_ref().to_owned();
         durable_file::check_new(&path).map_err(Failure::from)?;
         let request = Request::new(Access::Write, pages_with(parts));
+        let interface = self.endpoint.interface();
         let (report, backup) = self
             .session(request, move |identity, pages| {
                 let settings = Settings::new(captured(identity, pages))?;
-                changed_by(change, settings, path)
+                changed_by(change, settings, interface, path)
             })
             .await?;
         Ok(MemoryReport { backup, ..report })
     }
 }
 
-/// Call `change` with the memory of `before`, check what it did, and work out
-/// what to write after saving a backup at `path`.
+/// Call `change` with the memory of `before`, check what it did for a computer that
+/// is connected to `interface`, and work out what to write after saving a backup at
+/// `path`.
 fn changed_by<T>(
     change: impl FnOnce(&mut Configuration) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
     before: Settings,
+    interface: Option<Interface>,
     path: PathBuf,
 ) -> Result<(Writes, Planned<MemoryReport<T>>), Failure> {
     let held = before.configuration();
@@ -261,9 +267,11 @@ fn changed_by<T>(
         .replacements(&memory)
         .map_err(|error| Failure::Change(error.into()))?;
     let after = Settings::new(memory)?;
+    let changed = before.check_changed(&after)?;
+    before.check_port(interface, &after)?;
     let report = MemoryReport {
         value,
-        changed: before.check_changed(&after)?,
+        changed,
         memory: before.differs_beyond_settings(&after),
         backup: None,
     };

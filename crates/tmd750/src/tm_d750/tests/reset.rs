@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::error::{CommandName, ProtocolError};
+use crate::memory::MemoryPart;
 use crate::radio::readiness::ReadinessError;
 use crate::types::DvGatewayMode;
 

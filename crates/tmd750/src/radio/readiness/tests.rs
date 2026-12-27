@@ -5,11 +5,14 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use kenwood_transport::MockTransport;
+use kenwood_transport::{MockTransport, TransportError};
 
 use super::*;
-use crate::transport::{DEFAULT_BAUD, KENWOOD_VID, TMD750_MAIN_PID, TMD750_PANEL_PID};
+use crate::error::Error;
+use crate::transport::{DEFAULT_BAUD, Interface, KENWOOD_VID, TMD750_MAIN_PID, TMD750_PANEL_PID};
 use crate::types::{FirmwareIdentity, RadioModel, RadioType};
+
+mod bluetooth;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -68,9 +71,14 @@ struct Connection {
     cancel_on_write: Option<(Vec<u8>, Arc<AtomicBool>)>,
     cancel_on_close: Option<Arc<AtomicBool>>,
     close_cost: Duration,
+    is_bluetooth: bool,
 }
 
 impl Transport for Connection {
+    fn uses_bluetooth(&self) -> bool {
+        self.is_bluetooth
+    }
+
     async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         self.shared
             .record(Seen::Write(self.ordinal, bytes.to_vec()))
@@ -134,6 +142,8 @@ struct FakeHost {
     open_cost: Duration,
     /// Why the next opens fail.
     open_errors: VecDeque<io::ErrorKind>,
+    /// Whether opening goes on without end.
+    never_opens: bool,
     /// Whether closing fails in the host, not in the connection.
     fail_host: bool,
     waits: usize,
@@ -155,6 +165,7 @@ impl FakeHost {
                 cancel_on_write: None,
                 cancel_on_close: None,
                 close_cost: Duration::ZERO,
+                is_bluetooth: false,
             })
             .collect();
         Self {
@@ -168,6 +179,7 @@ impl FakeHost {
             enumeration_cost: Duration::ZERO,
             open_cost: Duration::ZERO,
             open_errors: VecDeque::new(),
+            never_opens: false,
             fail_host: false,
             waits: 0,
             cancel_on_wait: None,
@@ -239,6 +251,13 @@ impl FakeHost {
     }
 }
 
+fn not_opened(endpoint: &Endpoint, source: io::Error) -> TransportError {
+    TransportError::Open {
+        path: endpoint.name().to_owned(),
+        source,
+    }
+}
+
 impl ControlHost for FakeHost {
     type Connection = Connection;
 
@@ -254,31 +273,34 @@ impl ControlHost for FakeHost {
         Ok(self.snapshot.clone())
     }
 
-    fn open(
+    async fn open(
         &mut self,
-        selected: &SerialCandidate,
+        selected: &Endpoint,
         baud: NonZeroU32,
     ) -> Result<Self::Connection, TransportError> {
-        assert_eq!(selected.pid, endpoint().pid, "only the panel may open");
+        let is_panel = selected.interface() == Some(Interface::PanelUsb);
+        assert!(
+            is_panel || selected.uses_bluetooth(),
+            "{selected} is neither the panel nor the paired radio"
+        );
         assert_eq!(baud.get(), 9600, "preserve the selected CAT baud");
         self.shared
             .record(Seen::Open(self.opens))
             .and_then(|()| self.shared.advance(self.open_cost))
             .map_err(TransportError::Disconnected)?;
-        self.opened = Some(selected.path.clone());
+        self.opened = Some(selected.name().to_owned());
         if let Some(kind) = self.open_errors.pop_front() {
-            return Err(TransportError::Open {
-                path: selected.path.clone(),
-                source: io::Error::new(kind, "open failed"),
-            });
+            return Err(not_opened(selected, io::Error::new(kind, "open failed")));
+        }
+        if self.never_opens {
+            return std::future::pending().await;
         }
         self.opens += 1;
-        self.connections
-            .pop_front()
-            .ok_or_else(|| TransportError::Open {
-                path: selected.path.clone(),
-                source: io::Error::other("unexpected additional open"),
-            })
+        let next = self.connections.pop_front();
+        let mut connection = next
+            .ok_or_else(|| not_opened(selected, io::Error::other("unexpected additional open")))?;
+        connection.is_bluetooth = selected.uses_bluetooth();
+        Ok(connection)
     }
 
     fn now(&self) -> Duration {
@@ -324,6 +346,11 @@ fn endpoint() -> SerialCandidate {
         vid: Some(KENWOOD_VID),
         pid: Some(TMD750_PANEL_PID),
     }
+}
+
+/// Where [`FakeHost`] has the radio.
+fn place() -> Endpoint {
+    endpoint().into()
 }
 
 /// The panel's port of this or another radio under another path.
@@ -379,7 +406,7 @@ async fn readiness(
     cancelled: &AtomicBool,
 ) -> Result<ReadinessReport, Box<dyn std::error::Error>> {
     let expected = identity()?;
-    Ok(verify_readiness(host, &endpoint(), DEFAULT_BAUD, &expected, None, cancelled).await)
+    Ok(verify_readiness(host, &place(), DEFAULT_BAUD, &expected, None, cancelled).await)
 }
 
 async fn gateway_readiness(
@@ -389,7 +416,7 @@ async fn gateway_readiness(
     let expected = identity()?;
     Ok(verify_readiness(
         host,
-        &endpoint(),
+        &place(),
         DEFAULT_BAUD,
         &expected,
         Some(gateway),
@@ -430,7 +457,7 @@ async fn silent_id_then_matching_identity_retries_only_after_release_and_reselec
             .and_then(|connection| connection.identity.as_ref()),
         Some(&identity()?)
     );
-    assert_eq!(report.endpoint(), Some(&endpoint()));
+    assert_eq!(report.endpoint(), Some(&place()));
     Ok(())
 }
 
@@ -650,8 +677,8 @@ async fn a_port_is_followed_to_its_new_path() -> TestResult {
     ]);
     let report = readiness(&mut host, &AtomicBool::new(false)).await?;
     assert!(report.succeeded(), "{report:?}");
-    assert_eq!(report.endpoint(), Some(&moved));
     assert_eq!(host.opened.as_ref(), Some(&moved.path));
+    assert_eq!(report.endpoint(), Some(&moved.into()));
     host.assert_wire(&[IDENTITY_WRITES])?;
     Ok(())
 }
@@ -723,7 +750,7 @@ async fn observation_reads_identity_then_gateway_on_one_closed_connection() -> T
     let expected = identity()?;
     let report = observe_control(
         &mut host,
-        &endpoint(),
+        &place(),
         DEFAULT_BAUD,
         Expectation {
             identity: Some(&expected),
@@ -745,7 +772,7 @@ async fn observation_without_expectations_records_whatever_it_reads() -> TestRes
     let mut host = FakeHost::new([gateway_script(b"GW 2\r")]);
     let report = observe_control(
         &mut host,
-        &endpoint(),
+        &place(),
         DEFAULT_BAUD,
         Expectation::default(),
         &AtomicBool::new(false),
@@ -769,7 +796,7 @@ async fn other_gateway_states_are_recorded_but_never_accepted_as_the_required_on
         let mut host = FakeHost::new([gateway_script(reply)]);
         let report = observe_control(
             &mut host,
-            &endpoint(),
+            &place(),
             DEFAULT_BAUD,
             Expectation {
                 identity: None,
@@ -804,7 +831,7 @@ async fn failed_gateway_replies_close_without_retry() -> TestResult {
         let mut host = FakeHost::new([gateway_script(reply)]);
         let report = observe_control(
             &mut host,
-            &endpoint(),
+            &place(),
             DEFAULT_BAUD,
             Expectation::default(),
             &AtomicBool::new(false),
@@ -827,7 +854,7 @@ async fn failed_gateway_replies_close_without_retry() -> TestResult {
     let mut host = FakeHost::new([script]);
     let report = observe_control(
         &mut host,
-        &endpoint(),
+        &place(),
         DEFAULT_BAUD,
         Expectation::default(),
         &AtomicBool::new(false),
@@ -851,7 +878,7 @@ async fn identity_mismatch_or_failure_never_sends_the_gateway_query() -> TestRes
         let mut host = FakeHost::new([identity_script(firmware, radio_type)]);
         let report = observe_control(
             &mut host,
-            &endpoint(),
+            &place(),
             DEFAULT_BAUD,
             Expectation {
                 identity: Some(&expected),
@@ -871,7 +898,7 @@ async fn identity_mismatch_or_failure_never_sends_the_gateway_query() -> TestRes
     let mut host = FakeHost::new([script]);
     let report = observe_control(
         &mut host,
-        &endpoint(),
+        &place(),
         DEFAULT_BAUD,
         Expectation::default(),
         &AtomicBool::new(false),
@@ -890,7 +917,7 @@ async fn observation_cancellation_stops_at_the_next_query_and_still_closes() -> 
     let mut unopened = FakeHost::new([MockTransport::new()]);
     let report = observe_control(
         &mut unopened,
-        &endpoint(),
+        &place(),
         DEFAULT_BAUD,
         Expectation::default(),
         &AtomicBool::new(true),
@@ -909,7 +936,7 @@ async fn observation_cancellation_stops_at_the_next_query_and_still_closes() -> 
         host.first()?.cancel_on_write = Some((trigger.to_vec(), Arc::clone(&cancelled)));
         let report = observe_control(
             &mut host,
-            &endpoint(),
+            &place(),
             DEFAULT_BAUD,
             Expectation::default(),
             &cancelled,
@@ -933,7 +960,7 @@ async fn a_failed_close_replaces_a_match_but_never_an_earlier_failure() -> TestR
         host.first()?.fault = Fault::Close;
         let report = observe_control(
             &mut host,
-            &endpoint(),
+            &place(),
             DEFAULT_BAUD,
             Expectation {
                 identity: None,
@@ -984,7 +1011,7 @@ async fn one_of_several_ports_is_not_guessed() -> TestResult {
     let mut host = FakeHost::new([ready_script()]);
     host.snapshots = VecDeque::from([others.clone(), [others, vec![endpoint()]].concat()]);
     let report = readiness(&mut host, &AtomicBool::new(false)).await?;
-    assert_eq!(report.endpoint(), Some(&endpoint()));
+    assert_eq!(report.endpoint(), Some(&place()));
     host.assert_wire(&[IDENTITY_WRITES])?;
     Ok(())
 }
@@ -1000,6 +1027,7 @@ async fn the_bounded_close_helper_reports_a_timeout_and_drops_the_connection() -
         cancel_on_write: None,
         cancel_on_close: None,
         close_cost: Duration::ZERO,
+        is_bluetooth: false,
     };
     let result = close_within(connection, Duration::from_millis(20)).await;
     assert!(

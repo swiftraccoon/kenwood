@@ -38,10 +38,11 @@ jobs:
       # name. Explicit --lib --bins is useful for validation but makes those
       # targets overwrite each other's published pages. Binary-only packages
       # are still included by this workspace command. The CLI feature
-      # enables the library's optional Unicorn API as well.
+      # enables the library's optional Unicorn API as well. The other one
+      # adds the functions of kenwood-tmd750 that find a paired radio.
       - name: cargo doc
         if: github.event_name == 'push'
-        run: cargo doc --workspace --no-deps --features tmd750-emu-cli/unicorn
+        run: cargo doc --workspace --no-deps --features tmd750-emu-cli/unicorn,kenwood-tmd750/bluetooth
         env:
           RUSTDOCFLAGS: "-D warnings"
       - name: Preview the TM-D750 documentation

@@ -134,6 +134,9 @@ struct Conn {
 }
 
 impl Transport for Conn {
+    fn uses_bluetooth(&self) -> bool {
+        self.tag == "bluetooth"
+    }
     async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         self.mock.write(bytes).await
     }
@@ -210,24 +213,19 @@ impl ControlHost for FakeControl {
 
     fn open(
         &mut self,
-        selected: &SerialCandidate,
+        selected: &Endpoint,
         baud: NonZeroU32,
-    ) -> Result<Conn, TransportError> {
-        assert_eq!(*selected, endpoint());
+    ) -> impl Future<Output = Result<Conn, TransportError>> {
+        assert_eq!(*selected, endpoint().into());
         assert_eq!(baud.get(), 9600);
         push(&self.log, Seen::ControlOpen);
-        let (tag, mock) = self
-            .scripts
-            .pop_front()
-            .ok_or_else(|| TransportError::Open {
-                path: selected.path.clone(),
-                source: io::Error::other("unexpected control open"),
-            })?;
-        Ok(Conn {
-            tag,
-            mock,
-            log: Arc::clone(&self.log),
-        })
+        let script = self.scripts.pop_front();
+        let log = Arc::clone(&self.log);
+        let opened = script.map(|(tag, mock)| Conn { tag, mock, log });
+        std::future::ready(opened.ok_or_else(|| TransportError::Open {
+            path: selected.to_string(),
+            source: io::Error::other("unexpected control open"),
+        }))
     }
 
     fn now(&self) -> std::time::Duration {

@@ -33,14 +33,8 @@ async fn the_panel_has_to_be_steady_first() -> TestResult {
 async fn the_other_port_is_held_while_the_memory_is_read() -> TestResult {
     let mut radio = found(both()?)?;
     let _settings = radio.read_settings().await?;
-    let heard = heard(&radio);
-    let ports: Vec<(usize, &str)> = heard
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.starts_with(['+', '-', '0', 'E']))
-        .map(|(place, line)| (place, line.as_str()))
-        .collect();
-    let lines: Vec<&str> = ports.iter().map(|(_, line)| *line).collect();
+    let mut lines = heard(&radio);
+    lines.retain(|line| line.starts_with(['+', '-', '0', 'E']));
     assert_eq!(
         lines,
         [
@@ -65,10 +59,11 @@ async fn the_other_port_is_held_while_the_memory_is_read() -> TestResult {
 async fn a_session_at_the_panel_holds_the_port_of_the_main_unit() -> TestResult {
     let mut radio = TmD750::at_with(both()?, PANEL)?;
     let _settings = radio.read_settings().await?;
-    let heard = heard(&radio);
-    let ports = heard.iter().filter(|line| line.starts_with(['+', '-']));
-    let ports: Vec<&str> = ports.take(4).map(String::as_str).collect();
-    assert_eq!(ports, ["+ panel", "+ main unit", "- panel", "- main unit"]);
+    let session = ["+ panel", "+ main unit", "- panel", "- main unit"];
+    assert_eq!(
+        connections(&radio).get(..4),
+        Some(&session.map(String::from)[..])
+    );
     Ok(())
 }
 
@@ -79,20 +74,21 @@ async fn the_port_of_another_radio_is_left_alone() -> TestResult {
     computer.ports.push(port("/dev/cu.usbmodem201", false));
     let mut radio = TmD750::at_with(computer, MAIN_UNIT)?;
     let _settings = radio.read_settings().await?;
-    let panels = heard(&radio);
-    let panels = panels.iter().filter(|line| *line == "+ panel").count();
-    assert_eq!(panels, 0, "there are two radios with a main unit");
+    assert!(
+        !connections(&radio).contains(&"+ panel".to_owned()),
+        "there are two radios with a main unit"
+    );
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn another_program_at_a_port_is_named() -> TestResult {
     let mut radio = found(both()?)?;
-    set_fault(&radio, Fault::PortBusy(UsbRole::OperationPanel));
+    set_fault(&radio, Fault::PortBusy(Interface::PanelUsb));
     let error = failed(radio.read_settings().await)?;
     assert_eq!(
         error.to_string(),
-        "/dev/cu.usbmodem0x001, the other USB port of the radio, is in use by another program, or \
+        "/dev/cu.usbmodem0x001, another USB port of the radio, is in use by another program, or \
          by a connection that is still open here; nothing was changed; close it and try again"
     );
     assert!(!was_programmed(&radio), "it is refused before that");
@@ -100,7 +96,7 @@ async fn another_program_at_a_port_is_named() -> TestResult {
     let gain = radio.read_setting(Setting::VoxGain).await?;
     assert_eq!(gain, "4", "a command needs one port");
 
-    set_fault(&radio, Fault::PortBusy(UsbRole::MainUnit));
+    set_fault(&radio, Fault::PortBusy(Interface::MainUnitUsb));
     let error = failed(radio.read_setting(Setting::VoxGain).await)?;
     let text = "/dev/cu.usbmodem101 is in use by another program, or by a connection that is \
                 still open here; nothing was changed; close it and try again";
@@ -118,7 +114,7 @@ async fn a_connection_that_is_still_open_is_in_the_way() -> TestResult {
         matches!(error.failure(), Failure::PortInUse { port } if port == MAIN_UNIT),
         "{error}"
     );
-    assert_eq!(radio.host().now(), std::time::Duration::ZERO, "at once");
+    assert_eq!(radio.host().now(), Duration::ZERO, "at once");
     drop(connection);
     assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
     Ok(())
@@ -143,7 +139,7 @@ async fn a_port_with_another_name_after_the_restart_is_kept() -> TestResult {
     let mut radio = fresh()?;
     radio.host().machine().new_name = Some("/dev/ttyACM1");
     let _settings = radio.read_settings().await?;
-    assert_eq!(radio.port(), "/dev/ttyACM1");
+    assert_eq!(radio.endpoint().name(), "/dev/ttyACM1");
     let _settings = radio.read_settings().await?;
     assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
     Ok(())

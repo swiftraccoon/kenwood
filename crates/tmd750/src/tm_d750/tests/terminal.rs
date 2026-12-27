@@ -1,22 +1,23 @@
 //! Terminal Mode in one call.
 
-use std::time::Duration;
-
 use mmdvm::probe::probe_version;
 
 use super::*;
 use crate::radio::readiness::{READINESS_BUDGET, SETTLE_QUIET};
-use crate::tm_d750::simulator::{Link, MAIN_UNIT_IS_BACK};
+use crate::settings::ChangeReport;
+use crate::tm_d750::simulator::MAIN_UNIT_IS_BACK;
 use crate::types::DvGatewayMode;
 
 /// What the modem says it is.
-async fn version(modem: &mut Link) -> Result<String, Box<dyn std::error::Error>> {
+pub(super) async fn version(
+    modem: &mut <Computer as ControlHost>::Connection,
+) -> Result<String, Box<dyn std::error::Error>> {
     let version = probe_version(modem, Duration::from_secs(1)).await?;
     Ok(version.description().to_owned())
 }
 
 /// The settings that a call has changed, and their new values.
-fn changed(report: &ChangeReport) -> Vec<(Setting, String)> {
+pub(super) fn changed(report: &ChangeReport) -> Vec<(Setting, String)> {
     let changed = report.changed().iter();
     changed
         .map(|difference| (difference.setting(), difference.after().to_string()))
@@ -43,7 +44,7 @@ async fn the_other_port_becomes_a_modem_and_is_a_port_again() -> TestResult {
         // The other port takes commands while the modem is in use.
         let status = radio.read_status().await?;
         assert_eq!(status.gateway(), DvGatewayMode::Terminal);
-        assert_eq!(radio.port(), commands);
+        assert_eq!(radio.endpoint().name(), commands);
         assert_eq!(version(&mut modem).await?, "TM-D750 RTM1.00", "{commands}");
 
         // Programming mode needs both ports.
@@ -95,9 +96,8 @@ async fn terminal_mode_needs_the_other_port_of_this_radio() -> TestResult {
         let error = failed(radio.start_terminal(&backup).await)?;
         assert_eq!(
             error.to_string(),
-            "the other USB port of the radio was not found: Terminal Mode makes one of the two a \
-             modem, and the other one takes the commands; nothing was changed; connect the main \
-             unit and the operation panel"
+            "no other USB port of the radio was found: Terminal Mode makes one a modem, which \
+             takes no commands; nothing was changed; connect another USB port of the radio"
         );
         assert!(matches!(error.failure(), Failure::OtherPortMissing));
         assert!(!was_programmed(&radio), "it is refused before that");

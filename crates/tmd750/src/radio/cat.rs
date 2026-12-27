@@ -1238,6 +1238,10 @@ impl<T: Transport> Radio<T> {
 
     /// Set the control band, and the band on which the radio transmits (`BC`).
     ///
+    /// With one band shown ([`Self::set_band_display`]), the radio also takes the
+    /// hidden band for transmitting. [`Self::transmit`] and the methods like it then
+    /// return [`Error::PttBandHidden`].
+    ///
     /// # Errors
     ///
     /// Returns the [errors of every command](Self#errors).

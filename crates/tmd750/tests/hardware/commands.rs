@@ -9,11 +9,15 @@ use tokio::time::Instant;
 
 use crate::checks::commands::BANDS;
 use crate::checks::{Failure, Findings, TestResult, commands, records, steps, tuning};
-use crate::support::{check_commands, on_a_radio_like_new};
+use crate::support::{check_commands, connected, on_a_radio_like_new};
 
 #[tokio::test]
 #[ignore = "changes a connected TM-D750, and puts it back"]
 async fn every_command_works() -> TestResult {
+    if connected()?.endpoint().uses_bluetooth() {
+        println!("nothing was tried: this needs a USB port, because it turns Bluetooth off");
+        return Ok(());
+    }
     on_a_radio_like_new("commands", &[], async |like_new, findings| {
         let mut radio = like_new.connect().await?;
         // The first one needs a radio without regular channels.

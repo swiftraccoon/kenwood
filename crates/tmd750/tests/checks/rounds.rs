@@ -4,11 +4,12 @@
 //! A round gives every setting another value, a different one in each profile.
 //! After all rounds each setting has had every value that [`values`] lists for
 //! it, in two profiles where each profile has a value of its own. A round leaves
-//! out what does not go together with its other values, and what takes away the
-//! port that the checks use.
+//! out what does not go together with its other values, and what ends the commands
+//! where the checks send them.
 
 use kenwood_tmd750::settings::{Plan, PlanError, Settings, Value};
-use kenwood_tmd750::{Change, Profile, Radio, Setting, UsbRole};
+use kenwood_tmd750::transport::Interface;
+use kenwood_tmd750::{Change, Profile, Radio, Setting};
 use kenwood_transport::Transport;
 
 use super::values::values;
@@ -95,12 +96,12 @@ fn fit_fast_rates(changes: &mut [Change]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Plan those of the changes that go together, and that leave the commands at
-/// `port`.
+/// Plan those of the changes that go together, and with which the radio takes
+/// commands at `interface`.
 pub(crate) fn plan(
     settings: &Settings,
     mut changes: Vec<Change>,
-    port: UsbRole,
+    interface: Interface,
 ) -> Result<(Vec<Change>, Plan), Failure> {
     let recalled = changes
         .iter()
@@ -111,7 +112,7 @@ pub(crate) fn plan(
     };
     loop {
         let (setting, profile, is_taken) = match settings.plan(changes.clone()) {
-            Ok(plan) => match plan.after().port_taken_by(port) {
+            Ok(plan) => match plan.after().port_taken_by(interface) {
                 None => return Ok((changes, plan)),
                 Some(setting) => (setting, Some(in_use), true),
             },
@@ -131,12 +132,16 @@ pub(crate) fn plan(
             return Err(format!("no change of {setting} is left to take out").into());
         }
         if is_taken {
-            // It may have the port since another round, so it is turned off.
-            let off = setting.to(setting.factory_default().ok_or("no factory default")?)?;
+            // It may be so since another round, so it is taken back.
+            let value = match setting {
+                Setting::Bluetooth => "On",
+                _ => setting.factory_default().ok_or("no factory default")?,
+            };
+            let change = setting.to(value)?;
             changes.push(if setting.is_per_profile() {
-                off.in_profile(in_use)
+                change.in_profile(in_use)
             } else {
-                off
+                change
             });
         }
     }

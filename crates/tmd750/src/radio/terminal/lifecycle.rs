@@ -7,10 +7,9 @@
 //! ```rust,no_run
 //! use std::sync::atomic::AtomicBool;
 //!
+//! use kenwood_tmd750::radio::readiness::SystemControlHost;
 //! use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate};
-//! use kenwood_tmd750::{
-//!     ModemHost, SystemControlHost, TerminalGatewayRoute, TerminalJournal, TerminalLifecycle,
-//! };
+//! use kenwood_tmd750::{ModemHost, TerminalGatewayRoute, TerminalJournal, TerminalLifecycle};
 //!
 //! async fn run(
 //!     port: SerialCandidate,
@@ -53,7 +52,7 @@ use crate::radio::readiness::{
     verify_readiness,
 };
 use crate::radio::{Identity, Radio};
-use crate::transport::SerialCandidate;
+use crate::transport::{Endpoint, SerialCandidate};
 use crate::types::DvGatewayMode;
 
 #[cfg(test)]
@@ -181,7 +180,7 @@ impl TerminalLifecycle {
         control.stage(ControlStage::Preflight);
         let preflight = observe_control(
             control,
-            &self.control_endpoint,
+            &Endpoint::from(self.control_endpoint.clone()),
             self.baud,
             Expectation::default(),
             cancelled,
@@ -260,13 +259,8 @@ impl TerminalLifecycle {
     {
         let request = TerminalRequest::Enter { route: self.route };
         if gateway == DvGatewayMode::Off {
-            // The port of the modem still takes commands. Over Bluetooth the
-            // first reply can be late.
-            let mut radio = if self.route == TerminalGatewayRoute::Bluetooth {
-                Radio::new_bluetooth(modem_connection)
-            } else {
-                Radio::new(modem_connection)
-            };
+            // The port of the modem still takes commands.
+            let mut radio = Radio::new(modem_connection);
             let result =
                 program_terminal(&mut radio, identity, gateway, request, journal, cancelled).await;
             let connection = radio.into_transport();
@@ -283,7 +277,8 @@ impl TerminalLifecycle {
                 return Err((modem_connection, LifecycleError::ControlNotSettled));
             }
             control.stage(ControlStage::ActiveEntry);
-            let control_connection = match control.open(&self.control_endpoint, self.baud) {
+            let endpoint = Endpoint::from(self.control_endpoint.clone());
+            let control_connection = match control.open(&endpoint, self.baud).await {
                 Ok(connection) => connection,
                 Err(error) => return Err((modem_connection, LifecycleError::ControlOpen(error))),
             };
@@ -518,15 +513,9 @@ impl TerminalRecovery {
         J: TerminalJournal,
     {
         control.stage(ControlStage::ReadinessBeforeRestore);
-        let before = verify_readiness(
-            control,
-            &self.control_endpoint,
-            self.baud,
-            identity,
-            None,
-            cancelled,
-        )
-        .await;
+        let endpoint = Endpoint::from(self.control_endpoint.clone());
+        let before =
+            verify_readiness(control, &endpoint, self.baud, identity, None, cancelled).await;
         let ready = before.succeeded();
         report.readiness_before = Some(before);
         if !ready {
@@ -545,7 +534,7 @@ impl TerminalRecovery {
             return;
         }
         control.stage(ControlStage::Restore);
-        let control_connection = match control.open(&self.control_endpoint, self.baud) {
+        let control_connection = match control.open(&endpoint, self.baud).await {
             Ok(connection) => connection,
             Err(error) => {
                 report.state = RestorationState::Owed;
@@ -602,7 +591,7 @@ impl TerminalRecovery {
         control.stage(ControlStage::ReadinessAfterRestore);
         let after = verify_readiness(
             control,
-            &self.control_endpoint,
+            &Endpoint::from(self.control_endpoint.clone()),
             self.baud,
             identity,
             Some(expected_gateway),

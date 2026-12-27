@@ -7,22 +7,17 @@ use kenwood_tmd750::memory::dr::DrSelection;
 use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
 use kenwood_tmd750::memory::vfo::{VfoBand, VfoMemory};
 use kenwood_tmd750::settings::Difference;
-use kenwood_tmd750::transport::{RadioPort, SerialCandidate, discover_serial};
-use kenwood_tmd750::types::{
-    BandControl, BandDisplay, CatMemoryChannelRecord, MemoryChannelAddress, SelectableTncMode,
-    VolumeLevel,
-};
+use kenwood_tmd750::transport::RadioPort;
+use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress, VolumeLevel};
 use kenwood_tmd750::{
-    Band, Change, Channels, Configuration, MemoryPart, Profile, Radio, Setting, TmD750, UsbRole,
+    Change, Channels, Configuration, MemoryPart, Profile, Radio, Setting, TmD750,
 };
-use kenwood_transport::Transport;
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::checks::commands::BANDS;
 use crate::checks::one_call::{changed_in, regions_with};
 use crate::checks::records::plain;
 use crate::checks::steps::{PRIORITY, REPEATERS};
-use crate::checks::tuning::fm;
 use crate::checks::{Failure, Findings, TestResult, lists};
 use crate::reading::{Reading, readings};
 
@@ -37,26 +32,14 @@ fn variable(name: &str, what: &str) -> Result<String, Failure> {
     std::env::var(name).map_err(|_| format!("set {name} to {what}").into())
 }
 
-/// The radio at the port that `TMD750_PORT` names.
+/// The radio that `TMD750_PORT` names.
 pub(crate) fn connected() -> Result<TmD750, Failure> {
-    let port = variable("TMD750_PORT", "a USB port of the radio")?;
+    let port = variable("TMD750_PORT", "a port of the radio")?;
+    #[cfg(feature = "bluetooth")]
+    if let Ok(address) = port.parse() {
+        return Ok(TmD750::bluetooth_at(address)?);
+    }
     Ok(TmD750::at(&port)?)
-}
-
-/// Which USB port of the radio this is.
-pub(crate) fn role(tm_d750: &TmD750) -> Result<UsbRole, Failure> {
-    let ports = discover_serial()?;
-    let port = ports.iter().find(|port| port.path == tm_d750.port());
-    let role = port.and_then(SerialCandidate::usb_role);
-    Ok(role.ok_or("the port is gone")?)
-}
-
-/// What the menus call this port.
-pub(crate) fn interface(tm_d750: &TmD750) -> Result<&'static str, Failure> {
-    Ok(match role(tm_d750)? {
-        UsbRole::OperationPanel => "USB (Panel)",
-        _ => "USB (Main Unit)",
-    })
 }
 
 /// A radio that has the settings and channels of a new one for the time of a test.
@@ -119,8 +102,8 @@ impl LikeNew {
 /// Run `checks` on the connected radio with the settings and channels of a new one,
 /// and put back what it held. `parts` is what else the checks change.
 ///
-/// The radio keeps its profile, the function of its USB port, its networks, paired
-/// devices and lists. TX Inhibit (Menu 110) is on in every profile.
+/// The radio keeps its profile, the function of its USB port, Bluetooth on or off, its
+/// networks, paired devices and lists. TX Inhibit (Menu 110) is on in every profile.
 pub(crate) async fn on_a_radio_like_new(
     name: &str,
     parts: &[MemoryPart],
@@ -188,7 +171,7 @@ fn factory_defaults() -> Result<Vec<Change>, Failure> {
     for setting in Setting::ALL.iter().copied() {
         for profile in Profile::ALL {
             let value = match setting {
-                Setting::ActiveProfile | Setting::UsbFunction => None,
+                Setting::ActiveProfile | Setting::Bluetooth | Setting::UsbFunction => None,
                 Setting::TxInhibit => Some("On"),
                 _ => setting.factory_default_in(profile),
             };
@@ -208,27 +191,13 @@ fn factory_defaults() -> Result<Vec<Change>, Failure> {
     Ok(changes)
 }
 
-/// Show both bands, on 146.52 MHz in VFO mode, and receive no packets.
-pub(crate) async fn prepare<T: Transport>(radio: &mut Radio<T>) -> TestResult {
-    radio.set_band_display(BandDisplay::Dual).await?;
-    let on_band_a = BandControl {
-        control: Band::A,
-        ptt: Band::A,
-    };
-    radio.set_band_control(on_band_a).await?;
-    for band in BANDS {
-        let _record = radio.tune(band, &fm(146_520_000)?).await?;
-    }
-    radio.set_tnc_mode(SelectableTncMode::Off, Band::A).await?;
-    Ok(())
-}
-
-/// Runs checks that use one connection, each after [`prepare`]. When one cannot go
-/// on, the next one starts, as long as the radio answers.
+/// Runs checks that use one connection, each after
+/// [`prepare`](crate::checks::tasks::prepare). When one cannot go on, the next one
+/// starts, as long as the radio answers.
 macro_rules! check_commands {
     ($radio:ident, $findings:ident, [$($check:path),+ $(,)?]) => { $(
         println!("  {}", stringify!($check));
-        $crate::support::prepare(&mut $radio).await?;
+        $crate::checks::tasks::prepare(&mut $radio).await?;
         let outcome = $check(&mut $radio, $findings).await;
         let _done = $findings.value(stringify!($check), outcome);
     )+ };

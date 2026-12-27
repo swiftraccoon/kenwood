@@ -6,7 +6,8 @@ use kenwood_tmd750::types::{Band, Frequency, PowerLevel, SelectableMode, Tuning}
 use kenwood_tmd750::{Error, Setting};
 
 use crate::checks::TestResult;
-use crate::support::{on_a_radio_like_new, prepare};
+use crate::checks::tasks::prepare;
+use crate::support::on_a_radio_like_new;
 
 /// How long the radio transmits.
 const SHORT: Duration = Duration::from_millis(300);

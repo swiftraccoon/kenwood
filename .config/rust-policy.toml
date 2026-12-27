@@ -112,6 +112,7 @@ path = "crates/mcp-d75-extract"
 [[packages]]
 name = "kenwood-tmd750"
 path = "crates/tmd750"
+features = ["--features bluetooth"]
 
 [[packages]]
 name = "tmd750-repl"

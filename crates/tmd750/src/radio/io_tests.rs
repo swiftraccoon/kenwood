@@ -36,6 +36,7 @@ struct TestTransport {
     release_per_write: bool,
     released: usize,
     read_delay: Duration,
+    is_bluetooth: bool,
 }
 
 impl TestTransport {
@@ -48,6 +49,7 @@ impl TestTransport {
             release_per_write: false,
             released: 0,
             read_delay: Duration::ZERO,
+            is_bluetooth: false,
         }
     }
 
@@ -60,6 +62,10 @@ impl TestTransport {
 }
 
 impl Transport for TestTransport {
+    fn uses_bluetooth(&self) -> bool {
+        self.is_bluetooth
+    }
+
     async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         self.writes.push(bytes.to_vec());
         match self.write_behavior {
@@ -534,35 +540,37 @@ async fn the_next_reply_deadline_covers_one_held_reply_only() -> TestResult {
     Ok(())
 }
 
+/// Also when the program sets a short time for every reply.
 #[tokio::test]
-async fn bluetooth_constructors_extend_only_the_first_reply() -> TestResult {
-    let mut fresh = Radio::new_bluetooth(TestTransport::new([]));
-    assert_eq!(
-        fresh.reply_timeout(&Command::GetBluetooth),
-        BLUETOOTH_FIRST_REPLY_TIMEOUT
-    );
-    assert_eq!(
-        fresh.reply_timeout(&Command::GetBluetooth),
-        FIRST_REPLY_TIMEOUT
-    );
-    for (since_exit, first) in [
-        (Duration::ZERO, BLUETOOTH_EXIT_REPLY_BOUND),
+async fn only_the_first_reply_over_bluetooth_may_take_longer() -> TestResult {
+    for (is_bluetooth, limit, first, second) in [
+        (false, None, FIRST_REPLY_TIMEOUT, FIRST_REPLY_TIMEOUT),
         (
-            Duration::from_secs(4),
-            BLUETOOTH_EXIT_REPLY_BOUND.saturating_sub(Duration::from_secs(4)),
+            true,
+            None,
+            BLUETOOTH_FIRST_REPLY_TIMEOUT,
+            FIRST_REPLY_TIMEOUT,
         ),
-        (Duration::from_secs(25), BLUETOOTH_FIRST_REPLY_TIMEOUT),
+        (
+            true,
+            Some(SHORT_DEADLINE),
+            BLUETOOTH_FIRST_REPLY_TIMEOUT,
+            SHORT_DEADLINE,
+        ),
     ] {
-        let mut reopened = Radio::new_bluetooth_after_exit(TestTransport::new([]), since_exit);
-        assert_eq!(
-            reopened.reply_timeout(&Command::GetBluetooth),
-            first,
-            "{since_exit:?}"
-        );
-        assert_eq!(
-            reopened.reply_timeout(&Command::GetBluetooth),
-            FIRST_REPLY_TIMEOUT
-        );
+        let mut transport = TestTransport::new([]);
+        transport.is_bluetooth = is_bluetooth;
+        let mut radio = Radio::new(transport);
+        if let Some(limit) = limit {
+            radio.set_timeout(limit);
+        }
+        for expected in [first, second] {
+            assert_eq!(
+                radio.reply_timeout(&Command::GetBluetooth),
+                expected,
+                "Bluetooth: {is_bluetooth}, set: {limit:?}"
+            );
+        }
     }
     Ok(())
 }

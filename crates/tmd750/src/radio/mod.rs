@@ -34,8 +34,8 @@
 //! | use the radio as a D-STAR modem for a reflector | [`terminal`] |
 //! | use the radio as a packet modem, for APRS and others | [`kiss`] |
 //!
-//! On USB, [`TmD750`](crate::TmD750) opens and closes the connection for each
-//! of its calls and does most of this with one of them.
+//! [`TmD750`](crate::TmD750) opens and closes the connection for each of its
+//! calls and does most of this with one of them.
 //!
 //! [`WRITE_TARGETS`] lists the firmware versions and radio types the library
 //! accepts for writes. [Hardware checks](https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750/HARDWARE.md)
@@ -118,24 +118,24 @@ pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long the first reply on a new Bluetooth connection may take.
 ///
 /// The radio holds it back until about five seconds after the previous
-/// Bluetooth connection was closed. The command is not lost.
-/// [`Radio::new_bluetooth`] waits this long.
+/// Bluetooth connection was closed. The command is not lost. [`Radio::new`] gives
+/// the first reply this time on a connection over Bluetooth.
 pub const BLUETOOTH_FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long after the end of programming mode the first reply on a new
 /// Bluetooth connection may take.
 ///
 /// It comes 20 to 22 seconds after the end, however early the command was sent.
-/// [`Radio::new_bluetooth_after_exit`] waits until this time.
 pub const BLUETOOTH_EXIT_REPLY_BOUND: Duration = Duration::from_secs(30);
 
 /// How long to wait for the first reply on a Bluetooth connection that was
 /// opened `since_exit` after the end of programming mode.
 ///
 /// This is the time left until [`BLUETOOTH_EXIT_REPLY_BOUND`], and at least
-/// [`BLUETOOTH_FIRST_REPLY_TIMEOUT`]. Measure `since_exit` from the moment the
-/// radio acknowledged the exit, or a later one: a value that is too large gives
-/// the reply too little time.
+/// [`BLUETOOTH_FIRST_REPLY_TIMEOUT`]. Give it to
+/// [`Radio::set_next_reply_timeout`] before the first command. Measure
+/// `since_exit` from the moment the radio acknowledged the exit, or a later one: a
+/// value that is too large gives the reply too little time.
 #[must_use]
 pub const fn bluetooth_first_reply_timeout_after_exit(since_exit: Duration) -> Duration {
     let remaining = BLUETOOTH_EXIT_REPLY_BOUND.saturating_sub(since_exit);
@@ -285,10 +285,9 @@ impl fmt::Display for Identity {
 
 /// A connection to a TM-D750 that sends its commands.
 ///
-/// [`TmD750::connect`](crate::TmD750::connect) finds the radio on USB and
-/// returns one. [`Self::new`] and [`Self::new_bluetooth`] take a connection
-/// that the program has opened itself, as [`transport`](crate::transport)
-/// shows. [`Self::close`] closes it.
+/// [`TmD750::connect`](crate::TmD750::connect) returns one for the radio that it
+/// has found. [`Self::new`] takes a connection that the program has opened itself,
+/// as [`transport`](crate::transport) shows. [`Self::close`] closes it.
 ///
 /// The radio takes commands on both USB ports and on Bluetooth at the same
 /// time. It answers each command on the port that it came from. The `?` for a
@@ -347,8 +346,9 @@ impl fmt::Display for Identity {
 /// # Time limits
 ///
 /// Each command and each reply may take [`DEFAULT_TIMEOUT`], and the first reply
-/// on a connection [`FIRST_REPLY_TIMEOUT`]. [`Self::set_timeout`] sets another
-/// limit.
+/// on a connection [`FIRST_REPLY_TIMEOUT`], or [`BLUETOOTH_FIRST_REPLY_TIMEOUT`]
+/// when the transport says that it [uses Bluetooth](Transport::uses_bluetooth).
+/// [`Self::set_timeout`] sets another limit.
 ///
 /// # Dropped futures
 ///
@@ -378,9 +378,8 @@ pub struct Radio<T: Transport = RadioPort> {
     transport: T,
     /// What [`Self::set_timeout`] has set.
     timeout: Option<Duration>,
+    /// The least time for the reply to the next command.
     next_reply_timeout: Option<Duration>,
-    /// Whether the program said that this is a Bluetooth connection.
-    over_bluetooth: bool,
     identity: Option<Identity>,
     receive_buffer: VecDeque<u8>,
     /// What the radio sent by itself while a command waited for its reply.
@@ -407,12 +406,20 @@ impl<T: Transport> Radio<T> {
     ///
     /// The radio has to be in normal operation: this does not end programming mode.
     /// [`Self::end_kiss`] ends a KISS mode that another program has left on.
-    pub const fn new(transport: T) -> Self {
+    ///
+    /// On a connection [over Bluetooth](Transport::uses_bluetooth), the first reply
+    /// may take [`BLUETOOTH_FIRST_REPLY_TIMEOUT`]. When the radio has just left
+    /// programming mode, it can take longer:
+    /// [`bluetooth_first_reply_timeout_after_exit`] says how long, and
+    /// [`Self::set_next_reply_timeout`] sets it.
+    pub fn new(transport: T) -> Self {
+        let next_reply_timeout = transport
+            .uses_bluetooth()
+            .then_some(BLUETOOTH_FIRST_REPLY_TIMEOUT);
         Self {
             transport,
             timeout: None,
-            next_reply_timeout: None,
-            over_bluetooth: false,
+            next_reply_timeout,
             identity: None,
             receive_buffer: VecDeque::new(),
             output: VecDeque::new(),
@@ -427,35 +434,12 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Use a Bluetooth connection that was just opened. Nothing is sent.
-    ///
-    /// The first reply may take [`BLUETOOTH_FIRST_REPLY_TIMEOUT`], because the
-    /// radio holds it back for some seconds after an earlier connection. Every
-    /// later one may take [`DEFAULT_TIMEOUT`].
-    pub const fn new_bluetooth(transport: T) -> Self {
-        let mut radio = Self::new(transport);
-        radio.over_bluetooth = true;
-        radio.set_next_reply_timeout(BLUETOOTH_FIRST_REPLY_TIMEOUT);
-        radio
-    }
-
-    /// Use a Bluetooth connection that was opened `since_exit` after the radio left
-    /// programming mode. Nothing is sent.
-    ///
-    /// The first reply may take [`bluetooth_first_reply_timeout_after_exit`]. Every
-    /// later one may take [`DEFAULT_TIMEOUT`].
-    pub const fn new_bluetooth_after_exit(transport: T, since_exit: Duration) -> Self {
-        let mut radio = Self::new(transport);
-        radio.over_bluetooth = true;
-        radio.set_next_reply_timeout(bluetooth_first_reply_timeout_after_exit(since_exit));
-        radio
-    }
-
     /// Set how long each command and each reply may take, also the first one.
     ///
     /// A method that sends several commands gives this time to each of them. A
-    /// reply that has begun to arrive by then is still read to its end. The reply
-    /// to [`Self::set_bluetooth`] gets at least [`BLUETOOTH_WRITE_TIMEOUT`], and the
+    /// reply that has begun to arrive by then is still read to its end. The first
+    /// reply over Bluetooth gets at least [`BLUETOOTH_FIRST_REPLY_TIMEOUT`], the
+    /// one to [`Self::set_bluetooth`] at least [`BLUETOOTH_WRITE_TIMEOUT`], and the
     /// one to [`Self::receive`] at least [`RELEASE_TIMEOUT`]. The answers in
     /// [programming mode](programming) have times of their own.
     pub const fn set_timeout(&mut self, timeout: Duration) {
@@ -471,16 +455,14 @@ impl<T: Transport> Radio<T> {
     /// usual.
     ///
     /// This holds for one command, whatever its outcome, and never in programming
-    /// mode. [`Self::new_bluetooth`] and [`Self::new_bluetooth_after_exit`] use it.
+    /// mode.
     pub const fn set_next_reply_timeout(&mut self, timeout: Duration) {
         self.next_reply_timeout = Some(timeout);
     }
 
-    /// Whether this is a Bluetooth connection: the transport says so, or the
-    /// program did, with [`Self::new_bluetooth`] or
-    /// [`Self::new_bluetooth_after_exit`].
+    /// Whether this is a connection over Bluetooth.
     pub(crate) fn is_over_bluetooth(&self) -> bool {
-        self.over_bluetooth || self.transport.uses_bluetooth()
+        self.transport.uses_bluetooth()
     }
 
     /// What the last successful [`Self::identify`] read, without asking the radio.

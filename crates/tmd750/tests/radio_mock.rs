@@ -16,11 +16,12 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
+use kenwood_tmd750::error::SettingName;
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header};
 use kenwood_tmd750::radio::Radio;
 use kenwood_tmd750::{
     Address, Band, CommandName, DvGatewayMode, Error, McpError, OperatingMode, Page, ProtocolError,
-    Region, Response, SelectableMode, SettingName, TimeoutOperation, ValidationError,
+    Region, Response, SelectableMode, ValidationError,
 };
 use kenwood_transport::MockTransport;
 
@@ -763,115 +764,6 @@ async fn resets_and_caller_written_lines_are_never_sent_to_other_firmware() -> T
         [b"ID\r".to_vec(), b"FV\r".to_vec(), b"TY\r".to_vec()],
         "only the identity queries reach the radio"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_reset_succeeds_when_the_link_ends_and_retires_the_connection() -> TestResult {
-    use kenwood_tmd750::{McpError, ResetKind};
-
-    for (kind, line) in [
-        (ResetKind::Vfo, b"SR 0\r"),
-        (ResetKind::Partial, b"SR 1\r"),
-        (ResetKind::Full, b"SR 2\r"),
-    ] {
-        for end_of_input in [true, false] {
-            let mut mock = MockTransport::new();
-            scripted_live_identity(&mut mock);
-            if end_of_input {
-                mock.expect_eof(line);
-            } else {
-                // With nothing queued the next read fails, as a read from an
-                // unplugged serial port does.
-                mock.expect(line, b"");
-            }
-            let mut radio = Radio::new(mock);
-            radio.reset(kind).await?;
-            let blocked = radio.identify().await;
-            assert!(
-                matches!(blocked, Err(Error::Mcp(McpError::ConnectionRetired))),
-                "{blocked:?}"
-            );
-            radio.into_transport().assert_complete();
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_refused_reset_leaves_the_connection_usable() -> TestResult {
-    use kenwood_tmd750::ResetKind;
-
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(b"SR 0\r", b"?\r");
-    mock.expect(b"ID\r", b"ID TM-D750\r");
-    mock.expect(b"SR 1\r", b"N\r");
-    mock.expect(b"MD 0\r", b"MD 0,0\r");
-    let mut radio = Radio::new(mock);
-    let rejected = radio.reset(ResetKind::Vfo).await;
-    assert!(
-        matches!(
-            rejected,
-            Err(Error::Protocol(ProtocolError::Rejected {
-                command: CommandName::Sr
-            }))
-        ),
-        "{rejected:?}"
-    );
-    let unavailable = radio.reset(ResetKind::Partial).await;
-    assert!(
-        matches!(
-            unavailable,
-            Err(Error::Protocol(ProtocolError::NotAvailable {
-                command: CommandName::Sr
-            }))
-        ),
-        "{unavailable:?}"
-    );
-    assert_eq!(radio.get_operating_mode(Band::A).await?, OperatingMode::Fm);
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_reset_with_an_unknown_outcome_is_an_error_and_blocks_the_connection() -> TestResult {
-    use kenwood_tmd750::{McpError, ResetKind};
-    use kenwood_transport::TransportError;
-
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect_hang(b"SR 0\r");
-    let mut silent = Radio::new(mock);
-    silent.set_timeout(std::time::Duration::from_millis(20));
-    let timed_out = silent.reset(ResetKind::Vfo).await;
-    assert!(
-        matches!(
-            timed_out,
-            Err(Error::Timeout {
-                operation: TimeoutOperation::Command(CommandName::Sr),
-                ..
-            })
-        ),
-        "{timed_out:?}"
-    );
-
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    let mut unwritten = Radio::new(mock);
-    let failed = unwritten.reset(ResetKind::Vfo).await;
-    assert!(
-        matches!(failed, Err(Error::Transport(TransportError::Write(_)))),
-        "an unscripted write fails, so no reset is claimed: {failed:?}"
-    );
-
-    for mut radio in [silent, unwritten] {
-        let blocked = radio.get_operating_mode(Band::A).await;
-        assert!(
-            matches!(blocked, Err(Error::Mcp(McpError::RecoveryRequired))),
-            "{blocked:?}"
-        );
-    }
     Ok(())
 }
 

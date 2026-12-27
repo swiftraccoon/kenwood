@@ -1,5 +1,8 @@
+//! The start-up pictures.
+
 use super::*;
 use crate::memory::{StartupPicture, StartupPictureError};
+use crate::settings::SettingsError;
 
 /// The pages of a picture.
 const PICTURE: usize = 600;

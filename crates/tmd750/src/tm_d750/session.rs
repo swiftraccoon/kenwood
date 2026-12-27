@@ -17,7 +17,8 @@ use tokio::sync::oneshot;
 
 use super::error::Details;
 use super::port::Condition;
-use super::{Failure, Observer, StopHandle, TmD750, TmD750Error, Written};
+use super::stop::Observer;
+use super::{Failure, StopHandle, TmD750, TmD750Error, Written};
 use crate::error::Error;
 use crate::radio::readiness::{CLOSE_BUDGET, ControlHost, ControlStage, close_within};
 use crate::radio::session::{
@@ -53,8 +54,8 @@ impl<T> Planned<T> {
 struct Session<C: Transport> {
     radio: Radio<C>,
     identity: Identity,
-    /// The radio's other USB port.
-    held: Option<C>,
+    /// The other USB ports of the radio.
+    held: Vec<C>,
     stop: StopHandle,
     observer: Observer,
 }
@@ -62,7 +63,7 @@ struct Session<C: Transport> {
 /// What the task gives back to its call.
 struct Ended<C: Transport, T> {
     radio: Radio<C>,
-    held: Option<C>,
+    held: Vec<C>,
     finished: Finished<Planned<T>, Failure>,
 }
 
@@ -116,8 +117,8 @@ impl<C: Transport> Session<C> {
         };
         if let Err(Ended { radio, held, .. }) = call.send(ended) {
             let _closed = close_within(radio.into_transport(), CLOSE_BUDGET).await;
-            if let Some(held) = held {
-                let _closed = close_within(held, CLOSE_BUDGET).await;
+            for connection in held {
+                let _closed = close_within(connection, CLOSE_BUDGET).await;
             }
         }
         exit
@@ -167,7 +168,7 @@ impl<H: ControlHost> TmD750<H> {
     ) -> Result<(T, Option<PathBuf>), TmD750Error> {
         let access = request.access;
         let (radio, identity) = self.open(ControlStage::Programming).await?;
-        let held = match self.hold_other_port() {
+        let held = match self.hold_other_ports().await {
             Ok(held) => held,
             Err(failure) => {
                 let _closed = self.close(radio.into_transport()).await;
@@ -191,11 +192,10 @@ impl<H: ControlHost> TmD750<H> {
             return Err(TmD750Error::new(Failure::InProgrammingMode, written));
         };
         self.session_ended(ended.finished.report.exit);
-        let mut closed = self.close(ended.radio.into_transport()).await;
-        if let Some(held) = ended.held {
-            closed = closed.and(self.close(held).await);
-        }
-        self.conclude(ended.finished, closed).await
+        let closed = self.close(ended.radio.into_transport()).await;
+        let others_closed = self.close_all(ended.held).await;
+        self.conclude(ended.finished, closed.and(others_closed))
+            .await
     }
 
     /// Read the position over `radio`, and give that back. When this call is dropped,
@@ -322,11 +322,11 @@ impl<H: ControlHost> TmD750<H> {
         .into())
     }
 
-    /// Whether the port in use took commands with the settings `before`, and takes
-    /// none with those `after`.
+    /// Whether the radio took commands with the settings `before` on the connection in
+    /// use, and takes none there with those `after`.
     fn is_taken(&self, before: Option<&Settings>, after: Option<&Settings>) -> bool {
         let taken = |settings: Option<&Settings>| {
-            settings.and_then(|settings| settings.port_taken_by(self.endpoint.usb_role()?))
+            settings.and_then(|settings| settings.port_taken_by(self.endpoint.interface()?))
         };
         taken(after).is_some() && taken(before) != taken(after)
     }

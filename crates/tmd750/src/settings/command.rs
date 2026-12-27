@@ -135,13 +135,19 @@ debug_is_message!(CommandError);
 #[non_exhaustive]
 pub enum CommandError {
     /// The setting has no command: [`Setting::has_command`] is false.
-    #[error("{setting} has no command; TmD750 reads and changes it in programming mode")]
+    #[error(
+        "the radio has no command for {setting}; use TmD750::change_settings or \
+         TmD750::read_settings, which use programming mode"
+    )]
     NoCommand {
         /// The setting.
         setting: Setting,
     },
     /// The change names a profile, but a command reaches the one in use.
-    #[error("a command reaches the profile in use; TmD750 changes {setting} in another")]
+    #[error(
+        "a command changes {setting} only in the profile in use; use TmD750::change_settings \
+         for another one"
+    )]
     NamedProfile {
         /// The setting.
         setting: Setting,
@@ -214,9 +220,8 @@ impl<T: Transport> Radio<T> {
     /// Over Bluetooth, turning Bluetooth off ends the connection. It is refused
     /// there unless [`Change::allow_disconnect`] accepts it. It goes out last, and
     /// when the connection ends before the radio has confirmed it, the result is
-    /// [`CommandError::Interrupted`]. A connection counts as one over Bluetooth
-    /// when [`Transport::uses_bluetooth`] says so or [`Radio::new_bluetooth`] made
-    /// the `Radio`.
+    /// [`CommandError::Interrupted`]. [`Transport::uses_bluetooth`] says whether a
+    /// connection is one over Bluetooth.
     ///
     /// # Errors
     ///
@@ -444,12 +449,13 @@ impl<T: Transport> Radio<T> {
 
 /// Refuse to end the Bluetooth connection that carries `changes`, unless that
 /// is allowed.
-fn check_bluetooth(changes: &[Change]) -> Result<(), PlanError> {
+pub(crate) fn check_bluetooth(changes: &[Change]) -> Result<(), PlanError> {
     let effect = Effect::Disconnects;
     changes
         .iter()
         .find(|change| {
             change.setting() == Setting::Bluetooth
+                && change.profile().is_none()
                 && change.value().is_off()
                 && !change.allows(effect)
         })

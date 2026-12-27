@@ -137,10 +137,10 @@ impl Change {
     /// - recalling a profile that holds such a value, and moving Terminal Mode or
     ///   DV Data Mode to another port while it is on, which
     ///   [`Settings::plan`](super::Settings::plan) refuses without the permission,
-    /// - turning on DV Data Mode at the port that the computer uses, which
-    ///   [`TmD750::change_settings`](crate::TmD750::change_settings) refuses,
-    /// - turning Bluetooth off over Bluetooth, which
-    ///   [`Radio::set_settings`](crate::Radio::set_settings) refuses.
+    /// - turning on DV Data Mode at the port that the computer uses, and turning
+    ///   Bluetooth off over Bluetooth, which
+    ///   [`TmD750::change_settings`](crate::TmD750::change_settings) refuses.
+    ///   [`Radio::set_settings`](crate::Radio::set_settings) refuses the second.
     ///
     /// A program can ask before it allows it:
     ///
@@ -181,8 +181,8 @@ impl Change {
     /// Bluetooth `Off` over Bluetooth. Without this call it is refused, and
     /// nothing is written.
     ///
-    /// [`TmD750::change_memory`](crate::TmD750::change_memory) refuses the first
-    /// three in any case.
+    /// [`TmD750::change_memory`](crate::TmD750::change_memory) refuses them in any
+    /// case.
     pub const fn allow_disconnect(mut self) -> Self {
         self.disconnect = true;
         self

@@ -23,7 +23,7 @@
 //! | read what is set in a `.d750` file | [`Settings::from_d750`] |
 //! | see what changes would do | [`Settings::plan`] |
 //! | compare two radios or files | [`Settings::differences`] |
-//! | see whether a USB port takes commands, and what else it is used for | [`Settings::port_taken_by`], [`Settings::port_use`] |
+//! | see whether a port takes commands, and what else it is used for | [`Settings::port_taken_by`], [`Settings::port_use`] |
 //! | find a setting by a part of its name | [`Setting::matching`] |
 //! | list every setting | [`Setting::ALL`] |
 //! | look up a menu number | [`Menu::new`] and [`Menu::settings`] |
@@ -71,16 +71,15 @@
 //!   call for help, is refused unless [`Change::allow_transmit`] accepts it. The
 //!   documentation of a [`Setting`] names these values.
 //! - USB Function Mass Storage and Terminal Mode can take the port that the
-//!   computer uses away from commands, and so can DV Data Mode when Menu 985 names
-//!   that port. They are refused unless [`Change::allow_disconnect`] accepts them.
-//!   [`Settings::port_taken_by`] tells whether a port takes commands with these
-//!   settings.
+//!   computer uses away from commands. So can DV Data Mode when Menu 985 names that
+//!   port, and Bluetooth Off for a computer that uses Bluetooth. They are refused
+//!   unless [`Change::allow_disconnect`] accepts them. [`Settings::port_taken_by`]
+//!   tells whether a port takes commands with these settings.
 //!
 //! # Other connections
 //!
-//! [`TmD750`](crate::TmD750) reaches every setting. A connection of your own,
-//! such as one over Bluetooth, reaches those that
-//! [have a command](Setting::has_command) with
+//! [`TmD750`](crate::TmD750) reaches every setting. A connection of your own reaches
+//! those that [have a command](Setting::has_command) with
 //! [`Radio::get_setting`](crate::Radio::get_setting) and
 //! [`Radio::set_settings`](crate::Radio::set_settings). For the others, read
 //! [`Settings::pages`] in a programming session, work out the changes with
@@ -125,6 +124,7 @@ pub use catalog::Setting;
 pub use change::{Change, Effect, InvalidValue};
 pub use choices::Choices;
 pub use command::CommandError;
+pub(crate) use command::check_bluetooth;
 pub use icons::Icon;
 pub use menu::{Menu, MenuAccess, Section, UnknownMenu};
 pub use numbers::{Numbers, Unit};

@@ -5,19 +5,21 @@ use crate::error::{Error, ProtocolError};
 use crate::radio::Radio;
 use crate::radio::kiss::KissSession;
 use crate::radio::readiness::ControlHost;
+use crate::transport::Interface;
 use crate::types::Band;
 
 impl<H: ControlHost> TmD750<H> {
     /// Send and receive packets on `data_band`: open the port that has them, and
     /// put the radio into KISS mode.
     ///
-    /// Menu 984 ([`Setting::KissInterface`]) names that port. This tries
-    /// [`port`](Self::port) first, and then the other USB port of the radio if it
-    /// is connected. [`radio::kiss`] says what a program can do with the session.
+    /// Menu 984 ([`Setting::KissInterface`]) names that port. This tries the
+    /// connection in use first, and then the other USB ports of the radio that are
+    /// connected. [`radio::kiss`] says what a program can do with the session.
     ///
     /// End it with [`KissSession::exit`], and drop its radio before the next call
-    /// on this `TmD750`. If your program is stopped before that, or drops this
-    /// call halfway, KISS mode stays on until the next call.
+    /// on this `TmD750`. If your program is stopped before that, or drops this call
+    /// halfway, KISS mode stays on, and the port that has the packets takes no
+    /// commands. The next call at that port ends the mode.
     ///
     /// ```no_run
     /// use kenwood_tmd750::{Band, TmD750};
@@ -38,11 +40,10 @@ impl<H: ControlHost> TmD750<H> {
     /// # Errors
     ///
     /// Returns [`TmD750Error`]. Its cause is [`Error::KissOnOtherPort`] when Menu
-    /// 984 names Bluetooth or a port that is not connected, [`Error::KissNeedsFm`]
-    /// when the band is in another mode, and [`ProtocolError::NotAvailable`] when
-    /// the radio refuses because it transmits, perhaps packets of the last KISS
-    /// mode. When KISS mode may be on, [`TmD750Error::written`] is
-    /// [`Written::Partly`], and the next call ends it.
+    /// 984 names a port that this does not reach, [`Error::KissNeedsFm`] when the
+    /// band is in another mode, and [`ProtocolError::NotAvailable`] when the radio
+    /// refuses because it transmits, perhaps packets of the last KISS mode. When
+    /// KISS mode may be on, [`TmD750Error::written`] is [`Written::Partly`].
     ///
     /// [`Setting::KissInterface`]: crate::Setting::KissInterface
     /// [`radio::kiss`]: crate::radio::kiss
@@ -50,23 +51,26 @@ impl<H: ControlHost> TmD750<H> {
         &mut self,
         data_band: Band,
     ) -> Result<KissSession<H::Connection>, TmD750Error> {
-        let radio = self.connect().await?;
-        let (radio, error) = match radio.enter_kiss(data_band).await {
-            Ok(session) => return Ok(session),
-            Err(failed) => failed.into_parts(),
-        };
-        if !matches!(error, Error::KissOnOtherPort) {
-            return Err(self.kiss_failed(radio, error).await);
-        }
-        let Some(radio) = self.reopen_at_other_port(radio).await? else {
-            return Err(Failure::Radio(error).into());
-        };
-        match radio.enter_kiss(data_band).await {
-            Ok(session) => Ok(session),
-            Err(failed) => {
-                let (radio, error) = failed.into_parts();
-                Err(self.kiss_failed(radio, error).await)
+        let mut radio = self.connect().await?;
+        let mut others = None;
+        loop {
+            let (mut wrong, error) = match radio.enter_kiss(data_band).await {
+                Ok(session) => return Ok(session),
+                Err(failed) => failed.into_parts(),
+            };
+            if !matches!(error, Error::KissOnOtherPort) {
+                return Err(self.kiss_failed(wrong, error).await);
             }
+            let mut untried = match others.take() {
+                Some(untried) => untried,
+                None => self.others_of(&mut wrong, Interface::MainUnitUsb).await,
+            };
+            self.close(wrong.into_transport()).await?;
+            let Some((_port, next)) = self.open_next(&mut untried).await? else {
+                return Err(Failure::Radio(error).into());
+            };
+            radio = next;
+            others = Some(untried);
         }
     }
 

@@ -1,7 +1,7 @@
 //! Calls that end early, and what the next one does.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::time::Duration;
+use std::path::Path;
 
 use tokio::sync::oneshot;
 
