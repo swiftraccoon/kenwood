@@ -87,6 +87,7 @@ cargo test -p <package> --doc                            # doctests; nextest nev
   `aprs-is` owns the TCP connection and its clock. `aprs-station` combines
   the packet port with APRS and gateway rules.
 - `dstar-gateway-core`, `mmdvm-core` and `dmr-rewind-core` are sans-io and never read the clock; their tokio shells `dstar-gateway`, `mmdvm` and `dmr-rewind` own the I/O and the clock.
+- `dstar-station` combines a link of `dstar-gateway` with a modem of `mmdvm`, as `aprs-station` does for packets, and never depends on a radio crate.
 - `unsafe_code = "forbid"` is workspace-wide. Hand-written unsafe is confined to `crates/kenwood-transport/src/bluetooth.rs` and `crates/thd75/src/screen/vision.rs`. `lodestar-core` and `azimuth-core` omit the Cargo lint only for generated UniFFI scaffolding. `lint.sh` audits this exact path list.
 - New dependencies need large community support and many active maintainers.
 - Tracked developer automation is Rust-only; `tools/` is untracked local scratch. Product sources also include the Swift/DriverKit Lodestar and Azimuth apps.

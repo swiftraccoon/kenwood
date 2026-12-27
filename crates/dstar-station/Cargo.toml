@@ -1,0 +1,28 @@
+[package]
+name = "dstar-station"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["asynchronous", "network-programming"]
+edition = "2024"
+keywords = ["dstar", "reflector", "mmdvm", "ham-radio", "amateur-radio"]
+license = "GPL-2.0-or-later"
+publish = false
+readme = "README.md"
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "A D-STAR station that passes calls on between a reflector and a radio with an MMDVM modem"
+
+[dependencies]
+dstar-gateway = { path = "../dstar-gateway" }
+dstar-gateway-core = { path = "../dstar-gateway-core" }
+kenwood-transport = { path = "../kenwood-transport", default-features = false }
+mmdvm = { path = "../mmdvm", features = ["dstar"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+dstar-gateway-server = { path = "../dstar-gateway-server" }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

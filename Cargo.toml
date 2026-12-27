@@ -11,6 +11,7 @@ members = [
     "crates/dstar-gateway",
     "crates/dstar-gateway-core",
     "crates/dstar-gateway-server",
+    "crates/dstar-station",
     "crates/if-dsp",
     "crates/thd75-listen",
     "crates/aprs",

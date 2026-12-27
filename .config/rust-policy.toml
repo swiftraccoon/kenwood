@@ -65,6 +65,10 @@ name = "dstar-gateway-server"
 path = "crates/dstar-gateway-server"
 
 [[packages]]
+name = "dstar-station"
+path = "crates/dstar-station"
+
+[[packages]]
 name = "if-dsp"
 path = "crates/if-dsp"
 
