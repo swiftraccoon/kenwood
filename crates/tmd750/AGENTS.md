@@ -255,12 +255,13 @@
 ## Commands
 
 ```bash
-TMD750_PORT=<usb-path> cargo test -p kenwood-tmd750 --test hardware -- --ignored   # read-only live suite
+TMD750_PORT=<usb-path> cargo test -p kenwood-tmd750 --test hardware -- --ignored --nocapture reading   # changes nothing
 ```
 
-The suite writes no setting and never transmits, but its MCP probe interrupts
-operation. After a change to a command, a setting or programming mode, also run
-`radio_firmware` in `tmd750-emu`, which compares this crate with the firmware.
+`tests/hardware/main.rs` says how to run the tests that change the radio and put it
+back. After a change to a command, a setting or programming mode, also run
+`radio_firmware` in `tmd750-emu`, which compares this crate with the firmware. Both
+suites use the checks in `tests/checks`, so write a new check there.
 The registry's generator command is in `crates/mcp-d75-extract/AGENTS.md`.
 
 ## Testing

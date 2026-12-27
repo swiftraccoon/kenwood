@@ -196,13 +196,21 @@ used the emulator.
 - how a hotspot list with entries looks on the memory card
 - how the radio shows a position that was written into its position memory
 
-## Try the reading part yourself
+## Try it with your radio
 
-This test reads the identity, every value that has a command on both bands, and
-a small part of the memory in programming mode. It changes no setting and does
-not transmit; the radio stops receiving for a moment:
+These tests read every value that has a command, and the whole memory. They change
+nothing and do not transmit. The radio starts again a few times:
 
 ```sh
 TMD750_PORT=/dev/cu.usbmodem101 \
+  cargo test -p kenwood-tmd750 --test hardware -- --ignored --nocapture reading
+```
+
+These also change settings, channels and lists, and put them back. TX Inhibit (Menu
+110) is on meanwhile. The folder gets files with what the radio held before, your
+Wi-Fi passwords included:
+
+```sh
+TMD750_PORT=/dev/cu.usbmodem101 TMD750_BACKUPS=backups \
   cargo test -p kenwood-tmd750 --test hardware -- --ignored --nocapture
 ```

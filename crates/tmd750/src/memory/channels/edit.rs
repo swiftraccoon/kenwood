@@ -166,9 +166,7 @@ impl ChannelEdit {
             check_shift(record)?;
         }
         if let Some(mode) = self.mode {
-            record.mode = StoredMode::new(mode)?;
-            // As the command `ME` and the DR mode of the radio store it.
-            record.narrow_fm = !matches!(mode, OperatingMode::Fm | OperatingMode::Dr);
+            record.change_mode(StoredMode::new(mode)?);
         }
         if let Some(tone) = self.tone {
             set_tone(record, tone);

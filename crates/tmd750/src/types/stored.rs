@@ -44,6 +44,8 @@ pub const CHANNEL_RECORD_SIZE: usize = 40;
 /// `DIRECT` and `DIRECT`, and the digital code 0. The command `ME` writes the
 /// same when it clears a channel.
 pub(crate) const EMPTY_CHANNEL_RECORD: [u8; CHANNEL_RECORD_SIZE] = *b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFFCQCQCQ\0\0DIRECT\0\0DIRECT\0\0\0";
+/// The bit of byte 9 of a record that holds [`StoredChannel::narrow_fm`].
+const NARROW_FM: u8 = 0x08;
 /// How many bytes the flags of a channel have.
 pub const FLAG_RECORD_SIZE: usize = 4;
 /// How many channels a [`PhysicalChannel`] can be: 1,000 memory channels, 100
@@ -349,12 +351,12 @@ pub struct StoredChannel {
     /// says. The radio is not known to use it anywhere else: a channel in the mode
     /// FM is in FM with both values.
     ///
-    /// The command `FO` turns it on with narrow FM and off with FM. The command
-    /// `MD` turns it off with FM and leaves it as it is with every other mode, so
-    /// narrow FM that was selected with `MD` on band B ends with the next
-    /// frequency. In a channel, the command `ME` turns it on for every mode but FM.
-    /// It is off in the APRS channel, the weather channels and the CALL channels of
-    /// a new radio.
+    /// The commands `FO` and `ME` turn it on with narrow FM and off with FM, and
+    /// leave it as it is with DV and AM. The command `MD` turns it off with FM and
+    /// leaves it as it is with every other mode, so narrow FM that was selected with
+    /// `MD` on band B ends with the next frequency. It is on in an empty channel, and
+    /// off in the APRS channel, the weather channels and the CALL channels of a new
+    /// radio.
     pub narrow_fm: bool,
     /// Three bits whose meaning is unknown: 0 in the channels that the command
     /// `ME` stores and in the APRS channel, 1 in the weather and CALL channels.
@@ -396,14 +398,20 @@ impl StoredChannel {
         matches!(self.transmit, TransmitSetting::Split(_))
     }
 
-    /// Give the channel another mode, as the command `FO` does: FM and narrow FM
-    /// also set [`Self::narrow_fm`], which stays as it is for the others.
+    /// Give the channel another mode, as the commands `FO` and `ME` do: FM and
+    /// narrow FM also set [`Self::narrow_fm`], which stays as it is for the others.
     pub fn set_mode(&mut self, mode: SelectableMode) {
-        self.mode = StoredMode(mode.into());
-        match mode {
-            SelectableMode::Fm => self.narrow_fm = false,
-            SelectableMode::Nfm => self.narrow_fm = true,
-            SelectableMode::Dv | SelectableMode::Am => {}
+        self.change_mode(StoredMode(mode.into()));
+    }
+
+    /// Give the channel any mode. The radio stores channels from its DR mode with
+    /// [`Self::narrow_fm`] off.
+    pub(crate) const fn change_mode(&mut self, mode: StoredMode) {
+        self.mode = mode;
+        match mode.0 {
+            OperatingMode::Fm | OperatingMode::Dr => self.narrow_fm = false,
+            OperatingMode::Nfm => self.narrow_fm = true,
+            OperatingMode::Dv | OperatingMode::Am | OperatingMode::Unnamed(_) => {}
         }
     }
 
@@ -445,7 +453,7 @@ impl StoredChannel {
             receive_step: StepSize::try_from(byte(8) >> 4)?,
             transmit_step: StepSize::try_from(byte(8) & 0x0F)?,
             mode: StoredMode(OperatingMode::from(byte(9) >> 4)),
-            narrow_fm: byte(9) & 0x08 != 0,
+            narrow_fm: byte(9) & NARROW_FM != 0,
             mode_low_bits: ChannelModeBits(byte(9) & 0x07),
             tone_mode,
             reverse: byte(10) & 0x08 != 0,
@@ -549,7 +557,7 @@ impl StoredChannel {
         })
     }
 
-    /// The channel that the command `ME` stores for `record`.
+    /// The channel that the command `ME` stores for `record` in an empty channel.
     ///
     /// The command has no repeaters, so the channel gets
     /// [`ChannelRepeater::Direct`]. [`Self::narrow_fm`] is on for every mode but
@@ -561,14 +569,24 @@ impl StoredChannel {
     /// Returns [`ValidationError::PackedValueOutOfRange`] for a mode above 15,
     /// and the errors of [`StoredCallsign::new`].
     pub fn from_cat_record(record: &CatMemoryChannelRecord) -> Result<Self, ValidationError> {
+        Self::replacing(&EMPTY_CHANNEL_RECORD, record)
+    }
+
+    /// The channel that the command `ME` stores for `record` in one with the stored
+    /// record `before`. With DV and AM, [`Self::narrow_fm`] stays as it was there.
+    pub(crate) fn replacing(
+        before: &[u8; CHANNEL_RECORD_SIZE],
+        record: &CatMemoryChannelRecord,
+    ) -> Result<Self, ValidationError> {
         let channel = &record.channel;
+        let mode = StoredMode::new(channel.mode)?;
         let mut stored = Self {
             receive_frequency: channel.receive_frequency,
             transmit: channel.transmit,
             receive_step: channel.receive_step,
             transmit_step: channel.transmit_step,
-            mode: StoredMode::new(channel.mode)?,
-            narrow_fm: channel.mode != OperatingMode::Fm,
+            mode,
+            narrow_fm: before.get(9).is_some_and(|byte| byte & NARROW_FM != 0),
             mode_low_bits: ChannelModeBits::ZERO,
             tone_mode: channel.tone_mode,
             reverse: channel.reverse,
@@ -584,6 +602,7 @@ impl StoredChannel {
             digital_squelch: channel.digital_squelch,
             digital_code: channel.digital_code,
         };
+        stored.change_mode(mode);
         stored.keep();
         Ok(stored)
     }

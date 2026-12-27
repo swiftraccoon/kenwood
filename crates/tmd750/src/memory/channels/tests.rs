@@ -244,6 +244,38 @@ fn a_stored_channel_has_the_code_lockout_and_record_that_me_stores() -> TestResu
     Ok(())
 }
 
+/// It is on in an empty channel. FM turns it off, and narrow FM on.
+#[test]
+fn dv_and_am_leave_the_bit_for_narrow_fm_as_it_was_in_the_channel() -> TestResult {
+    use OperatingMode::{Am, Dv, Fm, Nfm};
+
+    let mut channels = Channels::read(&empty_channels()?)?;
+    let address = regular(40)?;
+    let mut record = record()?;
+    for (before, after, is_on) in [
+        (None, Fm, false),
+        (None, Nfm, true),
+        (None, Dv, true),
+        (None, Am, true),
+        (Some(Fm), Nfm, true),
+        (Some(Fm), Dv, false),
+        (Some(Fm), Am, false),
+        (Some(Nfm), Fm, false),
+        (Some(Nfm), Dv, true),
+        (Some(Nfm), Am, true),
+    ] {
+        channels.clear(address);
+        for mode in before.into_iter().chain([after]) {
+            record.channel.mode = mode;
+            channels.set(address, &record)?;
+        }
+        let entry = channels.entry(address)?;
+        let stored = entry.record().ok_or("the channel is stored")?;
+        assert_eq!(stored.narrow_fm, is_on, "{after} over {before:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn an_edit_preserves_the_route_repeaters_and_unknown_bits() -> TestResult {
     let mut before = empty_channels()?;
@@ -351,8 +383,7 @@ fn an_edit_can_program_a_repeater_and_change_it_to_a_split() -> TestResult {
     Ok(())
 }
 
-/// The bit for narrow FM is off in DR mode and on in DV mode, as the radio stores
-/// it.
+/// The bit for narrow FM, which is on in the source, is off in a channel in DR mode.
 #[test]
 fn an_edit_stores_a_dstar_channel_with_its_repeater() -> TestResult {
     let mut channels = Channels::read(&empty_channels()?)?;

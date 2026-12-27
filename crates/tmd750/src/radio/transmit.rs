@@ -37,6 +37,7 @@ impl<T: Transport> Radio<T> {
     ///   These are the ranges of a radio of type K.
     /// - The band has to be in FM, NFM, DV or DR. DV and DR need a callsign MY
     ///   ([`Self::set_dstar_callsign`]).
+    /// - TX Inhibit has to be off ([`Setting::TxInhibit`], Menu 110).
     /// - The radio must not scan or transmit already.
     ///
     /// # Errors
@@ -53,6 +54,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
     /// [`Setting::TimeOutTimer`]: crate::Setting::TimeOutTimer
+    /// [`Setting::TxInhibit`]: crate::Setting::TxInhibit
     pub async fn transmit(&mut self, band: Band) -> Result<(), Error> {
         self.key(band).await?;
         // Now it is for the caller to end it.

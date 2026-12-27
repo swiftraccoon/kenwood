@@ -395,15 +395,19 @@ async fn the_control_band_goes_all_its_steps_with_one_command() -> TestResult {
 /// after 100.
 #[tokio::test(start_paused = true)]
 async fn after_steps_the_radio_is_left_alone_until_it_takes_changes_again() -> TestResult {
-    for (count, busy) in [(1, 21), (100, 72)] {
-        let mut radio = radio(&[
-            ("BC", "BC 0,0"),
-            ("VM 0", "VM 0,0"),
-            ("FQ 0", "FQ 0,0145000000"),
-            (&format!("UP {count:03}"), "UP"),
-            ("FQ 0", "FQ 0,0145500000"),
-        ])
-        .await?;
+    let before = [
+        ("BC", "BC 0,0"),
+        ("VM 0", "VM 0,0"),
+        ("FQ 0", "FQ 0,0145000000"),
+    ];
+    let one = [("UP 001", "UP"), ("FQ 0", "FQ 0,0145005000")];
+    let hundred = [
+        ("SF 0", "SF 0,2"),
+        ("UP 100", "UP"),
+        ("FQ 0", "FQ 0,0145500000"),
+    ];
+    for (count, busy, steps) in [(1, 21, &one[..]), (100, 72, &hundred)] {
+        let mut radio = radio(&[&before, steps].concat()).await?;
         let started = tokio::time::Instant::now();
         let _position = radio
             .step(Band::A, StepDirection::Up, StepCount::new(count)?)
@@ -513,6 +517,8 @@ async fn a_step_that_leads_nowhere_is_an_error() -> TestResult {
         ("FQ 0", "FQ 0,0145190000"),
         ("DW 001", "DW"),
         ("FQ 0", "FQ 0,0145190000"),
+        ("DW 001", "DW"),
+        ("FQ 0", "FQ 0,0145190000"),
     ])
     .await?;
     nowhere(
@@ -524,6 +530,9 @@ async fn a_step_that_leads_nowhere_is_an_error() -> TestResult {
     let mut channel = radio(&[
         ("BC", "BC 0,0"),
         ("VM 0", "VM 0,1"),
+        ("MR 0", "MR 021"),
+        ("FQ 0", "FQ 0,0145000000"),
+        ("UP 001", "UP"),
         ("MR 0", "MR 021"),
         ("FQ 0", "FQ 0,0145000000"),
         ("UP 001", "UP"),
@@ -541,25 +550,91 @@ async fn a_step_that_leads_nowhere_is_an_error() -> TestResult {
     Ok(())
 }
 
-/// Between narrow limits (Menu 100) a band can come back to where it was.
+/// The radio acknowledges a step and stays where it is: once in VFO mode, and then
+/// at the second of two channels.
 #[tokio::test(start_paused = true)]
-async fn many_steps_can_end_where_they_began() -> TestResult {
-    for (step, arrives) in [("SF 0,C", true), ("SF 0,B", false)] {
-        let mut radio = radio(&[
-            ("BC", "BC 0,0"),
-            ("VM 0", "VM 0,0"),
-            ("FQ 0", "FQ 0,0144100000"),
-            ("UP 010", "UP"),
-            ("FQ 0", "FQ 0,0144100000"),
-            ("SF 0", step),
-        ])
+async fn a_lost_step_is_sent_again() -> TestResult {
+    let mut vfo = radio(&[
+        ("BC", "BC 0,0"),
+        ("VM 0", "VM 0,0"),
+        ("FQ 0", "FQ 0,0145190000"),
+        ("DW 007", "DW"),
+        ("FQ 0", "FQ 0,0145190000"),
+        ("DW 007", "DW"),
+        ("FQ 0", "FQ 0,0145155000"),
+    ])
+    .await?;
+    let stepped = vfo
+        .step(Band::A, StepDirection::Down, StepCount::new(7)?)
         .await?;
-        let result = radio
-            .step(Band::A, StepDirection::Up, StepCount::new(10)?)
-            .await;
-        assert_eq!(result.is_ok(), arrives, "{step}: {result:?}");
-        radio.into_transport().assert_complete();
-    }
+    assert_eq!(stepped.to_string(), "145.155000 MHz");
+    vfo.into_transport().assert_complete();
+
+    let mut channels = radio(&[
+        ("BC", "BC 0,0"),
+        ("VM 0", "VM 0,1"),
+        ("MR 0", "MR 021"),
+        ("FQ 0", "FQ 0,0145000000"),
+        ("UP 001", "UP"),
+        ("MR 0", "MR 022"),
+        ("FQ 0", "FQ 0,0145000000"),
+        ("UP 001", "UP"),
+        ("MR 0", "MR 022"),
+        ("FQ 0", "FQ 0,0145000000"),
+        ("UP 001", "UP"),
+        ("MR 0", "MR 023"),
+        ("FQ 0", "FQ 0,0145000000"),
+    ])
+    .await?;
+    let stepped = channels
+        .step(Band::A, StepDirection::Up, StepCount::new(2)?)
+        .await?;
+    assert_eq!(stepped.to_string(), "channel 023 on 145.000000 MHz");
+    channels.into_transport().assert_complete();
+    Ok(())
+}
+
+/// Between the narrowest limits (Menu 100), which are 1 MHz apart, ten steps of
+/// 100 kHz lead back to where they began. One command never goes that far.
+#[tokio::test(start_paused = true)]
+async fn one_command_does_not_go_round_the_narrowest_range() -> TestResult {
+    let mut round = radio(&[
+        ("BC", "BC 0,0"),
+        ("VM 0", "VM 0,0"),
+        ("FQ 0", "FQ 0,0144100000"),
+        ("SF 0", "SF 0,C"),
+        ("UP 009", "UP"),
+        ("FQ 0", "FQ 0,0144000000"),
+        ("UP 001", "UP"),
+        ("FQ 0", "FQ 0,0144100000"),
+    ])
+    .await?;
+    let stepped = round
+        .step(Band::A, StepDirection::Up, StepCount::new(10)?)
+        .await?;
+    assert_eq!(stepped.to_string(), "144.100000 MHz");
+    round.into_transport().assert_complete();
+
+    let mut parts = radio(&[
+        ("BC", "BC 0,0"),
+        ("VM 0", "VM 0,0"),
+        ("FQ 0", "FQ 0,0440000000"),
+        ("SF 0", "SF 0,9"),
+        ("UP 039", "UP"),
+        ("FQ 0", "FQ 0,0440975000"),
+        ("SF 0", "SF 0,9"),
+        ("UP 039", "UP"),
+        ("FQ 0", "FQ 0,0441950000"),
+        ("SF 0", "SF 0,9"),
+        ("UP 022", "UP"),
+        ("FQ 0", "FQ 0,0442500000"),
+    ])
+    .await?;
+    let stepped = parts
+        .step(Band::A, StepDirection::Up, StepCount::new(100)?)
+        .await?;
+    assert_eq!(stepped.to_string(), "442.500000 MHz");
+    parts.into_transport().assert_complete();
     Ok(())
 }
 
@@ -703,6 +778,31 @@ async fn a_channel_that_cannot_be_recalled_leaves_the_band_as_it_is() -> TestRes
                 if frequency.as_hz() == 300_000_000
         ),
         "{refused:?}"
+    );
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+/// The radio answers `N` for a channel that is empty, and always for the priority
+/// channel.
+#[tokio::test]
+async fn an_unreadable_channel_is_not_an_empty_one() -> TestResult {
+    let mut radio = radio(&[("ME 021", "N"), ("ME Pri", "N")]).await?;
+    let empty = radio
+        .get_memory_channel(MemoryChannelAddress::regular(21)?)
+        .await?;
+    assert_eq!(empty, None, "channel 021");
+    let priority = radio
+        .get_memory_channel(MemoryChannelAddress::Priority)
+        .await;
+    assert!(
+        matches!(
+            priority,
+            Err(Error::Protocol(ProtocolError::NotAvailable {
+                command: CommandName::Me
+            }))
+        ),
+        "{priority:?}"
     );
     radio.into_transport().assert_complete();
     Ok(())

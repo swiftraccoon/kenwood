@@ -1389,8 +1389,6 @@ impl RealTimeClock {
     /// Returns [`ValidationError::UnixTimeOutOfRange`] outside the years 2000 to
     /// 2099.
     pub fn from_unix_time(seconds: i64) -> Result<Self, ValidationError> {
-        const DAY: i64 = 24 * 60 * 60;
-        const DAYS_FROM_1970_TO_2000: i64 = 10_957;
         let mut days = (2000..2100)
             .flat_map(|year| (1..=12).map(move |month| (year, month)))
             .flat_map(|(year, month)| {
@@ -1412,6 +1410,24 @@ impl RealTimeClock {
             minute: part(time / 60 % 60),
             second: part(time % 60),
         })
+    }
+
+    /// The seconds from 1970-01-01 00:00:00 to this date and time, from which
+    /// [`Self::from_unix_time`] makes it again.
+    ///
+    /// Two clocks are compared with it:
+    ///
+    /// ```
+    /// use kenwood_tmd750::types::RealTimeClock;
+    ///
+    /// let computer = RealTimeClock::from_unix_time(1_780_315_200)?;
+    /// let radio = RealTimeClock::from_wire_str("260601115848")?;
+    /// assert_eq!(computer.to_unix_time() - radio.to_unix_time(), 72);
+    /// # Ok::<(), kenwood_tmd750::ValidationError>(())
+    /// ```
+    #[must_use]
+    pub fn to_unix_time(self) -> i64 {
+        DAYS_FROM_1970_TO_2000 * DAY + i64::from(self.seconds_since_2000())
     }
 
     /// Read the twelve digits of a command.
@@ -1482,6 +1498,11 @@ impl RealTimeClock {
         ((days * 24 + u32::from(hour)) * 60 + u32::from(minute)) * 60 + u32::from(second)
     }
 }
+
+/// The seconds of a day.
+const DAY: i64 = 24 * 60 * 60;
+/// The days from 1970-01-01 to 2000-01-01.
+const DAYS_FROM_1970_TO_2000: i64 = 10_957;
 
 /// The days in `month`. From 2000 to 2099 every fourth year is a leap year.
 const fn days_in_month(year: u16, month: u8) -> u8 {
@@ -1957,11 +1978,7 @@ mod tests {
         ] {
             let clock = RealTimeClock::from_unix_time(seconds)?;
             assert_eq!(clock.to_string(), text, "{seconds}");
-            assert_eq!(
-                i64::from(clock.seconds_since_2000()) + 946_684_800,
-                seconds,
-                "{text}"
-            );
+            assert_eq!(clock.to_unix_time(), seconds, "{text}");
         }
         for seconds in [946_684_799, 4_102_444_800, 0, -1, i64::MIN, i64::MAX] {
             let refused = RealTimeClock::from_unix_time(seconds);

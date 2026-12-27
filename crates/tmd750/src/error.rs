@@ -303,7 +303,7 @@ pub enum Error {
         /// The radio that answered.
         actual: crate::radio::Identity,
     },
-    /// The radio acknowledged a step, but the band is still where it was.
+    /// The radio acknowledged a step twice, but the band is still where it was.
     #[error("band {band} is still on {position} after a step {direction}")]
     StepNotApplied {
         /// The band.

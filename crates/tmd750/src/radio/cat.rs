@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::error::{CommandName, Error, ProtocolError};
+use crate::error::{CommandName, Error, ProtocolError, SettingName, ValidationError};
 use crate::protocol::cat::{Command, Response};
 use crate::protocol::line::CatLine;
 use crate::types::{
@@ -24,6 +24,16 @@ use super::Radio;
 /// out, whatever their counts are. From 21 ms on both are carried out. This was
 /// tried with firmware 1.02 and 1.03 in an emulator.
 const STEP_SPACING: Duration = Duration::from_millis(50);
+
+/// How often a command for steps is sent while the band stays where it is.
+///
+/// A radio with firmware 1.03 acknowledged 2 of 4,800 steps without going, and did
+/// not go later either.
+const STEP_ATTEMPTS: usize = 2;
+
+/// The last year that the clock keeps. It goes to 2038-01-19 03:14:07 UTC, as a
+/// radio with firmware 1.03 showed.
+const LAST_CLOCK_YEAR: u16 = 2037;
 
 /// How long the radio is left alone after `count` steps.
 ///
@@ -98,8 +108,20 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns the [errors of every command](Self#errors).
+    /// Returns [`ValidationError::SettingOutOfRange`] after 2037. The radio takes a
+    /// later year, but its clock ends in January 2038, and with the next full minute
+    /// it shows the date from before again. See also the [errors of every
+    /// command](Self#errors).
     pub async fn set_real_time_clock(&mut self, clock: RealTimeClock) -> Result<(), Error> {
+        let year = clock.components().year;
+        if year > LAST_CLOCK_YEAR {
+            return Err(ValidationError::SettingOutOfRange {
+                setting: SettingName::ClockYear,
+                value: u64::from(year),
+                max: u64::from(LAST_CLOCK_YEAR),
+            }
+            .into());
+        }
         self.require_write_target().await?;
         let started = tokio::time::Instant::now();
         let echoed = self
@@ -735,9 +757,9 @@ impl<T: Transport> Radio<T> {
     ///
     /// | The band is in | It goes |
     /// |---|---|
-    /// | VFO mode | that many [steps](Self::set_step_size) at once. At the end of its range it goes on at the other end |
+    /// | VFO mode | that many [steps](Self::set_step_size). At the end of its range it goes on at the other end |
     /// | CALL mode | the same, from the CALL frequency, and is then in VFO mode |
-    /// | Memory mode | to the next stored channels. The locked-out, program scan, priority, APRS and weather channels are among them |
+    /// | Memory mode | to the next stored channels: the regular ones, those of the program scan, the priority channel, the APRS channel, the weather channels, and again the first one. Locked-out channels are among them |
     /// | DR mode | that many repeaters on in its list |
     ///
     /// The radio steps only its control band, so `band` has to be that
@@ -747,15 +769,18 @@ impl<T: Transport> Radio<T> {
     /// one, such as at 148 MHz. Its narrow FM can end, as [`Self::set_frequency`]
     /// says.
     ///
+    /// A few times in ten thousand the radio acknowledges a step and stays where it
+    /// is. Such a step is sent once more. In DR mode it cannot be told, because the
+    /// next repeater can have the same frequency.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::NotControlBand`] for the other band, and
-    /// [`Error::StepNotApplied`] when the band stays where it is, such as with Menu
-    /// 202 on Current Band and a single channel there. In DR mode this cannot be
-    /// told, because the next repeater can have the same frequency.
+    /// [`Error::StepNotApplied`] when the band stays where it is twice, such as with
+    /// Menu 202 on Current Band and a single channel there.
     ///
     /// While the radio scans it refuses the step ([`ProtocolError::NotAvailable`])
-    /// and ends the scan. The step is not sent again, because the band is then
+    /// and ends the scan. That step is not sent again, because the band is then
     /// somewhere else. See also the [errors of every command](Self#errors).
     pub async fn step(
         &mut self,
@@ -769,28 +794,69 @@ impl<T: Transport> Radio<T> {
             return Err(Error::NotControlBand { band, control });
         }
         let mode = self.get_tuning_mode(band).await?;
-        let (commands, steps) = match mode {
-            TuningMode::Vfo | TuningMode::Call | TuningMode::DStarRepeater => (1, count),
-            // The radio goes to the next channel, whatever the count is.
-            TuningMode::Memory => (count.get(), StepCount::ONE),
-        };
         let mut position = self.position(band, mode).await?;
-        for _ in 0..commands {
-            let before = position;
-            self.send_step(direction, steps).await?;
-            position = self.position(band, mode).await?;
-            if position == before
-                && mode != TuningMode::DStarRepeater
-                && !self.may_have_gone_round(band, steps).await?
-            {
-                return Err(Error::StepNotApplied {
-                    band,
-                    direction,
-                    position,
-                });
-            }
+        let mut left = count.get();
+        while left > 0 {
+            let at_once = self.steps_at_once(band, mode, left).await?;
+            position = self
+                .take_steps(band, mode, direction, at_once, position)
+                .await?;
+            left -= at_once.get();
         }
         Ok(position)
+    }
+
+    /// How many of `left` steps one command takes.
+    ///
+    /// In Memory mode the radio goes to the next channel, whatever the count is. In
+    /// VFO mode the steps of one command stay below 1 MHz, the narrowest range that a
+    /// VFO can have (Menu 100). They cannot lead back to where they began, so a
+    /// frequency that is still the same shows that the radio did not go.
+    async fn steps_at_once(
+        &mut self,
+        band: Band,
+        mode: TuningMode,
+        left: u8,
+    ) -> Result<StepCount, Error> {
+        const BELOW_ONE_MHZ: u32 = 999_999;
+
+        let at_once = match mode {
+            TuningMode::Memory => 1,
+            TuningMode::DStarRepeater => left,
+            TuningMode::Vfo | TuningMode::Call => {
+                if u32::from(left) * StepSize::Hz100000.as_hz() <= BELOW_ONE_MHZ {
+                    left
+                } else {
+                    let step = self.get_step_size(band).await?;
+                    u8::try_from(BELOW_ONE_MHZ / step.as_hz()).map_or(left, |most| most.min(left))
+                }
+            }
+        };
+        Ok(StepCount::new(at_once)?)
+    }
+
+    /// Go `count` steps from `position` with one command, which is sent again when
+    /// `band` is still there, and return where it is then.
+    async fn take_steps(
+        &mut self,
+        band: Band,
+        mode: TuningMode,
+        direction: StepDirection,
+        count: StepCount,
+        position: Stepped,
+    ) -> Result<Stepped, Error> {
+        for _ in 0..STEP_ATTEMPTS {
+            self.send_step(direction, count).await?;
+            let reached = self.position(band, mode).await?;
+            if reached != position || mode == TuningMode::DStarRepeater {
+                return Ok(reached);
+            }
+        }
+        Err(Error::StepNotApplied {
+            band,
+            direction,
+            position,
+        })
     }
 
     /// Where `band` is, which is in `mode`.
@@ -822,16 +888,6 @@ impl<T: Transport> Radio<T> {
         self.last_step = Some(answered);
         tokio::time::sleep_until(answered + settling_time(count)).await;
         answer
-    }
-
-    /// Whether `count` steps can lead `band` back to where it was. The limits of its
-    /// VFO (Menu 100) are at least 1 MHz apart.
-    async fn may_have_gone_round(&mut self, band: Band, count: StepCount) -> Result<bool, Error> {
-        if count == StepCount::ONE {
-            return Ok(false);
-        }
-        let step = self.get_step_size(band).await?;
-        Ok(u32::from(count.get()) * step.as_hz() >= 1_000_000)
     }
 
     /// Read which channel `band` is on (`MR`), or `None` while it is not in Memory
@@ -919,7 +975,7 @@ impl<T: Transport> Radio<T> {
         let channel = channel.into();
         self.require_write_target().await?;
         // No command reads the priority channel.
-        let frequency = if channel == ChannelSelector::Memory(MemoryChannelAddress::Priority) {
+        let frequency = if channel == MemoryChannelAddress::Priority.into() {
             None
         } else {
             let stored = self.get_memory_channel(channel).await?;
@@ -969,21 +1025,26 @@ impl<T: Transport> Radio<T> {
     /// Read a memory channel or a weather channel (`ME`), or `None` when it is
     /// empty.
     ///
-    /// The priority channel always reads as `None`. The names of the channels are
-    /// not part of this command either. [`Channels`](crate::memory::Channels) has
-    /// both.
+    /// The names of the channels are not part of this command, and the radio refuses
+    /// the priority channel. [`Channels`](crate::memory::Channels) has both.
     ///
     /// # Errors
     ///
-    /// Returns the [errors of every command](Self#errors).
+    /// Returns [`ProtocolError::NotAvailable`] for the priority channel, stored or
+    /// not, and the [errors of every command](Self#errors).
     pub async fn get_memory_channel(
         &mut self,
         channel: impl Into<ChannelSelector> + Send,
     ) -> Result<Option<CatMemoryChannelRecord>, Error> {
-        let command = Command::GetMemoryChannel {
-            channel: channel.into(),
-        };
+        let channel = channel.into();
+        let command = Command::GetMemoryChannel { channel };
         match self.command(&command).await? {
+            Response::NotAvailable if channel == MemoryChannelAddress::Priority.into() => {
+                Err(ProtocolError::NotAvailable {
+                    command: command.name(),
+                }
+                .into())
+            }
             Response::NotAvailable => Ok(None),
             Response::Rejected => Err(ProtocolError::Rejected {
                 command: command.name(),

@@ -20,7 +20,7 @@ use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header};
 use kenwood_tmd750::radio::Radio;
 use kenwood_tmd750::{
     Address, Band, CommandName, DvGatewayMode, Error, McpError, OperatingMode, Page, ProtocolError,
-    Region, Response, SelectableMode, TimeoutOperation,
+    Region, Response, SelectableMode, SettingName, TimeoutOperation, ValidationError,
 };
 use kenwood_transport::MockTransport;
 
@@ -899,6 +899,41 @@ async fn a_clock_write_accepts_the_same_minute_and_one_that_has_just_begun() -> 
             .await?;
         radio.into_transport().assert_complete();
     }
+    Ok(())
+}
+
+/// The clock of the radio ends in January 2038.
+#[tokio::test]
+async fn a_clock_after_2037_is_not_sent() -> TestResult {
+    use kenwood_tmd750::types::RealTimeClock;
+
+    for (clock, year) in [("380101000000", 2038), ("991231235959", 2099)] {
+        let mut radio = Radio::new(MockTransport::new());
+        let refused = radio
+            .set_real_time_clock(RealTimeClock::from_wire_str(clock)?)
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Validation(ValidationError::SettingOutOfRange {
+                    setting: SettingName::ClockYear,
+                    value,
+                    max: 2037,
+                })) if value == year
+            ),
+            "{refused:?}"
+        );
+        radio.into_transport().assert_complete();
+    }
+
+    let mut mock = MockTransport::new();
+    scripted_live_identity(&mut mock);
+    mock.expect(b"RT 371231235959\r", b"RT 371231235959\r");
+    mock.expect(b"RT\r", b"RT 380101000000\r");
+    let mut radio = Radio::new(mock);
+    let last = RealTimeClock::from_wire_str("371231235959")?;
+    radio.set_real_time_clock(last).await?;
+    radio.into_transport().assert_complete();
     Ok(())
 }
 

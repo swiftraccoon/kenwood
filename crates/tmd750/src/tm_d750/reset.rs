@@ -48,10 +48,11 @@ impl<H: ControlHost> TmD750<H> {
     /// [`RestoreReport::kept`]: crate::settings::RestoreReport::kept
     ///
     /// Only [`ResetKind::Vfo`] was tried on a radio. The other two were tried with the
-    /// firmware running in an emulator. There both also erase the Wi-Fi networks and
-    /// the paired devices, and a full reset the stored positions and what the radio has
-    /// received. They leave the start-up pictures alone, but whether the panel of a
-    /// radio does so too is not known.
+    /// firmware running in an emulator. There both also erase the Wi-Fi networks, the
+    /// paired devices and the lists of D-STAR calls and linked reflectors, and a full
+    /// reset the stored positions and the received APRS stations and messages. They
+    /// leave the start-up pictures alone, but whether the panel of a radio does so too
+    /// is not known.
     ///
     /// # Errors
     ///

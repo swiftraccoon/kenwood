@@ -195,6 +195,7 @@ impl Channels {
     ///   [`Self::set_record`] store repeaters.
     /// - A channel with a transmit frequency of its own is stored without reverse,
     ///   and an empty URCALL as `CQCQCQ`.
+    /// - DV and AM leave [`StoredChannel::narrow_fm`] as it was in the channel.
     /// - The priority channel is accepted too, which `ME` refuses.
     ///
     /// # Errors
@@ -209,7 +210,8 @@ impl Channels {
         record: &CatMemoryChannelRecord,
     ) -> Result<(), ChannelsError> {
         let channel = PhysicalChannel::from(address);
-        let stored = StoredChannel::from_cat_record(record)
+        let before = of(&self.records, channel.index());
+        let stored = StoredChannel::replacing(before, record)
             .map_err(|source| ChannelsError::Channel { channel, source })?;
         self.set_record(address, &stored, record.scan_lockout)
     }
