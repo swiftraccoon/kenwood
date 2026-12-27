@@ -8,14 +8,15 @@ use super::{
     SessionConfig, SessionCore, StateError, StateOperation, VoiceEndReason,
 };
 use crate::Driver;
+use crate::codec::StreamEncoder;
 use crate::diagnostic::Diagnostic;
-use crate::header::HeaderFlags;
+use crate::header::{DstarHeader, HeaderFlags};
 use crate::hosts::{HostDirectory, HostEntry, HostSource};
 use crate::session::fixtures::{
     FIRST, FRAME, HEADER, LINK2_OF_ANOTHER, LINKS, Link, PEER, SECOND, ms, opening, stream,
     superframe,
 };
-use crate::types::{FrameSequence, Module, ProtocolKind, StreamId};
+use crate::types::{Callsign, FrameSequence, Module, ProtocolKind, StreamId};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Built<T> = Result<T, Box<dyn std::error::Error>>;
@@ -773,6 +774,103 @@ fn a_second_stream_is_heard_when_the_first_is_silent() -> TestResult {
                 .as_slice()
             ),
             "{protocol}: the second stream replaces it"
+        );
+    }
+    Ok(())
+}
+
+/// A `DPlus` reflector sends the calls of all its modules to every station.
+#[test]
+fn a_call_on_another_module_of_a_dplus_reflector_hides_none() -> TestResult {
+    let [link, ..] = &LINKS;
+    let now = Instant::now();
+    let mut core = linked(link, now)?;
+    let here = stream(ProtocolKind::DPlus, FIRST);
+    let elsewhere = StreamEncoder {
+        header: DstarHeader {
+            rpt2: Callsign::from_wire_bytes(*b"REF030 A"),
+            ..HEADER
+        },
+        ..stream(ProtocolKind::DPlus, SECOND)
+    };
+    // The other call begins first and goes on longer.
+    core.handle_input(now, PEER, &opening(elsewhere))?;
+    core.handle_input(now, PEER, &opening(here))?;
+    for number in superframe() {
+        for stream in [elsewhere, here] {
+            core.handle_input(now, PEER, &stream.encode_frame(number, &FRAME))?;
+        }
+    }
+    core.handle_input(now, PEER, &here.encode_end(FIVE))?;
+    core.handle_input(now, PEER, &elsewhere.encode_end(FIVE))?;
+
+    let mut expected = vec![started(FIRST)];
+    expected.extend(superframe().map(|number| frame(FIRST, number.get())));
+    expected.push(Event::VoiceEnd {
+        stream_id: FIRST,
+        reason: VoiceEndReason::Eot,
+    });
+    assert_eq!(events(&mut core), expected);
+    Ok(())
+}
+
+#[test]
+fn the_repeaters_of_a_dplus_call_tell_its_module() -> TestResult {
+    let [link, ..] = &LINKS;
+    let now = Instant::now();
+    for (rpt1, rpt2, is_here) in [
+        (*b"W1AW   B", *b"REF030 C", true),
+        (*b"REF030 C", *b"REF030 G", true),
+        (*b"REF030 G", *b"REF030 C", true),
+        (*b"W1AW   B", *b"XRF030 C", true),
+        (*b"W1AW   B", *b"REF030 A", false),
+        (*b"REF030 G", *b"REF030 A", false),
+        (*b"W1AW   C", *b"REF030 A", false),
+        (*b"W1AW   C", *b"DIRECT  ", false),
+        (*b"REF030\xFFC", [0xFF; 8], false),
+    ] {
+        let stream = StreamEncoder {
+            header: DstarHeader {
+                rpt1: Callsign::from_wire_bytes(rpt1),
+                rpt2: Callsign::from_wire_bytes(rpt2),
+                ..HEADER
+            },
+            ..stream(ProtocolKind::DPlus, FIRST)
+        };
+        let mut core = linked(link, now)?;
+        core.handle_input(now, PEER, &opening(stream))?;
+        let repeaters = (rpt1.escape_ascii(), rpt2.escape_ascii());
+        assert_eq!(
+            events(&mut core).len(),
+            usize::from(is_here),
+            "{repeaters:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The other protocols send the calls of the linked module and no others,
+/// whatever their headers say.
+#[test]
+fn other_protocols_need_no_module_in_the_header() -> TestResult {
+    let now = Instant::now();
+    let [_dplus, others @ ..] = &LINKS;
+    for link in others {
+        let header = DstarHeader {
+            rpt2: Callsign::from_wire_bytes(*b"DIRECT  "),
+            ..HEADER
+        };
+        let stream = StreamEncoder {
+            header,
+            ..stream(link.protocol, FIRST)
+        };
+        let mut core = linked(link, now)?;
+        core.handle_input(now, PEER, &opening(stream))?;
+        assert!(
+            matches!(core.pop_event(), Some(Event::VoiceStart { header: received, .. })
+                if received == header),
+            "{}",
+            link.protocol
         );
     }
     Ok(())

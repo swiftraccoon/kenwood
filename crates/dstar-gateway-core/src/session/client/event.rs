@@ -32,7 +32,10 @@ pub enum Event {
         peer: SocketAddr,
     },
 
-    /// A voice stream started.
+    /// A voice stream started on the linked module.
+    ///
+    /// A `DPlus` reflector sends the calls of its other modules, too. A session
+    /// reports nothing of them.
     VoiceStart {
         /// Identifier that the frames and the end of the stream repeat.
         stream_id: StreamId,

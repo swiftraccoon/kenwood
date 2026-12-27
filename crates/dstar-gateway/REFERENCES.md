@@ -39,6 +39,9 @@ that begin with a crate name start in `crates/`.
 | a station polls every second | `DPlusHandler.cpp:57` | `main.h:94` | `types/protocol_kind.rs` |
 | a link is dead after 30 s of silence | `DPlusHandler.cpp:58` | | `types/protocol_kind.rs` |
 | waits between repeated link requests | `DPlusHandler.cpp:812` (`m_tryTimer`, `calcBackoff`) | | `session/client/core.rs` |
+| a reflector sends the calls of all its modules to every station | | `cdplusprotocol.cpp:294` | `session/client/core.rs` |
+| a station takes those that name its module in RPT1 or RPT2 | `DPlusHandler.cpp:591` | | `session/client/core.rs` |
+| `REF` in RPT2 can come as `XRF` | | `cdplusprotocol.cpp:347-377` | `session/client/core.rs` |
 
 ## DExtra
 

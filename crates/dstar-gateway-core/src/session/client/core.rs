@@ -391,7 +391,14 @@ impl SessionCore {
                 }
                 Packet::Voice(voice) => {
                     link.deadline = deadline;
-                    link.on_voice(now, voice, diagnostics, &mut self.events);
+                    let module = self.config.reflector_module;
+                    let is_elsewhere = matches!(self.config.protocol, ClientProtocol::DPlus)
+                        && voice
+                            .header()
+                            .is_some_and(|header| !is_on_module(&header, module));
+                    if !is_elsewhere {
+                        link.on_voice(now, voice, diagnostics, &mut self.events);
+                    }
                 }
                 _ => {}
             },
@@ -613,6 +620,21 @@ impl SessionCore {
             protocol: self.protocol_kind(),
         }
     }
+}
+
+/// Whether a call with this header is on `module` of a `DPlus` reflector.
+///
+/// Such a reflector sends the calls of all its modules to every station
+/// (`xlxd/src/cdplusprotocol.cpp:294`). A station takes those that name its
+/// module in RPT1 or RPT2 (`ircDDBGateway/Common/DPlusHandler.cpp:591`). The
+/// rest of the name does not count, because `REF` can come as `XRF`
+/// (`xlxd/src/cdplusprotocol.cpp:347-377`).
+fn is_on_module(header: &DstarHeader, module: Module) -> bool {
+    [header.rpt1, header.rpt2].iter().any(|repeater| {
+        let [name @ .., letter] = repeater.as_bytes();
+        let name = str::from_utf8(name).ok();
+        name.and_then(ProtocolKind::from_reflector_prefix).is_some() && *letter == module.as_byte()
+    })
 }
 
 impl Link {

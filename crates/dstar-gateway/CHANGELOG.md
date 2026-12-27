@@ -4,6 +4,14 @@ What has changed for programs that use `dstar-gateway-core`, `dstar-gateway` or
 `dstar-gateway-server`, newest first. The crates are not published, so a program
 names a commit, and the headings here are days.
 
+## 2026-12-27
+
+### `dstar-gateway-core`
+
+- A `DPlus` session reports the calls of the linked module only. A reflector
+  sends those of its other modules, too. Until now they were reported as calls
+  of the linked module, and one that ran hid a call there.
+
 ## 2026-12-23
 
 ### `dstar-gateway-core`
