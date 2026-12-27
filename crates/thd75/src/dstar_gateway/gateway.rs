@@ -428,7 +428,7 @@ mod tests {
                 error,
                 Error::DstarStartup {ref initialization, cleanup: None, shutdown: Some(_)}
                     if matches!(**initialization, Error::Dstar(DstarError::Shell(
-                        mmdvm::ShellError::ConfigurationProfileMismatch
+                        mmdvm::ShellError::ConfigurationModemMismatch
                     )))
             ),
             "{error:?}"
