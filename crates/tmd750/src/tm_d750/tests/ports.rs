@@ -126,6 +126,9 @@ async fn no_other_radio_is_taken_for_one_that_starts_again() -> TestResult {
         radio.host().machine().restart();
         assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
         assert_eq!(radio.endpoint().name(), path, "after a start by hand");
+        radio.host().machine().restart();
+        let _identity = radio.wait_until_ready(Duration::from_secs(60)).await?;
+        assert_eq!(radio.endpoint().name(), path, "after a wait for it");
 
         set_fault(&radio, Fault::ExitUnanswered);
         let _error = failed(radio.read_settings().await)?;

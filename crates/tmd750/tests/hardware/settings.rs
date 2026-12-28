@@ -28,7 +28,7 @@ async fn every_profile_keeps_its_settings() -> TestResult {
                 .await?;
             let after = like_new.tm_d750.read_settings().await?;
             compare(round, &changes, &plan, &after, findings);
-            let mut radio = like_new.connect().await?;
+            let mut radio = like_new.tm_d750.connect().await?;
             compare_commands(&mut radio, round, &after, findings).await;
             radio.close().await?;
             settings = after;

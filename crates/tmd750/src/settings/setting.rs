@@ -47,6 +47,11 @@ impl Setting {
     /// `None` for [`Self::TimeZone`] and the units of [`Self::SpeedDistanceUnits`],
     /// [`Self::AltitudeRainUnits`] and [`Self::TemperatureUnit`]: they depend on
     /// the market that the radio was made for.
+    ///
+    /// A distance or a speed has no unit here, because Menu 970 selects it: `0.01`
+    /// for what a radio shows as `0.01 mile`. To compare what a radio holds with
+    /// the defaults, use
+    /// [`Settings::differences_from_defaults`](super::Settings::differences_from_defaults).
     #[must_use]
     pub const fn factory_default(self) -> Option<&'static str> {
         self.factory_default_in(Profile::PmOff)

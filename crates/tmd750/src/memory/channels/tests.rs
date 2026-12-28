@@ -4,8 +4,8 @@ use crate::memory::repeater_list::RepeaterListKind;
 use crate::protocol::channel::parse_memory_channel;
 use crate::types::{
     ChannelRepeater, ChannelTone, ChannelTransmit, CrossTone, DcsCode, DigitalCode, DigitalSquelch,
-    OffsetFrequency, PHYSICAL_CHANNEL_COUNT, RepeaterRoute, ShiftDirection, StepSize,
-    StoredCallsign, StoredTone, ToneCode, ToneMode, TransmitSetting, UrCallsign,
+    OffsetFrequency, PHYSICAL_CHANNEL_COUNT, RepeaterRoute, SelectableMode, ShiftDirection,
+    StepSize, StoredCallsign, StoredTone, ToneCode, ToneMode, TransmitSetting, Tuning, UrCallsign,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -159,7 +159,7 @@ fn a_channel_that_cannot_be_decoded_does_not_hide_the_others() -> TestResult {
     memory.put(flag_region(1101).start(), &[0xFF, 0x00, 35, 0xFF])?;
     memory.put(flag_region(5).start(), &[0x05])?;
     let mut channels = Channels::read(&memory)?;
-    channels.set(regular(6)?, &record()?)?;
+    channels.set(regular(6)?, record()?)?;
     let programmed: Vec<_> = channels.programmed().collect();
     let [broken, stored] = programmed.as_slice() else {
         return Err(format!("two channels are stored: {programmed:?}").into());
@@ -233,7 +233,7 @@ fn a_stored_channel_has_the_code_lockout_and_record_that_me_stores() -> TestResu
     before.put(0x2F78 + 2, &[12])?;
     before.put(0x1_3DE0, b"Simplex\0\0\0\0\0\0\0\0\0")?;
     let (after, pages) = changed(&before, |channels| {
-        channels.set(regular(990)?, &record()?)?;
+        channels.set(regular(990)?, record()?)?;
         Ok(())
     })?;
     let mut expected = before;
@@ -267,7 +267,7 @@ fn dv_and_am_leave_the_bit_for_narrow_fm_as_it_was_in_the_channel() -> TestResul
         channels.clear(address);
         for mode in before.into_iter().chain([after]) {
             record.channel.mode = mode;
-            channels.set(address, &record)?;
+            channels.set(address, record.clone())?;
         }
         let entry = channels.entry(address)?;
         let stored = entry.record().ok_or("the channel is stored")?;
@@ -380,6 +380,62 @@ fn an_edit_can_program_a_repeater_and_change_it_to_a_split() -> TestResult {
     assert_eq!(stored.tone, tone.into(), "the inactive code stays");
     assert_eq!(entry.name().text(), "", "no name");
     assert_eq!(entry.flag().group(), 29, "the group stays");
+    Ok(())
+}
+
+/// It becomes the channel that [`Channels::set`] stores for the same frequency
+/// and mode, with everything else that the edit names.
+#[test]
+fn an_edit_with_a_frequency_fills_an_empty_channel() -> TestResult {
+    let frequency = Frequency::from_mhz_str("146.940")?;
+    let offset = OffsetFrequency::from_mhz_str("0.6")?;
+    let tone = ToneCode::from_hz_str("100.0")?;
+    let address = regular(40)?;
+    let empty = Channels::read(&empty_channels()?)?;
+    for (mode, selected) in [
+        (None, SelectableMode::Fm),
+        (Some(OperatingMode::Nfm), SelectableMode::Nfm),
+        (Some(OperatingMode::Dv), SelectableMode::Dv),
+        (Some(OperatingMode::Am), SelectableMode::Am),
+    ] {
+        let mut expected = empty.clone();
+        expected.set(address, Tuning::new(frequency, selected))?;
+        let mut edited = empty.clone();
+        let edit = ChannelEdit {
+            frequency: Some(frequency),
+            mode,
+            ..ChannelEdit::default()
+        };
+        edited.edit(address, &edit)?;
+        assert_eq!(edited, expected, "{mode:?} and nothing else");
+
+        expected.set(
+            address,
+            Tuning::new(frequency, selected)
+                .transmit(ChannelTransmit::Minus(offset))
+                .tone(ChannelTone::Tone(tone)),
+        )?;
+        expected.set_name(address, "Club".parse()?);
+        expected.set_group(address, MemoryGroup::new(12)?)?;
+        let mut edited = empty.clone();
+        let edit = ChannelEdit {
+            transmit: Some(ChannelTransmit::Minus(offset)),
+            tone: Some(ChannelTone::Tone(tone)),
+            name: Some("Club".parse()?),
+            group: Some(MemoryGroup::new(12)?),
+            ..edit
+        };
+        edited.edit(address, &edit)?;
+        assert_eq!(edited, expected, "{mode:?} with the rest");
+    }
+
+    let mut channels = empty;
+    let refused = channels.edit(address, &ChannelEdit::default());
+    assert_eq!(
+        refused.map_err(|error| error.to_string()),
+        Err("channel 040 is empty; store a frequency in it first".to_owned()),
+        "an edit without a frequency"
+    );
     Ok(())
 }
 
@@ -685,7 +741,7 @@ fn a_lockout_is_refused_where_there_is_none() -> TestResult {
         let before = channels.clone();
         let channel = PhysicalChannel::from(address);
         let refused = Err(ChannelsError::NoLockout { channel });
-        assert_eq!(channels.set(address, &record()?), refused, "{channel}: set");
+        assert_eq!(channels.set(address, record()?), refused, "{channel}: set");
         assert_eq!(
             channels.set_record(address, &stored()?, true),
             refused,
@@ -705,7 +761,7 @@ fn a_lockout_is_refused_where_there_is_none() -> TestResult {
         "channel Pri has no scan lockout; only 000 to 999 have one",
         "the message"
     );
-    channels.set(regular(990)?, &record()?)?;
+    channels.set(regular(990)?, record()?)?;
     assert!(
         channels.entry(regular(990)?)?.flag().scan_lockout(),
         "a regular channel has one"
@@ -717,7 +773,7 @@ fn a_lockout_is_refused_where_there_is_none() -> TestResult {
 fn the_priority_channel_is_stored_like_the_others() -> TestResult {
     let before = empty_channels()?;
     let (after, pages) = changed(&before, |channels| {
-        channels.set(MemoryChannelAddress::Priority, &unlocked()?)?;
+        channels.set(MemoryChannelAddress::Priority, unlocked()?)?;
         Ok(())
     })?;
     let mut expected = before;
@@ -819,7 +875,7 @@ fn a_mode_that_a_record_has_no_room_for_is_refused() -> TestResult {
     let before = channels.clone();
     let mut record = record()?;
     record.channel.mode = OperatingMode::from(16);
-    let refused = channels.set(regular(990)?, &record);
+    let refused = channels.set(regular(990)?, record);
     assert!(
         matches!(
             refused,
@@ -935,7 +991,7 @@ fn only_stored_memory_channels_have_a_group_to_change() -> TestResult {
     let channel = PhysicalChannel::new(7)?;
     let refused = channels.set_group(channel, group);
     assert_eq!(refused, Err(ChannelsError::Empty { channel }), "empty");
-    channels.set(regular(7)?, &record()?)?;
+    channels.set(regular(7)?, record()?)?;
     channels.set_group(channel, group)?;
     assert_eq!(channels.entry(channel)?.flag().group(), 3, "once stored");
     Ok(())
@@ -945,7 +1001,7 @@ fn only_stored_memory_channels_have_a_group_to_change() -> TestResult {
 fn the_later_of_two_changes_counts() -> TestResult {
     let mut channels = Channels::read(&empty_channels()?)?;
     let address = regular(40)?;
-    channels.set(address, &record()?)?;
+    channels.set(address, record()?)?;
     channels.set_name(address, "One".parse()?);
     channels.set_name(address, "Two".parse()?);
     assert_eq!(channels.entry(address)?.name().text(), "Two", "the name");

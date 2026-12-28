@@ -1,5 +1,6 @@
 use super::*;
 use crate::memory::configuration::fixture;
+use crate::protocol::mcp::regions::writable_page_for;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -71,7 +72,7 @@ fn everything_else_is_written_in_address_order_before_the_marks() -> TestResult 
     }
     assert_eq!(
         written(&before, &after)?,
-        [0x38, 0x1_4700, 0x1_4800, 0x5_0001, 0x2000, 0x4000, 0x1_0000]
+        [0x38, 0x1_4700, 0x1_4800, 0x5_0000, 0x2000, 0x4000, 0x1_0000]
     );
     // The mark of a CALL channel comes after its record too.
     let mut after = before.clone();
@@ -99,7 +100,7 @@ fn pages_that_are_only_compared_go_first() -> TestResult {
     let (before, after) = (stored(&[5])?, stored(&[])?);
     let unchanged = [0x1_4800, 0x4100].map(|address| {
         let address = Address::new(address).ok();
-        address.and_then(crate::regions::writable_page_for)
+        address.and_then(writable_page_for)
     });
     let pages = before.guarded_replacements(&after, unchanged.into_iter().flatten())?;
     let pages: Vec<_> = pages

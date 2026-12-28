@@ -8,9 +8,7 @@
 //!
 //! | For | Use |
 //! |---|---|
-//! | settings, by the names and values of the radio | [`settings`](crate::settings) |
-//! | the fields of the menu, by their names in the registry | [`menu_field`], [`Configuration::field`], [`Configuration::set_field`], [`MenuUpdatePlan`] |
-//! | the texts of the menu | [`TextSetting`] |
+//! | settings | [`settings`](crate::settings), which has the names and values of the radio's menu |
 //! | the memory, CALL, weather and APRS channels and the memory groups | [`Channels`] |
 //! | the VFO | [`vfo::VfoMemory`] |
 //! | the repeater and the destination of a band in DR mode | [`dr::DrSelection`] |
@@ -36,18 +34,22 @@
 //! | comparing two configurations | [`Configuration::diff`] |
 //! | the pages to write after a change | [`Configuration::replacements`] |
 //! | copying a profile to another one | [`Configuration::copy_profile`] |
+//! | putting a profile back to its defaults | [`Configuration::reset_profile`] |
 //! | naming what a backup has only on request | [`MemoryPart`] |
 //! | restoring a saved configuration | [`TmD750::restore`], [`restore::RestorePlan`] |
 //! | changes in a `.d750` file | [`Configuration::store`] |
 //! | lists as files of the microSD card | [`card`] |
+//! | the settings once more, by the names that Kenwood's program has for them and with fewer checks | [`menu_field`], [`Configuration::field`], [`Configuration::set_field`], [`TextSetting`], [`MenuUpdatePlan`] |
 //!
-//! [`MenuUpdatePlan`]: crate::MenuUpdatePlan
+//! [`MenuUpdatePlan`]: crate::radio::menu::MenuUpdatePlan
 //! [`TmD750::change_memory`]: crate::TmD750::change_memory
 //! [`TmD750::read_memory`]: crate::TmD750::read_memory
 //! [`TmD750::restore`]: crate::TmD750::restore
 
-pub use access_point::{AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity};
-pub use bluetooth::{PairedDevice, PairedDeviceError, PairedDeviceList};
+pub use access_point::{
+    ACCESS_POINT_LIST_ENTRIES, AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity,
+};
+pub use bluetooth::{PAIRED_DEVICE_SLOTS, PairedDevice, PairedDeviceError, PairedDeviceList};
 pub use channels::{
     CallBand, CallChannel, CallChannelEntry, CallMode, ChannelEdit, Channels, ChannelsError,
     MEMORY_GROUPS, MemoryGroup, WeatherChannelEntry,
@@ -73,33 +75,33 @@ pub use stored_text::{StoredText, StoredTextError};
 pub(crate) use stored_text::{decode_lossy, encode_text};
 pub use text::{TextError, TextMetadata, TextPreview, TextSetting};
 
-pub mod access_point;
+mod access_point;
 mod aprs_list;
 pub mod aprs_messages;
 pub mod aprs_stations;
-pub mod bluetooth;
+mod bluetooth;
 pub mod callsign_list;
 pub mod card;
 mod chain;
-pub mod channels;
+pub(crate) mod channels;
 pub(crate) mod configuration;
 pub mod dr;
 pub mod dtmf;
 pub mod gateway_destination;
 mod history;
-pub mod menu_fields;
+mod menu_fields;
 mod menu_patch;
 mod menu_policy;
 pub mod mic_e;
 mod my_callsigns;
-pub mod part;
+pub(crate) mod part;
 pub mod position;
 mod record;
 pub mod repeater_list;
 pub mod restore;
 pub mod rx_history;
-pub mod schema;
-pub mod startup_picture;
+mod schema;
+mod startup_picture;
 mod stored_text;
 mod text;
 pub mod tx_history;

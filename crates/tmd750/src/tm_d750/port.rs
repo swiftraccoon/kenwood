@@ -10,17 +10,22 @@ use super::{Failure, TmD750, TmD750Error};
 use crate::error::{Error, ProtocolError};
 use crate::radio::readiness::{
     Answer, CloseFailure, ConnectionAttempt, ControlHost, ControlStage, Expectation,
-    READINESS_BUDGET, ReadinessEnding, ReadinessError, ReadinessOutcome, SettleOutcome,
-    await_answer, await_settled, settle_time, unless_cancelled,
+    READINESS_BUDGET, RETRY_INTERVAL, ReadinessEnding, ReadinessError, ReadinessOutcome,
+    SettleOutcome, await_answer, await_settled, settle_time, unless_cancelled,
 };
 use crate::radio::session::{SessionExit, SessionStep};
 use crate::radio::{Identity, Radio};
+use crate::transport::reenumeration::{Reenumeration, select_pinned};
 use crate::transport::{Endpoint, Interface};
 use crate::types::DvGatewayMode;
 
 /// How long a call waits for a radio that an earlier one left in programming
 /// mode. One that is turned off and on answers within this time.
 const POWER_CYCLE_BUDGET: Duration = Duration::from_secs(30);
+
+/// How long the next session needs no wait of its own at the panel's port. A
+/// radio that has started since the last one gives no answer for longer.
+const STAYS_STEADY: Duration = Duration::from_secs(5);
 
 /// How long a call waits for the end of the last connection over Bluetooth. A
 /// connection that was only dropped ends a moment later.
@@ -67,21 +72,28 @@ impl Patience {
     }
 }
 
+/// Whether the next try has to end in the same way.
+const fn is_final(failure: &Failure) -> bool {
+    matches!(
+        failure,
+        Failure::Stopped
+            | Failure::Bluetooth {
+                source: TransportError::BluetoothUnsupported,
+                ..
+            }
+            | Failure::Radio(
+                Error::ModemOnThisPort | Error::Protocol(ProtocolError::UnexpectedIdentity { .. }),
+            )
+            | Failure::Close(_)
+    )
+}
+
 /// Whether a radio that is starting can be the reason of `failure`.
 fn can_be_starting(failure: &Failure) -> bool {
     match failure {
-        Failure::PortInUse { .. }
-        | Failure::PortUnsteady(_)
-        | Failure::Stopped
-        | Failure::Bluetooth {
-            source: TransportError::BluetoothUnsupported,
-            ..
-        }
-        | Failure::Radio(
-            Error::ModemOnThisPort | Error::Protocol(ProtocolError::UnexpectedIdentity { .. }),
-        ) => false,
+        Failure::PortInUse { .. } | Failure::PortUnsteady(_) => false,
         Failure::Port { source, .. } => source.kind() != io::ErrorKind::PermissionDenied,
-        _ => true,
+        failure => !is_final(failure),
     }
 }
 
@@ -102,6 +114,108 @@ fn is_in_use(error: &TransportError) -> bool {
 }
 
 impl<H: ControlHost> TmD750<H> {
+    /// Wait until the radio answers, for example because it was just turned on, and
+    /// return which one it is.
+    ///
+    /// Every other call asks the radio once and fails when it gets no answer. It
+    /// waits only for a radio that this program can have made to start again.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    ///
+    /// use kenwood_tmd750::TmD750;
+    /// use kenwood_tmd750::tm_d750::FindError;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// // A radio that is off has no USB port.
+    /// let mut radio = loop {
+    ///     match TmD750::find() {
+    ///         Err(FindError::NoRadio) => tokio::time::sleep(Duration::from_secs(1)).await,
+    ///         found => break found?,
+    ///     }
+    /// };
+    /// println!("{}", radio.wait_until_ready(Duration::from_secs(60)).await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// For `timeout` it tries again and again, also while another program has the
+    /// port and while this user may not open it: on Linux, both can be so for a
+    /// moment when the port is new. It finishes a try that has begun, which takes
+    /// up to ten seconds, or 40 over Bluetooth.
+    ///
+    /// The USB port of the operation panel goes away once more after the first
+    /// answer. So at that port this also waits until it has stayed for ten seconds,
+    /// however long the radio has been on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TmD750Error`] with the reason of the last try. It does not try
+    /// again when another device answers at the port, when the radio takes no
+    /// commands there because of Terminal Mode ([`Error::ModemOnThisPort`]), and
+    /// when [`TmD750::stop_when`] or a [`StopHandle`](super::StopHandle) ends the
+    /// call.
+    pub async fn wait_until_ready(&mut self, timeout: Duration) -> Result<Identity, TmD750Error> {
+        self.await_dropped_call().await;
+        let deadline = self.host.now().saturating_add(timeout);
+        loop {
+            self.check_stop()?;
+            let failure = match self.ask_and_settle().await {
+                Ok(identity) => {
+                    self.condition = Condition::Answers;
+                    self.identity = Some(identity.clone());
+                    return Ok(identity);
+                }
+                Err(Failure::Radio(Error::Silent)) if self.condition == Condition::Stuck => {
+                    Failure::InProgrammingMode
+                }
+                Err(failure) => failure,
+            };
+            if is_final(&failure) || self.host.now() >= deadline {
+                return Err(failure.into());
+            }
+            let pause = self.host.wait(RETRY_INTERVAL);
+            let _stopped = unless_cancelled(pause, self.stop.flag()).await;
+            self.look_again();
+        }
+    }
+
+    /// Ask the radio which one it is. At the panel's port, wait until that is
+    /// steady, and ask once more.
+    async fn ask_and_settle(&mut self) -> Result<Identity, Failure> {
+        let identity = self.ask().await?;
+        if self.endpoint.interface() != Some(Interface::PanelUsb) {
+            return Ok(identity);
+        }
+        self.endpoint = self.settle(self.endpoint.clone()).await?;
+        self.ask().await
+    }
+
+    /// Ask the radio which one it is, on a connection for that.
+    async fn ask(&mut self) -> Result<Identity, Failure> {
+        self.host.stage(ControlStage::Commands);
+        let endpoint = self.endpoint.clone();
+        let (mut radio, identity) = self.open_at(&endpoint).await?;
+        let recognized = self.recognize(&mut radio).await;
+        self.close(radio.into_transport()).await?;
+        recognized.map(|()| identity)
+    }
+
+    /// Take the path that the port of the radio has now, which can be another one
+    /// after a start.
+    fn look_again(&mut self) {
+        let Some(port) = self.endpoint.serial() else {
+            return;
+        };
+        // Opening the port fails, too, when the ports are not listed.
+        let ports = self
+            .others
+            .leave_out(self.host.enumerate().unwrap_or_default());
+        if let Reenumeration::Ready(port) = select_pinned(port, &ports) {
+            self.endpoint = port.into();
+        }
+    }
+
     /// Connect to the radio for what `stage` says, and check that a TM-D750
     /// answers.
     ///
@@ -251,11 +365,15 @@ impl<H: ControlHost> TmD750<H> {
     }
 
     /// Wait until `endpoint` stays, if it is the panel's port, and return where it
-    /// is then.
+    /// is then. An earlier wait counts for [`STAYS_STEADY`].
     async fn settle(&mut self, endpoint: Endpoint) -> Result<Endpoint, Failure> {
         let Some(port) = endpoint.serial() else {
             return Ok(endpoint);
         };
+        let is_recent = |at| self.host.now().saturating_sub(at) < STAYS_STEADY;
+        if self.is_steady && self.settled_at.is_some_and(is_recent) {
+            return Ok(endpoint);
+        }
         if endpoint.interface() == Some(Interface::PanelUsb) {
             self.observer.step(SessionStep::Settling);
         }
@@ -267,6 +385,7 @@ impl<H: ControlHost> TmD750<H> {
         match report.outcome {
             SettleOutcome::Settled => {
                 self.is_steady = true;
+                self.settled_at = Some(self.host.now());
                 Ok(report.endpoint.into())
             }
             SettleOutcome::NotRequired => Ok(endpoint),

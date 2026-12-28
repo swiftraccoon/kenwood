@@ -7,10 +7,10 @@ use tokio::time::{Instant, advance, sleep};
 
 use super::super::exchange::lone_ack;
 use super::{KEEP_ALIVE_INTERVAL, SESSION_IDLE_LIMIT};
-use crate::PageReplacement;
 use crate::error::{Error, McpError, TimeoutOperation};
 use crate::protocol::mcp::{ACK, EXIT, Header, regions};
 use crate::radio::Radio;
+use crate::radio::programming::PageReplacement;
 use crate::types::{Address, Page};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

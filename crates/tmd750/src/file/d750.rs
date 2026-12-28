@@ -1,83 +1,5 @@
 //! The `.d750` file, in which the radio and the official program save the
 //! radio's memory.
-//!
-//! The radio writes one to its microSD card with Menu 800 and takes one back
-//! with Menu 810. The program MCP-D750 saves a longer one, which has the
-//! start-up pictures too. [`D750File`] reads both and makes both. What a file
-//! holds is read and changed as a [`Configuration`], like what was read from a
-//! radio:
-//!
-//! ```no_run
-//! use kenwood_tmd750::file::D750File;
-//! use kenwood_tmd750::memory::{Channels, Configuration};
-//! use kenwood_tmd750::types::MemoryChannelAddress;
-//!
-//! let mut file = D750File::from_bytes(&std::fs::read("radio.d750")?)?;
-//! let mut memory = Configuration::from_d750(&file)?;
-//! let mut channels = Channels::read(&memory)?;
-//! let channel = MemoryChannelAddress::regular(40)?;
-//! channels.set_name(channel, "Simplex".parse()?);
-//! channels.store(&mut memory)?;
-//! memory.store(&mut file)?;
-//! std::fs::write("changed.d750", file.to_bytes())?;
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-//!
-//! # What an import at the radio does
-//!
-//! With Menu 810 the radio puts the bytes of a file in place of its settings,
-//! its channels and its lists. It takes all of them, those too that nobody read
-//! from a radio. After the import of a file that
-//! [`D750File::from_configuration`] made from a standard backup, the settings
-//! and channels of the backup are in the radio, but the position memory, the
-//! paired Bluetooth devices and the Wi-Fi networks are lost.
-//!
-//! [`Configuration::missing_for_import`] lists what a file would lack. A file
-//! is safe to import when that is empty, which takes what [`card_import`]
-//! lists. The radio keeps its histories and its start-up pictures, whatever the
-//! file holds.
-//!
-//! No file that was made here has been imported with Menu 810. The firmware was
-//! tried in an emulator: programming mode put the bytes of such files into its
-//! memory, and it started again.
-//!
-//! # Format
-//!
-//! A header of 256 bytes comes first, then the memory from its address 0 on:
-//!
-//! | Offset | Bytes | In a file of the radio | In a file of the program |
-//! |---|---|---|---|
-//! | 0 | 8 | `TM-D750`, then `0xFF` | `MCP-D750` |
-//! | 8 | 8 | `V` and the firmware: `V1.02` | its own version: `V1.00` |
-//! | 16 | 7 | `TM-D750` | `TM-D750` |
-//! | 32 | 1 | 0 | 0 |
-//! | 64 | 64 | | the comment of its user, in the code page of the computer |
-//! | 128 | 3 | the radio's type: `K21` for `K,2,1` | the same |
-//! | 256 | | the memory up to the start-up pictures | the whole memory |
-//!
-//! A new file has `0xFF` in all other places of the header, and after the
-//! version and the comment. Reading a file checks the places in the table, but
-//! for the comment, and keeps the others as they are. It does not check the
-//! last byte of the first eight in a file of the radio, nor whether the header
-//! names a version and a type, which only [`D750Header::identity`] needs.
-//!
-//! The program keeps the comment of its user in the memory as well, in the 64
-//! bytes from the address `0x4E800`. A standard backup has them, too.
-//!
-//! A file does not say which of its bytes were read from a radio. A file that
-//! this crate makes therefore names in its comment what it holds besides a
-//! standard backup, such as `With networks, positions`. [`D750Header::parts`]
-//! reads that.
-//!
-//! The first bytes of the memory are not stored as the radio holds them. A file
-//! of the radio has `0xFF` in the bytes 0 to 5. One of the program has a code
-//! for the radio's type in byte 0 and `0xFF` in the bytes 1 to 7. The code is 2
-//! for `K,2,1`, and is not known for other types.
-//!
-//! A radio of the type `K,2,1` with firmware 1.02 wrote its file as described
-//! here.
-//!
-//! [`card_import`]: crate::protocol::mcp::regions::card_import
 
 use std::fmt;
 use std::iter::{once, repeat};
@@ -87,7 +9,7 @@ use crate::memory::part::{note_of, parts_in};
 use crate::memory::{Configuration, MemoryPart};
 use crate::protocol::mcp::regions::{STARTUP_BITMAP, menu_regions};
 use crate::radio::Identity;
-use crate::types::{FirmwareIdentity, IMAGE_LENGTH, Profile, RadioModel, RadioType, Region};
+use crate::types::{FirmwareIdentity, IMAGE_LENGTH, RadioModel, RadioType, Region};
 
 #[cfg(test)]
 mod tests;
@@ -356,10 +278,7 @@ fn type_code(radio_type: &RadioType) -> Result<u8, FileError> {
 
 /// The bytes that tell a radio how to start, each with its address and its
 /// value in a radio that starts as usual. No standard backup reads them.
-fn start_bytes() -> impl Iterator<Item = (usize, u8)> {
-    let profiles = Profile::ALL.map(|profile| (0x5_0000 + profile.offset() as usize, 0));
-    [(6, 0), (7, 0xFF)].into_iter().chain(profiles)
-}
+const START_BYTES: [(usize, u8); 2] = [(6, 0), (7, 0xFF)];
 
 /// The value that a new file has where the memory was not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -382,9 +301,86 @@ impl UnreadFill {
     }
 }
 
-/// A `.d750` file: its header, and as much of the memory as belongs to it.
+/// A `.d750` file, in which the radio and the official program save the radio's
+/// memory.
+///
+/// The radio writes one to its microSD card with Menu 800 and takes one back
+/// with Menu 810. The program MCP-D750 saves a longer one, which has the
+/// start-up pictures too. This reads both and makes both. What a file holds is
+/// read and changed as a [`Configuration`], like what was read from a radio:
+///
+/// ```no_run
+/// use kenwood_tmd750::types::MemoryChannelAddress;
+/// use kenwood_tmd750::{Channels, Configuration, D750File};
+///
+/// let mut file = D750File::from_bytes(&std::fs::read("radio.d750")?)?;
+/// let mut memory = Configuration::from_d750(&file)?;
+/// let mut channels = Channels::read(&memory)?;
+/// let channel = MemoryChannelAddress::regular(40)?;
+/// channels.set_name(channel, "Simplex".parse()?);
+/// channels.store(&mut memory)?;
+/// memory.store(&mut file)?;
+/// std::fs::write("changed.d750", file.to_bytes())?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// `Debug` shows no byte of the memory, which holds passwords.
+///
+/// # What an import at the radio does
+///
+/// With Menu 810 the radio puts the bytes of a file in place of its settings,
+/// its channels and its lists. It takes all of them, those too that nobody read
+/// from a radio. After the import of a file that [`Self::from_configuration`]
+/// made from a standard backup, the settings and channels of the backup are in
+/// the radio, but the position memory, the paired Bluetooth devices and the
+/// Wi-Fi networks are lost.
+///
+/// [`Configuration::missing_for_import`] lists what a file would lack. A file
+/// is safe to import when that is empty, which takes what [`card_import`]
+/// lists. The radio keeps its histories and its start-up pictures, whatever the
+/// file holds.
+///
+/// No file that was made here has been imported with Menu 810. The firmware was
+/// tried in an emulator: programming mode put the bytes of such files into its
+/// memory, and it started again.
+///
+/// # Format
+///
+/// A header of 256 bytes comes first, then the memory from its address 0 on:
+///
+/// | Offset | Bytes | In a file of the radio | In a file of the program |
+/// |---|---|---|---|
+/// | 0 | 8 | `TM-D750`, then `0xFF` | `MCP-D750` |
+/// | 8 | 8 | `V` and the firmware: `V1.02` | its own version: `V1.00` |
+/// | 16 | 7 | `TM-D750` | `TM-D750` |
+/// | 32 | 1 | 0 | 0 |
+/// | 64 | 64 | | the comment of its user, in the code page of the computer |
+/// | 128 | 3 | the radio's type: `K21` for `K,2,1` | the same |
+/// | 256 | | the memory up to the start-up pictures | the whole memory |
+///
+/// A new file has `0xFF` in all other places of the header, and after the
+/// version and the comment. Reading a file checks the places in the table, but
+/// for the comment, and keeps the others as they are. It does not check the
+/// last byte of the first eight in a file of the radio, nor whether the header
+/// names a version and a type, which only [`D750Header::identity`] needs.
+///
+/// The program keeps the comment of its user in the memory as well, in the 64
+/// bytes from the address `0x4E800`. A standard backup has them, too.
+///
+/// A file does not say which of its bytes were read from a radio. A file that
+/// this crate makes therefore names in its comment what it holds besides a
+/// standard backup, such as `With networks, positions`. [`D750Header::parts`]
+/// reads that.
+///
+/// The first bytes of the memory are not stored as the radio holds them. A file
+/// of the radio has `0xFF` in the bytes 0 to 5. One of the program has a code
+/// for the radio's type in byte 0 and `0xFF` in the bytes 1 to 7. The code is 2
+/// for `K,2,1`, and is not known for other types.
+///
+/// A radio of the type `K,2,1` with firmware 1.02 wrote its file as described
+/// here.
+///
+/// [`card_import`]: crate::protocol::mcp::regions::card_import
 #[derive(Clone, PartialEq, Eq)]
 pub struct D750File {
     header: D750Header,
@@ -419,10 +415,9 @@ impl D750File {
     /// that is open in it. To change a file that is there already, use
     /// [`Configuration::store`], which leaves these bytes alone.
     ///
-    /// An [import at the radio](self#what-an-import-at-the-radio-does) takes many
-    /// of the filled bytes too. The bytes that tell the radio how to start do not
-    /// get the fill, but their usual values, because a radio that finds `0xFF`
-    /// before the settings of PM Off resets all profiles.
+    /// An [import at the radio](Self#what-an-import-at-the-radio-does) takes many
+    /// of the filled bytes too. The two bytes that tell the radio how to start, 6
+    /// and 7, do not get the fill, but their usual values.
     ///
     /// No file that was made here has been opened with the official program.
     ///
@@ -445,7 +440,7 @@ impl D750File {
             D750Layout::Radio => 0xFF,
         };
         let mut image = vec![fill.byte(); layout.image_size()];
-        for (address, byte) in start_bytes() {
+        for (address, byte) in START_BYTES {
             if let Some(place) = image.get_mut(address) {
                 *place = byte;
             }

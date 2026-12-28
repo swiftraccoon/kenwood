@@ -4,8 +4,9 @@
 //! changes nothing.
 //!
 //! ```rust,no_run
+//! use kenwood_tmd750::Radio;
 //! use kenwood_tmd750::radio::Progress;
-//! use kenwood_tmd750::{McpBackupOutcome, Radio};
+//! use kenwood_tmd750::radio::backup::McpBackupOutcome;
 //! use kenwood_transport::Transport;
 //!
 //! async fn save<T: Transport>(mut radio: Radio<T>) -> Result<(), Box<dyn std::error::Error>> {
@@ -27,8 +28,8 @@
 //! file, and waits until the radio answers again.
 
 use super::probe::McpProbeSegment;
-use super::session::SessionExit;
-use super::{Identity, McpSession, Progress, Radio};
+use super::programming::{McpSession, SessionExit};
+use super::{Identity, Progress, Radio};
 use crate::error::Error;
 use crate::memory::MemoryPart;
 use crate::protocol::mcp::{ENTER_RESPONSE, regions};
@@ -160,7 +161,7 @@ fn configuration_pages() -> Vec<Page> {
 impl<T: Transport> Radio<T> {
     /// Read the settings, channels and lists of all six PM profiles.
     ///
-    /// These are 1,138 pages with 289,962 bytes. Use
+    /// These are 1,138 pages with 289,968 bytes. Use
     /// [`Self::backup_mcp_with_parts_until_exit`] for the position memory, the
     /// Wi-Fi networks and every other [`MemoryPart`].
     ///

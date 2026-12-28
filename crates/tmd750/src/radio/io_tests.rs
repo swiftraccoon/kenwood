@@ -455,6 +455,27 @@ async fn another_model_gets_no_commands() -> TestResult {
     Ok(())
 }
 
+/// The port of the panel sends the question back while the radio starts.
+#[tokio::test]
+async fn a_radio_that_is_starting_gets_no_commands_before_it_answers() -> TestResult {
+    let transport = TestTransport::replying([
+        b"ID\r\n".to_vec(),
+        b"ID TM-D750\r".to_vec(),
+        b"FV 1.03\r".to_vec(),
+        b"TY K,2,1\r".to_vec(),
+    ]);
+    let mut radio = Radio::new(transport);
+    let starting = radio.identify().await;
+    assert!(matches!(starting, Err(Error::Starting)), "{starting:?}");
+    let blocked = radio.get_dv_gateway_mode().await;
+    assert!(
+        matches!(blocked, Err(Error::Mcp(McpError::RecoveryRequired))),
+        "{blocked:?}"
+    );
+    assert_eq!(radio.identify().await?.firmware.as_str(), "1.03");
+    Ok(())
+}
+
 /// A connection with one reply to each write, which comes after a time of its
 /// own, like the first reply of a radio over Bluetooth.
 #[derive(Debug)]

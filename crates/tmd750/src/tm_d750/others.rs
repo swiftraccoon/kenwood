@@ -9,7 +9,9 @@ use crate::radio::readiness::{ControlHost, ControlStage};
 use crate::transport::{Endpoint, Interface};
 use crate::types::SerialInformation;
 
-/// The other USB ports of the radio, to be tried one after the other.
+/// The other USB ports of the radio, to be tried one after the other. The
+/// default has none.
+#[derive(Default)]
 pub(super) struct OtherPorts {
     ports: vec::IntoIter<Endpoint>,
     /// What the radio says about itself. Only a port that says the same is one of
@@ -75,22 +77,26 @@ impl<H: ControlHost> TmD750<H> {
 
     /// The other USB ports of the radio that answers on `radio`, that of `first`
     /// before the other one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there are such ports and the radio does not tell its serial
+    /// number: they could be those of another radio.
     pub(super) async fn others_of(
         &mut self,
         radio: &mut Radio<H::Connection>,
         first: Interface,
-    ) -> OtherPorts {
+    ) -> Result<OtherPorts, Failure> {
         let ports = self.other_ports(first);
-        let information = if ports.is_empty() {
-            None
-        } else {
-            radio.get_serial_information().await.ok()
-        };
-        OtherPorts {
-            ports: ports.into_iter(),
-            radio: information,
-            failure: None,
+        if ports.is_empty() {
+            return Ok(OtherPorts::default());
         }
+        let information = radio.get_serial_information().await;
+        Ok(OtherPorts {
+            ports: ports.into_iter(),
+            radio: Some(information.map_err(Failure::Radio)?),
+            failure: None,
+        })
     }
 
     /// Open the next of `others` at which the same radio answers. Close the
@@ -101,7 +107,7 @@ impl<H: ControlHost> TmD750<H> {
     /// # Errors
     ///
     /// Fails when the call was stopped, and at the end with the reason why the
-    /// first port that did not open failed.
+    /// first port that did not open, or did not tell its serial number, failed.
     pub(super) async fn open_next(
         &mut self,
         others: &mut OtherPorts,
@@ -134,10 +140,10 @@ impl<H: ControlHost> TmD750<H> {
         self.host.stage(ControlStage::Commands);
         let (mut radio, _identity) = self.open_at(&port).await?;
         let found = radio.get_serial_information().await;
-        if found.is_ok_and(|found| found == *expected) {
+        if found.as_ref().is_ok_and(|found| found == expected) {
             return Ok(Some((port, radio)));
         }
         self.close(radio.into_transport()).await?;
-        Ok(None)
+        found.map(|_another| None).map_err(Failure::Radio)
     }
 }

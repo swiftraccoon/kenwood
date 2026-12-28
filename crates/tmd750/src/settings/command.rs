@@ -228,7 +228,7 @@ impl<T: Transport> Radio<T> {
     /// Returns [`CommandError::NoCommand`], [`CommandError::NamedProfile`] or
     /// [`CommandError::Plan`] before anything is sent, [`CommandError::Radio`]
     /// when the old values cannot be read or the radio is none of
-    /// [`WRITE_TARGETS`](crate::WRITE_TARGETS), and
+    /// [`WRITE_TARGETS`](crate::radio::WRITE_TARGETS), and
     /// [`CommandError::Interrupted`] when a change fails; the changes before it
     /// stay made.
     pub async fn set_settings(

@@ -5,8 +5,7 @@ use std::fmt;
 use checked_newtype::{checked_integer_traits, forward_formats};
 
 use super::RepeaterListError;
-use crate::types::frequency::megahertz_text_hz;
-use crate::types::{Latitude, Longitude, Place};
+use crate::types::{Latitude, Longitude, Place, megahertz_text_hz};
 
 /// The highest offset of a repeater below [`WIDE_OFFSETS_FROM_HZ`].
 const NARROW_OFFSET_HZ: u32 = 59_995_000;

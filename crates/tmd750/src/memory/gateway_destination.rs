@@ -15,10 +15,9 @@
 //! use kenwood_tmd750::memory::gateway_destination::{
 //!     GatewayDestination, GatewayDestinations,
 //! };
-//! use kenwood_tmd750::types::Profile;
 //!
 //! fn change(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut destinations = GatewayDestinations::read(memory, Profile::PmOff)?;
+//!     let mut destinations = GatewayDestinations::read(memory, memory.active_profile()?)?;
 //!     destinations.set_reflector_terminal(&GatewayDestination::UseReflector);
 //!     destinations.set_direct(&"Link to Reflector REF030C".parse()?);
 //!     destinations.store(memory)?;
@@ -350,16 +349,16 @@ impl GatewayDestinations {
     /// [`TmD750::run_terminal`](crate::TmD750::run_terminal):
     ///
     /// ```no_run
+    /// use kenwood_tmd750::TmD750;
     /// use kenwood_tmd750::memory::gateway_destination::{
     ///     GatewayDestination, GatewayDestinations,
     /// };
-    /// use kenwood_tmd750::{Settings, TmD750};
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut radio = TmD750::find()?;
     /// let report = radio
     ///     .change_memory("destination.d750", |memory| {
-    ///         let profile = Settings::new(memory.clone())?.active_profile();
+    ///         let profile = memory.active_profile()?;
     ///         let mut destinations = GatewayDestinations::read(memory, profile)?;
     ///         destinations.set_reflector_terminal(&GatewayDestination::UseReflector);
     ///         destinations.store(memory)?;

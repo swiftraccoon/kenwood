@@ -55,6 +55,7 @@ impl Link {
             return;
         }
         if !machine.has_started(port) {
+            self.replies.extend(machine.echo(data));
             return;
         }
         if machine.is_modem(port) {
@@ -253,6 +254,7 @@ impl Computer {
             gps_port: Interface::MainUnitUsb,
             frame: None,
             panel_serial: "A1234567",
+            unread: Vec::new(),
             fault: None,
             heard: Vec::new(),
             opens: 0,

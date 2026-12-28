@@ -98,6 +98,7 @@ fn every_registered_field_belongs_to_one_setting() {
             "radio.BandBShowUhf",
             "radio.BandBShowVhf",
             "radio.CustomStartupScreen",
+            "radio.KeyLock",
             "radio.Mute",
             "radio.SdCardSlot",
             "radio.VisualScanWaterfall",
@@ -113,7 +114,10 @@ fn each_row_agrees_with_the_menu_and_with_itself() {
         if let Some(menu) = spec.menu {
             assert_eq!(spec.section, menu.section(), "{setting}");
         }
-        let gated = spec.gate.map(|gate| gate.values).unwrap_or_default();
+        let gated = match spec.gate {
+            Some(Gate::Values(_, values)) => values,
+            Some(Gate::Shell) | None => &[],
+        };
         for value in spec.defaults.iter().flatten().chain(gated) {
             let change = setting.to(value);
             assert!(

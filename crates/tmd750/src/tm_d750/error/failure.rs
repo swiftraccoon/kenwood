@@ -25,10 +25,12 @@ pub enum Failure {
     /// The function given to
     /// [`TmD750::change_memory`](crate::TmD750::change_memory) returned this
     /// error. A [`ConfigurationError`](crate::memory::ConfigurationError) can also
-    /// mean that it exchanged the memory for one that does not fit the radio.
+    /// mean that it exchanged the memory for one that does not fit the radio, and
+    /// an [`AccessPointError`](crate::memory::AccessPointError) that it stored a
+    /// Wi-Fi password that the operation panel may run as a command.
     #[error("{0}")]
     Change(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The file does not fit the radio.
+    /// What the file holds cannot go into this radio.
     #[error(transparent)]
     Restore(#[from] RestoreError),
     /// The backup could not be saved.
@@ -139,7 +141,9 @@ pub enum Failure {
     PortUnsteady(#[source] ReadinessError),
     /// The radio does not answer, because an earlier call left it in programming
     /// mode. It stays there until it is turned off and on, or starts again by
-    /// itself after [`SESSION_RESTART_TIME`](crate::radio::SESSION_RESTART_TIME).
+    /// itself after [`SESSION_RESTART_TIME`].
+    ///
+    /// [`SESSION_RESTART_TIME`]: crate::radio::programming::SESSION_RESTART_TIME
     #[error(
         "the radio does not answer: an earlier call was cut off while it read or wrote the memory"
     )]

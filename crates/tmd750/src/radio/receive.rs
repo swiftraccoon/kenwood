@@ -157,7 +157,9 @@ impl<T: Transport> Radio<T> {
     /// request, so that nothing of it is taken for the answer.
     ///
     /// What the radio sent by itself is kept for [`Self::next_output`], and the
-    /// rest is discarded. A line that is still coming in stays.
+    /// rest is discarded. A line that is still coming in stays. A read that finds
+    /// nothing is dropped, so a transport that writes down each read when it ends
+    /// has no record of that one.
     pub(super) async fn take_arrived(&mut self) {
         // The runtime looks at the port when this task lets others run.
         tokio::task::yield_now().await;

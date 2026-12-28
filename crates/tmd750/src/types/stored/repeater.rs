@@ -86,7 +86,7 @@ impl fmt::Display for RepeaterRoute {
 ///     gateway: StoredCallsign::new("W1AW   G")?,
 /// };
 /// # let _ = repeater;
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 ///
 /// The eighth character of such a callsign is the module of the repeater, and

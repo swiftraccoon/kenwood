@@ -110,7 +110,8 @@ impl MenuAssignment {
 ///
 /// ```
 /// use kenwood_tmd750::memory::MenuFieldId;
-/// use kenwood_tmd750::{Configuration, MenuAssignment, MenuUpdateError, MenuUpdatePlan, Profile};
+/// use kenwood_tmd750::radio::menu::{MenuAssignment, MenuUpdateError, MenuUpdatePlan};
+/// use kenwood_tmd750::{Configuration, Profile};
 ///
 /// /// Name PM2, and turn an equalizer on in PM Off.
 /// fn plan(memory: &Configuration) -> Result<MenuUpdatePlan, MenuUpdateError> {
@@ -129,7 +130,7 @@ impl MenuAssignment {
 /// To change settings by the names that the radio shows, use
 /// [`TmD750::change_settings`], which does all of this in one call.
 ///
-/// [`McpSession::compare_exchange_menu_update`]: crate::radio::McpSession::compare_exchange_menu_update
+/// [`McpSession::compare_exchange_menu_update`]: crate::radio::programming::McpSession::compare_exchange_menu_update
 /// [`TmD750::change_settings`]: crate::TmD750::change_settings
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuUpdatePlan {
@@ -267,7 +268,7 @@ pub enum MenuUpdateError {
         profile: Option<Profile>,
     },
     /// This crate does not write to the radio that the memory was read from: it
-    /// is not one of [`WRITE_TARGETS`](crate::WRITE_TARGETS).
+    /// is not one of [`WRITE_TARGETS`](crate::radio::WRITE_TARGETS).
     #[error(
         "menu updates support only {targets}; the memory was read from {actual}",
         targets = write_targets_list()

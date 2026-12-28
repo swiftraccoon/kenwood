@@ -72,7 +72,7 @@ pub enum Market {
 /// assert_eq!(radio_type.market(), Some(Market::K));
 /// assert_eq!(radio_type.model_code(), Some(2));
 /// assert_eq!(radio_type.has_repeater_functions(), Some(true));
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 ///
 /// The three methods return `None` for a text of another form. Only `K,2,1` has

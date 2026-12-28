@@ -234,7 +234,7 @@ pub(super) const fn levels(count: usize) -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::CTCSS_TONES;
-    use crate::ValidationError;
+    use crate::error::ValidationError;
     use crate::types::ToneCode;
 
     #[test]

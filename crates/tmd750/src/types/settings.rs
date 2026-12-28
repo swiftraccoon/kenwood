@@ -613,7 +613,7 @@ pub struct DstarCallsignText<'input> {
 /// let text = DstarCallsignText { callsign: "N0CALL".into(), memo: "D750".into() };
 /// let entry = DstarCallsignEntry::new(DstarSlot::new(1)?, text)?;
 /// assert_eq!(entry.to_string(), "MY1 N0CALL (D750)");
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DstarCallsignEntry {
@@ -1301,7 +1301,7 @@ pub struct ClockComponents {
 ///
 /// let noon = ClockComponents { year: 2026, month: 6, day: 1, hour: 12, minute: 0, second: 0 };
 /// assert_eq!(RealTimeClock::new(noon)?.to_string(), "2026-06-01 12:00:00");
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 ///
 /// [`Self::from_unix_time`] makes it from the clock of a computer.
@@ -1430,7 +1430,7 @@ impl RealTimeClock {
     /// let computer = RealTimeClock::from_unix_time(1_780_315_200)?;
     /// let radio = RealTimeClock::from_wire_str("260601115848")?;
     /// assert_eq!(computer.to_unix_time() - radio.to_unix_time(), 72);
-    /// # Ok::<(), kenwood_tmd750::ValidationError>(())
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
     /// ```
     #[must_use]
     pub fn to_unix_time(self) -> i64 {
@@ -1601,8 +1601,10 @@ impl fmt::Display for SerialInformation {
 /// | Memory channels, DTMF memories | no | no | yes |
 /// | Repeater list, hotspot list, clock | no | no | no |
 ///
-/// This is what the Startup Guide says. The panel has a fourth kind, PM Reset
+/// This is what the Startup Guide says. The radio has a fourth kind, PM Reset
 /// (Menu 999), which no command starts.
+/// [`Configuration::reset_profile`](crate::Configuration::reset_profile) does
+/// the same for one profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResetKind {
     /// VFO reset (`0`).

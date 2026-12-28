@@ -21,7 +21,7 @@ use crate::types::{DcsCode, Frequency, OffsetFrequency, SelectableMode, StepSize
 ///     .transmit(ChannelTransmit::Minus(OffsetFrequency::from_mhz_str("0.6")?))
 ///     .tone(ChannelTone::Tone(ToneCode::from_hz_str("100.0")?));
 /// # let _ = (simplex, repeater);
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Tuning {
@@ -85,6 +85,10 @@ pub enum ChannelTransmit {
     Minus(OffsetFrequency),
     /// On a frequency of its own. Only a memory channel can have one, not a band
     /// in VFO mode.
+    ///
+    /// The radio transmits when both frequencies are in the same band, or one of
+    /// them in the 144 MHz band and the other in the 430 MHz band. It stores any
+    /// other pair, too, and then refuses to transmit.
     Split(Frequency),
 }
 

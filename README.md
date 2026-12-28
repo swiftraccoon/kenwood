@@ -49,10 +49,12 @@ For a first Rust program, see the [TM-D750](crates/tmd750/README.md) or
 | Control the radio from Rust | [`kenwood-thd75`](crates/thd75/) | [`kenwood-tmd750`](crates/tmd750/) |
 | Type commands or use a screen reader | [`thd75-repl`](crates/thd75-repl/) | [`tmd750-repl`](crates/tmd750-repl/) |
 | Use a full-screen terminal | [`thd75-tui`](crates/thd75-tui/) | |
-| Firmware accepted for memory writes | `1.03`, `1.03.000` or patched `1.03.AZM` | `1.02`, radio type `K,2,1` |
+| Talk on D-STAR reflectors with the radio | [Lodestar](apps/lodestar/) | [`tmd750-repl dstar start`](crates/tmd750-repl/README.md#d-star-reflectors) |
+| Firmware accepted for memory writes | `1.03`, `1.03.000` or patched `1.03.AZM` | `1.02` or `1.03`, radio type `K,2,1` |
 
-The [TH-D75 hardware checks](crates/thd75/HARDWARE.md) cover the TH-D75A. The
-TH-D75E has different transmit ranges and remains untested.
+What was tried on a radio is listed for the [TH-D75](crates/thd75/HARDWARE.md)
+and the [TM-D750](crates/tmd750/HARDWARE.md). The TH-D75E has different transmit
+ranges than the TH-D75A and remains untested.
 
 ### TH-D75 apps for macOS and iPadOS
 

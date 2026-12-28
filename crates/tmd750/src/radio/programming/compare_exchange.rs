@@ -83,7 +83,7 @@ impl PageReplacement {
     /// To take several back, reverse their order as well:
     ///
     /// ```
-    /// use kenwood_tmd750::PageReplacement;
+    /// use kenwood_tmd750::radio::programming::PageReplacement;
     ///
     /// fn take_back(changes: &[PageReplacement]) -> Vec<PageReplacement> {
     ///     changes.iter().rev().map(PageReplacement::reversed).collect()
@@ -106,7 +106,8 @@ impl PageReplacement {
     ///
     /// ```
     /// use kenwood_tmd750::protocol::mcp::ACK;
-    /// use kenwood_tmd750::{Address, Page, PageReplacement};
+    /// use kenwood_tmd750::radio::programming::PageReplacement;
+    /// use kenwood_tmd750::types::{Address, Page};
     /// use kenwood_transport::MockTransport;
     ///
     /// let page = Page::new(Address::new(512)?, 256)?;
@@ -247,8 +248,8 @@ impl<T: Transport> McpSession<'_, T> {
     /// take. They must not block the thread:
     ///
     /// ```no_run
-    /// use kenwood_tmd750::radio::McpSession;
-    /// use kenwood_tmd750::{Error, PageReplacement};
+    /// use kenwood_tmd750::Error;
+    /// use kenwood_tmd750::radio::programming::{McpSession, PageReplacement};
     /// use kenwood_transport::Transport;
     ///
     /// async fn write<T: Transport>(

@@ -1,54 +1,5 @@
 //! The host files of the memory card: the addresses of reflectors and
 //! repeaters.
-//!
-//! The radio takes these addresses from the internet, or from a file when the
-//! menu says `SD Card`: Menu 664 (Reflector Hosts) for [`ReflectorHosts`], Menu
-//! 681 (Repeater Hosts) for [`RepeaterHosts`]. The files are in the folder
-//! `KENWOOD/TM-D750/DV_HOST` of the card and their names end in `.txt`.
-//!
-//! ```
-//! use kenwood_tmd750::file::ReflectorHosts;
-//!
-//! let file = b"# My reflectors\nREF001,192.0.2.1\nXLX004\t192.0.2.4\n";
-//! let (mut hosts, skipped) = ReflectorHosts::read(file);
-//! for line in &skipped {
-//!     // line 2: the radio needs the name, one tab, the address and the end of the line
-//!     // line 3: it begins with no name that the radio takes
-//!     println!("{line}");
-//! }
-//! assert_eq!(skipped.len(), 2);
-//!
-//! hosts.set("DCS002".parse()?, "host.example.org".parse()?);
-//! let file = hosts.to_bytes()?;
-//! assert_eq!(file, b"DCS002\thost.example.org\nREF001\t192.0.2.1\n");
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-//!
-//! # Format
-//!
-//! Each line has a name, a tab and an address. Empty lines and those that begin
-//! with `#` say nothing. The radio skips every other line that has not this
-//! form, and does not say so:
-//!
-//! | | [`ReflectorHosts`] | [`RepeaterHosts`] |
-//! |---|---|---|
-//! | name | a [`ReflectorName`] without a space before it | a callsign, as said there |
-//! | between name and address | tabs or spaces | one tab or one comma |
-//! | address | a [`HostAddress`] | a [`HostAddress`] of up to 49 characters |
-//! | behind the address | nothing, or a space and any text | nothing |
-//! | length of a line | up to 126 bytes | up to 498 bytes |
-//! | last line | can lack its line feed | needs its line feed |
-//! | text | UTF-8 without a byte-order mark | UTF-8 |
-//!
-//! The radio reads the first 61,440 bytes of a file. It uses every line of a
-//! file that [`HostFile::to_bytes`] wrote.
-//!
-//! The manual allows a tab, a space or a comma in both files. Firmware 1.02 and
-//! 1.03 take no space in a file with repeaters, and 1.03 takes no comma in one
-//! with reflectors.
-//!
-//! The rules were tried with the firmware of the operation panel, 1.02 and
-//! 1.03, running in an emulator. No such file was used in a radio.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -181,7 +132,25 @@ fn is_host_name(text: &str) -> bool {
 
 /// The addresses of reflectors, for Menu 664 (Reflector Hosts).
 ///
-/// The [module](self) has an example.
+/// ```
+/// use kenwood_tmd750::file::ReflectorHosts;
+///
+/// let file = b"# My reflectors\nREF001,192.0.2.1\nXLX004\t192.0.2.4\n";
+/// let (mut hosts, skipped) = ReflectorHosts::read(file);
+/// for line in &skipped {
+///     // line 2: the radio needs the name, one tab, the address and the end of the line
+///     // line 3: it begins with no name that the radio takes
+///     println!("{line}");
+/// }
+/// assert_eq!(skipped.len(), 2);
+///
+/// hosts.set("DCS002".parse()?, "host.example.org".parse()?);
+/// let file = hosts.to_bytes()?;
+/// assert_eq!(file, b"DCS002\thost.example.org\nREF001\t192.0.2.1\n");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// [`HostFile`] says where the file belongs and what its lines look like.
 pub type ReflectorHosts = HostFile<ReflectorName>;
 
 /// The addresses of repeaters, for Menu 681 (Repeater Hosts) and the Repeater
@@ -216,7 +185,38 @@ pub trait HostKey: Key {}
 
 impl<T: Key> HostKey for T {}
 
-/// The content of a host file: [`ReflectorHosts`] or [`RepeaterHosts`].
+/// A host file of the memory card: [`ReflectorHosts`] or [`RepeaterHosts`].
+///
+/// The radio takes these addresses from the internet, or from a file when the
+/// menu says `SD Card`: Menu 664 (Reflector Hosts) for [`ReflectorHosts`], Menu
+/// 681 (Repeater Hosts) for [`RepeaterHosts`]. The files are in the folder
+/// `KENWOOD/TM-D750/DV_HOST` of the card and their names end in `.txt`.
+///
+/// # Format
+///
+/// Each line has a name, a tab and an address. Empty lines and those that begin
+/// with `#` say nothing. The radio skips every other line that has not this
+/// form, and does not say so:
+///
+/// | | [`ReflectorHosts`] | [`RepeaterHosts`] |
+/// |---|---|---|
+/// | name | a [`ReflectorName`] without a space before it | a callsign, as said there |
+/// | between name and address | tabs or spaces | one tab or one comma |
+/// | address | a [`HostAddress`] | a [`HostAddress`] of up to 49 characters |
+/// | behind the address | nothing, or a space and any text | nothing |
+/// | length of a line | up to 126 bytes | up to 498 bytes |
+/// | last line | can lack its line feed | needs its line feed |
+/// | text | UTF-8 without a byte-order mark | UTF-8 |
+///
+/// The radio reads the first 61,440 bytes of a file. It uses every line of a
+/// file that [`Self::to_bytes`] wrote.
+///
+/// The manual allows a tab, a space or a comma in both files. Firmware 1.02 and
+/// 1.03 take no space in a file with repeaters, and 1.03 takes no comma in one
+/// with reflectors.
+///
+/// The rules were tried with the firmware of the operation panel, 1.02 and
+/// 1.03, running in an emulator. No such file was used in a radio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostFile<N> {
     hosts: BTreeMap<N, HostAddress>,
@@ -575,7 +575,7 @@ pub enum SkipReason {
         /// The number of the line above.
         line: usize,
     },
-    /// The line has another form than the [module](self) says.
+    /// The line has another form than the [`HostFile`] says.
     ///
     /// When a line with a reflector is too long, the radio can take it and lose the
     /// next one.

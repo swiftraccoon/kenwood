@@ -397,9 +397,10 @@ impl std::fmt::Display for TimeoutOperation {
 labels! {
     /// What was written when it failed, in an error.
     McpWriteOperation {
-        /// Pages, by
-        /// [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages)
-        /// or one of its forms for a plan.
+        /// Pages, by [`McpSession::compare_exchange_pages`] or one of its forms for a
+        /// plan.
+        ///
+        /// [`McpSession::compare_exchange_pages`]: crate::radio::programming::McpSession::compare_exchange_pages
         CompareExchange => "page compare-and-exchange",
     }
 }

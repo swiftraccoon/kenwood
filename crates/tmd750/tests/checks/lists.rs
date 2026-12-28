@@ -126,7 +126,7 @@ fn fill_channels(memory: &mut Configuration) -> TestResult {
         ),
         (MemoryChannelAddress::Priority, simplex(146_520_000)?),
     ] {
-        channels.set(address, &record)?;
+        channels.set(address, record)?;
     }
     let far = MemoryGroup::new(29)?;
     channels.set_name(first, "First".parse()?);

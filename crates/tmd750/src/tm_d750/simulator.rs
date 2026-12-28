@@ -14,8 +14,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::protocol::mcp::{ACK, HEADER_LEN, Header, HeaderCommand, NAK};
+use crate::radio::Progress;
+use crate::radio::programming::SESSION_IDLE_LIMIT;
 use crate::radio::session::SessionStep;
-use crate::radio::{Progress, SESSION_IDLE_LIMIT};
 use crate::transport::Interface;
 use crate::types::Page;
 
@@ -73,14 +74,17 @@ pub(super) const MAIN_UNIT_IS_BACK: Duration = Duration::from_secs(10);
 /// How long after a start the port of the panel is back. It gives no answer
 /// yet.
 const PANEL_IS_BACK: Duration = Duration::from_secs(3);
+/// When the port of the panel sends back what it gets, and what it has got
+/// since it is back. Before and after that it is silent.
+pub(super) const PANEL_ECHOES: Range<Duration> = Duration::from_secs(8)..Duration::from_secs(9);
 /// How long after a start the radio answers at the port of the panel.
 const PANEL_ANSWERS: Duration = Duration::from_secs(11);
 /// When the port of the panel goes away once more.
-const PANEL_IS_AWAY: Range<Duration> = Duration::from_secs(13)..Duration::from_secs(14);
+pub(super) const PANEL_IS_AWAY: Range<Duration> = Duration::from_secs(13)..Duration::from_secs(14);
 /// How long after a start the radio takes a connection over Bluetooth.
 const BLUETOOTH_IS_BACK: Duration = Duration::from_secs(22);
 /// How long after a start the radio gives its first answer over Bluetooth.
-const BLUETOOTH_ANSWERS: Duration = Duration::from_secs(26);
+pub(super) const BLUETOOTH_ANSWERS: Duration = Duration::from_secs(26);
 /// How long after the end of a connection over Bluetooth the radio gives the
 /// first answer on the next one.
 pub(super) const BLUETOOTH_PAUSE: Duration = Duration::from_secs(5);
@@ -132,6 +136,9 @@ pub(super) struct Machine {
     /// The serial number that the port of the panel reports. The others report
     /// `A1234567`.
     pub(super) panel_serial: &'static str,
+    /// What the port of the panel has got while the radio starts, and has not sent
+    /// back.
+    unread: Vec<u8>,
     pub(super) fault: Option<Fault>,
     /// Each command and frame header the radio got. A connection that was opened
     /// stands here with `+`, and one that was closed with `-`.
@@ -192,6 +199,7 @@ impl Machine {
     /// Turn the radio off and on.
     pub(super) fn restart(&mut self) {
         self.programming = None;
+        self.unread.clear();
         self.start = Some(self.now);
         self.starts += 1;
         self.take_settings();
@@ -308,6 +316,20 @@ impl Machine {
     /// Whether the radio has started so far that it answers at this port.
     fn has_started(&self, port: Interface) -> bool {
         port != Interface::PanelUsb || self.age().is_none_or(|age| age >= PANEL_ANSWERS)
+    }
+
+    /// What the port of the panel sends when it gets `data` before the radio
+    /// answers.
+    fn echo(&mut self, data: &[u8]) -> Vec<u8> {
+        self.unread.extend(data);
+        if self.age().is_none_or(|age| !PANEL_ECHOES.contains(&age)) {
+            return Vec::new();
+        }
+        let as_shown = |byte| match byte {
+            b'\r' => vec![b'\r', b'\n'],
+            byte => vec![byte],
+        };
+        self.unread.drain(..).flat_map(as_shown).collect()
     }
 
     /// Whether the radio is a modem at this port, and takes no commands.

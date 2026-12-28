@@ -18,12 +18,12 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
+use kenwood_tmd750::error::{CommandName, ProtocolError};
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
-use kenwood_tmd750::radio::{ChannelBatchError, ChannelWrite, Radio};
-use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress};
-use kenwood_tmd750::{
-    Address, Band, Channels, CommandName, Error, Page, PageReplacement, Progress, ProtocolError,
-};
+use kenwood_tmd750::radio::programming::PageReplacement;
+use kenwood_tmd750::radio::{ChannelBatchError, ChannelWrite, Progress};
+use kenwood_tmd750::types::{Address, CatMemoryChannelRecord, MemoryChannelAddress, Page};
+use kenwood_tmd750::{Band, Channels, Error, Radio};
 use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

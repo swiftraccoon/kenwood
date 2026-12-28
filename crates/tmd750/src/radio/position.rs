@@ -31,6 +31,33 @@ impl<T: Transport> Radio<T> {
     /// ([`Self::set_gps_settings`]). Other lines that the radio sends meanwhile are
     /// kept for [`Self::next_output`].
     ///
+    /// To follow the position, turn the output on and call this again and again.
+    /// It then changes nothing, and waits for the next position, which comes once
+    /// a second:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::TmD750;
+    /// use kenwood_tmd750::types::GpsSettings;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut radio = TmD750::find()?.connect().await?;
+    /// let before = radio.get_gps_settings().await?;
+    /// let on = GpsSettings {
+    ///     gps_enabled: true,
+    ///     pc_output: true,
+    /// };
+    /// radio.set_gps_settings(on).await?;
+    /// for _ in 0..60 {
+    ///     match radio.read_position().await? {
+    ///         Some(fix) => println!("{fix}"),
+    ///         None => println!("The receiver has no fix yet"),
+    ///     }
+    /// }
+    /// radio.set_gps_settings(before).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// [`Fix`] is a type of [`nmea-codec`], which also reads the GPS logs (`.nme`)
     /// of a microSD card.
     ///

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use super::backup::{captured, pages_with, writes};
 use super::session::Planned;
 use super::{Failure, TmD750, TmD750Error};
-use crate::memory::{Configuration, MemoryPart};
+use crate::memory::{AccessPointList, Configuration, MemoryPart};
 use crate::protocol::mcp::regions::pages_holding;
 use crate::radio::programming::require_readable;
 use crate::radio::readiness::ControlHost;
@@ -114,7 +114,7 @@ impl<H: ControlHost> TmD750<H> {
     /// Returns [`TmD750Error`]; reading changes nothing. The radio is not even
     /// asked for a region that it
     /// [is known to refuse](crate::protocol::mcp::regions::REFUSED). If it refuses
-    /// another one, this is [`McpError::Refused`](crate::McpError::Refused).
+    /// another one, this is [`McpError::Refused`](crate::error::McpError::Refused).
     pub async fn read_memory(&mut self, regions: &[Region]) -> Result<Configuration, TmD750Error> {
         let pages = pages_holding(regions);
         for page in &pages {
@@ -161,9 +161,9 @@ impl<H: ControlHost> TmD750<H> {
     /// The settings that `change` gives another value, with
     /// [`Configuration::change_settings`] or by other means, are checked as by
     /// [`Self::change_settings`], and so is Priority Scan (Menu 134) when the
-    /// channel Pri is emptied. A value with which the radio transmits by itself
-    /// or loses the computer is refused; only [`Self::change_settings`] can allow
-    /// one.
+    /// channel Pri is emptied. A value that
+    /// [needs a permission](crate::settings#values-that-need-a-permission) gets it
+    /// from [`Configuration::change_settings`].
     ///
     /// What a standard backup leaves out, `change` cannot read or change either:
     /// it gets [`NotRead`](crate::memory::NotRead). For the Wi-Fi networks, the
@@ -173,7 +173,8 @@ impl<H: ControlHost> TmD750<H> {
     /// # Errors
     ///
     /// Returns [`TmD750Error`]. [`TmD750Error::written`] tells whether anything
-    /// was changed. [`Failure::Change`] holds the error of `change`.
+    /// was changed. [`Failure::Change`] holds the error of `change`, which
+    /// [`TmD750Error::into_failure`] gives back.
     ///
     /// # Panics
     ///
@@ -223,7 +224,8 @@ impl<H: ControlHost> TmD750<H> {
     /// # Errors
     ///
     /// Returns [`TmD750Error`]. [`TmD750Error::written`] tells whether anything
-    /// was changed. [`Failure::Change`] holds the error of `change`.
+    /// was changed. [`Failure::Change`] holds the error of `change`, which
+    /// [`TmD750Error::into_failure`] gives back.
     ///
     /// # Panics
     ///
@@ -262,12 +264,13 @@ fn changed_by<T>(
     let held = before.configuration();
     let mut memory = held.clone();
     let value = change(&mut memory).map_err(Failure::Change)?;
+    AccessPointList::check_new_passwords(held, &memory)
+        .map_err(|error| Failure::Change(error.into()))?;
     let replacements = held
         .replacements(&memory)
         .map_err(|error| Failure::Change(error.into()))?;
     let after = Settings::new(memory)?;
-    let changed = before.check_changed(&after)?;
-    before.check_port(interface, &after)?;
+    let changed = before.check_changed_at(interface, &after)?;
     let report = MemoryReport {
         value,
         changed,

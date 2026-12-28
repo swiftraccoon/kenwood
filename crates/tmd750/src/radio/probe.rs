@@ -5,7 +5,8 @@
 //! [backup](super::backup).
 //!
 //! ```rust,no_run
-//! use kenwood_tmd750::{McpProbeOutcome, Radio};
+//! use kenwood_tmd750::Radio;
+//! use kenwood_tmd750::radio::probe::McpProbeOutcome;
 //! use kenwood_transport::Transport;
 //!
 //! async fn probe<T: Transport>(radio: &mut Radio<T>) {
@@ -20,8 +21,8 @@
 //! }
 //! ```
 
-use super::session::SessionExit;
-use super::{Identity, McpSession, Radio};
+use super::programming::{McpSession, SessionExit};
+use super::{Identity, Radio};
 use crate::error::Error;
 use crate::types::{Page, Region};
 use kenwood_transport::Transport;
@@ -35,7 +36,7 @@ pub enum McpProbeStage {
     Entry,
     /// Reading 40 bytes from address 8.
     GlobalRead,
-    /// Reading 255 bytes from address 327,681, where the settings of PM Off begin.
+    /// Reading 255 bytes from address 327,681, among the settings of PM Off.
     ProfileRead,
     /// Leaving programming mode.
     Exit,

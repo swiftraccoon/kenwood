@@ -1,43 +1,4 @@
-//! The devices that are paired with the radio over Bluetooth, up to ten.
-//!
-//! ```
-//! use kenwood_tmd750::memory::{Configuration, PairedDeviceList};
-//!
-//! fn forget_the_last(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut devices = PairedDeviceList::read(memory)?;
-//!     if let Some(last) = devices.len().checked_sub(1) {
-//!         let _device = devices.remove(last);
-//!     }
-//!     devices.store(memory)?;
-//!     Ok(())
-//! }
-//! ```
-//!
-//! Menus 931 to 934 pair and connect the devices. A standard backup does not
-//! hold the list. The file that the radio saves with Menu 800 does.
-//!
-//! The newest device is the first. What the radio needs to connect to a device
-//! again is in another place, which this list does not change.
-//!
-//! # Stored format
-//!
-//! Ten slots of 36 bytes from `0x51200` on:
-//!
-//! | Offset | Bytes | Field |
-//! |---|---|---|
-//! | 0 | 20 | name in UTF-8, cut after 19 bytes; a shorter one ends with a line feed |
-//! | 20 | 6 | address, last byte first |
-//! | 26 | 2 | unknown |
-//! | 28 | 4 | class of the device, little-endian |
-//! | 32 | 4 | unknown |
-//!
-//! A slot is empty when the six bytes of its address are `0xFF`; the radio
-//! fills all of it with `0xFF`. The radio reads the slots up to the first empty
-//! one. The bytes `0x51368..0x51400` after the slots have no known meaning and
-//! are kept.
-//!
-//! With firmware 1.02, the ten bytes after the address of a paired computer
-//! were `00 00 30 01 0e 00 00 00 00 00`.
+//! The devices that are paired with the radio over Bluetooth.
 
 use std::fmt;
 use std::ops::Range;
@@ -178,8 +139,51 @@ impl fmt::Debug for PairedDevice {
     }
 }
 
-/// The devices that are paired with the radio, the newest first. The default is
-/// an empty list.
+/// The devices that are paired with the radio over Bluetooth, up to ten, the
+/// newest first. The default is an empty list.
+///
+/// ```
+/// use kenwood_tmd750::memory::{Configuration, PairedDeviceList};
+///
+/// fn forget_the_last(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
+///     let mut devices = PairedDeviceList::read(memory)?;
+///     if let Some(last) = devices.len().checked_sub(1) {
+///         let _device = devices.remove(last);
+///     }
+///     devices.store(memory)?;
+///     Ok(())
+/// }
+/// ```
+///
+/// [`TmD750::change_memory_with`](crate::TmD750::change_memory_with) gives such
+/// a function the memory of the radio when
+/// [`MemoryPart::PairedDevices`](super::MemoryPart::PairedDevices) is asked
+/// for: a standard backup does not hold the list. The file that the radio saves
+/// with Menu 800 does.
+///
+/// Menus 931 to 934 pair and connect the devices. What the radio needs to
+/// connect to a device again is in another place, which this list does not
+/// change.
+///
+/// # Stored format
+///
+/// Ten slots of 36 bytes from `0x51200` on:
+///
+/// | Offset | Bytes | Field |
+/// |---|---|---|
+/// | 0 | 20 | name in UTF-8, cut after 19 bytes; a shorter one ends with a line feed |
+/// | 20 | 6 | address, last byte first |
+/// | 26 | 2 | unknown |
+/// | 28 | 4 | class of the device, little-endian |
+/// | 32 | 4 | unknown |
+///
+/// A slot is empty when the six bytes of its address are `0xFF`; the radio
+/// fills all of it with `0xFF`. The radio reads the slots up to the first empty
+/// one. The bytes `0x51368..0x51400` after the slots have no known meaning and
+/// are kept.
+///
+/// With firmware 1.02, the ten bytes after the address of a paired computer
+/// were `00 00 30 01 0e 00 00 00 00 00`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct PairedDeviceList {
     devices: Vec<PairedDevice>,

@@ -9,10 +9,10 @@
 //! ```
 //! use kenwood_tmd750::memory::Configuration;
 //! use kenwood_tmd750::memory::vfo::VfoMemory;
-//! use kenwood_tmd750::types::{Band, Frequency, Profile};
+//! use kenwood_tmd750::types::{Band, Frequency};
 //!
 //! fn retune_band_b(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut vfo = VfoMemory::read(memory, Profile::PmOff)?;
+//!     let mut vfo = VfoMemory::read(memory, memory.active_profile()?)?;
 //!     let _tuned = vfo.tune_frequency(Band::B, Frequency::from_mhz_str("446.1")?)?;
 //!     // If band B is on a memory channel, it leaves it for the new frequency.
 //!     vfo.switch_to_vfo(Band::B);

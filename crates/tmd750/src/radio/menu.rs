@@ -5,8 +5,8 @@
 //! values into the pages that [`McpSession::compare_exchange_menu_update`]
 //! writes.
 //!
-//! [`McpSession::read_regions`]: super::McpSession::read_regions
-//! [`McpSession::compare_exchange_menu_update`]: super::McpSession::compare_exchange_menu_update
+//! [`McpSession::read_regions`]: super::programming::McpSession::read_regions
+//! [`McpSession::compare_exchange_menu_update`]: super::programming::McpSession::compare_exchange_menu_update
 
 use crate::error::SchemaError;
 use crate::memory::MenuField;

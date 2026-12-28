@@ -23,7 +23,8 @@ knobs, and one number that it changes by itself.
 | Every command that reads | twice the same value, and the one that is stored |
 | Every command that sets something, with each value it takes, but only six levels of the volume | set, and read back |
 | Tuning in each tuning mode: steps, offsets, tones, narrow FM and the ends of the ranges | as documented |
-| About 4,800 steps with `UP` and `DW` | the radio confirmed two that it did not make; the library sends such a one again |
+| About 11,000 steps with `UP` and `DW` | the radio confirmed four that it did not make, two of them in a row; the library sends such a one again, up to three times |
+| A volume set by command, while the knobs stood at 0 | back at 0 when the band began to be heard, and after some commands, which `Radio::set_volume` lists. Readings, and steps without a signal, left it alone |
 | Channels stored by command, with every field | the same in the memory |
 | Every setting in each of the six profiles, with eight sets of values | read back as written, by command too |
 | Every list of the memory: read, filled, saved, emptied and restored, also the Wi-Fi networks, the paired devices, the stored positions and a start-up picture | the bytes that were written |
@@ -34,9 +35,13 @@ knobs, and one number that it changes by itself.
 | Direct Mode turned on and off, and a setting changed in it | reported by `GW` |
 | Terminal Mode turned on and off while Menu 986 named the main unit, which was not connected | P took commands meanwhile |
 | A VFO reset | the settings and channels stayed |
+| `Configuration::reset_profile` | every setting of that profile had its default, and those of the others stayed |
+| The key lock, turned on by a program | the radio took commands. With the Frequency Lock of Menu 960 on, it acknowledged `UP` and stayed where it was |
+| `TmD750::wait_until_ready` while the radio started | the same radio answered, and the next call worked |
 | The clock | goes on from the time that was set, until 2038-01-19 03:14:07 UTC |
 | A call that a signal stopped, and calls that were dropped while they read, saved, wrote and waited | nothing was half done, and the next call worked |
 | 170 starts after programming mode | P was away for 3.2 to 3.5 seconds each time |
+| Commands sent to P during two such starts | the first answer came 12.5 seconds after the end of programming mode. 8 and 9.5 seconds after it P sent back everything that it had got until then |
 
 What went wrong:
 
@@ -81,7 +86,7 @@ What went wrong:
 | Tried | Over | Same |
 | --- | --- | --- |
 | `Radio::probe_mcp` and a full backup | M, P, B | |
-| `radio::session::backup`, with the wait for the panel's port and a new identity check at the end | P | yes |
+| A full backup, with the wait for the panel's port and a new identity check at the end | P | yes |
 | `TmD750::read_settings`, equal to the values in a full backup; the file of `TmD750::back_up`, equal to it byte for byte | M, P | |
 | `TmD750::read_memory` reads the paired devices and Wi-Fi networks that standard backups omit | P | |
 | A page asked for at each of the two places that the radio refuses to read: it answered one byte, `15`. The program waited two seconds for more, and after that the radio answered nothing until it was turned off and on. This library does not ask for them | M, P | |
@@ -177,9 +182,19 @@ most of the above, and tried this besides:
   ends
 - a radio that was left in programming mode. It answers nothing for 15 minutes
   and then starts again by itself
+- the calls of `TmD750` over Bluetooth, where the first answers come late
 - the answer that no memory card is ready
 - a partial reset and a full reset
+- every byte of a profile that was put back to its defaults: it had those of a
+  new radio
+- the keys of a locked radio, which took none of them
+- a radio with firmware 1.03 that found another value than 0 or 1 at the key
+  lock of PM Off when it started: it reset PM 1 to PM 5 and hid every frequency
+  range of PM Off. This library never writes such a value
+- a channel copied to the VFO, as `[M>V]` does
 - most levels of the volume
+- a position that changes: with the PC output on, each call of
+  `Radio::read_position` returned the next one, and none of them twice
 - packets and waypoints that the radio passes on
 - what the settings for APRS do: when a beacon or an object goes out, which
   messages come in and are answered, what is relayed and what is left out, and
@@ -227,12 +242,16 @@ most of the above, and tried this besides:
 
 ## Not tried
 
+- any computer but a Mac: nothing ran on Linux or Windows, over USB or Bluetooth
 - with firmware 1.03: M and B, transmitting, a beacon, VOX, and a modem in
   Terminal Mode
+- the calls of `TmD750` over B on a radio, and any reset over B
 - a packet or a D-STAR call over the air: none came while a program was
   connected. The lists of what the radio has received were empty, or held
   entries that this library had written
 - a call from the radio to a D-STAR reflector
+- the sound of the USB sound device. The computer saw the device with
+  firmware 1.02
 - `TmD750::enter_kiss` with both USB ports connected
 - two radios at one computer
 - firmware other than 1.02 and 1.03, and types other than `K,2,1`
@@ -263,9 +282,12 @@ TMD750_PORT=/dev/cu.usbmodem101 \
   cargo test -p kenwood-tmd750 --test hardware -- --ignored --nocapture reading
 ```
 
+With `--features bluetooth`, `TMD750_PORT` can be the address of a paired radio.
+
 These also change settings, channels and lists, and put them back. TX Inhibit
-(Menu 110) is on meanwhile. The folder gets files with what the radio held
-before, your Wi-Fi passwords included:
+(Menu 110) is on meanwhile. Turn both `[VOL]` controls down first: the squelch
+is open at times. The folder gets files with what the radio held before, your
+Wi-Fi passwords included:
 
 ```sh
 TMD750_PORT=/dev/cu.usbmodem101 TMD750_BACKUPS=backups \

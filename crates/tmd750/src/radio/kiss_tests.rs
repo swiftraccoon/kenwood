@@ -716,6 +716,24 @@ async fn another_radio_gets_nothing_after_the_first_question() -> TestResult {
     Ok(())
 }
 
+/// The port of the panel sends back what it gets while the radio starts, and
+/// what it has got before.
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_is_starting_is_said_to_be() -> TestResult {
+    let at_once = [(&b"ID\r"[..], &b"ID\r\n"[..])];
+    let later = [
+        (&b"ID\r"[..], &b""[..]),
+        (b"ID\r", b""),
+        (END, b""),
+        (b"ID\r", b"ID\r\nID\r\n\xC0\xFF\xC0ID\r\n"),
+    ];
+    for script in [&at_once[..], &later] {
+        let (_radio, identified) = first_exchange(script).await?;
+        assert!(matches!(identified, Err(Error::Starting)), "{identified:?}");
+    }
+    Ok(())
+}
+
 /// Everything that is tried at a port where the radio answers no command.
 const TRIED: [(&[u8], &[u8]); 7] = [
     (b"ID\r", b""),
@@ -727,13 +745,20 @@ const TRIED: [(&[u8], &[u8]); 7] = [
     (b"\xE0\x03\x00", b""),
 ];
 
+/// Also when it sends back the question that only a modem answers.
 #[tokio::test(start_paused = true)]
 async fn a_port_that_stays_silent_is_said_to_be_so() -> TestResult {
-    let started = Instant::now();
-    let (_radio, identified) = first_exchange(&[&TRIED[..], &[(b"\r", b"?\r")]].concat()).await?;
-    assert!(matches!(identified, Err(Error::Silent)), "{identified:?}");
-    let took = started.elapsed();
-    assert!(took < Duration::from_secs(7), "{took:?}");
+    for received in [&b""[..], b"\xE0\x03\x00", b"\xE0^C^@"] {
+        let mut script = [&TRIED[..], &[(b"\r", b"?\r")]].concat();
+        if let [.., (_request, echo), _end] = &mut script[..] {
+            *echo = received;
+        }
+        let started = Instant::now();
+        let (_radio, identified) = first_exchange(&script).await?;
+        assert!(matches!(identified, Err(Error::Silent)), "{identified:?}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(7), "{took:?}");
+    }
     Ok(())
 }
 

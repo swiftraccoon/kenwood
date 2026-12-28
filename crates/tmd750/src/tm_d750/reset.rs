@@ -22,8 +22,8 @@ impl<H: ControlHost> TmD750<H> {
     /// It then holds the passwords of the Wi-Fi networks as plain text.
     ///
     /// ```no_run
-    /// use kenwood_tmd750::memory::MemoryPart;
-    /// use kenwood_tmd750::{ResetKind, TmD750};
+    /// use kenwood_tmd750::types::ResetKind;
+    /// use kenwood_tmd750::{MemoryPart, TmD750};
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut radio = TmD750::find()?;

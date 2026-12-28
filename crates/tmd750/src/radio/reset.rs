@@ -37,8 +37,8 @@ impl<T: Transport> Radio<T> {
     /// reply, and the radio may have been reset. See also the [errors of every
     /// command](Self#errors).
     ///
-    /// [`ProtocolError::Rejected`]: crate::ProtocolError::Rejected
-    /// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
+    /// [`ProtocolError::Rejected`]: crate::error::ProtocolError::Rejected
+    /// [`ProtocolError::NotAvailable`]: crate::error::ProtocolError::NotAvailable
     pub async fn reset(&mut self, kind: ResetKind) -> Result<(), Error> {
         self.require_write_target().await?;
         self.ready().await?;

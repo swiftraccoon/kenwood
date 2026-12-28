@@ -4,13 +4,13 @@
 //! ```
 //! use kenwood_tmd750::memory::Configuration;
 //! use kenwood_tmd750::memory::position::{PositionMemory, StoredPosition};
-//! use kenwood_tmd750::types::{Place, Profile};
+//! use kenwood_tmd750::types::Place;
 //!
 //! fn lead_home(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut positions = PositionMemory::read(memory)?;
 //!     let place = Place::from_degrees(41.7147, -72.7272)?;
 //!     let home = positions.add(StoredPosition::new("HOME".parse()?, place))?;
-//!     positions.set_target(Profile::PmOff, Some(home))?;
+//!     positions.set_target(memory.active_profile()?, Some(home))?;
 //!     positions.store(memory)?;
 //!     Ok(())
 //! }

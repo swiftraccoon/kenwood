@@ -27,8 +27,9 @@ use kenwood_tmd750::memory::{
     PairedDevice, PairedDeviceError, PairedDeviceList,
 };
 use kenwood_tmd750::protocol::mcp::regions::{ACCESS_POINT_LIST, PAIRED_DEVICE_LIST, menu_regions};
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::types::{FirmwareIdentity, RadioModel, RadioType, Region};
-use kenwood_tmd750::{Identity, PageReplacement, Settings};
+use kenwood_tmd750::{Identity, Settings};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -180,8 +181,7 @@ fn an_access_point_is_stored_in_its_slot() -> TestResult {
     assert_eq!(AccessPointList::read(&after)?, list);
 
     network.set_ssid("SSID")?;
-    network.set_security(AccessPointSecurity::Open);
-    network.set_password("short")?;
+    network.set_security(AccessPointSecurity::Open, "short")?;
     network.set_auto_reconnect(false);
     assert_eq!(network.ssid(), "SSID");
     assert_eq!(network.security(), AccessPointSecurity::Open);
@@ -230,7 +230,7 @@ fn an_access_point_keeps_the_bytes_without_a_known_meaning() -> TestResult {
     let mut network = list.get(0).ok_or("slot 0")?.clone();
     assert_eq!(network.security(), AccessPointSecurity::Open);
     assert!(!network.auto_reconnect(), "only the value 1 is on");
-    network.set_password("another")?;
+    network.set_security(AccessPointSecurity::Open, "another")?;
     list.set(0, network)?;
     let mut changed = memory;
     list.store(&mut changed)?;

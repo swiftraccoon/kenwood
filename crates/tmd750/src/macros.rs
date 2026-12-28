@@ -11,11 +11,12 @@ macro_rules! unnamed_wire_value {
             ///
             /// # Errors
             ///
-            /// Returns [`crate::ValidationError::NamedWireValue`] for a number that has
-            /// one.
-            pub const fn new(value: u8) -> Result<Self, crate::ValidationError> {
+            /// Returns [`ValidationError::NamedWireValue`] for a number that has one.
+            ///
+            /// [`ValidationError::NamedWireValue`]: crate::error::ValidationError::NamedWireValue
+            pub const fn new(value: u8) -> Result<Self, crate::error::ValidationError> {
                 match value {
-                    $named => Err(crate::ValidationError::NamedWireValue { value }),
+                    $named => Err(crate::error::ValidationError::NamedWireValue { value }),
                     _ => Ok(Self(value)),
                 }
             }
@@ -25,7 +26,7 @@ macro_rules! unnamed_wire_value {
             pub const fn get(self) -> u8 { self.0 }
         }
 
-        ::checked_newtype::checked_integer_traits!($name, u8, get, crate::ValidationError);
+        ::checked_newtype::checked_integer_traits!($name, u8, get, crate::error::ValidationError);
         ::checked_newtype::forward_formats!($name, get: Display);
     };
 }
@@ -44,11 +45,12 @@ macro_rules! packed_byte {
             ///
             /// # Errors
             ///
-            /// Returns [`crate::ValidationError::PackedValueOutOfRange`] for one that
-            /// does not.
-            pub const fn new(value: u8) -> Result<Self, crate::ValidationError> {
+            /// Returns [`ValidationError::PackedValueOutOfRange`] for one that does not.
+            ///
+            /// [`ValidationError::PackedValueOutOfRange`]: crate::error::ValidationError::PackedValueOutOfRange
+            pub const fn new(value: u8) -> Result<Self, crate::error::ValidationError> {
                 if value <= $maximum { Ok(Self(value)) } else {
-                    Err(crate::ValidationError::PackedValueOutOfRange {
+                    Err(crate::error::ValidationError::PackedValueOutOfRange {
                         value, maximum: $maximum,
                     })
                 }
@@ -59,7 +61,7 @@ macro_rules! packed_byte {
             pub const fn get(self) -> u8 { self.0 }
         }
 
-        ::checked_newtype::checked_integer_traits!($name, u8, get, crate::ValidationError);
+        ::checked_newtype::checked_integer_traits!($name, u8, get, crate::error::ValidationError);
         ::checked_newtype::forward_formats!($name, get: Display);
     };
 }

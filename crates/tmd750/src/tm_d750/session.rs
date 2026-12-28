@@ -168,36 +168,40 @@ impl<H: ControlHost> TmD750<H> {
         + Send
         + 'static,
     ) -> Result<(T, Option<PathBuf>), TmD750Error> {
-        let access = request.access;
-        let (radio, identity) = self.open(ControlStage::Programming).await?;
-        let held = match self.hold_other_ports().await {
-            Ok(held) => held,
-            Err(failure) => {
-                let _closed = self.close(radio.into_transport()).await;
-                return Err(failure.into());
-            }
-        };
-        let session = Session {
-            radio,
-            identity,
-            held,
-            stop: self.stop.clone(),
-            observer: self.observer.clone(),
-        };
-        let (call, result) = oneshot::channel();
-        let task = session.run(request, prepare, call);
-        let Some(ended) = self.run_to_end(task, result).await else {
-            let written = match access {
-                Access::Read => Written::Nothing,
-                Access::Write => Written::Partly,
+        // On the heap, because the future of a call is part of that of its caller.
+        Box::pin(async move {
+            let access = request.access;
+            let (radio, identity) = self.open(ControlStage::Programming).await?;
+            let held = match self.hold_other_ports().await {
+                Ok(held) => held,
+                Err(failure) => {
+                    let _closed = self.close(radio.into_transport()).await;
+                    return Err(failure.into());
+                }
             };
-            return Err(TmD750Error::new(Failure::InProgrammingMode, written));
-        };
-        self.session_ended(ended.finished.report.exit);
-        let closed = self.close(ended.radio.into_transport()).await;
-        let others_closed = self.close_all(ended.held).await;
-        self.conclude(ended.finished, closed.and(others_closed))
-            .await
+            let session = Session {
+                radio,
+                identity,
+                held,
+                stop: self.stop.clone(),
+                observer: self.observer.clone(),
+            };
+            let (call, result) = oneshot::channel();
+            let task = session.run(request, prepare, call);
+            let Some(ended) = self.run_to_end(task, result).await else {
+                let written = match access {
+                    Access::Read => Written::Nothing,
+                    Access::Write => Written::Partly,
+                };
+                return Err(TmD750Error::new(Failure::InProgrammingMode, written));
+            };
+            self.session_ended(ended.finished.report.exit);
+            let closed = self.close(ended.radio.into_transport()).await;
+            let others_closed = self.close_all(ended.held).await;
+            self.conclude(ended.finished, closed.and(others_closed))
+                .await
+        })
+        .await
     }
 
     /// Read the position over `radio`, and give that back. When this call is

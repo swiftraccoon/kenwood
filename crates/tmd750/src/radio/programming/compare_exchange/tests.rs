@@ -16,7 +16,7 @@ fn complete_canonical_fragments_and_pages_are_owned_without_normalization() -> T
         (256, 160),
         (480, 32),
         (512, 256),
-        (327_681, 255),
+        (327_680, 256),
         (332_800, 128),
     ] {
         let page = Page::new(Address::new(address)?, length)?;

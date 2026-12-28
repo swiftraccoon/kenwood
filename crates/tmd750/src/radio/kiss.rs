@@ -596,8 +596,9 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ModemOnThisPort`] when a D-STAR modem answers there, and
-    /// [`Error::Silent`] when nothing does, which takes about seven seconds. See
+    /// Returns [`Error::ModemOnThisPort`] when a D-STAR modem answers there,
+    /// [`Error::Starting`] for a radio that is still starting, and
+    /// [`Error::Silent`] when nothing answers, which takes about seven seconds. See
     /// also the [errors of every command](Self#errors).
     pub async fn identify_or_end_kiss(&mut self) -> Result<Identity, Error> {
         const ENDS: [&[u8]; 4] = [&[], &[], &END, &END_AFTER_A_PART];
@@ -634,9 +635,11 @@ impl<T: Transport> Radio<T> {
             }
         }
         let received = self.receive_buffer.make_contiguous();
+        // The answer has the version in it, so it is longer than the request, which
+        // a port can send back.
         if received
             .windows(MODEM_VERSION_REQUEST.len())
-            .any(|start| matches!(start, [0xE0, _, 0x00]))
+            .any(|start| matches!(start, [0xE0, 4..=u8::MAX, 0x00]))
         {
             return Ok(true);
         }

@@ -1,7 +1,7 @@
 //! Values to try for each setting.
 
-use kenwood_tmd750::Setting;
-use kenwood_tmd750::settings::{Accepts, Icon, Numbers};
+use kenwood_tmd750::settings::{Accepts, Effect, Icon, Numbers};
+use kenwood_tmd750::{Change, Setting};
 
 /// Texts of many kinds. Each setting is tried with those that it accepts.
 const TEXTS: [&str; 20] = [
@@ -33,7 +33,8 @@ const LONGEST_FULL_RANGE: usize = 60;
 const NUMBERS_OF_A_LONG_RANGE: usize = 40;
 
 /// Values that `setting` accepts: all of them where there are few, otherwise
-/// both ends and a selection between them.
+/// both ends and a selection between them. A text that the panel of a real
+/// radio can run as a command is left out.
 pub(crate) fn values(setting: Setting) -> Vec<String> {
     let tried = match setting.accepts() {
         Accepts::Switch => owned(&["Off", "On"]),
@@ -53,9 +54,10 @@ pub(crate) fn values(setting: Setting) -> Vec<String> {
         Accepts::TimeZone => time_zones(),
         _ => Vec::new(),
     };
+    let is_tried = |change: Change| !matches!(change.effect(), Some(Effect::RunsShellCommands));
     tried
         .into_iter()
-        .filter(|value| setting.to(value).is_ok())
+        .filter(|value| setting.to(value).is_ok_and(is_tried))
         .collect()
 }
 

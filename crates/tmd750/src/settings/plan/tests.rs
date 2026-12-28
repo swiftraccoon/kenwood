@@ -267,7 +267,7 @@ fn a_value_with_an_effect_has_to_be_allowed() -> TestResult {
         "Menu 980 USB Function: with Mass Storage the computer can lose the radio until this is \
          changed back at the radio; Change::allow_disconnect accepts that"
     );
-    // Each of the two allows one effect only.
+    // Each permission allows one effect only.
     assert!(
         refusal(&settings, [Setting::Vox.to("On (AF)")?.allow_disconnect()])?
             .contains("allow_transmit"),
@@ -300,6 +300,49 @@ fn a_value_with_an_effect_has_to_be_allowed() -> TestResult {
         ),
         "{off:?}"
     );
+    Ok(())
+}
+
+/// The operation panel gives these addresses to a shell.
+#[test]
+fn an_address_for_a_shell_has_to_be_allowed() -> TestResult {
+    let settings = factory()?;
+    let commands = "http://example.com/a;b";
+    let address = Setting::ReflectorHostsUrl.to(commands)?;
+    let others = address.clone().allow_transmit().allow_disconnect();
+    assert_eq!(
+        refusal(&settings, [others])?,
+        "Reflector Hosts URL: with \"http://example.com/a;b\" the operation panel can run a \
+         part of the text as a command; Change::allow_shell_commands accepts that"
+    );
+    for setting in [
+        Setting::ReflectorHostsUrl,
+        Setting::ReflectorHostsUrl2,
+        Setting::RepeaterHostsUrl,
+        Setting::RepeaterHostsUrl2,
+    ] {
+        let _plain = settings.plan([setting.to("http://example.com/a")?])?;
+        let there = settings.plan([setting.to(commands)?.allow_shell_commands()])?;
+        let back = there.after().plan(there.undo())?;
+        let again = refusal(back.after(), back.undo())?;
+        assert!(again.contains("Change::allow_shell_commands"), "{again}");
+    }
+
+    let recall = || Setting::ActiveProfile.to("PM1");
+    let held = holding(&settings, &[address.in_profile(Profile::Pm1)])?;
+    assert_eq!(
+        refusal(&held, [recall()?])?,
+        "PM1 sets Reflector Hosts URL to \"http://example.com/a;b\": then the operation panel \
+         can run a part of the text as a command; Change::allow_shell_commands accepts that"
+    );
+    let _allowed = held.plan([recall()?.allow_shell_commands()])?;
+    // No change can have such a time server, but the memory can.
+    let mut server = Setting::NtpServer.to("a")?.in_profile(Profile::Pm1);
+    server.stored = vec![DecodedFieldValue::Text("a;b".to_owned())];
+    let held = holding(&settings, &[server])?;
+    let refused = refusal(&held, [recall()?])?;
+    assert!(refused.starts_with("PM1 sets Menu 952"), "{refused}");
+    let _allowed = held.plan([recall()?.allow_shell_commands()])?;
     Ok(())
 }
 
@@ -479,7 +522,7 @@ fn counting_rule_cases() -> Result<Vec<RuleCase>, InvalidValue> {
         ),
         (
             vec![],
-            all_to("Off", &[Setting::LockKeys, Setting::LockFrequency])?,
+            all_to("Off", &[Setting::KeyLockKeys, Setting::KeyLockFrequency])?,
             "at least one lock type of Menu 960 has to be on",
         ),
         (
@@ -596,7 +639,7 @@ fn settings_that_fit_together_are_accepted() -> TestResult {
         Setting::GpsSentenceGga.to("Off")?,
         Setting::DvGpsSentenceGll.to("On")?,
         Setting::DvGpsSentenceGsa.to("On")?,
-        Setting::LockKeys.to("Off")?,
+        Setting::KeyLockKeys.to("Off")?,
         Setting::WxAlert.to("On")?,
         Setting::AprsNetwork.to("Altnet")?,
         Setting::AprsAltnetAddress.to("MYNET")?,

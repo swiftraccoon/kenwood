@@ -1,25 +1,6 @@
 //! What the memory holds for a channel: a record of 40 bytes
 //! ([`StoredChannel`]), four bytes of flags ([`StoredChannelFlag`]) and a name
 //! of 16 bytes ([`ChannelName`]).
-//!
-//! ```
-//! use kenwood_tmd750::memory::Channels;
-//! use kenwood_tmd750::types::MemoryChannelAddress;
-//!
-//! fn show_channel_40(channels: &Channels) -> Result<(), Box<dyn std::error::Error>> {
-//!     let entry = channels.entry(MemoryChannelAddress::regular(40)?)?;
-//!     if let Some(channel) = entry.record() {
-//!         println!("{} {}", channel.receive_frequency, entry.name());
-//!         println!("D-STAR: to {} by {}", channel.ur_call, channel.rpt1);
-//!     }
-//!     Ok(())
-//! }
-//! ```
-//!
-//! [`Channels`](crate::memory::Channels) reads and changes channels with these
-//! types, and [`channels`](crate::memory::channels) says where they are in the
-//! memory. Bits whose meaning is unknown are kept as they were read. Commands
-//! carry channels in another form, a [`CatMemoryChannelRecord`].
 
 use std::fmt;
 
@@ -61,8 +42,9 @@ pub const PHYSICAL_CHANNEL_COUNT: u16 = 1102;
 /// | 1100 | the channel of the priority scan |
 /// | 1101 | the APRS channel |
 ///
-/// The weather channels and the CALL channels come after these;
-/// [`channels`](crate::memory::channels) has types of their own for them.
+/// The weather channels and the CALL channels come after these. They have types
+/// of their own, [`WeatherChannel`](crate::types::WeatherChannel) and
+/// [`CallChannel`](crate::memory::CallChannel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PhysicalChannel(u16);
 
@@ -306,8 +288,12 @@ forward_formats!(StoredMode, mode: Display);
 
 /// The record of a channel: what it receives and transmits.
 ///
-/// The radio stores it in 40 bytes. The two frequencies are in hertz, with the
-/// lowest byte first:
+/// [`Channels`](crate::memory::Channels) reads and changes it. Commands carry a
+/// channel in another form, a [`CatMemoryChannelRecord`].
+///
+/// The radio stores it in 40 bytes. Bits whose meaning is unknown are kept as
+/// they were read. The two frequencies are in hertz, with the lowest byte
+/// first:
 ///
 /// | Byte | Bits | Field |
 /// |---|---|---|
@@ -726,8 +712,7 @@ impl BandCode {
 ///
 /// [`Channels::set_group`](crate::memory::Channels::set_group) changes the
 /// group of a memory channel. A CALL channel has `0xFF` as byte 1, so it has a
-/// type of its own,
-/// [`CallChannelEntry`](crate::memory::channels::CallChannelEntry).
+/// type of its own, [`CallChannelEntry`](crate::memory::CallChannelEntry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredChannelFlag {
     band: Option<BandCode>,
@@ -807,6 +792,20 @@ impl StoredChannelFlag {
 
 /// A channel, stored or empty, with its flags and its name, from
 /// [`Channels::entry`](crate::memory::Channels::entry).
+///
+/// ```
+/// use kenwood_tmd750::memory::Channels;
+/// use kenwood_tmd750::types::MemoryChannelAddress;
+///
+/// fn show_channel_40(channels: &Channels) -> Result<(), Box<dyn std::error::Error>> {
+///     let entry = channels.entry(MemoryChannelAddress::regular(40)?)?;
+///     if let Some(channel) = entry.record() {
+///         println!("{} {}", channel.receive_frequency, entry.name());
+///         println!("D-STAR: to {} by {}", channel.ur_call, channel.rpt1);
+///     }
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredChannelEntry {
     channel: PhysicalChannel,

@@ -21,8 +21,9 @@ use kenwood_schema::{DecodedFieldValue, FieldValue};
 use kenwood_tmd750::memory::menu_field;
 use kenwood_tmd750::protocol::mcp::regions::{GLOBAL_SETTINGS, profile_menu};
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header};
-use kenwood_tmd750::radio::Radio;
-use kenwood_tmd750::{Page, PageReplacement, Profile, Region};
+use kenwood_tmd750::radio::programming::PageReplacement;
+use kenwood_tmd750::types::{Page, Region};
+use kenwood_tmd750::{Profile, Radio};
 use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

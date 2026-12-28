@@ -1,22 +1,4 @@
 //! What a band is tuned to (`FO`), and what a memory channel holds (`ME`).
-//!
-//! This stores the frequency of band A, with all that belongs to it, as channel
-//! 40. The radio refuses that while the band is in DR mode.
-//!
-//! ```rust,no_run
-//! use kenwood_tmd750::types::{Band, MemoryChannelAddress};
-//! use kenwood_tmd750::{Error, Radio};
-//! use kenwood_transport::Transport;
-//!
-//! async fn keep<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
-//!     let tuned = radio.get_channel_record(Band::A).await?;
-//!     radio.write_memory_channel(MemoryChannelAddress::regular(40)?, tuned).await?;
-//!     Ok(())
-//! }
-//! ```
-//!
-//! [`Tuning`] is the short form for a frequency, an offset and a tone. Both
-//! records can be made from it.
 
 use std::fmt;
 
@@ -31,6 +13,21 @@ pub const CHANNEL_FIELD_COUNT: usize = 18;
 
 /// A frequency with all that belongs to it: what a band is tuned to, or what a
 /// memory channel holds.
+///
+/// [`From`] makes it from a [`Tuning`], the short form with an offset and a
+/// tone. This stores what band A is tuned to as channel 40:
+///
+/// ```rust,no_run
+/// use kenwood_tmd750::types::{Band, MemoryChannelAddress};
+/// use kenwood_tmd750::{Error, Radio};
+/// use kenwood_transport::Transport;
+///
+/// async fn keep<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
+///     let tuned = radio.get_channel_record(Band::A).await?;
+///     radio.write_memory_channel(MemoryChannelAddress::regular(40)?, tuned).await?;
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CatChannelRecord {
     /// Where it receives.
@@ -216,6 +213,9 @@ impl From<Tuning> for CatChannelRecord {
 
 /// What the band is set to, such as
 /// `145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz, CTCSS 88.5 Hz`.
+///
+/// It has no word about a [`cross_tone`](Self::cross_tone) that is no
+/// [`CrossTone`], such as the one of a weather channel.
 impl fmt::Display for CatChannelRecord {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} {}", self.receive_frequency, self.mode)?;
@@ -263,7 +263,7 @@ impl CatChannelRecord {
             Some(CrossTone::ToneCtcss) => {
                 write!(formatter, ", cross tone sends {tone}, opens on {ctcss}")
             }
-            None => write!(formatter, ", cross tone {}", self.cross_tone),
+            None => Ok(()),
         }
     }
 }
@@ -576,7 +576,6 @@ mod tests {
                 CrossTone::ToneCtcss.into(),
                 "cross tone sends 88.5 Hz, opens on 100.0 Hz",
             ),
-            (CrossToneField::new(8)?, "cross tone 8"),
         ] {
             record.cross_tone = field;
             assert_eq!(
@@ -584,6 +583,12 @@ mod tests {
                 format!("145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz, {expected}")
             );
         }
+        record.cross_tone = CrossToneField::new(7)?;
+        assert_eq!(
+            record.to_string(),
+            "145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz",
+            "the digit of a weather channel is no tone"
+        );
         Ok(())
     }
 }

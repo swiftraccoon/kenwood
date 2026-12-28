@@ -4,7 +4,8 @@ use std::path::Path;
 
 use kenwood_tmd750::tm_d750::{Failure as CallFailure, Written};
 use kenwood_tmd750::transport::{Interface, discover_serial};
-use kenwood_tmd750::{DvGatewayMode, MemoryPart, Profile, TmD750};
+use kenwood_tmd750::types::DvGatewayMode;
+use kenwood_tmd750::{MemoryPart, Profile, TmD750};
 
 use crate::checks::tasks::interface;
 use crate::checks::{Findings, TestResult, one_call, tasks};
@@ -20,12 +21,16 @@ async fn every_task_is_done_in_one_call() -> TestResult {
             findings,
             [
                 tasks::dr_mode_begins_with_a_repeater,
+                tasks::a_repeater_is_stored_in_an_empty_channel,
                 tasks::a_change_is_an_event,
                 tasks::the_position_is_read,
                 tasks::kiss_mode_begins_and_ends,
                 the_radio_becomes_a_modem,
                 tasks::a_startup_picture_is_changed,
+                tasks::a_locked_radio_takes_commands,
                 tasks::a_vfo_reset_keeps_the_rest,
+                one_call::a_profile_is_reset,
+                one_call::a_radio_that_starts_is_waited_for,
                 one_call::settings_are_changed_in_direct_mode,
                 one_call::a_slow_display_does_not_end_a_call,
             ]

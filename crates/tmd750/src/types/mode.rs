@@ -32,7 +32,7 @@ impl Band {
     /// let frequency = Frequency::from_mhz_str("300")?;
     /// assert!(Band::B.receives(frequency));
     /// assert!(!Band::A.receives(frequency));
-    /// # Ok::<(), kenwood_tmd750::ValidationError>(())
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
     /// ```
     ///
     /// Band A receives 108 to 174 MHz, 216 to 260 MHz and 410 to 470 MHz. Band B
@@ -181,7 +181,7 @@ impl From<SelectableMode> for OperatingMode {
 /// It still takes a new volume, steps band B, and transmits on band B. This was
 /// tried with firmware 1.02 and 1.03 in an emulator.
 ///
-/// [`ProtocolError::NotAvailable`]: crate::ProtocolError::NotAvailable
+/// [`ProtocolError::NotAvailable`]: crate::error::ProtocolError::NotAvailable
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DvGatewayMode {
     /// Off (`0`).

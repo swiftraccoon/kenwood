@@ -25,14 +25,17 @@
 //! | set the clock | [`Radio::set_real_time_clock`] |
 //! | see everything at once, or follow it | [`Radio::read_status`], [`Radio::watch`] |
 //! | use memory channels | [`Radio::recall_channel`], [`Radio::get_memory_channel`], [`Radio::write_memory_channel`], [`Radio::program_memory_channels`] |
-//! | transmit | [`Radio::transmit_for`], [`Radio::transmit_until`], [`Radio::send_aprs_beacon`] |
+//! | transmit | [`Radio::transmit_for`], [`Radio::transmit_until`] |
+//! | send one APRS beacon, or turn the automatic ones on or off | [`Radio::send_aprs_beacon`], [`Radio::toggle_aprs_beacons`] |
 //! | get the position, packets, waypoints and D-STAR data | [`Radio::read_position`], [`Radio::next_output`] |
 //! | send a command that has no method | [`Radio::send_cat_line`] |
 //! | read and write the memory | [`programming`] |
 //! | save the settings, channels and lists | [`backup`] |
 //! | know when the radio answers again after programming mode | [`readiness`] |
-//! | use the radio as a D-STAR modem for a reflector | [`TmD750::start_terminal`](crate::TmD750::start_terminal) |
+//! | use the radio as a D-STAR modem for a reflector | [`TmD750::run_terminal`](crate::TmD750::run_terminal) |
 //! | use the radio as a packet modem, for APRS and others | [`kiss`] |
+//! | hear the radio at the computer | [its sound device](#sound) |
+//! | see what needs the keys of the radio | [this list](#what-only-the-radio-can-do) |
 //!
 //! [`TmD750`](crate::TmD750) opens and closes the connection for each of its
 //! calls and does most of this with one of them.
@@ -41,6 +44,58 @@
 //! accepts for writes.
 //! [Hardware checks](https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750/HARDWARE.md)
 //! list the operations tried on each version and interface.
+//!
+//! # Sound
+//!
+//! On USB the main unit is also a sound device of the computer, with one
+//! channel each way, 16 bits and 48 kHz. The panel is none. A program plays and
+//! records through the sound system of the computer; this crate has the
+//! settings:
+//!
+//! - [`Setting::UsbAudioInOut`] (Menu 981) is `Off` in a new radio, and then no
+//!   sound comes or goes. `AF` gives the computer what both bands receive,
+//!   mixed. `Ext. Data` is the sound from and to the band of
+//!   [`Setting::ExternalDataBand`] (Menu 987).
+//! - [`Setting::UsbAudioOutputLevel`] (Menu 913) is how loud the computer gets
+//!   it.
+//! - [`Setting::UsbFunction`] (Menu 980) has to be `COM+AF In/Out`, as in a new
+//!   radio.
+//!
+//! [`Radio::set_vox`] can let sound from the computer start a transmission. The
+//! device was seen with firmware 1.02. What it carries is from the user manual
+//! and was not tried.
+//!
+//! # What only the radio can do
+//!
+//! No command does these, so this crate has no call for them:
+//!
+//! - press a key. [`Setting::Pf1Key`] and its like choose what a key does, and
+//!   [`Setting::KeyLock`] locks the keys
+//! - scan for signals or tones, and the visual scan
+//! - record and play what is received (Menus 300 and 301)
+//! - record, play, send or erase a voice message (Menu 310)
+//! - send DTMF tones or the 1750 Hz tone
+//! - send a message from its list of APRS messages. A program sends one as a
+//!   packet ([`kiss`])
+//! - turn on Break Call (Menu 619), EMR or the Repeater Monitor
+//! - look for Wi-Fi networks and Bluetooth devices, pair one, or connect at
+//!   once (Menus 711 and 931 to 934)
+//! - save the screen or the packet monitor to a microSD card, and unmount or
+//!   format a card (Menus 820 to 831)
+//! - switch off. [`Setting::AutoPowerOff`] (Menu 991) does so after a time
+//!   without use
+//! - update the firmware
+//!
+//! [`Menu::access`](crate::settings::Menu::access) says for every menu number
+//! how this crate reaches it.
+//!
+//! [`Setting::AutoPowerOff`]: crate::Setting::AutoPowerOff
+//! [`Setting::ExternalDataBand`]: crate::Setting::ExternalDataBand
+//! [`Setting::KeyLock`]: crate::Setting::KeyLock
+//! [`Setting::Pf1Key`]: crate::Setting::Pf1Key
+//! [`Setting::UsbAudioInOut`]: crate::Setting::UsbAudioInOut
+//! [`Setting::UsbAudioOutputLevel`]: crate::Setting::UsbAudioOutputLevel
+//! [`Setting::UsbFunction`]: crate::Setting::UsbFunction
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -58,9 +113,6 @@ use kenwood_transport::Transport;
 
 pub use channel_batch::{ChannelBatchError, ChannelWrite, ProgrammedChannels};
 pub use position::POSITION_TIMEOUT;
-pub use programming::{
-    KEEP_ALIVE_INTERVAL, McpJournal, McpSession, SESSION_IDLE_LIMIT, SESSION_RESTART_TIME,
-};
 pub use transmit::VOX_SETTLE;
 
 pub mod backup;
@@ -154,9 +206,10 @@ pub const fn bluetooth_first_reply_timeout_after_exit(since_exit: Duration) -> D
 
 /// The greatest length of a line, in bytes without its carriage return.
 ///
-/// [`CatLine`](crate::CatLine) takes no longer one. When more bytes come from
-/// the radio without a line end, they are [D-STAR data](PcOutput::DvData),
-/// which is returned in pieces of about this length.
+/// [`CatLine`](crate::protocol::line::CatLine) takes no longer one. When more
+/// bytes come from the radio without a line end, they are
+/// [D-STAR data](PcOutput::DvData), which is returned in pieces of about this
+/// length.
 pub const MAX_CAT_LINE_BYTES: usize = 1024;
 
 /// How many lines that the radio sent by itself [`Radio`] keeps for
@@ -338,6 +391,7 @@ impl fmt::Display for Identity {
 /// | [`ProtocolError::NotAvailable`] | the radio answered `N`: it transmits, scans, [does not show the band](Self::set_band_display), or is in a mode that does not have the setting | goes on |
 /// | [`ProtocolError::EchoMismatch`], [`ProtocolError::ReadbackMismatch`] | the radio reports another value than was sent, and may have set that | goes on |
 /// | [`ProtocolError::UnexpectedIdentity`] | the radio is another model | takes no commands |
+/// | [`Error::Starting`] | the radio is still starting, and its port sent the command back | takes no commands before [`Self::identify`] |
 /// | any other [`ProtocolError`] | the reply holds something that this crate does not know | goes on |
 /// | [`Error::UnsupportedWriteTarget`] | this crate does not change this radio; the command was not sent | goes on |
 /// | [`Error::Timeout`] | the command or its reply took too long, or the reply was lost | may take no commands before [`Self::identify`] |
@@ -397,6 +451,13 @@ impl fmt::Display for Identity {
 /// milliseconds of the command. This was seen with firmware 1.02 and 1.03 in an
 /// emulator.
 ///
+/// With [`Setting::WxAlert`] (Menu 107) or [`Setting::PriorityScan`] (Menu 134)
+/// on, the radio tunes itself again and again, with the same effect while band
+/// B is the control band. That wait does not see it, and no command says that
+/// one of them is on. So make band A the control band then
+/// ([`Self::set_band_control`]). An `RA` for band B can silence the radio with
+/// either control band.
+///
 /// # What else arrives
 ///
 /// GPS data, received packets, waypoints and the data of D-STAR calls arrive
@@ -404,6 +465,9 @@ impl fmt::Display for Identity {
 /// [`Self::next_output`] returns them. A program that leaves them switched on
 /// has to keep reading, with commands or with [`Self::next_output`], because
 /// the operating system holds only so much until then.
+///
+/// [`Setting::PriorityScan`]: crate::Setting::PriorityScan
+/// [`Setting::WxAlert`]: crate::Setting::WxAlert
 #[derive(Debug)]
 pub struct Radio<T: Transport = RadioPort> {
     transport: T,
@@ -553,7 +617,8 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError::UnexpectedIdentity`] for another model, and the
+    /// Returns [`ProtocolError::UnexpectedIdentity`] for another model,
+    /// [`Error::Starting`] for a radio that is still starting, and the
     /// [errors of every command](Self#errors).
     pub async fn identify(&mut self) -> Result<Identity, Error> {
         tracing::debug!("identifying radio");

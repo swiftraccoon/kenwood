@@ -54,6 +54,13 @@ pub(super) fn places(setting: Setting, profile: Profile) -> impl Iterator<Item =
     fields.map(move |field| (place(field, profile), field.mask()))
 }
 
+/// Where `setting` has a value: in each profile, or once for the whole radio.
+fn scopes(setting: Setting) -> impl Iterator<Item = Option<Profile>> {
+    let each = setting.is_per_profile();
+    let profiles = Profile::ALL.into_iter().filter(move |_| each);
+    profiles.map(Some).chain((!each).then_some(None))
+}
+
 /// The bytes that say whether the channel that Priority Scan watches is stored.
 pub(super) const fn priority_flag() -> Region {
     flag_region(PhysicalChannel::PRIORITY.index())
@@ -77,6 +84,45 @@ fn place(field: Field, profile: Profile) -> Region {
     field
         .region(Some(profile))
         .unwrap_or_else(|_| unreachable!("the table holds fields of the memory"))
+}
+
+impl Configuration {
+    /// The profile in use.
+    ///
+    /// What each profile has for itself, such as what the bands are tuned to, is
+    /// read and stored for one profile. Only a change in the profile in use shows
+    /// at the radio:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::TmD750;
+    /// use kenwood_tmd750::memory::vfo::VfoMemory;
+    /// use kenwood_tmd750::types::{Band, Frequency};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let frequency = Frequency::from_mhz_str("446.1")?;
+    /// let report = TmD750::find()?
+    ///     .change_memory("before.d750", move |memory| {
+    ///         let profile = memory.active_profile()?;
+    ///         let mut vfo = VfoMemory::read(memory, profile)?;
+    ///         let _tuned = vfo.tune_frequency(Band::B, frequency)?;
+    ///         vfo.switch_to_vfo(Band::B);
+    ///         vfo.store(memory)?;
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    /// println!("{report}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettingsError::NotRead`] when the number of the profile was not
+    /// read, and [`SettingsError::ActiveProfile`] when it is none of the six.
+    pub fn active_profile(&self) -> Result<Profile, SettingsError> {
+        let [stored] = self.array(profile_in_use())?;
+        Profile::try_from(stored).map_err(|_| SettingsError::ActiveProfile { stored })
+    }
 }
 
 /// Everything a radio is set to: each [`Setting`] in each [`Profile`].
@@ -123,9 +169,7 @@ impl Settings {
         if format != 0 {
             return Err(SettingsError::MemoryFormat { stored: format });
         }
-        let [stored] = configuration.array(profile_in_use())?;
-        let active =
-            Profile::try_from(stored).map_err(|_| SettingsError::ActiveProfile { stored })?;
+        let active = configuration.active_profile()?;
         Ok(Self {
             configuration,
             active,
@@ -199,18 +243,43 @@ impl Settings {
         DvGatewayMode::from(*stored)
     }
 
-    /// The callsign that the radio sends in Terminal Mode, in the profile in use:
-    /// the one of the six that Menu 651 selects
-    /// ([`Setting::DvGatewayMyCallsign`]). `None` when that one is empty or has
-    /// spaces alone. The radio does not transmit in this mode then.
+    /// The callsign that the radio sends in Direct Mode and in Terminal Mode, in
+    /// the profile in use: what [`Self::dv_gateway_callsign_setting`] holds.
+    /// `None` when that is empty or has spaces alone. In Terminal Mode the radio
+    /// does not transmit then.
     #[must_use]
     pub fn dv_gateway_callsign(&self) -> Option<Value> {
-        let selected = self.get(Setting::DvGatewayMyCallsign);
-        let (_name, own) = DV_GATEWAY_CALLSIGNS
-            .into_iter()
-            .find(|(name, _own)| selected == *name)?;
-        let callsign = self.get(own);
+        let callsign = self.get(self.dv_gateway_callsign_setting()?);
         (!callsign.as_str().trim_end_matches(' ').is_empty()).then_some(callsign)
+    }
+
+    /// The one of the six callsigns for Direct Mode and Terminal Mode that Menu
+    /// 651 selects ([`Setting::DvGatewayMyCallsign`]), in the profile in use.
+    /// `None` when the radio holds no number of a callsign there.
+    ///
+    /// This gives it another callsign, and leaves the other five alone:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::{Setting, TmD750};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut radio = TmD750::find()?;
+    /// let settings = radio.read_settings().await?;
+    /// let own = settings
+    ///     .dv_gateway_callsign_setting()
+    ///     .unwrap_or(Setting::DvGatewayMyCallsign1);
+    /// let changes = [own.to("W1AW   A")?];
+    /// let report = radio.change_settings("before.d750", changes).await?;
+    /// println!("{report}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn dv_gateway_callsign_setting(&self) -> Option<Setting> {
+        let selected = self.get(Setting::DvGatewayMyCallsign);
+        DV_GATEWAY_CALLSIGNS
+            .into_iter()
+            .find_map(|(name, own)| (selected == name).then_some(own))
     }
 
     /// The radio, or the file's note of it, that the settings came from.
@@ -233,19 +302,60 @@ impl Settings {
     pub fn differences(&self, later: &Self) -> Vec<Difference> {
         let mut differences = Vec::new();
         for setting in Setting::ALL {
-            let scopes: &[Option<Profile>] = if setting.is_per_profile() {
-                &Profile::ALL.map(Some)
-            } else {
-                &[None]
-            };
-            for scope in scopes {
+            for scope in scopes(*setting) {
                 let profile = scope.unwrap_or(self.active);
                 if self.stored(*setting, profile) != later.stored(*setting, profile) {
-                    differences.push(Difference::between(self, later, *setting, *scope));
+                    differences.push(Difference::between(self, later, *setting, scope));
                 }
             }
         }
         differences
+    }
+
+    /// The settings that do not hold their factory default, in any profile: what
+    /// somebody has changed since the radio was new. [`Difference::before`] is
+    /// the default, and [`Difference::after`] what the setting holds.
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::TmD750;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// for changed in TmD750::find()?.read_settings().await?.differences_from_defaults() {
+    ///     println!("{changed}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The settings whose default depends on the market are left out:
+    /// [`Setting::factory_default`] names them.
+    #[must_use]
+    pub fn differences_from_defaults(&self) -> Vec<Difference> {
+        let mut differences = Vec::new();
+        for setting in Setting::ALL {
+            for scope in scopes(*setting) {
+                let profile = scope.unwrap_or(self.active);
+                let after = self.get_in(*setting, profile);
+                if let Some(before) = self.default_in(*setting, profile)
+                    && before != after
+                {
+                    differences.push(Difference {
+                        profile: scope.filter(|profile| *profile != self.active),
+                        ..Difference::new(*setting, before, after)
+                    });
+                }
+            }
+        }
+        differences
+    }
+
+    /// The factory default of `setting` in `profile`, in the units that the radio
+    /// uses there.
+    fn default_in(&self, setting: Setting, profile: Profile) -> Option<Value> {
+        let default = setting.to(setting.factory_default_in(profile)?);
+        let default = default.unwrap_or_else(|_| unreachable!("{setting} accepts its default"));
+        let kind = &setting.spec().kind;
+        Some(kind.show(&default.stored, self.units(profile)))
     }
 
     /// The units that Menu 970 selects in `profile`.

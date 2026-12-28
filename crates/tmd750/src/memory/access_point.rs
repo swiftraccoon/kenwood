@@ -1,36 +1,4 @@
 //! The Wi-Fi networks that the radio knows (Menu 711).
-//!
-//! ```
-//! use kenwood_tmd750::memory::{
-//!     AccessPoint, AccessPointList, AccessPointSecurity, Configuration,
-//! };
-//!
-//! fn add_the_car(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut networks = AccessPointList::read(memory)?;
-//!     let car = AccessPoint::new("Car", AccessPointSecurity::Wpa2Psk, "a password")?;
-//!     let _slot = networks.upsert(car)?;
-//!     networks.store(memory)?;
-//!     Ok(())
-//! }
-//! ```
-//!
-//! A standard backup does not hold the networks. The file that the radio saves
-//! with Menu 800 does, with their passwords.
-//!
-//! # Stored format
-//!
-//! Seven slots of 128 bytes from `0x51480` on:
-//!
-//! | Offset | Bytes | Field |
-//! |---|---|---|
-//! | 0 | 32 | name (SSID) in Shift-JIS, filled with NUL |
-//! | 32 | 1 | security: 0 WPA2, 1 WPA2 and WPA3, 2 WPA3, other values none |
-//! | 33 | 64 | password in printable ASCII, filled with NUL |
-//! | 97 | 1 | Auto Reconnect: 1 on, 0 off |
-//! | 98 | 30 | unknown; it stays with the slot |
-//!
-//! An empty slot has neither a name nor a password. The radio gives the network
-//! the name in UTF-8.
 
 use std::fmt;
 use std::ops::Range;
@@ -106,14 +74,11 @@ impl AccessPoint {
     };
 
     /// A network with this name, security and password. The radio connects to it
-    /// by itself; [`Self::set_auto_reconnect`] changes that. An open network has
-    /// the password `""`.
+    /// by itself; [`Self::set_auto_reconnect`] changes that.
     ///
     /// # Errors
     ///
-    /// Returns [`AccessPointError::InvalidSsid`] and
-    /// [`AccessPointError::InvalidPassword`] as [`Self::set_ssid`] and
-    /// [`Self::set_password`] do.
+    /// Returns the errors of [`Self::set_ssid`] and [`Self::set_security`].
     pub fn new(
         ssid: &str,
         security: AccessPointSecurity,
@@ -121,8 +86,7 @@ impl AccessPoint {
     ) -> Result<Self, AccessPointError> {
         let mut network = Self::EMPTY;
         network.set_ssid(ssid)?;
-        network.set_security(security);
-        network.set_password(password)?;
+        network.set_security(security, password)?;
         Ok(network)
     }
 
@@ -156,31 +120,37 @@ impl AccessPoint {
         AccessPointSecurity::from_stored(self.bytes[SECURITY])
     }
 
-    /// Change how the network is secured.
-    pub const fn set_security(&mut self, security: AccessPointSecurity) {
-        self.bytes[SECURITY] = security.to_stored();
-    }
-
     /// The password.
     #[must_use]
     pub fn password(&self) -> &str {
         printable_ascii(self.field(PASSWORD)).unwrap_or_default()
     }
 
-    /// Change the password.
-    ///
-    /// A WPA2 network has one of 8 to 63 characters, or a key of 64 hexadecimal
-    /// digits. This is not checked.
+    /// Change how the network is secured, and its password. An open network has
+    /// the password `""`.
     ///
     /// # Errors
     ///
     /// Returns [`AccessPointError::InvalidPassword`] for more than 64
-    /// characters and for one that is not printable ASCII.
-    pub fn set_password(&mut self, password: &str) -> Result<(), AccessPointError> {
+    /// characters and for one that is not printable ASCII, and
+    /// [`AccessPointError::InvalidWpa2Password`] when a network with WPA2 alone
+    /// cannot have the password. The network then stays as it was.
+    pub fn set_security(
+        &mut self,
+        security: AccessPointSecurity,
+        password: &str,
+    ) -> Result<(), AccessPointError> {
         let bytes = password.as_bytes();
         if bytes.len() > Self::MAX_PASSWORD_BYTES || !bytes.iter().copied().all(is_printable_ascii)
         {
             return Err(AccessPointError::InvalidPassword);
+        }
+        if security == AccessPointSecurity::Wpa2Psk && !is_wpa2_password(bytes) {
+            return Err(AccessPointError::InvalidWpa2Password);
+        }
+        // Several stored values mean that there is none.
+        if security != self.security() {
+            self.bytes[SECURITY] = security.to_stored();
         }
         self.put(PASSWORD, bytes);
         Ok(())
@@ -203,7 +173,8 @@ impl AccessPoint {
         self.field(SSID).first() == Some(&0) && self.field(PASSWORD).first() == Some(&0)
     }
 
-    /// Fail unless the stored name and the stored password are texts.
+    /// Fail unless the stored name and the stored password are texts, and no shell
+    /// can get the password.
     fn check(&self) -> Result<(), AccessPointError> {
         let ssid = self.field(SSID);
         if shift_jis(ssid).is_none_or(|name| name.is_empty()) {
@@ -214,7 +185,19 @@ impl AccessPoint {
         if printable_ascii(self.field(PASSWORD)).is_none() {
             return Err(AccessPointError::InvalidPassword);
         }
+        if self.can_run_commands() {
+            return Err(AccessPointError::InvalidWpa2Password);
+        }
         Ok(())
+    }
+
+    /// Whether the operation panel may run the password as a command: one of 64
+    /// characters for WPA2 that is no key. It puts every other one in quotes.
+    fn can_run_commands(&self) -> bool {
+        let password = self.field(PASSWORD);
+        self.security() == AccessPointSecurity::Wpa2Psk
+            && !password.contains(&0)
+            && !is_wpa2_password(password)
     }
 
     fn field(&self, range: Range<usize>) -> &[u8] {
@@ -252,8 +235,43 @@ impl fmt::Debug for AccessPoint {
 /// The Wi-Fi networks that the radio knows (Menu 711). The default is an empty
 /// list.
 ///
+/// ```
+/// use kenwood_tmd750::memory::{
+///     AccessPoint, AccessPointList, AccessPointSecurity, Configuration,
+/// };
+///
+/// fn add_the_car(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
+///     let mut networks = AccessPointList::read(memory)?;
+///     let car = AccessPoint::new("Car", AccessPointSecurity::Wpa2Psk, "a password")?;
+///     let _slot = networks.upsert(car)?;
+///     networks.store(memory)?;
+///     Ok(())
+/// }
+/// ```
+///
+/// [`TmD750::change_memory_with`](crate::TmD750::change_memory_with) gives such
+/// a function the memory of the radio when
+/// [`MemoryPart::AccessPoints`](super::MemoryPart::AccessPoints) is asked for:
+/// a standard backup does not hold the networks. The file that the radio saves
+/// with Menu 800 does, with their passwords.
+///
 /// Slots are counted from 0. A slot is empty, holds a network, or cannot be
 /// read.
+///
+/// # Stored format
+///
+/// Seven slots of 128 bytes from `0x51480` on:
+///
+/// | Offset | Bytes | Field |
+/// |---|---|---|
+/// | 0 | 32 | name (SSID) in Shift-JIS, filled with NUL |
+/// | 32 | 1 | security: 0 WPA2, 1 WPA2 and WPA3, 2 WPA3, other values none |
+/// | 33 | 64 | password in printable ASCII, filled with NUL |
+/// | 97 | 1 | Auto Reconnect: 1 on, 0 off |
+/// | 98 | 30 | unknown; it stays with the slot |
+///
+/// An empty slot has neither a name nor a password. The radio gives the network
+/// the name in UTF-8.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AccessPointList {
     slots: [Slot; ACCESS_POINT_LIST_ENTRIES],
@@ -333,7 +351,8 @@ impl AccessPointList {
         self.slots.get(slot)?.network()
     }
 
-    /// The slots whose name or password is no text, each as an
+    /// The slots whose name or password is no text, or that have a password of 64
+    /// characters for WPA2 which is no key, each as an
     /// [`AccessPointError::Entry`]. [`Self::store`] keeps their bytes.
     pub fn unreadable(&self) -> impl Iterator<Item = AccessPointError> {
         let slots = self.slots.iter().enumerate();
@@ -341,6 +360,24 @@ impl AccessPointList {
         written.filter_map(|(slot, stored)| {
             let source = Box::new(stored.network.check().err()?);
             Some(AccessPointError::Entry { slot, source })
+        })
+    }
+
+    /// Fail when the operation panel may run a password in `after` as a command,
+    /// and the slot is another one in `before`. A memory without the list has no
+    /// slots.
+    pub(crate) fn check_new_passwords(
+        before: &Configuration,
+        after: &Configuration,
+    ) -> Result<(), AccessPointError> {
+        let (Ok(before), Ok(after)) = (Self::read(before), Self::read(after)) else {
+            return Ok(());
+        };
+        let mut slots = after.slots.iter().zip(&before.slots);
+        let refused = slots.position(|(new, old)| new != old && new.network.can_run_commands());
+        refused.map_or(Ok(()), |slot| {
+            let source = Box::new(AccessPointError::InvalidWpa2Password);
+            Err(AccessPointError::Entry { slot, source })
         })
     }
 
@@ -439,6 +476,13 @@ pub enum AccessPointError {
     /// ASCII. The error does not show it.
     #[error("the password of a Wi-Fi network is not up to 64 characters of printable ASCII")]
     InvalidPassword,
+    /// A network with WPA2 alone has neither a password of 8 to 63 characters nor
+    /// a key of 64 hexadecimal digits. The operation panel may run another text of
+    /// 64 characters as a command.
+    #[error(
+        "a WPA2 network has a password of 8 to 63 characters or a key of 64 hexadecimal digits"
+    )]
+    InvalidWpa2Password,
     /// A slot cannot be read.
     #[error("access point slot {slot}: {source}")]
     Entry {
@@ -461,6 +505,16 @@ pub enum AccessPointError {
 
 const fn is_printable_ascii(byte: u8) -> bool {
     byte >= b' ' && byte <= b'~'
+}
+
+/// Whether a network with WPA2 alone can have this password: a text, or a key
+/// of hexadecimal digits.
+fn is_wpa2_password(password: &[u8]) -> bool {
+    match password.len() {
+        0..8 => false,
+        8..AccessPoint::MAX_PASSWORD_BYTES => true,
+        _ => password.iter().all(u8::is_ascii_hexdigit),
+    }
 }
 
 /// The bytes before the first NUL, unless something else follows it.
@@ -560,6 +614,72 @@ mod tests {
         assert!(memory == before, "every byte stays");
         list.set(2, network("Boat")?)?;
         assert_eq!(list.unreadable().count(), 2, "slot 2 was replaced");
+        Ok(())
+    }
+
+    #[test]
+    fn a_wpa2_network_has_a_password_or_a_key() -> TestResult {
+        let (key, text) = ("0aF9".repeat(16), "a b;".repeat(16));
+        let wpa2 = |password| AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, password);
+        let longest = text.get(..63).ok_or("63 characters")?;
+        for password in ["a b;a b;", longest, &key] {
+            assert_eq!(wpa2(password)?.password(), password);
+        }
+        for password in ["", "7 chars", &text] {
+            let refused = wpa2(password).err();
+            assert_eq!(refused, Some(AccessPointError::InvalidWpa2Password));
+        }
+        for security in [
+            AccessPointSecurity::WpaPskSae,
+            AccessPointSecurity::Sae,
+            AccessPointSecurity::Open,
+        ] {
+            let mut network = AccessPoint::new("Home", security, &text)?;
+            let before = network.clone();
+            let refused = network.set_security(AccessPointSecurity::Wpa2Psk, &text);
+            assert_eq!(refused, Err(AccessPointError::InvalidWpa2Password));
+            assert_eq!(network, before, "it stays as it was");
+            network.set_security(AccessPointSecurity::Wpa2Psk, &key)?;
+            assert_eq!(network, wpa2(&key)?, "{security:?}");
+        }
+        Ok(())
+    }
+
+    /// The operation panel puts every other password in quotes.
+    #[test]
+    fn a_wpa2_password_that_fills_its_field_has_to_be_a_key() -> TestResult {
+        let text = "a b;".repeat(16);
+        let mut list = AccessPointList::default();
+        for (slot, password) in [&"0aF9".repeat(16), &text].into_iter().enumerate() {
+            let network = AccessPoint::new("Home", AccessPointSecurity::Sae, password)?;
+            list.set(slot, network)?;
+        }
+        let before = memory(&list)?;
+        let mut after = before.clone();
+        let slots = after.bytes_mut(ACCESS_POINT_LIST)?.as_chunks_mut::<128>().0;
+        for stored in slots.iter_mut().take(2) {
+            *stored.get_mut(SECURITY).ok_or("a byte")? = 0;
+        }
+        let refused = AccessPointError::Entry {
+            slot: 1,
+            source: Box::new(AccessPointError::InvalidWpa2Password),
+        };
+        let list = AccessPointList::read(&after)?;
+        assert_eq!(list.len(), 1, "the key can be read: {list:?}");
+        assert!(list.unreadable().eq([refused.clone()]));
+        let check = AccessPointList::check_new_passwords;
+        assert_eq!(check(&before, &after), Err(refused.clone()));
+        assert_eq!(check(&after, &after), Ok(()), "the radio has it already");
+
+        // It is no text either, but a shell gets it all the same.
+        let slots = after.bytes_mut(ACCESS_POINT_LIST)?.as_chunks_mut::<128>().0;
+        let stored = slots.get_mut(1).ok_or("slot 1")?;
+        *stored.get_mut(PASSWORD.end - 1).ok_or("a byte")? = 0xFF;
+        assert_eq!(check(&before, &after), Err(refused));
+        let slots = after.bytes_mut(ACCESS_POINT_LIST)?.as_chunks_mut::<128>().0;
+        let stored = slots.get_mut(1).ok_or("slot 1")?;
+        *stored.get_mut(PASSWORD.end - 1).ok_or("a byte")? = 0;
+        assert_eq!(check(&before, &after), Ok(()), "63 characters");
         Ok(())
     }
 

@@ -19,8 +19,9 @@
 //!     --test hardware -- --ignored --nocapture
 //! ```
 //!
-//! They take turns, and need no hand at the radio. When one of them could not
-//! put the radio back, it says so and names the file for
+//! They take turns, and need no hand at the radio. Turn both volume knobs down
+//! first: the squelch is open at times. When one of them could not put the
+//! radio back, it says so and names the file for
 //! [`TmD750::restore_with`](kenwood_tmd750::TmD750::restore_with).
 //!
 //! TX Inhibit (Menu 110) is on meanwhile, so the radio does not transmit. Only

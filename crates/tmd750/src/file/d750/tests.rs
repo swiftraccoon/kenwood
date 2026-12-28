@@ -14,11 +14,20 @@ fn identity(firmware: &str, radio_type: &str) -> Result<Identity, ValidationErro
     })
 }
 
+/// A value for this address, which no other one close to it has. The key lock
+/// of every profile is on.
+fn odd_byte(address: u32) -> u8 {
+    if (0x5_0000..0x5_C000).contains(&address) && address.is_multiple_of(0x2000) {
+        return 1;
+    }
+    u8::try_from(address % 251).unwrap_or_default()
+}
+
 /// A value for each address of `page`.
 fn pattern(page: Page) -> Vec<u8> {
     (page.address().as_u32()..)
         .take(page.len())
-        .map(|address| u8::try_from(address % 251).unwrap_or_default())
+        .map(odd_byte)
         .collect()
 }
 
@@ -83,9 +92,7 @@ fn odd_header(layout: D750Layout) -> Result<[u8; D750Header::SIZE], Box<dyn std:
 /// close together have the same value.
 fn odd_file(layout: D750Layout) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut bytes = odd_header(layout)?.to_vec();
-    for address in 0..layout.image_size() {
-        bytes.push(u8::try_from(address % 251)?);
-    }
+    bytes.extend((0..).take(layout.image_size()).map(odd_byte));
     Ok(bytes)
 }
 
@@ -370,30 +377,25 @@ fn a_new_file_has_what_was_read_and_the_fill() -> TestResult {
     Ok(())
 }
 
+/// A radio that finds the fill in place of the key lock resets its profiles.
 #[test]
 fn a_new_file_resets_no_profile() -> TestResult {
-    let profiles = [0x5_0000, 0x5_2000, 0x5_4000, 0x5_6000, 0x5_8000, 0x5_A000];
-    let before = |memory: &Configuration, layout, fill| -> Result<Vec<u8>, FileError> {
-        let file = D750File::from_configuration(memory, layout, fill)?;
-        let bytes = profiles
-            .iter()
-            .filter_map(|start| file.image_bytes().get(*start));
-        Ok(bytes.copied().collect())
-    };
-    let backup = memory(&[])?;
-    let read = memory(&[(0x5_0000, vec![1]), (0x5_4000, vec![0xFF])])?;
+    let places = [0x5_0000, 0x5_2000, 0x5_4000, 0x5_6000, 0x5_8000, 0x5_A000];
+    let locks = [0, 1, 0, 0, 1, 0];
+    let mut memory = memory(&[])?;
+    for (place, lock) in places.into_iter().zip(locks) {
+        memory.put(place, &[lock])?;
+    }
     for layout in LAYOUTS {
         for fill in [UnreadFill::Erased, UnreadFill::Zero] {
-            assert_eq!(
-                before(&backup, layout, fill)?,
-                [0; 6],
-                "{layout:?} {fill:?}: the byte before the settings of each"
-            );
-            assert_eq!(
-                before(&read, layout, fill)?,
-                [1, 0, 0xFF, 0, 0, 0],
-                "{layout:?} {fill:?}: a byte that was read stays"
-            );
+            let file = D750File::from_configuration(&memory, layout, fill)?;
+            for (place, lock) in places.into_iter().zip(locks) {
+                assert_eq!(
+                    file.image_bytes().get(place as usize).copied(),
+                    Some(lock),
+                    "{layout:?} {fill:?}: the key lock at {place:#x}"
+                );
+            }
         }
     }
     Ok(())

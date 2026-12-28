@@ -3,6 +3,7 @@
 
 use std::fmt::Debug;
 
+use kenwood_tmd750::error::ProtocolError;
 use kenwood_tmd750::status::BandStatus;
 use kenwood_tmd750::types::{
     Band, BandControl, BandDisplay, ChannelTone, ChannelTransmit, CurrentMemorySelector, DcsCode,
@@ -10,10 +11,10 @@ use kenwood_tmd750::types::{
     SelectableTncMode, SquelchLevel, StepCount, StepDirection, StepSize, TncMode, TncState,
     ToneCode, Tuning, TuningMode, VolumeLevel,
 };
-use kenwood_tmd750::{Error, ProtocolError, Radio, Status};
+use kenwood_tmd750::{Error, Radio, Status};
 use kenwood_transport::Transport;
 
-use super::commands::BANDS;
+use super::commands::{BANDS, volumes_at_the_knobs};
 use super::{Failure, Findings, TestResult};
 
 /// The ends of ranges, ranges that only band B has, and every range that has a
@@ -303,15 +304,30 @@ impl Call {
             Self::Display(display) => after.display() == display,
             Self::Power(band, level) => after.band(band).power() == level,
             Self::Squelch(band, level) => after.band(band).squelch() == level,
-            Self::Volume(band, level) => after.band(band).volume() == level,
             Self::Attenuator(band, is_on) => after.band(band).attenuator() == is_on,
             Self::Tnc(data_band, mode) => {
                 let mode = TncMode::from(mode);
                 after.tnc() == TncState { mode, data_band }
             }
-            // The library has read back what they did.
-            Self::Step(..) | Self::Store(..) | Self::Clear(_) => true,
+            // `leaves_the_volumes` looks at the volume, and the library has read
+            // back what the others did.
+            Self::Volume(..) | Self::Step(..) | Self::Store(..) | Self::Clear(_) => true,
         }
+    }
+
+    /// Whether both volumes are as this call leaves them, or at the `knobs`, to
+    /// which the radio goes back by itself.
+    fn leaves_the_volumes(self, before: &Status, after: &Status, knobs: [VolumeLevel; 2]) -> bool {
+        let volumes = volumes(before).into_iter().zip(volumes(after));
+        BANDS.into_iter().zip(knobs).zip(volumes).all(
+            |((band, at_the_knob), (volume_before, volume))| {
+                let expected = match self {
+                    Self::Volume(changed, level) if changed == band => level,
+                    _ => volume_before,
+                };
+                volume == expected || volume == at_the_knob
+            },
+        )
     }
 
     /// What is wrong with this outcome, if anything is.
@@ -320,7 +336,11 @@ impl Call {
         outcome: &Result<(), Error>,
         before: &Status,
         after: &Status,
+        knobs: [VolumeLevel; 2],
     ) -> Option<&'static str> {
+        if !self.leaves_the_volumes(before, after, knobs) {
+            return Some("nothing explains the volume");
+        }
         let is_refused = match outcome {
             Ok(()) if self.is_done(after) => false,
             Ok(()) => return Some("it is not done"),
@@ -334,6 +354,12 @@ impl Call {
                 if is_multiple || after.band(*band).frequency() != *tuned {
                     return Some("the error is wrong");
                 }
+                false
+            }
+            // The radio went back to the knob before the library read the volume.
+            Err(Error::Protocol(ProtocolError::ReadbackMismatch { .. }))
+                if matches!(self, Self::Volume(..)) =>
+            {
                 false
             }
             Err(
@@ -358,18 +384,22 @@ impl Call {
     }
 }
 
-/// What the status says of a band, without what it receives.
+/// What the status says of a band, without what it receives and its volume.
 fn state(band: &BandStatus) -> impl PartialEq + Debug + use<> {
     (
         band.details().clone(),
         (band.tuning(), band.channel()),
-        (band.power(), band.squelch(), band.volume()),
-        band.attenuator(),
+        (band.power(), band.squelch(), band.attenuator()),
     )
 }
 
-/// What the status says, without what the bands receive. Two readings of a
-/// radio that nobody changes agree on it.
+/// The volumes of both bands.
+pub(crate) fn volumes(status: &Status) -> [VolumeLevel; 2] {
+    BANDS.map(|band| status.band(band).volume())
+}
+
+/// What the status says, without what the bands receive and the [`volumes`].
+/// Two readings of a radio that nobody changes agree on it.
 pub(crate) fn settled(status: &Status) -> impl PartialEq + Debug + use<> {
     (
         BANDS.map(|band| state(status.band(band))),
@@ -386,13 +416,14 @@ pub(crate) async fn each_call_changes_what_it_says<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
 ) -> TestResult {
+    let knobs = volumes_at_the_knobs(radio).await?;
     let mut dice = Dice(750);
     let mut before = radio.read_status().await?;
     for number in 1..=300 {
         let call = Call::any(&mut dice)?;
         let outcome = call.make(radio).await;
         let after = radio.read_status().await?;
-        let objection = call.objection(&outcome, &before, &after);
+        let objection = call.objection(&outcome, &before, &after, knobs);
         findings.holds(
             objection.is_none(),
             format!(

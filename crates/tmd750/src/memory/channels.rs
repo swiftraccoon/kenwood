@@ -1,71 +1,5 @@
 //! The channels of the radio and the names of the memory groups (Menus 200, 201
 //! and 204).
-//!
-//! These are the memory channels 000 to 999, the limits for Program Scan, the
-//! priority channel, the APRS channel, ten weather channels and six CALL
-//! channels. [`Channels`] reads and stores all of them:
-//!
-//! ```
-//! use kenwood_tmd750::memory::{Channels, Configuration, MemoryGroup};
-//! use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress};
-//!
-//! fn store_a_channel(
-//!     memory: &mut Configuration,
-//!     record: &CatMemoryChannelRecord,
-//! ) -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut channels = Channels::read(memory)?;
-//!     let channel = MemoryChannelAddress::regular(40)?;
-//!     channels.set(channel, record)?;
-//!     channels.set_name(channel, "Simplex".parse()?);
-//!     channels.set_group(channel, MemoryGroup::new(3)?)?;
-//!     channels.store(memory)?;
-//!     Ok(())
-//! }
-//! ```
-//!
-//! | To | Use |
-//! |---|---|
-//! | read one channel, or all that are stored | [`Channels::entry`], [`Channels::programmed`] |
-//! | store what a command has read | [`Channels::set`] |
-//! | change some fields, or give a channel a D-STAR repeater | [`Channels::edit`] |
-//! | copy a channel with its repeaters | [`Channels::set_record`] |
-//! | empty a channel, or all of a group | [`Channels::clear`], [`Channels::clear_group`] |
-//! | name a channel or a group | [`Channels::set_name`], [`Channels::set_group_name`] |
-//! | read or change the CALL channels | [`Channels::call_channel`], [`Channels::set_call_channel`] |
-//! | read or change the weather channels | [`Channels::weather_channel`], [`Channels::set_weather_channel`] |
-//! | change the APRS channel | [`Channels::set_aprs_channel`] |
-//!
-//! # Stored format
-//!
-//! Each channel has a slot in three tables:
-//!
-//! | Address | Bytes | Field |
-//! |---|---|---|
-//! | `0x2000` + 4 × slot | 4 | flags, a [`StoredChannelFlag`] |
-//! | `0x4000` + 256 × (slot / 6) + 40 × (slot mod 6) | 40 | record, a [`StoredChannel`] |
-//! | `0x10000` + 16 × slot | 16 | name, filled with NUL |
-//!
-//! | Slots | Channels |
-//! |---|---|
-//! | 0 to 999 | the memory channels 000 to 999 |
-//! | 1000 to 1099 | the limits for Program Scan: `L00`, `U00`, `L01`, `U01` and so on |
-//! | 1100 | the priority channel |
-//! | 1101 | the APRS channel |
-//! | 1102 to 1111 | the weather channels |
-//! | 1112 to 1131 | unused |
-//! | 1132 to 1137 | the CALL channels, in the order of [`CallChannel::ALL`] |
-//!
-//! The names of the CALL channels are four slots later, in 1136 to 1141. After
-//! them come the names of the memory groups, in 1152 to 1181, and the name of
-//! the group of the weather channels, in 1182.
-//!
-//! The first byte of the flags is `0xFF` for an empty channel, whose record
-//! has fifteen bytes of `0xFF`, then `CQCQCQ` and two times `DIRECT`, each
-//! filled with NUL to eight bytes, and a zero. The flags of a CALL channel are
-//! no [`StoredChannelFlag`]: they are 1, 2 or 3 for VHF, 220 MHz and UHF, then
-//! `0xFF`, 34 and `0xFF`.
-//!
-//! [`StoredChannelFlag`]: crate::types::StoredChannelFlag
 
 use std::fmt;
 
@@ -76,11 +10,11 @@ pub use weather::WeatherChannelEntry;
 
 use super::{Configuration, NotRead};
 use crate::error::ValidationError;
-use crate::types::stored::EMPTY_CHANNEL_RECORD;
 use crate::types::{
     BandCode, CHANNEL_NAME_SIZE, CHANNEL_RECORD_SIZE, CatMemoryChannelRecord, ChannelName,
-    CurrentMemorySelector, FLAG_RECORD_SIZE, Frequency, MemoryChannelAddress, OperatingMode,
-    PhysicalChannel, Region, StepSize, StoredChannel, StoredChannelEntry, WeatherChannel,
+    CurrentMemorySelector, EMPTY_CHANNEL_RECORD, FLAG_RECORD_SIZE, Frequency, MemoryChannelAddress,
+    OperatingMode, PhysicalChannel, Region, StepSize, StoredChannel, StoredChannelEntry,
+    WeatherChannel,
 };
 
 mod aprs;
@@ -115,12 +49,85 @@ pub(crate) const fn name_region(slot: u16) -> Region {
     Region::const_new(start, start + 16)
 }
 
-/// The channels of the radio and the names of the memory groups.
+/// The channels of the radio and the names of the memory groups (Menus 200, 201
+/// and 204).
+///
+/// These are the memory channels 000 to 999, the limits for Program Scan, the
+/// priority channel, the APRS channel, ten weather channels and six CALL
+/// channels:
+///
+/// ```
+/// use kenwood_tmd750::memory::{Channels, Configuration, MemoryGroup};
+/// use kenwood_tmd750::types::{
+///     ChannelTone, ChannelTransmit, Frequency, MemoryChannelAddress, OffsetFrequency,
+///     SelectableMode, ToneCode, Tuning,
+/// };
+///
+/// fn store_a_repeater(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
+///     let repeater = Tuning::new(Frequency::from_mhz_str("146.940")?, SelectableMode::Fm)
+///         .transmit(ChannelTransmit::Minus(OffsetFrequency::from_mhz_str("0.6")?))
+///         .tone(ChannelTone::Tone(ToneCode::from_hz_str("100.0")?));
+///     let channel = MemoryChannelAddress::regular(40)?;
+///     let mut channels = Channels::read(memory)?;
+///     channels.set(channel, repeater)?;
+///     channels.set_name(channel, "Club".parse()?);
+///     channels.set_group(channel, MemoryGroup::new(3)?)?;
+///     channels.store(memory)?;
+///     Ok(())
+/// }
+/// ```
+///
+/// [`TmD750::change_memory`](crate::TmD750::change_memory) gives such a
+/// function the memory of the radio, and writes what it has changed.
+///
+/// | To | Use |
+/// |---|---|
+/// | read one channel, or all that are stored | [`Self::entry`], [`Self::programmed`] |
+/// | store a [`Tuning`](crate::types::Tuning), or what a command has read | [`Self::set`] |
+/// | change some fields, or give a channel a D-STAR repeater | [`Self::edit`] |
+/// | copy a channel with its repeaters | [`Self::set_record`] |
+/// | empty a channel, or all of a group | [`Self::clear`], [`Self::clear_group`] |
+/// | name a channel or a group | [`Self::set_name`], [`Self::set_group_name`] |
+/// | read or change the CALL channels | [`Self::call_channel`], [`Self::set_call_channel`] |
+/// | read or change the weather channels | [`Self::weather_channel`], [`Self::set_weather_channel`] |
+/// | change the APRS channel | [`Self::set_aprs_channel`] |
 ///
 /// A channel is decoded when it is asked for, so that one with a value that
 /// this crate does not know does not hide the others.
 ///
 /// `Debug` shows how many channels are stored.
+///
+/// # Stored format
+///
+/// Each channel has a slot in three tables:
+///
+/// | Address | Bytes | Field |
+/// |---|---|---|
+/// | `0x2000` + 4 × slot | 4 | flags, a [`StoredChannelFlag`] |
+/// | `0x4000` + 256 × (slot / 6) + 40 × (slot mod 6) | 40 | record, a [`StoredChannel`] |
+/// | `0x10000` + 16 × slot | 16 | name, filled with NUL |
+///
+/// | Slots | Channels |
+/// |---|---|
+/// | 0 to 999 | the memory channels 000 to 999 |
+/// | 1000 to 1099 | the limits for Program Scan: `L00`, `U00`, `L01`, `U01` and so on |
+/// | 1100 | the priority channel |
+/// | 1101 | the APRS channel |
+/// | 1102 to 1111 | the weather channels |
+/// | 1112 to 1131 | unused |
+/// | 1132 to 1137 | the CALL channels, in the order of [`CallChannel::ALL`] |
+///
+/// The names of the CALL channels are four slots later, in 1136 to 1141. After
+/// them come the names of the memory groups, in 1152 to 1181, and the name of
+/// the group of the weather channels, in 1182.
+///
+/// The first byte of the flags is `0xFF` for an empty channel, whose record
+/// has fifteen bytes of `0xFF`, then `CQCQCQ` and two times `DIRECT`, each
+/// filled with NUL to eight bytes, and a zero. The flags of a CALL channel are
+/// no [`StoredChannelFlag`]: they are 1, 2 or 3 for VHF, 220 MHz and UHF, then
+/// `0xFF`, 34 and `0xFF`.
+///
+/// [`StoredChannelFlag`]: crate::types::StoredChannelFlag
 #[derive(Clone, PartialEq, Eq)]
 pub struct Channels {
     flags: Vec<[u8; FLAG_RECORD_SIZE]>,
@@ -187,8 +194,10 @@ impl Channels {
     }
 
     /// Store a channel as the command `ME` does
-    /// ([`Radio::write_memory_channel`](crate::Radio::write_memory_channel)). It
-    /// keeps its name and its group.
+    /// ([`Radio::write_memory_channel`](crate::Radio::write_memory_channel)): a
+    /// [`Tuning`](crate::types::Tuning), what a band is tuned to
+    /// ([`Radio::get_channel_record`](crate::Radio::get_channel_record)), or
+    /// another channel. It keeps its name and its group.
     ///
     /// - The record has no repeaters, so a D-STAR channel gets `DIRECT` as RPT1 and
     ///   RPT2, also when it had others before. [`Self::edit`] and
@@ -207,11 +216,12 @@ impl Channels {
     pub fn set(
         &mut self,
         address: MemoryChannelAddress,
-        record: &CatMemoryChannelRecord,
+        record: impl Into<CatMemoryChannelRecord>,
     ) -> Result<(), ChannelsError> {
+        let record = record.into();
         let channel = PhysicalChannel::from(address);
         let before = of(&self.records, channel.index());
-        let stored = StoredChannel::replacing(before, record)
+        let stored = StoredChannel::replacing(before, &record)
             .map_err(|source| ChannelsError::Channel { channel, source })?;
         self.set_record(address, &stored, record.scan_lockout)
     }
@@ -512,8 +522,8 @@ pub enum ChannelsError {
         /// The channel.
         channel: PhysicalChannel,
     },
-    /// An empty channel cannot be changed.
-    #[error("channel {channel} is empty")]
+    /// An empty channel has no group, and an edit of one needs a frequency.
+    #[error("channel {channel} is empty; store a frequency in it first")]
     Empty {
         /// The channel.
         channel: PhysicalChannel,

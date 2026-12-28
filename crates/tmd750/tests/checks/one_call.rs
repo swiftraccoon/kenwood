@@ -5,15 +5,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kenwood_tmd750::file::D750File;
+use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::radio::Progress;
 use kenwood_tmd750::radio::readiness::ControlHost;
 use kenwood_tmd750::settings::Difference;
 use kenwood_tmd750::tm_d750::{Failure as CallFailure, SessionStep, Written};
-use kenwood_tmd750::types::Region;
-use kenwood_tmd750::{
-    Change, Configuration, DvGatewayMode, MemoryPart, Profile, Setting, TmD750, regions,
-};
+use kenwood_tmd750::types::{DvGatewayMode, Region};
+use kenwood_tmd750::{Change, Configuration, D750File, MemoryPart, Profile, Setting, TmD750};
 use tokio::sync::Notify;
 
 use super::{Failure, Findings, TestResult, lists};
@@ -264,5 +262,68 @@ pub(crate) async fn a_signal_stops_a_call<H: ControlHost>(
     let after = radio.read_settings().await?;
     let differences = before.differences(&after);
     findings.holds(differences.is_empty(), format!("changed: {differences:?}"));
+    Ok(())
+}
+
+/// A program can make the radio start again without a call of `TmD750`, here by
+/// ending programming mode, and then wait for it with one call.
+pub(crate) async fn a_radio_that_starts_is_waited_for<H: ControlHost>(
+    radio: &mut TmD750<H>,
+    _folder: &Path,
+    findings: &mut Findings,
+) -> TestResult {
+    let minute = Duration::from_secs(60);
+    let before = radio.wait_until_ready(minute).await?;
+    let mut control = radio.connect().await?;
+    control.enter_mcp().await?.exit().await?;
+    drop(control);
+    let after = radio.wait_until_ready(minute).await?;
+    findings.holds(after == before, format!("{after} answers, not {before}"));
+    let _settings = radio.read_settings().await?;
+    Ok(())
+}
+
+/// A profile that is reset has the default of every setting, and the rest of
+/// the radio keeps what it holds.
+pub(crate) async fn a_profile_is_reset<H: ControlHost>(
+    radio: &mut TmD750<H>,
+    folder: &Path,
+    findings: &mut Findings,
+) -> TestResult {
+    let profile = Profile::Pm4;
+    let before = folder.join("profile.d750");
+    let _report = radio
+        .change_memory(&before, move |memory| {
+            memory.change_settings([
+                Setting::BeepVolume.to("Level 1")?.in_profile(profile),
+                Setting::PowerOnMessage.to("HI")?.in_profile(profile),
+                Setting::TxInhibit
+                    .to("Off")?
+                    .in_profile(profile)
+                    .allow_transmit(),
+            ])?;
+            Ok(())
+        })
+        .await?;
+    let changed = radio.read_settings().await?;
+    let _report = radio
+        .change_memory(folder.join("changed.d750"), move |memory| {
+            memory.reset_profile(profile)?;
+            Ok(())
+        })
+        .await?;
+    let reset = radio.read_settings().await?;
+    let is_its_own = |difference: &Difference| difference.profile() == Some(profile);
+    let left = reset.differences_from_defaults().into_iter();
+    for difference in left.filter(is_its_own) {
+        findings.holds(false, format!("not reset: {difference}"));
+    }
+    let differences = changed.differences(&reset);
+    findings.holds(
+        differences.len() >= 2 && differences.iter().all(is_its_own),
+        format!("changed: {differences:?}"),
+    );
+
+    let _report = radio.restore(folder.join("reset.d750"), before).await?;
     Ok(())
 }

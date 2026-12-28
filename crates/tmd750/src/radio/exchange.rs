@@ -471,7 +471,9 @@ impl<T: Transport> Radio<T> {
         match answered {
             Err(Error::Timeout { .. }) => self.is_silent = true,
             Err(
-                Error::Transport(_) | Error::Protocol(ProtocolError::UnexpectedIdentity { .. }),
+                Error::Transport(_)
+                | Error::Starting
+                | Error::Protocol(ProtocolError::UnexpectedIdentity { .. }),
             ) => {}
             // Also a reply that cannot be read is a whole line.
             _ => {
@@ -513,6 +515,10 @@ impl<T: Transport> Radio<T> {
             return Ok(Some(response));
         }
         match read {
+            // No radio answers without its model: the port has sent the `ID` back.
+            Err(ProtocolError::UnexpectedIdentity { reply }) if reply.is_empty() => {
+                return Err(Error::Starting);
+            }
             Err(error @ ProtocolError::UnexpectedIdentity { .. }) => return Err(error.into()),
             Err(error) if awaited.is_named_in(&line) => return Err(error.into()),
             read if is_dv_data(&read) => self.keep(PcOutput::DvData(line)),

@@ -1,12 +1,14 @@
-//! Which fields of the menu a [`MenuUpdatePlan`](crate::MenuUpdatePlan)
-//! changes, and which values it gives them.
+//! Which fields of the menu a
+//! [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) changes, and which
+//! values it gives them.
 
 use super::MenuField;
 use crate::error::SchemaError;
+use crate::types::RESERVED_MODULES;
 use kenwood_schema::{CodecSpec, FieldCodec, FieldValue, validate_choices};
 
-/// Whether a [`MenuUpdatePlan`](crate::MenuUpdatePlan) changes a field of the
-/// menu, or why it does not. [`MenuField::write_policy`] tells.
+/// Whether a [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) changes a
+/// field of the menu, or why it does not. [`MenuField::write_policy`] tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MenuWritePolicy {
@@ -25,8 +27,8 @@ pub enum MenuWritePolicy {
     Binary,
 }
 
-/// Why a [`MenuUpdatePlan`](crate::MenuUpdatePlan) does not give a field this
-/// value.
+/// Why a [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) does not give a
+/// field this value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MenuWritePolicyError {
@@ -50,8 +52,8 @@ pub enum MenuWritePolicyError {
 }
 
 impl MenuField {
-    /// Whether a [`MenuUpdatePlan`](crate::MenuUpdatePlan) changes this field,
-    /// or why it does not.
+    /// Whether a [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) changes
+    /// this field, or why it does not.
     #[must_use]
     pub fn write_policy(&self) -> MenuWritePolicy {
         if self.is_blob || matches!(self.descriptor.codec.spec(), CodecSpec::Bytes { .. }) {
@@ -145,7 +147,7 @@ pub(crate) fn is_gateway_callsign_text(text: &str) -> bool {
                 .is_some_and(|bytes| bytes.iter().all(|byte| *byte == b' ')));
     let reserved_module = matches!(
         padded.get(6..),
-        Some([b' ', b'G' | b'I' | b'S' | b'0'..=b'9'])
+        Some([b' ', module]) if RESERVED_MODULES.contains(module) || module.is_ascii_digit()
     );
     valid_prefix && !reserved_module
 }
@@ -353,6 +355,8 @@ fn supplemental_domain(name: &str) -> Option<SupplementalDomain> {
 mod tests {
     use super::*;
     use crate::memory::{MCP_D750_MENU_FIELDS, menu_field};
+    use crate::radio::menu::MenuAssignment;
+    use crate::types::Profile;
     use kenwood_schema::{ChoiceError, CodecError, Endian, ValueKind};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -707,11 +711,8 @@ mod tests {
                 "", "A", "ABCDE", "KQ4NIT", "ABCDEF  ", "A      C", "KQ4NIT C", "KQ4NITZ9",
             ] {
                 selected.validate_ordinary_value(FieldValue::Text(text))?;
-                let assignment = crate::MenuAssignment::new(
-                    selected.descriptor.name,
-                    Some(crate::Profile::PmOff),
-                    text,
-                )?;
+                let assignment =
+                    MenuAssignment::new(selected.descriptor.name, Some(Profile::PmOff), text)?;
                 assert_eq!(
                     assignment.value(),
                     &kenwood_schema::DecodedFieldValue::Text(text.to_owned()),
@@ -745,12 +746,8 @@ mod tests {
                     "MY validation diagnostics must not echo input"
                 );
                 assert!(
-                    crate::MenuAssignment::new(
-                        selected.descriptor.name,
-                        Some(crate::Profile::PmOff),
-                        text,
-                    )
-                    .is_err(),
+                    MenuAssignment::new(selected.descriptor.name, Some(Profile::PmOff), text)
+                        .is_err(),
                     "ordinary assignment construction must enforce MY entry {index} validation"
                 );
             }

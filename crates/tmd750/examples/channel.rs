@@ -8,7 +8,7 @@
 
 mod unused; // Leave this out of a program of your own.
 
-use kenwood_tmd750::types::{CatMemoryChannelRecord, ChannelName, MemoryChannelAddress};
+use kenwood_tmd750::types::{ChannelName, MemoryChannelAddress};
 use kenwood_tmd750::{Band, Channels, TmD750};
 
 #[tokio::main(flavor = "current_thread")]
@@ -23,11 +23,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut radio = TmD750::find()?;
     radio.stop_when(tokio::signal::ctrl_c());
     let tuned = radio.read_status().await?.band(Band::A).details().clone();
-    let record = CatMemoryChannelRecord::from_channel(tuned, false);
     let report = radio
         .change_memory(backup, move |memory| {
             let mut channels = Channels::read(memory)?;
-            channels.set(channel, &record)?;
+            channels.set(channel, tuned)?;
             channels.set_name(channel, name);
             channels.store(memory)?;
             Ok(())

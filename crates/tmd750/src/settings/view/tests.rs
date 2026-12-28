@@ -61,6 +61,56 @@ fn a_new_radio_holds_the_factory_defaults() -> TestResult {
     Ok(())
 }
 
+/// The default of a distance or a speed has no unit, and what the radio holds
+/// is shown with the one that Menu 970 selects.
+#[test]
+fn only_what_was_changed_differs_from_the_defaults() -> TestResult {
+    let new = factory()?;
+    assert_eq!(new.differences_from_defaults(), [], "a new radio");
+    let units = [Setting::SpeedDistanceUnits
+        .to("km/h, km")?
+        .in_profile(Profile::Pm1)];
+    let metric = Settings::new(stored(new.configuration(), &units)?)?;
+    assert_eq!(
+        metric.get_in(Setting::TrackLogDistance, Profile::Pm1),
+        "0.01 km"
+    );
+    assert_eq!(
+        metric.differences_from_defaults(),
+        [],
+        "the default of the units depends on the market"
+    );
+
+    let changes = [
+        Setting::ActiveProfile.to("PM2")?,
+        Setting::BeepVolume.to("Level 2")?.in_profile(Profile::Pm2),
+        Setting::BeepVolume.to("Level 7")?.in_profile(Profile::Pm5),
+        Setting::PowerOnMessage
+            .to("HELLO !!")?
+            .in_profile(Profile::Pm5),
+        Setting::TrackLogDistance
+            .to("0.02")?
+            .in_profile(Profile::Pm1),
+    ];
+    let later = Settings::new(stored(metric.configuration(), &changes)?)?;
+    let differences: Vec<String> = later
+        .differences_from_defaults()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        differences,
+        [
+            "Active Profile: PM Off -> PM2",
+            "Menu 414 Track Log Distance in PM1: 0.01 km -> 0.02 km",
+            "Menu 902 Power-on Message in PM5: \"PM 5\" -> \"HELLO !!\"",
+            "Menu 921 Beep Volume: Level 5 -> Level 2",
+            "Menu 921 Beep Volume in PM5: Level 5 -> Level 7",
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_profile_other_than_the_one_in_use_is_read_by_name() -> TestResult {
     let settings = factory()?;
@@ -71,6 +121,8 @@ fn a_profile_other_than_the_one_in_use_is_read_by_name() -> TestResult {
     ];
     let settings = Settings::new(stored(settings.configuration(), &changes)?)?;
     assert_eq!(settings.active_profile(), Profile::Pm2);
+    let memory = settings.configuration();
+    assert_eq!(memory.active_profile()?, Profile::Pm2);
     assert_eq!(settings.get(Setting::ActiveProfile), "PM2");
     assert_eq!(settings.get(Setting::BeepVolume), "Level 2");
     let every = Profile::ALL.map(|profile| settings.get_in(Setting::BeepVolume, profile));
@@ -108,6 +160,11 @@ fn the_gateway_mode_is_that_of_the_profile_in_use() -> TestResult {
 fn the_gateway_callsign_is_the_one_that_menu_651_selects() -> TestResult {
     let new = factory()?;
     assert_eq!(new.dv_gateway_callsign(), None, "a new radio has none");
+    assert_eq!(
+        new.dv_gateway_callsign_setting(),
+        Some(Setting::DvGatewayMyCallsign1),
+        "a new radio selects the first one"
+    );
     let own = [
         Setting::DvGatewayMyCallsign1,
         Setting::DvGatewayMyCallsign2,
@@ -120,18 +177,23 @@ fn the_gateway_callsign_is_the_one_that_menu_651_selects() -> TestResult {
         let selected = |number: u8| Setting::DvGatewayMyCallsign.to(format!("Callsign {number}"));
         let with = |changes: &[Change]| {
             let memory = stored(new.configuration(), changes)?;
-            Ok::<_, Box<dyn std::error::Error>>(Settings::new(memory)?.dv_gateway_callsign())
+            Ok::<_, Box<dyn std::error::Error>>(Settings::new(memory)?)
         };
         let callsign = own.to("N0CALL B")?;
-        assert_eq!(with(&[selected(number)?])?, None, "{own} is empty");
-        let found = with(&[selected(number)?, callsign.clone()])?;
+        let empty = with(&[selected(number)?])?;
+        assert_eq!(empty.dv_gateway_callsign(), None, "{own} is empty");
+        assert_eq!(empty.dv_gateway_callsign_setting(), Some(own));
+        let found = with(&[selected(number)?, callsign.clone()])?.dv_gateway_callsign();
         assert_eq!(found.ok_or("no callsign")?, "N0CALL B", "{own}");
         let other = with(&[selected(number % 6 + 1)?, callsign])?;
-        assert_eq!(other, None, "{own} is not the selected one");
+        assert_eq!(other.dv_gateway_callsign(), None, "{own} is not selected");
     }
     // The radio stores the spaces of its editor, and does not transmit with them.
     let spaces = with_bytes(&new, 0x5_1008, b"        ")?;
     assert_eq!(Settings::new(spaces)?.dv_gateway_callsign(), None);
+    let unknown = Settings::new(with_bytes(&new, 0x5_1001, &[0xFF])?)?;
+    assert_eq!(unknown.dv_gateway_callsign_setting(), None);
+    assert_eq!(unknown.dv_gateway_callsign(), None);
     Ok(())
 }
 
@@ -187,10 +249,22 @@ fn memory_with_an_unknown_layout_or_profile_is_refused() -> TestResult {
         layout.map_err(|error| error.to_string()).map(|_| ()),
         Err("the memory has layout 1; this library knows layout 0".to_owned())
     );
-    let profile = Settings::new(with_bytes(&settings, 0x4_F009, &[6])?);
+    let unknown = with_bytes(&settings, 0x4_F009, &[6])?;
+    let profile = unknown.active_profile();
     assert_eq!(
-        profile.map_err(|error| error.to_string()).map(|_| ()),
+        profile.map_err(|error| error.to_string()),
         Err("the profile in use is stored as 6; PM Off and PM1 to PM5 are 0 to 5".to_owned())
+    );
+    assert_eq!(
+        Settings::new(unknown).map(|_| ()),
+        Err(SettingsError::ActiveProfile { stored: 6 })
+    );
+    let nothing = Configuration::from_pages(settings.identity().clone(), [])?;
+    assert_eq!(
+        nothing.active_profile(),
+        Err(SettingsError::NotRead(NotRead {
+            region: profile_in_use()
+        }))
     );
     Ok(())
 }

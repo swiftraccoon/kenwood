@@ -40,10 +40,10 @@ impl Plan {
 
     /// The changes that put the old values back.
     ///
-    /// They name their profile, and an old value that needs
-    /// [`Change::allow_transmit`] or [`Change::allow_disconnect`] needs it here
-    /// too. An old value that is [not recognized](Value::is_recognized) is left
-    /// out: only a backup holds it.
+    /// They name their profile, and an old value that
+    /// [needs a permission](crate::settings#values-that-need-a-permission) needs it
+    /// here too. An old value that is [not recognized](Value::is_recognized) is
+    /// left out: only a backup holds it.
     #[must_use]
     pub fn undo(&self) -> Vec<Change> {
         self.undo.clone()
@@ -55,8 +55,9 @@ impl Plan {
         &self.after
     }
 
-    /// The pages of memory to write, for
-    /// [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages).
+    /// The pages of memory to write, for [`McpSession::compare_exchange_pages`].
+    ///
+    /// [`McpSession::compare_exchange_pages`]: crate::radio::programming::McpSession::compare_exchange_pages
     #[must_use]
     pub fn replacements(&self) -> &[PageReplacement] {
         &self.replacements
@@ -66,10 +67,12 @@ impl Plan {
     /// relies on, which stay as they are.
     ///
     /// These are for settings that were read some time ago.
-    /// [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages)
-    /// compares every page with the radio before it writes the first, so it refuses
-    /// the plan when one of these was changed at the radio since: the profile in
-    /// use, a setting to change, or a setting it has to fit together with.
+    /// [`McpSession::compare_exchange_pages`] compares every page with the radio
+    /// before it writes the first, so it refuses the plan when one of these was
+    /// changed at the radio since: the profile in use, a setting to change, or a
+    /// setting it has to fit together with.
+    ///
+    /// [`McpSession::compare_exchange_pages`]: crate::radio::programming::McpSession::compare_exchange_pages
     #[must_use]
     pub fn guarded_replacements(&self) -> &[PageReplacement] {
         &self.guarded
@@ -112,9 +115,7 @@ impl Settings {
         let mut planner = PatchPlanner::new();
         for change in &changes {
             let setting = change.setting();
-            let scope = setting
-                .is_per_profile()
-                .then(|| change.profile().unwrap_or(active));
+            let scope = change.scope(active);
             if !seen.insert((setting, scope)) {
                 return Err(PlanError::Repeated { setting });
             }
@@ -152,21 +153,21 @@ impl Settings {
     }
 
     /// Check the settings that have another value in `after` like a list of
-    /// changes, and return them. Other parts of the memory may differ too.
-    pub(crate) fn check_changed(&self, after: &Self) -> Result<Vec<Difference>, PlanError> {
+    /// changes, and return them. They are allowed what
+    /// [`Configuration::change_settings`] was. Other parts of the memory may differ
+    /// too.
+    pub(super) fn check_changed(&self, after: &Self) -> Result<Vec<Difference>, PlanError> {
         let active = self.active_profile();
         let differences = self.differences(after);
+        let permitted = after.configuration().permitted();
         let changes = differences
             .iter()
-            .map(Difference::change)
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|difference| Ok(difference.change()?.permitted_by(permitted, active)))
+            .collect::<Result<Vec<_>, InvalidValue>>()?;
         check(&changes)?;
         let touched: Vec<_> = changes
             .iter()
-            .map(|change| {
-                let profile = change.profile().unwrap_or(active);
-                (change, change.setting().is_per_profile().then_some(profile))
-            })
+            .map(|change| (change, change.scope(active)))
             .collect();
         self.check_outcome(after, &touched)?;
         // The channel is no setting, but Priority Scan depends on it.
@@ -340,6 +341,13 @@ impl Configuration {
     /// # }
     /// ```
     ///
+    /// A value that
+    /// [needs a permission](crate::settings#values-that-need-a-permission) has to
+    /// have it here. [`TmD750::change_memory`](crate::TmD750::change_memory) then
+    /// writes this value, however it got there: a change to a value that the
+    /// configuration holds already, from a copied profile for example, allows it as
+    /// well.
+    ///
     /// # Errors
     ///
     /// Returns the errors of [`Settings::plan`], and [`PlanError::Memory`] when
@@ -348,8 +356,16 @@ impl Configuration {
         &mut self,
         changes: impl IntoIterator<Item = Change>,
     ) -> Result<(), PlanError> {
-        let plan = Settings::new(self.clone())?.plan(changes)?;
+        let changes: Vec<Change> = changes.into_iter().collect();
+        let before = Settings::new(self.clone())?;
+        let active = before.active_profile();
+        let plan = before.plan(changes.iter().cloned())?;
         *self = plan.after().configuration().clone();
+        let permitted = changes.into_iter().filter(Change::has_permission);
+        self.permit(permitted.map(|change| match change.scope(active) {
+            Some(profile) => change.in_profile(profile),
+            None => change,
+        }));
         Ok(())
     }
 }
@@ -390,7 +406,7 @@ pub enum PlanError {
     #[error(transparent)]
     Value(#[from] InvalidValue),
     /// The value has an effect that the change does not allow.
-    #[error("{setting}: with {value} {effect}")]
+    #[error("{setting}: with {} {effect}", value.quoted())]
     NotAllowed {
         /// The setting.
         setting: Setting,
@@ -401,7 +417,7 @@ pub enum PlanError {
     },
     /// The profile to recall holds a value with an effect that the change of
     /// [`Setting::ActiveProfile`] does not allow.
-    #[error("{profile} sets {setting} to {value}: then {effect}")]
+    #[error("{profile} sets {setting} to {}: then {effect}", value.quoted())]
     Recall {
         /// The profile to recall.
         profile: Profile,

@@ -9,7 +9,7 @@
 //! use kenwood_tmd750::TmD750;
 //! use kenwood_tmd750::memory::dr::DrSelection;
 //! use kenwood_tmd750::memory::repeater_list::RepeaterListKind;
-//! use kenwood_tmd750::types::{Band, Profile, StoredCallsign};
+//! use kenwood_tmd750::types::{Band, DstarCallsign, StoredCallsign};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut radio = TmD750::find()?;
@@ -17,10 +17,11 @@
 //! // to the reflector REF030 C.
 //! let report = radio
 //!     .change_memory("before.d750", |memory| {
-//!         let repeater = StoredCallsign::new("W1AW   B")?;
+//!         let repeater = DstarCallsign::with_module("W1AW", 'B')?;
 //!         let selection = DrSelection::find(memory, RepeaterListKind::Repeater, repeater)?;
 //!         let link = selection.through_gateway(StoredCallsign::new("REF030CL")?);
-//!         link.activate(memory, Profile::PmOff, Band::A)?;
+//!         let profile = memory.active_profile()?;
+//!         link.activate(memory, profile, Band::A)?;
 //!         Ok(())
 //!     })
 //!     .await?;
@@ -82,7 +83,7 @@ use super::vfo::{DR_MODE, at, record_in_use, tuning};
 use super::{Configuration, NotRead};
 use crate::error::ValidationError;
 use crate::types::{
-    Band, Frequency, OffsetFrequency, OperatingMode, Profile, Region, RepeaterRoute,
+    Band, DstarCallsign, Frequency, OffsetFrequency, OperatingMode, Profile, Region, RepeaterRoute,
     ShiftDirection, StoredCallsign, StoredChannel, StoredMode, StoredTone, TransmitSetting,
 };
 
@@ -138,7 +139,7 @@ impl DrSelection {
     }
 
     /// The same as [`Self::new`] for the repeater or hotspot with this callsign.
-    /// The eighth character is the module, so the repeater W1AW B is `W1AW   B`.
+    /// [`DstarCallsign::with_module`] makes it of the callsign and the module.
     ///
     /// # Errors
     ///
@@ -148,13 +149,12 @@ impl DrSelection {
     pub fn find(
         memory: &Configuration,
         kind: RepeaterListKind,
-        callsign: StoredCallsign,
+        callsign: DstarCallsign,
     ) -> Result<Self, DrError> {
         let list = RepeaterList::read(memory, kind)?;
-        let same = |stored: StoredCallsign| stored.text().trim_end() == callsign.text().trim_end();
         let mut entries = list
             .iter()
-            .filter(|(_, record)| is_digital(record) && same(record.callsign().into()))
+            .filter(|(_, record)| is_digital(record) && record.callsign() == callsign)
             .map(|(entry, _)| entry);
         let first = entries
             .next()
@@ -509,14 +509,14 @@ pub enum DrError {
         /// The list.
         kind: RepeaterListKind,
         /// The callsign that was looked for.
-        callsign: StoredCallsign,
+        callsign: DstarCallsign,
     },
     /// Several entries of the list have the callsign. [`DrSelection::new`] takes
     /// one of them by its slot.
     #[error("{callsign} is in {first} and in {second}; choose one of them by its slot")]
     ListedTwice {
         /// The callsign that was looked for.
-        callsign: StoredCallsign,
+        callsign: DstarCallsign,
         /// The first entry with it.
         first: RepeaterSlot,
         /// The second one.

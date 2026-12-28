@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::protocol::mcp::regions;
-use crate::radio::SESSION_IDLE_LIMIT;
+use crate::radio::programming::SESSION_IDLE_LIMIT;
 use crate::radio::session::{Access, Request, Writes};
 use crate::tm_d750::session::Planned;
 

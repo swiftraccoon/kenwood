@@ -12,8 +12,7 @@
 //!
 //! Name your callsign, a REF reflector with its module, and a new file for what
 //! the radio holds before:
-//! `cargo run -p kenwood-tmd750 --example reflector -- N0CALL REF030C
-//! before.d750`
+//! `cargo run -p kenwood-tmd750 --example reflector -- N0CALL REF030C before.d750`
 
 mod unused; // Leave this out of a program of your own.
 

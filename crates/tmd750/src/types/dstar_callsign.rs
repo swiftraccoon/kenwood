@@ -5,6 +5,9 @@ use checked_newtype::checked_text_traits;
 use super::{StoredCallsign, UrCallsign};
 use crate::error::ValidationError;
 
+/// The letters that the eighth place of a callsign for Direct Mode cannot have.
+pub(crate) const RESERVED_MODULES: [u8; 3] = *b"GIS";
+
 /// The callsign of a repeater, gateway or station: one to eight of the
 /// characters `A` to `Z`, `0` to `9`, `/` and space.
 ///
@@ -17,7 +20,7 @@ use crate::error::ValidationError;
 ///
 /// let repeater = DstarCallsign::with_module("W1AW", 'B')?;
 /// assert_eq!(repeater.as_str(), "W1AW   B");
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 ///
 /// The radio takes no other characters in its lists. Spaces at the end say
@@ -85,6 +88,68 @@ impl DstarCallsign {
         }
     }
 
+    /// The letter of the module, in the eighth place. `None` when there is none.
+    ///
+    /// ```
+    /// use kenwood_tmd750::types::DstarCallsign;
+    ///
+    /// assert_eq!(DstarCallsign::new("W1AW   B")?.module(), Some('B'));
+    /// assert_eq!(DstarCallsign::new("W1AW")?.module(), None);
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
+    /// ```
+    #[must_use]
+    pub fn module(self) -> Option<char> {
+        let [.., last] = self.0;
+        last.is_ascii_uppercase().then_some(char::from(last))
+    }
+
+    /// The callsign of the gateway that the radio is for itself in Direct Mode,
+    /// when its own callsign is this one: the same with another letter in the
+    /// eighth place.
+    ///
+    /// The own callsign belongs into Menu 651 and needs a letter there, too. This
+    /// one belongs into Menu 660. It gets the next letter that the radio takes,
+    /// which are all but `G`, `I` and `S`. Take [`Self::with_module`] for another
+    /// one.
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::types::DstarCallsign;
+    /// use kenwood_tmd750::{Setting, TmD750};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let own = DstarCallsign::with_module("W1AW", 'A')?;
+    /// let gateway = own.direct_mode_gateway();
+    /// assert_eq!(gateway.as_str(), "W1AW   B");
+    ///
+    /// let changes = [
+    ///     Setting::DvGatewayMyCallsign1.to(own)?,
+    ///     Setting::DvGatewayMyCallsign.to("Callsign 1")?,
+    ///     Setting::DvGatewayCallsign.to(gateway)?,
+    ///     // Where the callsign is registered.
+    ///     Setting::DvGatewayRepeaterServer.to("gateway.example.com")?,
+    ///     Setting::Wlan.to("On")?,
+    ///     Setting::DvGatewayMode.to("Direct Mode")?,
+    /// ];
+    /// let report = TmD750::find()?
+    ///     .change_settings("before.d750", changes)
+    ///     .await?;
+    /// println!("{report}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn direct_mode_gateway(self) -> Self {
+        let own = self.module();
+        let letter = (b'A'..=b'Z')
+            .filter(|letter| !RESERVED_MODULES.contains(letter))
+            .find(|letter| Some(char::from(*letter)) > own)
+            .unwrap_or(b'A');
+        let mut bytes = self.0.map(|byte| if byte == 0 { b' ' } else { byte });
+        let [.., last] = &mut bytes;
+        *last = letter;
+        Self(bytes)
+    }
+
     /// The callsign without spaces at its end.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -134,6 +199,7 @@ impl From<DstarCallsign> for UrCallsign {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Setting;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -206,6 +272,31 @@ mod tests {
             matches!(refused, Err(ValidationError::EmptyCallsign)),
             "{refused:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_gateway_of_direct_mode_has_another_letter() -> TestResult {
+        for (own, module, gateway) in [
+            ("W1AW", None, "W1AW   A"),
+            ("W1AW   A", Some('A'), "W1AW   B"),
+            ("W1AW   F", Some('F'), "W1AW   H"),
+            ("W1AW   H", Some('H'), "W1AW   J"),
+            ("W1AW   R", Some('R'), "W1AW   T"),
+            ("W1AW   Z", Some('Z'), "W1AW   A"),
+            ("N0CALL9C", Some('C'), "N0CALL9D"),
+            ("N0CALL99", None, "N0CALL9A"),
+        ] {
+            let own = DstarCallsign::new(own)?;
+            assert_eq!(own.module(), module, "{own}");
+            assert_eq!(own.direct_mode_gateway().as_str(), gateway, "{own}");
+        }
+        for letter in 'A'..='Z' {
+            let own = DstarCallsign::with_module("W1AW", letter)?;
+            let gateway = own.direct_mode_gateway();
+            assert_ne!(gateway, own);
+            let _change = Setting::DvGatewayCallsign.to(gateway)?;
+        }
         Ok(())
     }
 

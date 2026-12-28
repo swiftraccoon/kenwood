@@ -138,6 +138,31 @@ async fn terminal_mode_needs_the_other_port_of_this_radio() -> TestResult {
     Ok(())
 }
 
+/// The other port is there, but nothing says that it belongs to this radio.
+#[tokio::test(start_paused = true)]
+async fn terminal_mode_needs_the_serial_number_at_both_ports() -> TestResult {
+    let folder = Folder::new()?;
+    let backup = folder.file("before.d750");
+    for (main, panel, opens) in [
+        ("AE \u{7f},\u{7f}", "A1234567", 1),
+        ("AE A1234567,K01", "\u{7f}", 2),
+    ] {
+        let mut radio = found(both()?)?;
+        radio.host().machine().panel_serial = panel;
+        let _before = radio.host().machine().readings.insert("AE", main);
+        let error = failed(radio.start_terminal(&backup).await)?;
+        assert_eq!(
+            error.to_string(),
+            "AE reply field serial_information could not be parsed: serial information field \
+             \"\\u{7f}\" has the wrong length or a non-graphic byte; nothing was changed"
+        );
+        assert!(!was_programmed(&radio), "it is refused before that");
+        assert!(!backup.exists(), "nothing to save");
+        assert_eq!(opens_and_closes(&radio), (opens, opens), "all closed");
+    }
+    Ok(())
+}
+
 /// A program that was stopped has left the mode on.
 #[tokio::test(start_paused = true)]
 async fn a_mode_that_is_on_is_used_as_it_is() -> TestResult {

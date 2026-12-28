@@ -114,6 +114,7 @@ mod tests {
     use std::error::Error as _;
 
     use super::*;
+    use crate::error::ValidationError;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -189,16 +190,14 @@ mod tests {
                 ProtocolError::FieldParse {
                     command: CommandName::Md,
                     field: ReplyField::Band,
-                    source: ReplyFieldError::Validation(crate::ValidationError::InvalidBand {
-                        value: 2
-                    }),
+                    source: ReplyFieldError::Validation(ValidationError::InvalidBand { value: 2 }),
                 }
             ),
             "{validation:?}"
         );
         let validation_source = validation.source().and_then(std::error::Error::source);
         assert!(
-            validation_source.is_some_and(<dyn std::error::Error>::is::<crate::ValidationError>),
+            validation_source.is_some_and(<dyn std::error::Error>::is::<ValidationError>),
             "the original checked-domain error must remain in the source chain"
         );
         Ok(())

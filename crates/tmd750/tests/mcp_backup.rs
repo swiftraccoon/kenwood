@@ -24,17 +24,19 @@ use std::io;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use kenwood_tmd750::memory::Configuration;
+use kenwood_tmd750::error::{McpError, ValidationError};
 use kenwood_tmd750::protocol::mcp::{ACK, Header, NAK};
-use kenwood_tmd750::{
-    Error, McpBackupOutcome, McpBackupReport, McpBackupStage, McpError, MemoryPart, Page, Profile,
-    Progress, Radio, Region, SessionExit, ValidationError,
-};
+use kenwood_tmd750::radio::Progress;
+use kenwood_tmd750::radio::backup::{McpBackupOutcome, McpBackupReport, McpBackupStage};
+use kenwood_tmd750::radio::programming::SessionExit;
+use kenwood_tmd750::types::{Page, Region};
+use kenwood_tmd750::{Configuration, Error, MemoryPart, Profile, Radio};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Independently pin the official no-bitmap order, including all six slots.
+/// What the official program reads without the start-up pictures, in its order.
+/// It leaves out the first byte of each profile, the key lock.
 fn expected_pages() -> Result<Vec<Page>, ValidationError> {
     let mut pages = Vec::new();
     for (start, end) in [
@@ -52,7 +54,7 @@ fn expected_pages() -> Result<Vec<Page>, ValidationError> {
     }
     for slot in 0..6 {
         for (start, end) in [
-            (327_681, 327_936),
+            (327_680, 327_936),
             (327_936, 332_032),
             (332_800, 332_928),
             (333_824, 335_360),
@@ -224,10 +226,10 @@ fn assert_data(report: &McpBackupReport, pages: &[Page]) {
 /// A backup asks for nothing but its pages, so it also works while DV Gateway
 /// Mode is on.
 #[tokio::test]
-async fn complete_backup_reads_exact_official_regions_and_retires_the_handle() -> TestResult {
+async fn complete_backup_reads_its_exact_regions_and_retires_the_handle() -> TestResult {
     let pages = expected_pages()?;
     assert_eq!(pages.len(), 1138);
-    assert_eq!(pages.iter().map(|page| page.len()).sum::<usize>(), 289_962);
+    assert_eq!(pages.iter().map(|page| page.len()).sum::<usize>(), 289_968);
     let mut radio = Radio::new(DepartingEndpoint::new(script(&pages)));
     let mut progress = Vec::new();
     let report = radio

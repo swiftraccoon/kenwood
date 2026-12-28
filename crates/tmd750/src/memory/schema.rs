@@ -1,29 +1,4 @@
 //! Where and how the memory stores a field.
-//!
-//! A [`FieldDescriptor`] describes one field, which has one value for the whole
-//! radio or one for each [`Profile`]. [`menu_field`](super::menu_field) finds
-//! the descriptor of a menu field by its name. [`Configuration::field`] reads
-//! the field and [`Configuration::set_field`] changes it:
-//!
-//! ```
-//! use kenwood_schema::{DecodedFieldValue, FieldValue};
-//! use kenwood_tmd750::memory::{Configuration, menu_field};
-//!
-//! /// Name PM1, and return the name that it had.
-//! fn rename(memory: &mut Configuration) -> Result<DecodedFieldValue, Box<dyn std::error::Error>> {
-//!     let name = &menu_field("pm.PmName1").ok_or("no such field")?.descriptor;
-//!     let before = memory.field(name, None)?;
-//!     memory.set_field(name, None, FieldValue::Text("MOBILE"))?;
-//!     Ok(before)
-//! }
-//! ```
-//!
-//! A [`PatchPlanner`] collects values for several fields without a
-//! configuration.
-//!
-//! This module knows which values a field can hold, not what they make the
-//! radio do: [`Settings::plan`](crate::Settings::plan) and
-//! [`MenuUpdatePlan`](crate::MenuUpdatePlan) check that, too.
 
 use std::collections::BTreeMap;
 
@@ -51,7 +26,32 @@ pub(super) const APRS_CALLSIGN: &str = "aprs.MyCallsign";
 /// Bytes of [`APRS_CALLSIGN`] before the SSID.
 const BASE_LENGTH: usize = 6;
 
-/// Where and how the memory stores a field.
+/// Where and how the memory stores a field, which has one value for the whole
+/// radio or one for each [`Profile`].
+///
+/// [`menu_field`](super::menu_field) finds the descriptor of a menu field by
+/// its name. [`Configuration::field`] reads the field and
+/// [`Configuration::set_field`] changes it:
+///
+/// ```
+/// use kenwood_schema::{DecodedFieldValue, FieldValue};
+/// use kenwood_tmd750::memory::{Configuration, menu_field};
+///
+/// /// Name PM1, and return the name that it had.
+/// fn rename(memory: &mut Configuration) -> Result<DecodedFieldValue, Box<dyn std::error::Error>> {
+///     let name = &menu_field("pm.PmName1").ok_or("no such field")?.descriptor;
+///     let before = memory.field(name, None)?;
+///     memory.set_field(name, None, FieldValue::Text("MOBILE"))?;
+///     Ok(before)
+/// }
+/// ```
+///
+/// A [`PatchPlanner`] collects values for several fields without a
+/// configuration.
+///
+/// The descriptor says which values the field can hold, not what they make the
+/// radio do: [`Settings::plan`](crate::Settings::plan) and
+/// [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) check that, too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldDescriptor {
     /// Its name in the registry, such as `radio.Beep`.

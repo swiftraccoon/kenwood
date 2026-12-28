@@ -359,9 +359,9 @@ impl Stored {
             let address = MemoryChannelAddress::regular(*number)?;
             own.clear(address);
             if let Some(before) = before(*number)? {
-                own.set(address, &before)?;
+                own.set(address, before)?;
             }
-            own.set(address, sent)?;
+            own.set(address, sent.clone())?;
 
             let (entry, own) = (channels.entry(address)?, own.entry(address)?);
             let what = format!("channel {number} in the memory");

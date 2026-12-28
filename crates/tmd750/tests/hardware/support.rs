@@ -7,11 +7,8 @@ use kenwood_tmd750::memory::dr::DrSelection;
 use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
 use kenwood_tmd750::memory::vfo::{VfoBand, VfoMemory};
 use kenwood_tmd750::settings::Difference;
-use kenwood_tmd750::transport::RadioPort;
-use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress, VolumeLevel};
-use kenwood_tmd750::{
-    Change, Channels, Configuration, MemoryPart, Profile, Radio, Setting, TmD750,
-};
+use kenwood_tmd750::types::MemoryChannelAddress;
+use kenwood_tmd750::{Change, Channels, Configuration, MemoryPart, Profile, Setting, TmD750};
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::checks::commands::BANDS;
@@ -52,16 +49,6 @@ pub(crate) struct LikeNew {
 }
 
 impl LikeNew {
-    /// Connect, and turn the volume down. The radio takes it from the knobs of its
-    /// panel at every start.
-    pub(crate) async fn connect(&mut self) -> Result<Radio<RadioPort>, Failure> {
-        let mut radio = self.tm_d750.connect().await?;
-        for band in BANDS {
-            radio.set_volume(band, VolumeLevel::new(0)?).await?;
-        }
-        Ok(radio)
-    }
-
     /// Put back what the radio held before, and check that it holds it.
     async fn put_back(
         &mut self,
@@ -78,7 +65,9 @@ impl LikeNew {
             .kept()
             .iter()
             .filter_map(Difference::to_change)
-            .map(|change| change.allow_transmit().allow_disconnect())
+            .map(Change::allow_transmit)
+            .map(Change::allow_disconnect)
+            .map(Change::allow_shell_commands)
             .collect();
         let _report = self
             .tm_d750
@@ -145,8 +134,7 @@ fn like_new(memory: &mut Configuration) -> Result<Configuration, Failure> {
     memory.change_settings(factory_defaults()?)?;
     lists::clear_channels(memory)?;
     let mut channels = Channels::read(memory)?;
-    let record = CatMemoryChannelRecord::from_channel(plain(PRIORITY)?, false);
-    channels.set(MemoryChannelAddress::Priority, &record)?;
+    channels.set(MemoryChannelAddress::Priority, plain(PRIORITY)?)?;
     channels.store(memory)?;
 
     lists::set_repeaters(memory, &REPEATERS)?;

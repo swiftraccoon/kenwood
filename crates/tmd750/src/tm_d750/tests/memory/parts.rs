@@ -134,7 +134,7 @@ async fn a_setting_and_an_access_point_change_together_and_the_backup_takes_them
     let original = memory(&radio);
     let steps_seen = watch(&mut radio);
     let louder = Setting::BeepVolume.to("Level 7")?;
-    let network = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "secret")?;
+    let network = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "a password")?;
     let stored_network = network.clone();
     let report = radio
         .change_memory_with(&backup, NETWORKS, move |memory| {
@@ -207,7 +207,7 @@ async fn a_backup_with_access_points_takes_them_back() -> TestResult {
     let backup = folder.file("before.d750");
     let mut radio = fresh()?;
     empty_access_points(&radio);
-    let old = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "secret")?;
+    let old = AccessPoint::new("Home", AccessPointSecurity::Wpa2Psk, "a password")?;
     let old_stored = old.clone();
     let _report = radio
         .change_memory_with(folder.file("old.d750"), NETWORKS, move |memory| {
@@ -339,6 +339,59 @@ async fn missing_or_invalid_parts_fail_before_open() -> TestResult {
     );
     assert_eq!(radio.host().machine().opens, opens);
     assert!(!backup.exists(), "no backup was needed");
+    Ok(())
+}
+
+/// Put a WPA2 password of 64 characters that is no key into slot 2, past the
+/// checks of [`AccessPoint`].
+fn store_commands(memory: &mut Configuration) -> ChangeResult<()> {
+    let text = "a b;".repeat(16);
+    let mut networks = AccessPointList::read(memory)?;
+    networks.set(
+        2,
+        AccessPoint::new("Home", AccessPointSecurity::Sae, &text)?,
+    )?;
+    networks.store(memory)?;
+    let security = ACCESS_POINT_LIST.start() + 2 * 128 + 32;
+    memory
+        .bytes_mut(Region::new(security, security + 1)?)?
+        .fill(0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_password_that_may_be_a_command_is_not_stored() -> TestResult {
+    let folder = Folder::new()?;
+    let backup = folder.file("before.d750");
+    let mut radio = fresh()?;
+    empty_access_points(&radio);
+    let changed = radio
+        .change_memory_with(&backup, NETWORKS, store_commands)
+        .await;
+    let error = failed(changed)?;
+    let source: &AccessPointError = refused_by_function(&error, &radio, &folder)?;
+    let message = "access point slot 2: a WPA2 network has a password of 8 to 63 characters \
+                   or a key of 64 hexadecimal digits";
+    assert_eq!(source.to_string(), message);
+
+    let path = folder.file("foreign.d750");
+    let mut foreign = radio
+        .back_up_with(folder.file("own.d750"), NETWORKS)
+        .await?;
+    store_commands(&mut foreign).map_err(|error| error.to_string())?;
+    let file = D750File::from_configuration(&foreign, D750Layout::Radio, UnreadFill::Erased)?;
+    std::fs::write(&path, file.to_bytes())?;
+    let original = memory(&radio);
+    let error = failed(radio.restore_with(&backup, &path, NETWORKS).await)?;
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{} cannot be restored: {message}; nothing was changed",
+            path.display()
+        )
+    );
+    let _report = radio.restore(&backup, &path).await?;
+    assert!(memory(&radio) == original, "nor without the networks");
     Ok(())
 }
 

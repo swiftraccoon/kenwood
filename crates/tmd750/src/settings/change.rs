@@ -14,9 +14,10 @@ debug_is_message!(InvalidValue);
 
 /// What a radio does with a value that a [`Change`] has to allow.
 ///
-/// Its `Display` says what happens, and which method allows it.
+/// Its `Display` says what happens, and which method allows it. These are all
+/// that there are, so a program that asks before it allows one can have words
+/// for each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum Effect {
     /// The radio can transmit without anyone pressing PTT, or call for help.
     /// [`Change::allow_transmit`] accepts it.
@@ -25,6 +26,10 @@ pub enum Effect {
     /// has to be changed back at the radio or through another port.
     /// [`Change::allow_disconnect`] accepts it.
     Disconnects,
+    /// The operation panel can run a part of the text as a command, because it
+    /// gives the text to a shell as it is. [`Change::allow_shell_commands`]
+    /// accepts it.
+    RunsShellCommands,
 }
 
 impl fmt::Display for Effect {
@@ -37,6 +42,10 @@ impl fmt::Display for Effect {
             Self::Disconnects => {
                 "the computer can lose the radio until this is changed back at the radio; \
                  Change::allow_disconnect accepts that"
+            }
+            Self::RunsShellCommands => {
+                "the operation panel can run a part of the text as a command; \
+                 Change::allow_shell_commands accepts that"
             }
         })
     }
@@ -66,6 +75,7 @@ pub struct Change {
     pub(super) units: Option<SpeedDistance>,
     transmit: bool,
     disconnect: bool,
+    shell_commands: bool,
 }
 
 impl Change {
@@ -80,6 +90,7 @@ impl Change {
             units: parsed.units,
             transmit: false,
             disconnect: false,
+            shell_commands: false,
         })
     }
 
@@ -99,6 +110,7 @@ impl Change {
             units: None,
             transmit: false,
             disconnect: false,
+            shell_commands: false,
         })
     }
 
@@ -107,7 +119,37 @@ impl Change {
         match effect {
             Effect::Transmits => self.transmit,
             Effect::Disconnects => self.disconnect,
+            Effect::RunsShellCommands => self.shell_commands,
         }
+    }
+
+    /// Whether the change allows anything.
+    pub(super) const fn has_permission(&self) -> bool {
+        self.transmit || self.disconnect || self.shell_commands
+    }
+
+    /// The same change with the permissions of those among `permitted` that give
+    /// the same value to the same setting, while the profile `active` is in use.
+    pub(super) fn permitted_by(self, permitted: &[Self], active: Profile) -> Self {
+        permitted.iter().fold(self, |mut change, given| {
+            if given.setting == change.setting
+                && given.scope(active) == change.scope(active)
+                && given.stored == change.stored
+            {
+                change.transmit |= given.transmit;
+                change.disconnect |= given.disconnect;
+                change.shell_commands |= given.shell_commands;
+            }
+            change
+        })
+    }
+
+    /// The profile that the change goes to while `active` is in use. `None` for a
+    /// setting that holds one value for the whole radio.
+    pub(super) fn scope(&self, active: Profile) -> Option<Profile> {
+        self.setting
+            .is_per_profile()
+            .then(|| self.profile.unwrap_or(active))
     }
 
     /// The setting to change.
@@ -129,8 +171,8 @@ impl Change {
     }
 
     /// What the radio does with the new value that this change has to allow, by
-    /// [`Self::allow_transmit`] or [`Self::allow_disconnect`]. `None` for most
-    /// changes.
+    /// [`Self::allow_transmit`], [`Self::allow_disconnect`] or
+    /// [`Self::allow_shell_commands`]. `None` for most changes.
     ///
     /// Four effects depend on more than the value, and are not told here:
     ///
@@ -165,11 +207,8 @@ impl Change {
 
     /// Allow a value with which the radio can transmit by itself, such as VOX or
     /// automatic beacons, or can call for help. The documentation of each
-    /// [`Setting`] names these values; without this call they are refused before
-    /// anything is sent to the radio.
-    ///
-    /// [`TmD750::change_memory`](crate::TmD750::change_memory) refuses them in any
-    /// case.
+    /// [`Setting`] names these values; without this call they are refused, and
+    /// nothing is written.
     pub const fn allow_transmit(mut self) -> Self {
         self.transmit = true;
         self
@@ -180,17 +219,47 @@ impl Change {
     /// `Terminal Mode`, DV Data Mode and TNC Mode `KISS` at the port that the
     /// computer uses, and Bluetooth `Off` over Bluetooth. Without this call it is
     /// refused, and nothing is written.
-    ///
-    /// [`TmD750::change_memory`](crate::TmD750::change_memory) refuses them in any
-    /// case.
     pub const fn allow_disconnect(mut self) -> Self {
         self.disconnect = true;
         self
     }
 
+    /// Allow a text of which the operation panel can run a part as a command.
+    ///
+    /// The panel runs Linux, and gives the web address of a host list to a shell
+    /// as it is. This was seen with [`Setting::ReflectorHostsUrl`] on firmware
+    /// 1.02 and 1.03. [`Setting::RepeaterHostsUrl`] and the second address of each
+    /// list are treated the same.
+    ///
+    /// An address of letters, digits and `-._~:/?=%+@,` is one word to a shell and
+    /// needs no permission. With any other sign, such as a space, `;`, `&` or
+    /// `$`, it can be more. Without this call it is refused, and nothing is
+    /// written.
+    ///
+    /// Single quotes make one word of an address that has such a sign:
+    ///
+    /// ```
+    /// use kenwood_tmd750::settings::{Effect, Setting};
+    ///
+    /// let quoted = "'https://example.com/hosts.txt?list=1&sort=name'";
+    /// let change = Setting::ReflectorHostsUrl.to(quoted)?;
+    /// assert_eq!(change.effect(), Some(Effect::RunsShellCommands));
+    /// let _allowed = change.allow_shell_commands();
+    /// # Ok::<(), kenwood_tmd750::settings::InvalidValue>(())
+    /// ```
+    ///
+    /// Allow only a text whose commands you know: they have every right on the
+    /// panel.
+    pub const fn allow_shell_commands(mut self) -> Self {
+        self.shell_commands = true;
+        self
+    }
+
     /// Allow whatever the value does.
     pub(crate) const fn allow_all(self) -> Self {
-        self.allow_transmit().allow_disconnect()
+        self.allow_transmit()
+            .allow_disconnect()
+            .allow_shell_commands()
     }
 }
 

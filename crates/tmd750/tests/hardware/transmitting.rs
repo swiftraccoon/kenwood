@@ -24,7 +24,7 @@ async fn a_short_transmission_begins_and_ends() -> TestResult {
     };
     let tuning = Tuning::new(Frequency::from_mhz_str(&frequency)?, SelectableMode::Fm);
     on_a_radio_like_new("transmitting", &[], async |like_new, findings| {
-        let mut radio = like_new.connect().await?;
+        let mut radio = like_new.tm_d750.connect().await?;
         prepare(&mut radio).await?;
         let _record = radio.tune(Band::A, &tuning).await?;
         radio.set_power_level(Band::A, PowerLevel::Low).await?;
@@ -35,7 +35,7 @@ async fn a_short_transmission_begins_and_ends() -> TestResult {
         let file = like_new.folder.join("inhibited.d750");
         let off = Setting::TxInhibit.to("Off")?.allow_transmit();
         let _report = like_new.tm_d750.change_settings(file, [off]).await?;
-        let mut radio = like_new.connect().await?;
+        let mut radio = like_new.tm_d750.connect().await?;
         let on_band_b = radio.transmit_for(Band::B, SHORT).await;
         findings.holds(
             matches!(on_band_b, Err(Error::NotPttBand { .. })),

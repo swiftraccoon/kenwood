@@ -6,15 +6,16 @@ use std::time::Duration;
 
 use kenwood_tmd750::memory::dr::DrSelection;
 use kenwood_tmd750::memory::repeater_list::RepeaterListKind;
+use kenwood_tmd750::memory::{ChannelEdit, MemoryGroup};
 use kenwood_tmd750::radio::readiness::ControlHost;
-use kenwood_tmd750::settings::Settings;
 use kenwood_tmd750::transport::Interface;
 use kenwood_tmd750::types::{
-    BandControl, BandDisplay, CatMemoryChannelRecord, Frequency, MemoryChannelAddress,
-    OperatingMode, SelectableTncMode, StoredCallsign, TncMode, TuningMode,
+    BandControl, BandDisplay, CatMemoryChannelRecord, ChannelTone, ChannelTransmit, DstarCallsign,
+    Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode, ResetKind, SelectableMode,
+    SelectableTncMode, StepCount, StepDirection, TncMode, ToneCode, Tuning, TuningMode,
 };
 use kenwood_tmd750::{
-    Band, Profile, Radio, ResetKind, Setting, StartupPicture, StatusEvent, TmD750,
+    Band, Channels, Error, Profile, Radio, Setting, StartupPicture, StatusEvent, TmD750,
 };
 use kenwood_transport::Transport;
 
@@ -54,8 +55,8 @@ pub(crate) async fn dr_mode_begins_with_a_repeater<H: ControlHost>(
     let before = folder.join("vfo.d750");
     let _report = tm_d750
         .change_memory(&before, |memory| {
-            let profile = Settings::new(memory.clone())?.active_profile();
-            let callsign = StoredCallsign::new("W2AW   C")?;
+            let profile = memory.active_profile()?;
+            let callsign = DstarCallsign::with_module("W2AW", 'C')?;
             let selection = DrSelection::find(memory, RepeaterListKind::Repeater, callsign)?;
             selection.activate(memory, profile, Band::A)?;
             Ok(())
@@ -76,6 +77,77 @@ pub(crate) async fn dr_mode_begins_with_a_repeater<H: ControlHost>(
     Ok(())
 }
 
+/// A [`Tuning`] and an edit with the same values fill an empty channel in the
+/// same way, and a band uses it with its offset and its tone. The restore
+/// empties both channels.
+pub(crate) async fn a_repeater_is_stored_in_an_empty_channel<H: ControlHost>(
+    tm_d750: &mut TmD750<H>,
+    folder: &Path,
+    findings: &mut Findings,
+) -> TestResult {
+    let channels = [
+        MemoryChannelAddress::regular(41)?,
+        MemoryChannelAddress::regular(942)?,
+    ];
+    let [set, edited] = channels;
+    let empty = tm_d750
+        .change_memory(folder.join("channels.d750"), move |memory| {
+            let mut stored = Channels::read(memory)?;
+            for channel in channels {
+                stored.clear(channel);
+            }
+            stored.store(memory)?;
+            Ok(())
+        })
+        .await?;
+    findings.holds(empty.changed().is_empty(), &empty);
+
+    let frequency = Frequency::from_mhz_str("146.940")?;
+    let transmit = ChannelTransmit::Minus(OffsetFrequency::from_mhz_str("0.6")?);
+    let tone = ChannelTone::Tone(ToneCode::from_hz_str("100.0")?);
+    let repeater = Tuning::new(frequency, SelectableMode::Fm)
+        .transmit(transmit)
+        .tone(tone);
+    let edit = ChannelEdit {
+        frequency: Some(frequency),
+        transmit: Some(transmit),
+        tone: Some(tone),
+        group: Some(MemoryGroup::new(3)?),
+        ..ChannelEdit::default()
+    };
+    let before = folder.join("empty.d750");
+    let _report = tm_d750
+        .change_memory(&before, move |memory| {
+            let mut stored = Channels::read(memory)?;
+            stored.set(set, repeater)?;
+            stored.set_group(set, MemoryGroup::new(3)?)?;
+            stored.edit(edited, &edit)?;
+            stored.store(memory)?;
+            Ok(())
+        })
+        .await?;
+    let expected = CatMemoryChannelRecord::from(repeater);
+    let mut radio = tm_d750.connect().await?;
+    prepare(&mut radio).await?;
+    for channel in channels {
+        let found = radio.get_memory_channel(channel).await;
+        findings.equal(format!("channel {channel}"), found, &Some(expected.clone()));
+        radio.recall_channel(Band::A, channel).await?;
+        let tuned = radio.get_channel_record(Band::A).await;
+        findings.equal(format!("band A on {channel}"), tuned, &expected.channel);
+    }
+    radio.close().await?;
+
+    let _report = tm_d750.restore(folder.join("filled.d750"), before).await?;
+    let mut radio = tm_d750.connect().await?;
+    for channel in channels {
+        let found = radio.get_memory_channel(channel).await;
+        findings.equal(format!("channel {channel} afterwards"), found, &None);
+    }
+    radio.close().await?;
+    Ok(())
+}
+
 pub(crate) async fn a_change_is_an_event<H: ControlHost>(
     tm_d750: &mut TmD750<H>,
     _folder: &Path,
@@ -92,7 +164,7 @@ pub(crate) async fn a_change_is_an_event<H: ControlHost>(
     let reported = async {
         while let Some(event) = live.next().await {
             if event? == expected {
-                return Ok::<_, kenwood_tmd750::Error>(true);
+                return Ok::<_, Error>(true);
             }
         }
         Ok(false)
@@ -123,14 +195,15 @@ pub(crate) async fn the_position_is_read<H: ControlHost>(
     Ok(())
 }
 
-/// The next call ends the KISS mode that a stopped program has left on.
+/// The next call ends the KISS mode that a stopped program has left on. Menu
+/// 984 is afterwards as it was.
 pub(crate) async fn kiss_mode_begins_and_ends<H: ControlHost>(
     tm_d750: &mut TmD750<H>,
     folder: &Path,
     findings: &mut Findings,
 ) -> TestResult {
     let port = Setting::KissInterface.to(interface(tm_d750)?.menu_value())?;
-    let _report = tm_d750
+    let report = tm_d750
         .change_settings(folder.join("kiss.d750"), [port])
         .await?;
     let mut radio = tm_d750.connect().await?;
@@ -148,6 +221,9 @@ pub(crate) async fn kiss_mode_begins_and_ends<H: ControlHost>(
     drop(left_on);
     let tnc = tm_d750.read_status().await?.tnc();
     findings.holds(tnc.mode == TncMode::Off, format!("left on: {tnc}"));
+    let _undone = tm_d750
+        .change_settings(folder.join("no kiss.d750"), report.undo())
+        .await?;
     Ok(())
 }
 
@@ -184,6 +260,37 @@ pub(crate) async fn a_startup_picture_is_changed<H: ControlHost>(
         .await?;
     let found = tm_d750.read_startup_picture_in(profile).await?;
     findings.holds(found == old, "the old picture is not back");
+    Ok(())
+}
+
+/// A locked radio takes commands. Only a step goes nowhere, and only while the
+/// frequency is locked. The radio has the locks of a new one before and
+/// afterwards.
+pub(crate) async fn a_locked_radio_takes_commands<H: ControlHost>(
+    tm_d750: &mut TmD750<H>,
+    folder: &Path,
+    findings: &mut Findings,
+) -> TestResult {
+    for (lock, frequency_lock) in [("On", "On"), ("On", "Off"), ("Off", "On")] {
+        let what = format!("the key lock {lock}, that of the frequency {frequency_lock}");
+        let changes = [
+            Setting::KeyLock.to(lock)?,
+            Setting::KeyLockFrequency.to(frequency_lock)?,
+        ];
+        let file = folder.join(format!("before {what}.d750"));
+        let _report = tm_d750.change_settings(file, changes).await?;
+        let mut radio = tm_d750.connect().await?;
+        prepare(&mut radio).await?;
+        let stepped = radio.step(Band::A, StepDirection::Up, StepCount::ONE).await;
+        let is_locked = (lock, frequency_lock) == ("On", "On");
+        let is_expected = match &stepped {
+            Ok(_reached) => !is_locked,
+            Err(Error::StepNotApplied { .. }) => is_locked,
+            Err(_) => false,
+        };
+        findings.holds(is_expected, format!("{what}: {stepped:?}"));
+        radio.close().await?;
+    }
     Ok(())
 }
 

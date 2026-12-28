@@ -15,8 +15,9 @@
 //! often: the radio does not take the command in its present state.
 //!
 //! ```
-//! use kenwood_tmd750::types::{Band, SelectableMode};
-//! use kenwood_tmd750::{Error, ProtocolError, Radio};
+//! use kenwood_tmd750::error::ProtocolError;
+//! use kenwood_tmd750::types::SelectableMode;
+//! use kenwood_tmd750::{Band, Error, Radio};
 //! use kenwood_transport::Transport;
 //!
 //! /// Set band A to FM. This is `false` while the band is not in VFO mode.
@@ -116,6 +117,17 @@ pub enum Error {
          off and on"
     )]
     Silent,
+    /// The radio is still starting.
+    ///
+    /// The USB port of the operation panel is there some seconds before the radio
+    /// answers. For a moment it sends back what it gets then, and that is how this
+    /// is known. [`TmD750::wait_until_ready`](crate::TmD750::wait_until_ready)
+    /// waits until the radio answers.
+    #[error(
+        "the port sends back what it gets, as that of the operation panel does while the radio \
+         starts; try again in some seconds"
+    )]
+    Starting,
     /// This port of the radio is a D-STAR modem now and takes no commands.
     ///
     /// Terminal Mode
@@ -278,12 +290,6 @@ pub enum Error {
     /// method.
     #[error("the beacon method (Menu 510) is Manual, so the radio sends no beacons by itself")]
     BeaconsManual,
-    /// DV Gateway Mode (Menu 650) is not off, so programming mode was not entered.
-    #[error("DV Gateway Mode (Menu 650) is {observed} and has to be Off")]
-    GatewayNotOff {
-        /// The mode that the radio reports.
-        observed: crate::types::DvGatewayMode,
-    },
     /// The GPS receiver of the radio is off (Menu 400), so it has no position.
     #[error("the GPS receiver of the radio is off (Menu 400)")]
     GpsOff,
@@ -344,8 +350,10 @@ pub enum Error {
         /// The radio that answered.
         actual: crate::radio::Identity,
     },
-    /// The radio acknowledged a step twice, but the band is still where it was.
-    #[error("band {band} is still on {position} after a step {direction}")]
+    /// The radio acknowledged a step four times, but the band is still where it
+    /// was, as it is while the radio is locked
+    /// ([`Setting::KeyLock`](crate::Setting::KeyLock)).
+    #[error("band {band} is still on {position} after a step {direction}; is the key lock on?")]
     StepNotApplied {
         /// The band.
         band: crate::types::Band,
@@ -367,7 +375,7 @@ pub enum Error {
         release: Box<Self>,
     },
     /// This crate does not change this radio: it is not one of
-    /// [`WRITE_TARGETS`](crate::WRITE_TARGETS). Nothing was sent.
+    /// [`WRITE_TARGETS`](crate::radio::WRITE_TARGETS). Nothing was sent.
     #[error(
         "writes support only {targets}; the radio reports {actual}",
         targets = crate::radio::write_targets_list()
@@ -605,7 +613,17 @@ pub enum ValidationError {
         text: String,
     },
     /// A callsign or its memo is too long, or has a character that it cannot have.
-    #[error("callsign text {text:?} is too long or holds a byte outside its alphabet")]
+    ///
+    /// - A callsign for D-STAR has at most 8 capital letters, digits, spaces and
+    ///   `/`.
+    /// - Its memo has at most 4 printable ASCII characters, and no comma.
+    /// - A callsign for APRS has 1 to 6 capital letters and digits, and can have an
+    ///   SSID from 1 to 15, such as `N0CALL-9`.
+    #[error(
+        "{text:?} is not allowed here: a callsign for D-STAR has at most 8 capital letters, digits, \
+         spaces and slashes, its memo at most 4 ASCII characters and no comma, and a callsign for \
+         APRS 1 to 6 capital letters and digits, with an SSID from 1 to 15 or none"
+    )]
     InvalidCallsignText {
         /// The text.
         text: String,
@@ -777,10 +795,13 @@ pub enum McpError {
     )]
     RecoveryRequired,
     /// The radio left programming mode by itself, because nothing was sent for too
-    /// long; see [`SESSION_IDLE_LIMIT`](crate::radio::SESSION_IDLE_LIMIT).
+    /// long; see [`SESSION_IDLE_LIMIT`].
     ///
     /// The request that showed it changed nothing. Turn the radio off and on, or
-    /// wait [`SESSION_RESTART_TIME`](crate::radio::SESSION_RESTART_TIME).
+    /// wait [`SESSION_RESTART_TIME`].
+    ///
+    /// [`SESSION_IDLE_LIMIT`]: crate::radio::programming::SESSION_IDLE_LIMIT
+    /// [`SESSION_RESTART_TIME`]: crate::radio::programming::SESSION_RESTART_TIME
     #[error(
         "the radio gave up programming mode, because nothing was sent to it for {silence:.1?}; \
          turn the radio off and on"
@@ -929,7 +950,9 @@ pub enum McpError {
         len: usize,
     },
     /// Writing pages failed. Some of them may hold their new bytes already;
-    /// [`McpSession::journal`](crate::radio::McpSession::journal) lists them.
+    /// [`McpSession::journal`] lists them.
+    ///
+    /// [`McpSession::journal`]: crate::radio::programming::McpSession::journal
     #[error(
         "{operation} failed after possibly writing {possibly_written} page(s) \
          ({verified} verified): {source}"
@@ -937,8 +960,7 @@ pub enum McpError {
     Interrupted {
         /// What failed.
         operation: McpWriteOperation,
-        /// How many pages the [`McpSession`](crate::radio::McpSession) has begun to
-        /// write.
+        /// How many pages the session has begun to write.
         possibly_written: usize,
         /// How many of them were read back and hold the new bytes.
         verified: usize,

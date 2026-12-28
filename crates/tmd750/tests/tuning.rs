@@ -19,15 +19,16 @@ use tracing as _;
 
 use std::time::Duration;
 
+use kenwood_tmd750::error::{CommandName, ProtocolError};
+use kenwood_tmd750::protocol::cat::Response;
+use kenwood_tmd750::protocol::line::CatLine;
 use kenwood_tmd750::types::{
     CatChannelRecord, CatMemoryChannelRecord, ChannelSelector, ChannelTone, ChannelTransmit,
-    CurrentMemorySelector, Frequency, MemoryChannelAddress, OffsetFrequency, StepCount,
-    StepDirection, StepSize, Stepped, ToneCode, TransmitSetting, Tuning, UrCallsign,
+    CurrentMemorySelector, Frequency, MemoryChannelAddress, OffsetFrequency, SelectableMode,
+    StepCount, StepDirection, StepSize, Stepped, ToneCode, TransmitSetting, Tuning, UrCallsign,
     WeatherChannel,
 };
-use kenwood_tmd750::{
-    Band, CatLine, CommandName, Error, ProtocolError, Radio, Response, SelectableMode,
-};
+use kenwood_tmd750::{Band, Error, Radio};
 use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -602,11 +603,21 @@ async fn a_step_that_leads_nowhere_is_an_error() -> TestResult {
         ("FQ 0", "FQ 0,0145190000"),
         ("DW 001", "DW"),
         ("FQ 0", "FQ 0,0145190000"),
+        ("DW 001", "DW"),
+        ("FQ 0", "FQ 0,0145190000"),
+        ("DW 001", "DW"),
+        ("FQ 0", "FQ 0,0145190000"),
     ])
     .await?;
+    let started = tokio::time::Instant::now();
     nowhere(
         one.step(Band::A, StepDirection::Down, StepCount::ONE).await,
-        "band A is still on 145.190000 MHz after a step down",
+        "band A is still on 145.190000 MHz after a step down; is the key lock on?",
+    );
+    let took = started.elapsed();
+    assert!(
+        (Duration::from_millis(400)..Duration::from_millis(600)).contains(&took),
+        "longer and longer pauses, but no more than half a second: {took:?}"
     );
     one.into_transport().assert_complete();
 
@@ -621,25 +632,35 @@ async fn a_step_that_leads_nowhere_is_an_error() -> TestResult {
         ("UP 001", "UP"),
         ("MR 0", "MR 021"),
         ("FQ 0", "FQ 0,0145000000"),
+        ("UP 001", "UP"),
+        ("MR 0", "MR 021"),
+        ("FQ 0", "FQ 0,0145000000"),
+        ("UP 001", "UP"),
+        ("MR 0", "MR 021"),
+        ("FQ 0", "FQ 0,0145000000"),
     ])
     .await?;
     nowhere(
         channel
             .step(Band::A, StepDirection::Up, StepCount::new(3)?)
             .await,
-        "band A is still on channel 021 on 145.000000 MHz after a step up",
+        "band A is still on channel 021 on 145.000000 MHz after a step up; is the key lock on?",
     );
     channel.into_transport().assert_complete();
     Ok(())
 }
 
-/// The radio acknowledges a step and stays where it is: once in VFO mode, and
-/// then at the second of two channels.
+/// The radio acknowledges a step and stays where it is: three times in VFO
+/// mode, and then once at the second of two channels.
 #[tokio::test(start_paused = true)]
 async fn a_lost_step_is_sent_again() -> TestResult {
     let mut vfo = radio(&[
         ("BC", "BC 0,0"),
         ("VM 0", "VM 0,0"),
+        ("FQ 0", "FQ 0,0145190000"),
+        ("DW 007", "DW"),
+        ("FQ 0", "FQ 0,0145190000"),
+        ("DW 007", "DW"),
         ("FQ 0", "FQ 0,0145190000"),
         ("DW 007", "DW"),
         ("FQ 0", "FQ 0,0145190000"),

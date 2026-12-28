@@ -10,7 +10,8 @@
 //!
 //! `FIELD` names a field of the generated registry, `(own FIELD)` one of
 //! [`own`]. The menu is `none` for a setting without a number. The default is a
-//! list in parentheses, from PM Off to PM5, where the profiles differ.
+//! list in parentheses, from PM Off to PM5, where the profiles differ. The gate
+//! `allow_shell_commands` names no value.
 
 use kenwood_schema::CodecSpec;
 
@@ -21,7 +22,7 @@ use super::kind::{AddressRule, Field, Kind};
 use super::labels;
 use super::menu::{Menu, Section};
 use super::numbers::{Numbers, Unit};
-use super::text::{Form, Text};
+use super::text::{Form, Text, is_plain_word};
 use super::value::Value;
 use crate::memory::MenuFieldId;
 use crate::types::Profile;
@@ -46,16 +47,21 @@ pub(super) struct Spec {
 impl Spec {
     /// What the radio does with `value` that a change has to allow.
     pub(super) fn effect(&self, value: &Value) -> Option<Effect> {
-        let gate = self.gate?;
-        gate.values.contains(&value.as_str()).then_some(gate.effect)
+        match self.gate? {
+            Gate::Values(effect, values) => values.contains(&value.as_str()).then_some(effect),
+            Gate::Shell => (!is_plain_word(value.as_str())).then_some(Effect::RunsShellCommands),
+        }
     }
 }
 
 /// Values that a change has to be allowed to set.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Gate {
-    pub(super) effect: Effect,
-    pub(super) values: &'static [&'static str],
+pub(super) enum Gate {
+    /// These values have the effect.
+    Values(Effect, &'static [&'static str]),
+    /// The operation panel puts the text into a command line. Every text but a
+    /// [plain word](is_plain_word) can be a command there.
+    Shell,
 }
 
 /// Fields that the generated registry does not have, or has with fewer values.
@@ -111,6 +117,11 @@ mod own {
         MY_CALLSIGN_6 MY_CALLSIGN_6_MEMO 5;
     }
 
+    pub(super) const KEY_LOCK: FieldDescriptor = per_profile(
+        "radio.KeyLock",
+        0x5_0000,
+        CodecSpec::Byte { min: 0, max: 1 },
+    );
     pub(super) const MY_CALLSIGN_SELECT: FieldDescriptor = per_profile(
         "dv.MyCallsignSelect",
         MY_CALLSIGN_SELECTION_ADDRESS,
@@ -414,24 +425,30 @@ macro_rules! gate {
         None
     };
     ((allow_transmit $($value:literal)+)) => {
-        Some(Gate {
-            effect: Effect::Transmits,
-            values: &[$($value),+],
-        })
+        Some(Gate::Values(Effect::Transmits, &[$($value),+]))
     };
     ((allow_disconnect $($value:literal)+)) => {
-        Some(Gate {
-            effect: Effect::Disconnects,
-            values: &[$($value),+],
-        })
+        Some(Gate::Values(Effect::Disconnects, &[$($value),+]))
+    };
+    ((allow_shell_commands)) => {
+        Some(Gate::Shell)
     };
 }
 
 macro_rules! gate_text {
-    (()) => {
+    ($kind:tt ()) => {
         ""
     };
-    (($method:ident $first:literal $($value:literal)*)) => {
+    // No change can hold such an address, only the memory.
+    ((text(Server $($rule:tt)*)) (allow_shell_commands)) => {
+        " A restore leaves out an address with other signs than a server can have, \
+         because the operation panel may run a part of it as a command."
+    };
+    ($kind:tt (allow_shell_commands)) => {
+        " Needs [`Change::allow_shell_commands`](crate::settings::Change::allow_shell_commands) \
+         for other signs than letters, digits and `-._~:/?=%+@,`."
+    };
+    ($kind:tt ($method:ident $first:literal $($value:literal)*)) => {
         concat!(
             " Needs [`Change::", stringify!($method), "`](crate::settings::Change::",
             stringify!($method), ") for `", $first, "`" $(, ", `", $value, "`")*, "."
@@ -454,11 +471,11 @@ macro_rules! settings {
         $(#[doc = $about:literal])+
         $($name:ident $label:literal $field:tt),+
         => $menu:tt $kind:ident $(($($rule:tt)*))? $(default $default:tt)?
-        $(needs $permission:ident for $($gated:literal)+)?;
+        $(needs $permission:ident $(for $($gated:literal)+)?)?;
     )+)+) => {
         settings! { @ $($(
             $section ($($about)+) $menu ($kind $(($($rule)*))?)
-            ($($default)?) ($($permission $($gated)+)?)
+            ($($default)?) ($($permission $($($gated)+)?)?)
             $($name $label $field),+;
         )+)+ }
     };
@@ -476,7 +493,7 @@ macro_rules! settings {
             $($(
                 #[doc = concat!(
                     about!($about), "\n\n", menu_text!($menu $label), " Accepts ",
-                    accepted_text!($kind), ".", default_text!($default), gate_text!($gate),
+                    accepted_text!($kind), ".", default_text!($default), gate_text!($kind $gate),
                 )]
                 $name,
             )+)+
@@ -536,8 +553,8 @@ settings! {
         => none switch default "Off";
 
     /// What the MONITOR key does. SQL Off opens the squelch and ignores CTCSS
-    /// and DCS, CTCSS/DCS Off only ignores CTCSS and DCS. MONITOR has to be
-    /// assigned to a PF key (Menus 940 to 946).
+    /// and DCS, CTCSS/DCS Off only ignores CTCSS and DCS, not the digital code
+    /// squelch. MONITOR has to be assigned to a PF key (Menus 940 to 946).
     MonitorType "Monitor Type" RADIO_MONITOR_TYPE
         => "106" choice(MONITOR_TYPES) default "SQL Off";
 
@@ -662,7 +679,7 @@ settings! {
         => "137" choice(WEATHER_SCAN_TIMES) default "Off";
 
     /// Selects the repeater shift that belongs to the frequency tuned in VFO
-    /// mode.
+    /// mode. It does nothing while reverse is on.
     AutoOffset "Auto Offset" RADIO_AUTO_OFFSET
         => "141" switch default "On";
 
@@ -771,9 +788,10 @@ settings! {
     GroupLink30 "Group Link 30" RADIO_GROUP_LINK_29
         => "203" group_link default "Not Linked";
 
-    /// Keeps changes made at the radio in the active profile when another is
-    /// recalled or the radio is turned off. While it is off, such changes are
-    /// lost. PM Off has no such choice.
+    /// Keeps in the active profile what is changed at the radio or by a command.
+    /// While it is off, such a change is lost when another profile is recalled or
+    /// the radio starts again, as it does after programming mode. A change made in
+    /// programming mode stays. PM Off has no such choice.
     PmAutoStore "Auto PM Store" PM_PM_AUTO_STORE
         => "240" switch default "On";
 
@@ -1130,13 +1148,15 @@ settings! {
         => none switch default "Off" needs allow_transmit for "On";
 
     /// The time between beacons with the method Auto, and the shortest time
-    /// between them with the method PTT. 0.2 and 0.5 min load the APRS network; the
-    /// radio asks before it takes them.
+    /// between them with the method PTT. Menu 512 makes it longer for a station
+    /// that does not move. 0.2 and 0.5 min load the APRS network; the radio asks
+    /// before it takes them.
     AprsBeaconInterval "APRS Beacon Initial Interval" APRS_BEACON_TX_INTERVAL
         => "511" choice(BEACON_INTERVALS) default "1 min";
 
     /// Sends automatic beacons less and less often while the position does not
-    /// change, down to one in 32 minutes.
+    /// change: 1, 2, 4, 8 and 16 minutes after one another, and then every 32
+    /// minutes. A longer interval of Menu 511 goes before a shorter one of these.
     AprsBeaconDecay "APRS Beacon Decay Algorithm" APRS_BEACON_TX_DECAY
         => "512" switch default "On";
 
@@ -1362,7 +1382,9 @@ settings! {
         => "560" text(Message, 0 ..= 32, "at most 32 ASCII characters, none of them {, | or ~") default "";
 
     /// Answers APRS messages to this station with the text of Menu 564, if they
-    /// ask for an acknowledgment. An empty text answers nothing.
+    /// ask for an acknowledgment. An empty text answers nothing. The radio puts
+    /// AA: before the text. Messages that come while it waits to answer (Menu
+    /// 563) get one answer together.
     AprsAutoReply "APRS Auto Reply" APRS_AUTO_REPLY_ON_OFF
         => "561" switch default "Off" needs allow_transmit for "On";
 
@@ -1371,8 +1393,9 @@ settings! {
     AprsAutoReplyTo "APRS Auto Reply To" APRS_AUTO_REPLY_TARGET_CALL
         => "562" text(Recipient, 0 ..= 9, "a callsign, the start of one followed by an asterisk, an asterisk, or nothing") default "*";
 
-    /// How long the radio waits before it answers. Using the radio meanwhile
-    /// cancels the answer.
+    /// How long the radio waits before it answers. Pressing a key or turning the
+    /// dial meanwhile cancels the answer, and so does a step up or down by
+    /// command. Other commands do not.
     AprsAutoReplyDelay "APRS Auto Reply Delay Time" APRS_AUTO_REPLY_DELAY_TIME
         => "563" choice(REPLY_DELAYS) default "10 sec";
 
@@ -1467,7 +1490,8 @@ settings! {
         => "591" text(Callsign, 0 ..= 6, "at most 6 letters and digits, with an SSID or without, such as TEST or TEST-1") default "";
 
     /// Sends packets with a tone that tells others this station is in range. RX
-    /// Only listens for the tone without sending it.
+    /// Only listens for the tone without sending it. On goes before the tone and
+    /// the code that the data band has itself, and sends no tone at 9600 bps.
     AprsVoiceAlert "APRS Voice Alert" APRS_VOICE_ALERT_ON_OFF
         => "592" choice(VOICE_ALERTS) default "Off";
 
@@ -1572,7 +1596,8 @@ settings! {
         => "61A" choice(DV_AUTO_REPLIES) default "Off"
         needs allow_transmit for "On" "On (Voice)";
 
-    /// Sends this station's position along with voice.
+    /// Sends this station's position along with voice. If My Position (Menu 401)
+    /// is GPS, the latest one goes out again and again while the station talks.
     DvGpsInfoInFrame "DV GPS Info in Frame" DV_GPS_INFO_IN_FRAME_GPS_DATA_TX
         => "630" switch default "Off";
 
@@ -1606,7 +1631,8 @@ settings! {
         => "631" switch default "Off";
 
     /// Sends the position with voice in the APRS format, with the callsign, icon
-    /// and status text of APRS. No other sentence is sent then.
+    /// and status text of APRS. Without a callsign for APRS (Menu 500) it has the
+    /// one for D-STAR. No other sentence is sent then.
     DvGpsSentenceAprs "DV GPS Sentence APRS" DV_SENTENCE_GPS_DATA_TX_APRS
         => "631" switch default "Off";
 
@@ -1621,6 +1647,7 @@ settings! {
 
     /// For which received calls the caller is shown in a window: none, all,
     /// those that the digital squelch lets through, or those to this station.
+    /// With Off, one line shows the callsign.
     DvDisplayMethod "DV RX Display Method" DV_DISPLAY_METHOD_RX_NOTIFICATION
         => "640" choice(DISPLAY_METHODS) default "All";
 
@@ -1724,12 +1751,14 @@ settings! {
     /// XRF and XLX reflectors.
     ReflectorHostsUrl "Reflector Hosts URL" DV_REFLECTOR_HOSTS_URL_LIST_0_URL
         => none text(Url, 0 ..= 96, "a web address of at most 96 characters")
-        default "https://www.kenwood.com/jp/products/amateur/mobile/image/xlx_hostfile.txt";
+        default "https://www.kenwood.com/jp/products/amateur/mobile/image/xlx_hostfile.txt"
+        needs allow_shell_commands;
 
     /// The second web address of the list of reflectors, for a list of another
     /// source. The radio uses it when Reflector Hosts URL Number is 2.
     ReflectorHostsUrl2 "Reflector Hosts URL 2" (own REFLECTOR_HOSTS_URL_2)
-        => none text(Url, 0 ..= 96, "a web address of at most 96 characters") default "";
+        => none text(Url, 0 ..= 96, "a web address of at most 96 characters") default ""
+        needs allow_shell_commands;
 
     /// Whether Terminal Mode works with a reflector or with a repeater. The
     /// repeater one always uses the USB port of the panel.
@@ -1770,12 +1799,14 @@ settings! {
     /// uses.
     RepeaterHostsUrl "Repeater Hosts URL" DV_AUTO_UPDATE_URL_LIST_0_URL
         => none text(Url, 0 ..= 96, "a web address of at most 96 characters")
-        default "https://www.kenwood.com/jp/products/amateur/mobile/image/DPlus_Hosts.txt";
+        default "https://www.kenwood.com/jp/products/amateur/mobile/image/DPlus_Hosts.txt"
+        needs allow_shell_commands;
 
     /// The second web address of the list of repeaters, for a list of another
     /// source. The radio uses it when Repeater Hosts URL Number is 2.
     RepeaterHostsUrl2 "Repeater Hosts URL 2" (own REPEATER_HOSTS_URL_2)
-        => none text(Url, 0 ..= 96, "a web address of at most 96 characters") default "";
+        => none text(Url, 0 ..= 96, "a web address of at most 96 characters") default ""
+        needs allow_shell_commands;
 
     [IpNetwork]
 
@@ -1823,7 +1854,8 @@ settings! {
         => "900" level(8) default "Level 8";
 
     /// Raises the brightness by two levels for about 5 seconds when the radio is
-    /// used or transmits.
+    /// used or transmits. Level 8 is the brightest, so set LCD Brightness (Menu
+    /// 900) to Level 6 or less.
     AutoBrightness "Auto Brightness" RADIO_AUTO_BRIGHTNESS
         => "901" switch default "Off";
 
@@ -1994,16 +2026,24 @@ settings! {
     /// The time server that sets the clock. The menu of the radio shows the
     /// default when it is empty.
     NtpServer "NTP Server Address" RADIO_NTP_SERVER_ADDRESS
-        => "952" text(Server, 0 ..= 50, "a host name or address of at most 50 characters") default "time.nist.gov";
+        => "952" text(Server, 0 ..= 50, "a host name or address of at most 50 characters") default "time.nist.gov"
+        needs allow_shell_commands;
 
-    /// Makes the key lock block the keys of the panel. The controls, the power key
-    /// and the microphone still work. At least one lock type has to stay on. This
-    /// does not lock the keys: that is done at the radio, by holding F.
-    LockKeys "Keys Lock Type: Key Lock" RADIO_KEY_LOCK_TYPE_KEY_LOCK
+    /// Locks the radio, so that nobody changes something by accident. Menu 960 says
+    /// what this locks. PTT and commands still work, but a step up or down by
+    /// command only if the frequency is not locked. At the radio: hold F, which
+    /// also unlocks it.
+    KeyLock "Key Lock" (own KEY_LOCK)
+        => none switch default "Off";
+
+    /// Whether the key lock is for the keys of the panel. The controls, the power
+    /// key and the microphone still work. At least one lock type has to stay on.
+    KeyLockKeys "Keys Lock Type: Key Lock" RADIO_KEY_LOCK_TYPE_KEY_LOCK
         => "960" switch default "On";
 
-    /// Makes the key lock block changes of the frequency and the channel.
-    LockFrequency "Keys Lock Type: Frequency Lock" RADIO_KEY_LOCK_TYPE_FREQUENCY_LOCK
+    /// Whether the key lock is for changes of the frequency and the channel at the
+    /// radio.
+    KeyLockFrequency "Keys Lock Type: Frequency Lock" RADIO_KEY_LOCK_TYPE_FREQUENCY_LOCK
         => "960" switch default "On";
 
     /// Keeps the keypad from sending DTMF tones during a transmission.
@@ -2047,8 +2087,9 @@ settings! {
         => "980" choice(USB_FUNCTIONS) default "COM+AF In/Out"
         needs allow_disconnect for "Mass Storage";
 
-    /// What USB audio on the main unit carries: received audio, or audio to and
-    /// from the external data band.
+    /// What the main unit carries as a sound device of the computer: what both
+    /// bands receive (AF), or the sound from and to the external data band of Menu
+    /// 987 (Ext. Data). The USB port of the panel has no sound.
     UsbAudioInOut "USB Audio In/Out" RADIO_USB_AUDIO_IN_OUT
         => "981" choice(USB_AUDIO_MODES) default "Off";
 

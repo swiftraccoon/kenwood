@@ -11,7 +11,7 @@ use super::terminal::{changed, version};
 use super::*;
 use crate::memory::StartupPicture;
 use crate::settings::PlanError;
-use crate::tm_d750::simulator::{BLUETOOTH_PAUSE, KISS};
+use crate::tm_d750::simulator::{BLUETOOTH_ANSWERS, BLUETOOTH_PAUSE, KISS};
 use crate::types::DvGatewayMode;
 
 type TestError = Box<dyn std::error::Error>;
@@ -117,6 +117,25 @@ async fn a_call_returns_when_the_radio_can_answer_again() -> TestResult {
         returned + BLUETOOTH_PAUSE,
         "only the pause between two connections"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paired_radio_that_starts_is_waited_for() -> TestResult {
+    let minute = Duration::from_secs(60);
+    let mut radio = paired(&[])?;
+    radio.host().machine().restart();
+    let _identity = radio.wait_until_ready(minute).await?;
+    assert_eq!(radio.host().now(), BLUETOOTH_ANSWERS);
+
+    set_fault(&radio, Fault::OutOfReach);
+    let error = failed(radio.wait_until_ready(minute).await)?;
+    assert!(
+        matches!(error.failure(), Failure::Bluetooth { .. }),
+        "{error}"
+    );
+    let waited = radio.host().now().saturating_sub(BLUETOOTH_ANSWERS);
+    assert!((60..100).contains(&waited.as_secs()), "{waited:?}");
     Ok(())
 }
 

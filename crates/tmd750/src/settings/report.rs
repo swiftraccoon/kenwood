@@ -52,10 +52,10 @@ impl ChangeReport {
 
     /// The changes that put the old values back.
     ///
-    /// An old value that needs [`Change::allow_transmit`] or
-    /// [`Change::allow_disconnect`] needs it here too. An old value that is
-    /// [not recognized](super::Value::is_recognized) is left out: only a backup
-    /// holds it.
+    /// An old value that
+    /// [needs a permission](super#values-that-need-a-permission) needs it here too.
+    /// An old value that is [not recognized](super::Value::is_recognized) is left
+    /// out: only a backup holds it.
     #[must_use]
     pub fn undo(&self) -> Vec<Change> {
         self.undo.clone()
@@ -125,12 +125,11 @@ impl RestoreReport {
     /// [`Difference::before`] is the radio's and [`Difference::after`] the
     /// file's.
     ///
-    /// These decide what the radio transmits by itself, how it connects to other
-    /// devices, when it turns itself off and which profile is in use.
-    /// [`Difference::to_change`] makes a change of each for
+    /// [`memory::restore`](crate::memory::restore#what-is-restored) tells which
+    /// these are. [`Difference::to_change`] makes a change of each for
     /// [`TmD750::change_settings`](crate::TmD750::change_settings); a value that
-    /// needs [`Change::allow_transmit`] or [`Change::allow_disconnect`] needs it
-    /// there too.
+    /// [needs a permission](super#values-that-need-a-permission) needs it there
+    /// too.
     #[must_use]
     pub fn kept(&self) -> &[Difference] {
         &self.kept

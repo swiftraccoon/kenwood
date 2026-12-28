@@ -22,11 +22,11 @@ use tracing as _;
 use std::collections::BTreeMap;
 
 use kenwood_schema::{CodecSpec, Endian, FieldCodec, StringEncoding};
-use kenwood_tmd750::MenuAssignment;
 use kenwood_tmd750::memory::{
     MCP_D750_MENU_FIELDS, MCP_D750_PROGRAM_VERSION, MCP_D750_SCHEMA_VERSION,
     MCP_D750_SOURCE_SHA256, MenuField, MenuFieldId,
 };
+use kenwood_tmd750::radio::menu::MenuAssignment;
 use kenwood_tmd750::types::{IMAGE_LENGTH, PROFILE_STRIDE, Profile};
 use mcp_d75_extract::{
     Address, Codec, Domain, EnumOption, FieldCategory, Manifest, Menu, RecordEntry, Role,

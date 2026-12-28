@@ -17,13 +17,14 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_tmd750::error::SettingName;
+use kenwood_tmd750::error::{CommandName, McpError, ProtocolError, SettingName, ValidationError};
+use kenwood_tmd750::protocol::cat::Response;
+use kenwood_tmd750::protocol::line::CatLine;
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header, NAK};
-use kenwood_tmd750::radio::Radio;
-use kenwood_tmd750::{
-    Address, Band, CommandName, DvGatewayMode, Error, McpError, OperatingMode, Page, ProtocolError,
-    Region, Response, SelectableMode, ValidationError,
+use kenwood_tmd750::types::{
+    Address, DvGatewayMode, OperatingMode, Page, Region, ResetKind, SelectableMode,
 };
+use kenwood_tmd750::{Band, Error, Radio};
 use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -786,8 +787,6 @@ async fn data_connector_band_and_speed_are_read_and_set() -> TestResult {
 
 #[tokio::test]
 async fn a_caller_written_line_passes_the_write_gate_and_returns_its_reply() -> TestResult {
-    use kenwood_tmd750::CatLine;
-
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
     mock.expect(b"EB\r", b"EB 1\r");
@@ -822,8 +821,6 @@ async fn a_caller_written_line_passes_the_write_gate_and_returns_its_reply() -> 
 
 #[tokio::test]
 async fn resets_and_caller_written_lines_are_never_sent_to_other_firmware() -> TestResult {
-    use kenwood_tmd750::{CatLine, ResetKind};
-
     let mut mock = MockTransport::new();
     scripted_identity(&mut mock);
     let mut radio = Radio::new(mock);

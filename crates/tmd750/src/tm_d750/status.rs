@@ -83,7 +83,9 @@ impl<H: ControlHost> TmD750<H> {
     /// call it sends the data of its receiver to the port that Menu 982
     /// ([`Setting::GpsOutputInterface`]) names. This tries the connection in use
     /// first, and then the other USB ports of the radio that are connected. No data
-    /// within five seconds means that it is the wrong one.
+    /// within five seconds means that it is the wrong one. To follow the position,
+    /// [`connect`](Self::connect) and use
+    /// [`Radio::read_position`](crate::Radio::read_position).
     ///
     /// ```no_run
     /// use kenwood_tmd750::TmD750;
@@ -110,7 +112,9 @@ impl<H: ControlHost> TmD750<H> {
         let (radio, _identity) = self.open(ControlStage::Commands).await?;
         let (mut radio, mut fix) = self.position_over(radio).await?;
         if matches!(fix, Err(Error::NoGpsData { .. })) {
-            let mut others = self.others_of(&mut radio, Interface::MainUnitUsb).await;
+            let others = self.others_of(&mut radio, Interface::MainUnitUsb).await;
+            // Without other ports, the error stays the one that names the menu.
+            let mut others = others.unwrap_or_default();
             while let Err(error @ Error::NoGpsData { .. }) = fix {
                 self.close(radio.into_transport()).await?;
                 let next = self.open_next(&mut others).await?;

@@ -76,7 +76,7 @@ impl Frequency {
     ///
     /// assert_eq!(Frequency::from_mhz_str("145.190")?.as_hz(), 145_190_000);
     /// assert!(Frequency::from_mhz_str("145.190 MHz").is_err());
-    /// # Ok::<(), kenwood_tmd750::ValidationError>(())
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
     /// ```
     ///
     /// It may have up to six digits after the point, but no sign, unit or other
@@ -112,7 +112,7 @@ impl Frequency {
     /// let entered = Frequency::from_mhz_str("118.016")?;
     /// assert_eq!(entered.rounded_to(StepSize::Hz8330).to_string(), "118.016670 MHz");
     /// assert_eq!(entered.rounded_to(StepSize::Hz5000).to_string(), "118.015000 MHz");
-    /// # Ok::<(), kenwood_tmd750::ValidationError>(())
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
     /// ```
     #[must_use]
     pub const fn rounded_to(self, step: StepSize) -> Self {
@@ -354,7 +354,7 @@ impl StepSize {
     ///
     /// let channel = Frequency::from_mhz_str("446.00625")?;
     /// assert_eq!(StepSize::for_frequency(channel), Some(StepSize::Hz6250));
-    /// # Ok::<(), kenwood_tmd750::ValidationError>(())
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
     /// ```
     #[must_use]
     pub fn for_frequency(frequency: Frequency) -> Option<Self> {

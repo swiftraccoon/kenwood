@@ -23,11 +23,10 @@ use std::fmt::Debug;
 use std::future::pending;
 use std::time::Duration;
 
+use kenwood_tmd750::error::{AckStage, McpError, ProtocolError, TimeoutOperation};
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header, NAK};
-use kenwood_tmd750::radio::Radio;
-use kenwood_tmd750::{
-    AckStage, Address, Error, McpError, Page, ProtocolError, Region, TimeoutOperation,
-};
+use kenwood_tmd750::types::{Address, Page, Region};
+use kenwood_tmd750::{Error, Radio};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 use tokio::time::timeout;
 

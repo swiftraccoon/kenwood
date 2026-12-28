@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::memory::{encode_text, is_gateway_callsign_text};
-use crate::types::AprsCallsign;
+use crate::types::{AprsCallsign, RESERVED_MODULES};
 
 /// The text a setting accepts.
 ///
@@ -61,7 +61,8 @@ pub(super) enum Form {
     GatewayCallsign,
     /// A host name or address.
     Server,
-    /// A web address.
+    /// A web address, or printable ASCII with a sign that is no
+    /// [`is_address_byte`].
     Url,
 }
 
@@ -148,9 +149,6 @@ impl Text {
 
 impl Form {
     /// Whether the menu of the radio can have stored nonempty `text` in this form.
-    ///
-    /// The menu also takes an address with other signs than [`is_address_byte`]
-    /// has. The radio cannot use such an address, so it is not passed on.
     fn holds(self, text: &str) -> bool {
         match self {
             Self::Memo => Self::Latin.accepts(text),
@@ -168,8 +166,8 @@ impl Form {
                 text.split(',').count() <= MOST_CODES
                     && self.accepts(text.strip_prefix(',').unwrap_or(text))
             }
-            Self::GatewayOwnCallsign | Self::Server => self.accepts(text.trim_end_matches(' ')),
-            Self::Url => text.bytes().all(is_address_byte),
+            Self::GatewayOwnCallsign => self.accepts(text.trim_end_matches(' ')),
+            Self::Url => Self::Ascii.accepts(text),
             _ => self.accepts(text),
         }
     }
@@ -207,11 +205,12 @@ impl Form {
                 .all(|byte| is_letter_or_digit(byte) || matches!(byte, b' ' | b'/')),
             Self::GatewayOwnCallsign => is_gateway_callsign_text(text),
             Self::GatewayCallsign => is_gateway_callsign(text),
-            Self::Server => text.bytes().all(is_address_byte),
-            Self::Url => ["http://", "https://"]
+            Self::Server => is_plain_word(text),
+            Self::Url if text.bytes().all(is_address_byte) => ["http://", "https://"]
                 .into_iter()
                 .filter_map(|scheme| text.strip_prefix(scheme))
-                .any(|rest| !rest.is_empty() && rest.bytes().all(is_address_byte)),
+                .any(|rest| !rest.is_empty()),
+            Self::Url => Self::Ascii.accepts(text),
         }
     }
 }
@@ -257,14 +256,21 @@ fn is_gateway_callsign(text: &str) -> bool {
         return false;
     };
     let base = callsign.trim_end();
-    letter.len() == 1
-        && letter.bytes().all(|byte| byte.is_ascii_uppercase())
-        && !["G", "I", "S"].contains(&letter)
+    matches!(letter.as_bytes(), [byte] if byte.is_ascii_uppercase() && !RESERVED_MODULES.contains(byte))
         && !base.is_empty()
         && base.bytes().all(is_letter_or_digit)
 }
 
-/// The characters of an address the radio can use without quoting it.
+/// Whether a shell takes `text` for one word, or none, and passes it on as it
+/// is, and the program that gets it does not take it for an option. Spaces at
+/// its end change nothing.
+pub(super) fn is_plain_word(text: &str) -> bool {
+    let word = text.trim_end_matches(' ');
+    !word.starts_with(['-', '~']) && word.bytes().all(is_address_byte)
+}
+
+/// The characters of an address that a shell leaves as they are inside a word.
+/// A `?` stays, too, unless the word fits the path of a file.
 const fn is_address_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
@@ -500,8 +506,13 @@ mod tests {
             ),
             (
                 rule(Form::Url, 0, 96),
-                &["example.com/hosts.txt", "http://"],
-                &["http://a/b;c", "http://a/b?c&d", "http://a -O b"],
+                &[
+                    "example.com/hosts.txt",
+                    "http://",
+                    "http://a/b;c ",
+                    "a -O b",
+                ],
+                &["http://a/\u{e9}", "http://a\nb"],
             ),
             (rule(Form::Callsign, 1, 9), &[], &["", "N0CALL ", "N0CALLS"]),
             (rule(Form::Name, 0, 8), &[" \u{fc} "], &["a\u{fffd}b"]),
@@ -516,38 +527,65 @@ mod tests {
         }
     }
 
+    /// Texts with a sign that means something else to a shell.
+    const SHELL_TEXTS: [&str; 11] = [
+        "time server",
+        "a;b",
+        "a|b",
+        "$(a)",
+        "`a`",
+        "a&b",
+        "'a'",
+        "\"a\"",
+        "a>b",
+        "a\\b",
+        "a*",
+    ];
+
+    /// Texts with a sign that means something else at their beginning.
+    const LEADING: [&str; 2] = ["-Ka", "~a"];
+
     #[test]
-    fn addresses_hold_nothing_that_needs_quoting() {
-        check(
-            rule(Form::Server, 0, 64),
-            &[
-                ("time.nist.gov", "time.nist.gov"),
-                ("192.0.2.1:8080", "192.0.2.1:8080"),
-            ],
-            &[
-                "time server",
-                "a;b",
-                "a|b",
-                "$(a)",
-                "`a`",
-                "a&b",
-                "'a'",
-                "a>b",
-            ],
-        );
+    fn a_plain_word_means_nothing_else_to_a_shell() {
+        let no_ascii = ["a\u{e9}", "a\u{fffd}", "a\nb"];
+        let others = SHELL_TEXTS.into_iter().chain(LEADING).chain(no_ascii);
+        for text in others.chain([" a"]) {
+            assert!(!is_plain_word(text), "{text:?}");
+        }
+        for text in ["", "  ", "a ", "https://a.b/c?d=e%20f,g+h@i", "a_b-c~d"] {
+            assert!(is_plain_word(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_is_a_plain_word() {
+        let servers = ["time.nist.gov", "192.0.2.1:8080"].map(|text| (text, text));
+        let refused = [&SHELL_TEXTS[..], &LEADING].concat();
+        check(rule(Form::Server, 0, 64), &servers, &refused);
+    }
+
+    /// An address without its scheme is a mistake. A text with other signs than
+    /// an address has can only be meant for a shell.
+    #[test]
+    fn a_web_address_begins_with_its_scheme() {
+        let shell_texts = SHELL_TEXTS.map(|text| (text, text));
+        check(rule(Form::Url, 1, 96), &shell_texts, &LEADING);
         check(
             rule(Form::Url, 1, 96),
-            &[(
-                " https://example.com/hosts.txt?v=1 ",
-                "https://example.com/hosts.txt?v=1",
-            )],
+            &[
+                (
+                    " https://example.com/hosts.txt?v=1 ",
+                    "https://example.com/hosts.txt?v=1",
+                ),
+                (" 'http://a/b?c&d' ", "'http://a/b?c&d'"),
+            ],
             &[
                 "",
                 "example.com",
                 "ftp://example.com",
                 "https://",
-                "http://a/b;c",
-                "http://a b",
+                "http://a/\u{e9}",
+                "'http://a\n'",
             ],
         );
     }

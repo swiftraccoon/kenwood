@@ -1,11 +1,14 @@
 //! Tuning a band, from every state that it can be in.
 
+use kenwood_tmd750::error::ProtocolError;
+use kenwood_tmd750::protocol::cat::Response;
 use kenwood_tmd750::protocol::line::CatLine;
 use kenwood_tmd750::types::{
-    Band, CatChannelRecord, ChannelTone, ChannelTransmit, DcsCode, Frequency, OffsetFrequency,
-    OperatingMode, SelectableMode, StepDirection, StepSize, ToneCode, Tuning, TuningMode,
+    Band, CatChannelRecord, ChannelTone, ChannelTransmit, DcsCode, Frequency, MemoryChannelAddress,
+    OffsetFrequency, OperatingMode, SelectableMode, StepDirection, StepSize, ToneCode, Tuning,
+    TuningMode,
 };
-use kenwood_tmd750::{Error, ProtocolError, Radio, Response};
+use kenwood_tmd750::{Error, Radio};
 use kenwood_transport::Transport;
 
 use super::commands::BANDS;
@@ -212,6 +215,42 @@ pub(crate) async fn offset_tone_and_reverse_are_set_in_vfo_mode<T: Transport>(
             }
         }
         radio.set_tuning_mode(band, TuningMode::Vfo).await?;
+    }
+    Ok(())
+}
+
+/// What `[M>V]` does at the radio: the record of a channel goes to the VFO.
+/// Only a channel can transmit on a frequency of its own.
+pub(crate) async fn a_channel_is_copied_to_the_vfo<T: Transport>(
+    radio: &mut Radio<T>,
+    findings: &mut Findings,
+) -> TestResult {
+    let channel = MemoryChannelAddress::regular(21)?;
+    let minus = ChannelTransmit::Minus(OffsetFrequency::new(600_000)?);
+    let tone = ChannelTone::Tone(ToneCode::new(12)?);
+    let split = ChannelTransmit::Split(Frequency::new(446_000_000)?);
+    for tuning in [
+        fm(146_940_000)?.transmit(minus).tone(tone),
+        fm(146_520_000)?.transmit(split),
+    ] {
+        let _kept = radio.write_memory_channel(channel, tuning).await?;
+        for band in BANDS {
+            let what = format!("band {band}, {:?}", tuning.transmit);
+            let _in_another_range = radio.tune(band, &fm(440_000_000)?).await?;
+            radio.recall_channel(band, channel).await?;
+            let mut record = radio.get_channel_record(band).await?;
+            radio.set_tuning_mode(band, TuningMode::Vfo).await?;
+            if tuning.transmit == split {
+                let refused = radio.set_channel_record(band, &record).await;
+                let is_refused = matches!(refused, Err(Error::SplitNeedsChannel { .. }));
+                findings.holds(is_refused, format!("{what}: {refused:?}"));
+                record.set_transmit(ChannelTransmit::Simplex);
+            }
+            let kept = radio.set_channel_record(band, &record).await;
+            findings.equal(&what, kept, &record);
+            findings.equal(&what, radio.get_frequency(band).await, &tuning.frequency);
+            findings.equal(&what, radio.get_tuning_mode(band).await, &TuningMode::Vfo);
+        }
     }
     Ok(())
 }

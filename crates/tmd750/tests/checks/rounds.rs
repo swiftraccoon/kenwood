@@ -153,7 +153,7 @@ pub(crate) fn plan(
 
 /// Whether the radio holds the wanted value, which may be a number without its
 /// unit.
-pub(crate) fn is_held(found: &Value, wanted: &Value) -> bool {
+fn is_held(found: &Value, wanted: &Value) -> bool {
     let is_same_number =
         wanted.unit().is_none() && wanted.number().is_some() && wanted.number() == found.number();
     found == wanted || is_same_number

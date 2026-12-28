@@ -22,6 +22,7 @@
 //! | change settings of a radio | [`Setting::to`] and [`TmD750::change_settings`](crate::TmD750::change_settings) |
 //! | read what is set in a `.d750` file | [`Settings::from_d750`] |
 //! | see what changes would do | [`Settings::plan`] |
+//! | see what was changed since the radio was new | [`Settings::differences_from_defaults`] |
 //! | compare two radios or files | [`Settings::differences`] |
 //! | see whether a port takes commands, and what else it is used for | [`Settings::port_taken_by`], [`Settings::port_use`] |
 //! | find a setting by a part of its name | [`Setting::matching`] |
@@ -59,24 +60,37 @@
 //! [`Change::in_profile`] names another. [`Setting::is_per_profile`] is false
 //! for the few settings that hold one value for the whole radio.
 //!
-//! # What a change cannot do
+//! # Settings that exclude one another
 //!
-//! Everything here is checked before anything is written:
+//! Priority Scan and the weather alert cannot both be on, for example.
+//! [`PlanError::Rule`] says what has to hold, before anything is written. Such
+//! a condition counts when one of its settings is changed; a radio that breaks
+//! it already can be changed elsewhere.
 //!
-//! - Some settings exclude one another, and [`PlanError::Rule`] says what has
-//!   to hold. Priority Scan and the weather alert cannot both be on, for
-//!   example. Such a condition counts when one of its settings is changed; a
-//!   radio that breaks it already can be changed elsewhere.
-//! - A value with which the radio can transmit without anyone pressing PTT, or
-//!   call for help, is refused unless [`Change::allow_transmit`] accepts it.
-//!   The documentation of a [`Setting`] names these values.
-//! - USB Function Mass Storage and Terminal Mode can take the port that the
-//!   computer uses away from commands. So can DV Data Mode when Menu 985 names
-//!   that port, KISS mode when Menu 984 does, and Bluetooth Off for a computer
-//!   that uses Bluetooth. They are refused unless [`Change::allow_disconnect`]
-//!   accepts them.
-//!   [`Settings::port_taken_by`] tells whether a port takes commands with these
-//!   settings.
+//! # Values that need a permission
+//!
+//! These are refused, before anything is written, unless the change allows
+//! them:
+//!
+//! | What the value can do | Allow it with |
+//! |---|---|
+//! | The radio transmits without anyone pressing PTT, or calls for help: VOX, automatic beacons | [`Change::allow_transmit`] |
+//! | The computer loses the radio: USB Function Mass Storage, Terminal Mode | [`Change::allow_disconnect`] |
+//! | The operation panel runs a part of the text as a command: the address of a host list with `;` in it | [`Change::allow_shell_commands`] |
+//!
+//! [`Change::effect`] tells which one a change needs, and the documentation of
+//! a [`Setting`] names the values.
+//!
+//! - [`TmD750::change_settings`](crate::TmD750::change_settings) and
+//!   [`Configuration::change_settings`](crate::memory::Configuration::change_settings)
+//!   take the permission with the change.
+//! - Recalling a profile that holds such a value needs it too, for the change
+//!   of [`Setting::ActiveProfile`].
+//! - [`TmD750::restore`](crate::TmD750::restore) takes none. The radio keeps
+//!   its own value, and [`RestoreReport::kept`] lists the setting.
+//!
+//! [`Settings::port_taken_by`] tells whether a port takes commands with these
+//! settings.
 //!
 //! # Other connections
 //!
@@ -86,15 +100,19 @@
 //! [`Radio::set_settings`](crate::Radio::set_settings). For the others, read
 //! [`Settings::pages`] in a programming session, work out the changes with
 //! [`Settings::plan`], and give [`Plan::replacements`] to
-//! [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages).
-//! When the settings come from an earlier session or a file, give it
-//! [`Plan::guarded_replacements`] instead: it then refuses the plan if the
-//! radio was changed since in a way that matters.
+//! [`McpSession::compare_exchange_pages`]. When the settings come from an
+//! earlier session or a file, give it [`Plan::guarded_replacements`] instead:
+//! it then refuses the plan if the radio was changed since in a way that
+//! matters.
 //!
 //! # What is not a setting
 //!
 //! Memory channels, lists, recordings and the files of the microSD cards are no
-//! settings. [`Menu::access`] tells how the library reaches such a menu.
+//! settings. [`Menu::access`] tells how the library reaches such a menu, and
+//! [`radio`](crate::radio#what-only-the-radio-can-do) lists what needs the keys
+//! of the radio.
+//!
+//! [`McpSession::compare_exchange_pages`]: crate::radio::programming::McpSession::compare_exchange_pages
 
 // The settings table uses `label_text!`, which `labels!` defines, so the module
 // is declared before `catalog`.

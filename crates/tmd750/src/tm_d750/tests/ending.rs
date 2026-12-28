@@ -119,6 +119,26 @@ async fn a_call_that_is_dropped_in_the_last_wait_is_waited_for() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_a_dropped_call_has_restarted_can_be_waited_for() -> TestResult {
+    let folder = Folder::new()?;
+    for (number, timeout) in [Duration::from_secs(60), Duration::ZERO]
+        .into_iter()
+        .enumerate()
+    {
+        let mut radio = fresh()?;
+        let backup = folder.file(&format!("{number}.d750"));
+        drop_a_change(&mut radio, &backup, SessionStep::Restarting).await?;
+        let waited = radio.wait_until_ready(timeout).await;
+        assert_eq!(waited.is_ok(), !timeout.is_zero(), "{waited:?}");
+
+        // Without a wait of its own, the next call waits as before.
+        assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+        assert_eq!(radio.host().now(), MAIN_UNIT_IS_BACK, "{timeout:?}");
+    }
+    Ok(())
+}
+
 /// The task of a dropped call ends with its runtime, in the middle of a
 /// session.
 #[test]

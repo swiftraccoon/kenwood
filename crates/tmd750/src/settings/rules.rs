@@ -28,7 +28,7 @@ const DV_GPS_SENTENCES: [Setting; 7] = [
 ];
 
 /// The lock types of Menu 960.
-const LOCK_TYPES: [Setting; 2] = [Setting::LockKeys, Setting::LockFrequency];
+const LOCK_TYPES: [Setting; 2] = [Setting::KeyLockKeys, Setting::KeyLockFrequency];
 
 /// The frequency ranges of band A.
 const BAND_A: [Setting; 4] = [

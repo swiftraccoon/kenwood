@@ -201,7 +201,7 @@ impl fmt::Display for ShiftDirection {
 /// let channel = MemoryChannelAddress::regular(21)?;
 /// assert_eq!(channel.to_string(), "021");
 /// assert!(MemoryChannelAddress::regular(1000).is_err());
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 ///
 /// A command has three characters for it, which each variant shows.

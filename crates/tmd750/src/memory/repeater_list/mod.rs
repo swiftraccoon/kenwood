@@ -346,18 +346,17 @@ impl RepeaterList {
         found.map(|(_, record)| record)
     }
 
-    /// The records whose [position](RepeaterRecord::position) is known, the nearest
-    /// to `here` first.
+    /// The records whose [position](RepeaterRecord::position) is known, the
+    /// nearest to `here` first.
     ///
-    /// At the radio this is the choice Nearby Repeaters of `FROM`, which has at most
-    /// 20 of them within 160 km. This puts band A in DR mode with the nearest
+    /// At the radio this is the choice Nearby Repeaters of `FROM`, which has at
+    /// most 20 of them within 160 km. This puts band A in DR mode with the nearest
     /// repeater that it can use:
     ///
     /// ```no_run
-    /// use kenwood_tmd750::TmD750;
     /// use kenwood_tmd750::memory::dr::DrSelection;
     /// use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
-    /// use kenwood_tmd750::types::{Band, Profile};
+    /// use kenwood_tmd750::{Band, TmD750};
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut radio = TmD750::find()?;
@@ -365,12 +364,13 @@ impl RepeaterList {
     /// let report = radio
     ///     .change_memory("before.d750", move |memory| {
     ///         let list = RepeaterList::read(memory, RepeaterListKind::Repeater)?;
+    ///         let profile = memory.active_profile()?;
     ///         let mut nearest = list.nearest_to(here).into_iter();
     ///         // An analog one, or one on a frequency that band A does not receive, is
     ///         // refused and changes nothing.
     ///         let used = nearest.find(|near| {
     ///             let repeater = DrSelection::new(near.slot);
-    ///             repeater.activate(memory, Profile::PmOff, Band::A).is_ok()
+    ///             repeater.activate(memory, profile, Band::A).is_ok()
     ///         });
     ///         let used = used.ok_or("no repeater for band A")?;
     ///         Ok((used.record.callsign(), used.kilometers))

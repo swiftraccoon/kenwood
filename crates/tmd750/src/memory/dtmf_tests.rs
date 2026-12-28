@@ -1,6 +1,6 @@
 use super::*;
-use crate::PageReplacement;
 use crate::memory::configuration::fixture::{filled, standard};
+use crate::radio::programming::PageReplacement;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

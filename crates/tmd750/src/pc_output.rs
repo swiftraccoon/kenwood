@@ -29,6 +29,8 @@ use nmea_codec::Sentence;
 /// [`Radio::set_gps_sentences`] (Menu 405) chooses the sentences of the
 /// receiver. They have the talker `GP` when [`Setting::GpsSatelliteInfoOutput`]
 /// (Menu 404) is "GPS", and otherwise the receiver's own, `GN` for example.
+/// [`Radio::read_position`](crate::Radio::read_position) makes a position of
+/// them, and so does a [`FixReader`](nmea_codec::FixReader).
 ///
 /// # D-STAR data
 ///

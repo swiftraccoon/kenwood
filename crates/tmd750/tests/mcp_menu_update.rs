@@ -20,10 +20,10 @@ use tracing as _;
 use std::future::ready;
 
 use kenwood_tmd750::protocol::mcp::{ACK, Header, regions};
-use kenwood_tmd750::{
-    Configuration, FirmwareIdentity, Identity, MenuAssignment, MenuUpdatePlan, Page,
-    PageReplacement, Profile, Radio, RadioModel, RadioType, Region,
-};
+use kenwood_tmd750::radio::menu::{MenuAssignment, MenuUpdatePlan};
+use kenwood_tmd750::radio::programming::PageReplacement;
+use kenwood_tmd750::types::{FirmwareIdentity, Page, RadioModel, RadioType, Region};
+use kenwood_tmd750::{Configuration, Identity, Profile, Radio};
 use kenwood_transport::MockTransport;
 
 type TestError = Box<dyn std::error::Error>;

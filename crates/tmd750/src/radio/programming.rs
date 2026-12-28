@@ -6,7 +6,8 @@
 //! [`McpSession::exit`] ends it:
 //!
 //! ```rust,no_run
-//! use kenwood_tmd750::{Error, Page, Radio};
+//! use kenwood_tmd750::types::Page;
+//! use kenwood_tmd750::{Error, Radio};
 //! use kenwood_transport::Transport;
 //!
 //! async fn read<T: Transport>(mut radio: Radio<T>, page: Page) -> Result<Vec<u8>, Error> {
@@ -84,6 +85,7 @@
 //! In all these cases turn the radio off and on if it does not answer commands
 //! again. Otherwise it starts again by itself after [`SESSION_RESTART_TIME`].
 
+pub use super::session::SessionExit;
 pub use compare_exchange::{McpCompareExchangeReport, PageReplacement};
 pub use exchange::{ANSWER_LIMIT, LONE_ACK_ANSWER_TIME, PAGE_ANSWER_TIME};
 pub use idle::{KEEP_ALIVE_INTERVAL, SESSION_IDLE_LIMIT, SESSION_RESTART_TIME};
@@ -95,7 +97,6 @@ use exchange::ROUND;
 use std::time::Duration;
 
 use super::receive::{Wait, discarded, is_dv_data};
-use super::session::SessionExit;
 use super::{Progress, Radio};
 use crate::error::{Error, McpError, ProtocolError, TimeoutOperation};
 use crate::memory::Configuration;

@@ -38,9 +38,11 @@ use kenwood_tmd750::memory::{
 
 /// The stored text of one repeater-list name.
 type RepeaterName = StoredText<REPEATER_TEXT_SIZE>;
+use kenwood_tmd750::Identity;
 use kenwood_tmd750::protocol::cat::{Command, Response};
 use kenwood_tmd750::protocol::mcp::regions::{menu_regions, writable_page_for};
 use kenwood_tmd750::protocol::mcp::{BytePatch, Header, HeaderCommand, PagePatch};
+use kenwood_tmd750::radio::menu::{MenuAssignment, MenuUpdateError, MenuUpdatePlan};
 use kenwood_tmd750::types::{
     Address, AmHighCut, AprsCallsign, BacklightControl, Band, BandControl, BandDisplay,
     BeaconMethod, CHANNEL_NAME_SIZE, CatChannelRecord, CatMemoryChannelRecord, ChannelModeBits,
@@ -48,12 +50,11 @@ use kenwood_tmd750::types::{
     DigitalCode, DigitalSquelch, DstarCallsignEntry, DstarCallsignText, DstarSlot,
     FirmwareIdentity, Frequency, GpsSettings, IMAGE_LENGTH, IMAGE_LENGTH_U32, MemoryChannelAddress,
     MyPositionSelection, NmeaSentences, OffsetFrequency, OperatingMode, PacketDataRate, Page,
-    PowerLevel, Profile, RadioType, Region, RepeaterRoute, SelectableMode, ShiftDirection,
-    SquelchLevel, StepSize, StoredCallsign, StoredChannel, StoredChannelFlag, StoredMode,
-    StoredTone, ToneCode, ToneMode, TransmitSetting, Tuning, TuningMode, VoxDelay, VoxGain,
-    WIRE_DIGITS, WeatherChannel,
+    PowerLevel, Profile, RadioModel, RadioType, Region, RepeaterRoute, SelectableMode,
+    ShiftDirection, SquelchLevel, StepSize, StoredCallsign, StoredChannel, StoredChannelFlag,
+    StoredMode, StoredTone, ToneCode, ToneMode, TransmitSetting, Tuning, TuningMode, VoxDelay,
+    VoxGain, WIRE_DIGITS, WeatherChannel,
 };
-use kenwood_tmd750::{Identity, MenuAssignment, MenuUpdateError, MenuUpdatePlan, RadioModel};
 
 /// Convert any debug-printable error into a `TestCaseError` so `?` can be used
 /// inside `proptest!` blocks.
@@ -1083,7 +1084,7 @@ proptest! {
             .map_err(to_test_err)?;
         let diff = earlier.diff(&later).map_err(to_test_err)?;
         prop_assert_eq!(diff.compared_pages(), 1_138);
-        prop_assert_eq!(diff.compared_bytes(), 289_962, "every standard byte is compared");
+        prop_assert_eq!(diff.compared_bytes(), 289_968, "every standard byte is compared");
         let actual: Vec<(u32, u8, u8)> = diff
             .pages()
             .iter()

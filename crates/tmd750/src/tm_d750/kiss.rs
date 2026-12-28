@@ -61,9 +61,12 @@ impl<H: ControlHost> TmD750<H> {
             if !matches!(error, Error::KissOnOtherPort) {
                 return Err(self.kiss_failed(wrong, error).await);
             }
-            let mut untried = match others.take() {
-                Some(untried) => untried,
-                None => self.others_of(&mut wrong, Interface::MainUnitUsb).await,
+            let mut untried = if let Some(untried) = others.take() {
+                untried
+            } else {
+                let others = self.others_of(&mut wrong, Interface::MainUnitUsb).await;
+                // Without other ports, the error stays the one that names the menu.
+                others.unwrap_or_default()
             };
             self.close(wrong.into_transport()).await?;
             let Some((_port, next)) = self.open_next(&mut untried).await? else {

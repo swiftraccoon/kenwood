@@ -1,24 +1,4 @@
 //! What a backup holds only when it is asked for.
-//!
-//! A standard backup has the settings, the channels and the lists that a user
-//! edits. The rest is named with a [`MemoryPart`]:
-//!
-//! ```no_run
-//! use kenwood_tmd750::TmD750;
-//! use kenwood_tmd750::memory::MemoryPart;
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let parts = [MemoryPart::AccessPoints, MemoryPart::PositionMemory];
-//! let mut radio = TmD750::find()?;
-//! let _saved = radio.back_up_with("whole.d750", &parts).await?;
-//! // Later, to put it all back:
-//! let report = radio
-//!     .restore_with("before.d750", "whole.d750", &parts)
-//!     .await?;
-//! println!("{report}");
-//! # Ok(())
-//! # }
-//! ```
 
 use std::fmt;
 
@@ -35,6 +15,25 @@ use crate::types::{Page, Profile, Region};
 mod tests;
 
 /// A part of the memory that a backup has only on request.
+///
+/// A standard backup has the settings, the channels and the lists that a user
+/// edits. This names the rest:
+///
+/// ```no_run
+/// use kenwood_tmd750::{MemoryPart, TmD750};
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let parts = [MemoryPart::AccessPoints, MemoryPart::PositionMemory];
+/// let mut radio = TmD750::find()?;
+/// let _saved = radio.back_up_with("whole.d750", &parts).await?;
+/// // Later, to put it all back:
+/// let report = radio
+///     .restore_with("before.d750", "whole.d750", &parts)
+///     .await?;
+/// println!("{report}");
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// `Display` names it as in a sentence: `the position memory`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

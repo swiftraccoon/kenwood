@@ -22,7 +22,7 @@ mod tests;
 /// firmware 1.02 and 1.03 running in an emulator. A radio did not answer a
 /// request that came 1.2 seconds after the last one.
 ///
-/// [`McpError::SessionExpired`]: crate::McpError::SessionExpired
+/// [`McpError::SessionExpired`]: crate::error::McpError::SessionExpired
 pub const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(1);
 
 /// How long after it gave up a session the radio starts again by itself.
@@ -61,7 +61,7 @@ impl<T: Transport> McpSession<'_, T> {
     ///
     /// ```
     /// # async fn save<T: kenwood_transport::Transport>(
-    /// #     session: &mut kenwood_tmd750::radio::McpSession<'_, T>,
+    /// #     session: &mut kenwood_tmd750::radio::programming::McpSession<'_, T>,
     /// #     bytes: Vec<u8>,
     /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let save = tokio::task::spawn_blocking(move || std::fs::write("pages.bin", bytes));

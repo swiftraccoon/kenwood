@@ -9,6 +9,7 @@ use crate::file::{D750File, D750Layout, UnreadFill};
 use crate::memory::{AccessPointList, Channels, ChannelsError, ConfigurationError, NotRead};
 use crate::protocol::channel::parse_memory_channel;
 use crate::protocol::mcp::regions::REFUSED;
+use crate::settings::Difference;
 use crate::tm_d750::simulator::MAIN_UNIT_IS_BACK;
 use crate::types::{MemoryChannelAddress, Region};
 
@@ -26,7 +27,7 @@ const RECORD: &str = "040,0223500000,0001600000,8,8,1,0,0,1,0,0,0,2,20,20,050,0,
 fn store_channel(memory: &mut Configuration, address: MemoryChannelAddress) -> ChangeResult<()> {
     let (_address, record) = parse_memory_channel(RECORD)?;
     let mut channels = Channels::read(memory)?;
-    channels.set(address, &record)?;
+    channels.set(address, record)?;
     channels.store(memory)?;
     Ok(())
 }
@@ -188,6 +189,13 @@ async fn the_error_of_the_function_arrives_as_it_was() -> TestResult {
         matches!(source, crate::memory::AccessPointError::NotRead(_)),
         "what the list said: {source}"
     );
+    let Failure::Change(own) = error.into_failure() else {
+        return Err("it failed for another reason".into());
+    };
+    assert!(
+        own.is::<crate::memory::AccessPointError>(),
+        "a program can take it out: {own}"
+    );
     let _settings = radio.read_settings().await?;
     Ok(())
 }
@@ -318,6 +326,142 @@ async fn a_profile_is_copied_with_the_texts_that_the_radio_stored() -> TestResul
     );
     let _report = radio.restore(folder.file("between.d750"), &backup).await?;
     assert!(memory(&radio) == original, "every byte is back");
+    Ok(())
+}
+
+/// The default of TX Inhibit is Off, and the radio can transmit then.
+#[tokio::test]
+async fn a_profile_is_reset_once_it_may_transmit() -> TestResult {
+    let folder = Folder::new()?;
+    let changed = [
+        Setting::Beep.to("Off")?.in_profile(Profile::Pm3),
+        Setting::PowerOnMessage.to("HI")?.in_profile(Profile::Pm3),
+    ];
+    let inhibit = Setting::TxInhibit.to("On")?.in_profile(Profile::Pm3);
+    let mut radio = with(&[changed.as_slice(), &[inhibit]].concat())?;
+    let reset = |memory: &mut Configuration| Ok(memory.reset_profile(Profile::Pm3)?);
+    let original = memory(&radio);
+
+    let refused = failed(radio.change_memory(folder.file("a.d750"), reset).await)?;
+    assert!(
+        refused.to_string().contains("TX Inhibit"),
+        "the setting that is in the way: {refused}"
+    );
+    assert!(memory(&radio) == original, "nothing was written");
+
+    let off = Setting::TxInhibit.to("Off")?.in_profile(Profile::Pm3);
+    let report = radio
+        .change_memory(folder.file("b.d750"), move |memory| {
+            memory.reset_profile(Profile::Pm3)?;
+            memory.change_settings([off.allow_transmit()])?;
+            Ok(())
+        })
+        .await?;
+    let changed: Vec<String> = report.changed().iter().map(ToString::to_string).collect();
+    assert_eq!(
+        changed,
+        [
+            "Menu 110 TX Inhibit in PM3: On -> Off",
+            "Menu 902 Power-on Message in PM3: \"HI\" -> \"PM 3\"",
+            "Menu 920 Beep in PM3: Off -> On",
+        ]
+    );
+    Ok(())
+}
+
+/// The permission is for one setting, profile and value, and it does not matter
+/// what stored the value.
+#[tokio::test]
+async fn a_copied_value_is_allowed_by_a_change_to_it() -> TestResult {
+    let folder = Folder::new()?;
+    let vox = Setting::Vox.to("On (AF)")?;
+    let address = Setting::ReflectorHostsUrl.to("'http://example.com/a?b&c'")?;
+    let mut radio = with(&[vox.clone(), address.clone()])?;
+    let original = memory(&radio);
+    let elsewhere = vox.clone().in_profile(Profile::Pm2).allow_all();
+    let other_value = Setting::Vox.to("Off")?.in_profile(Profile::Pm3).allow_all();
+    let [vox, address] = [vox, address].map(|change| change.in_profile(Profile::Pm3));
+    // Each of them with the permissions of the others.
+    let vox_for_others = vox.clone().allow_disconnect().allow_shell_commands();
+    let address_for_others = address.clone().allow_disconnect().allow_transmit();
+    let (vox, address) = (vox.allow_transmit(), address.allow_shell_commands());
+    for (number, allowed, refused) in [
+        (0, vec![], "allow_transmit"),
+        (1, vec![vox.clone()], "allow_shell_commands"),
+        (2, vec![address.clone(), elsewhere], "allow_transmit"),
+        (3, vec![address.clone(), other_value], "allow_transmit"),
+        (4, vec![address.clone(), vox_for_others], "allow_transmit"),
+        (
+            5,
+            vec![vox.clone(), address_for_others],
+            "allow_shell_commands",
+        ),
+    ] {
+        let change = move |memory: &mut Configuration| {
+            memory.copy_profile(Profile::PmOff, Profile::Pm3)?;
+            memory.change_settings(allowed)?;
+            memory.copy_profile(Profile::PmOff, Profile::Pm3)?;
+            Ok(())
+        };
+        let backup = folder.file(&format!("{number}.d750"));
+        let error = failed(radio.change_memory(backup, change).await)?;
+        assert!(error.to_string().contains(refused), "{number}: {error}");
+        assert!(memory(&radio) == original, "{number}: {error}");
+    }
+
+    // Two calls add up, and each may come before or after the copy.
+    let report = radio
+        .change_memory(folder.file("both.d750"), move |memory| {
+            memory.change_settings([vox])?;
+            memory.copy_profile(Profile::PmOff, Profile::Pm3)?;
+            memory.change_settings([address])?;
+            Ok(())
+        })
+        .await?;
+    let changed: Vec<Setting> = report.changed().iter().map(Difference::setting).collect();
+    let expected = [
+        Setting::Vox,
+        Setting::ReflectorHostsUrl,
+        Setting::PowerOnMessage,
+    ];
+    assert_eq!(changed, expected, "{report}");
+    Ok(())
+}
+
+/// Both modes take the port of the main unit, which this computer uses. Only
+/// the call knows that DV Data Mode does.
+#[tokio::test]
+async fn the_port_in_use_is_given_away_when_that_is_allowed() -> TestResult {
+    let folder = Folder::new()?;
+    let data = vec![Setting::DvDataMode.to("On")?.allow_transmit()];
+    let terminal = vec![
+        Setting::DvGatewayInterface.to("USB (Main Unit)")?,
+        Setting::DvGatewayMode.to("Terminal Mode")?,
+    ];
+    for (name, changes) in [("data", data), ("terminal", terminal)] {
+        let mut radio = fresh()?;
+        let original = memory(&radio);
+        let allowed: Vec<Change> = changes
+            .iter()
+            .cloned()
+            .map(Change::allow_disconnect)
+            .collect();
+        let backup = folder.file(name);
+        let change = move |memory: &mut Configuration| Ok(memory.change_settings(changes)?);
+        let error = failed(radio.change_memory(&backup, change).await)?;
+        assert!(error.to_string().contains("allow_disconnect"), "{error}");
+        assert!(memory(&radio) == original, "{name}: {error}");
+
+        let count = allowed.len();
+        let steps_seen = watch(&mut radio);
+        let change = move |memory: &mut Configuration| Ok(memory.change_settings(allowed)?);
+        let report = radio.change_memory(&backup, change).await?;
+        assert_eq!(report.changed().len(), count, "{name}: {report}");
+        assert!(
+            !taken(&steps_seen).contains(&SessionStep::Restarting),
+            "{name}: it does not wait for a port that takes no commands"
+        );
+    }
     Ok(())
 }
 

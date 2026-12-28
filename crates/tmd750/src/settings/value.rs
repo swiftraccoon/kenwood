@@ -45,6 +45,9 @@ impl Value {
     }
 
     /// Whether the value is `On`.
+    ///
+    /// A switch is `On` for every stored byte but 0. The menu of the radio shows
+    /// some switches as Off when the byte is neither 0 nor 1.
     #[must_use]
     pub fn is_on(&self) -> bool {
         !self.free && self.text == "On"

@@ -8,11 +8,14 @@ use super::fixture::{filled, identity, standard, whole};
 use super::*;
 use crate::file::{D750Header, D750Layout};
 use crate::memory::rx_history::RxHistory;
+use crate::memory::vfo::{VfoBand, VfoMemory};
 use crate::protocol::mcp::regions::{
     ACCESS_POINT_LIST, APRS_MESSAGES, APRS_STATIONS, PAIRED_DEVICE_LIST, POSITION_MEMORY,
     startup_picture, writable_regions,
 };
-use crate::types::{FirmwareIdentity, PROFILE_STRIDE, RadioModel, RadioType};
+use crate::settings::fixture::factory;
+use crate::settings::{Setting, Settings};
+use crate::types::{Band, FirmwareIdentity, RadioModel, TuningMode};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -233,13 +236,12 @@ fn what_an_import_would_overwrite_is_named() -> TestResult {
 
     let standard = missing(&menu_regions())?;
     assert_eq!(
-        standard.get(..6).ok_or("the parts before the profiles")?,
+        standard.get(..5).ok_or("the first missing parts")?,
         [
             (6, 8),
             (0x4_C000, 0x4_CD00),
             (0x4_CF00, 0x4_D400),
             (0x4_DD00, 0x4_E000),
-            (0x5_0000, 0x5_0001),
             (0x5_1100, 0x5_1400),
         ],
         "a standard backup"
@@ -338,17 +340,23 @@ fn a_field_that_was_not_read_is_neither_shown_nor_changed() -> TestResult {
     Ok(())
 }
 
-/// A profile has 8,192 bytes. The first one is the key lock, which no program
-/// can write, and the third one says whether the profile shows its start-up
-/// picture.
-#[test]
-fn a_profile_is_copied_without_its_picture_and_its_key_lock() -> TestResult {
-    let mut before = whole(0)?;
+/// The whole memory, with other bytes in each profile, and in a part of the
+/// pictures.
+fn with_different_profiles() -> Result<Configuration, Box<dyn std::error::Error>> {
+    let mut memory = whole(0)?;
     for region in [0x5_0000..0x5_C000, 0x6_0000..0x7_0000] {
         for address in region {
-            before.put(address, &[u8::try_from(address * 7 % 251)?])?;
+            memory.put(address, &[u8::try_from(address * 7 % 251)?])?;
         }
     }
+    Ok(memory)
+}
+
+/// A profile has 8,192 bytes. The first one is the key lock, and the third one
+/// says whether the profile shows its start-up picture.
+#[test]
+fn a_profile_is_copied_without_its_picture_and_its_key_lock() -> TestResult {
+    let before = with_different_profiles()?;
     for (from, to) in [
         (Profile::PmOff, Profile::Pm3),
         (Profile::Pm5, Profile::PmOff),
@@ -361,8 +369,9 @@ fn a_profile_is_copied_without_its_picture_and_its_key_lock() -> TestResult {
             let source = region.offset_by(from.offset())?;
             expected.put(region.start() + to.offset(), before.bytes(source)?)?;
         }
-        let shows_picture = 0x5_0002 + to.offset();
-        expected.put(shows_picture, before.stored(shows_picture, 1)?)?;
+        for own in [0x5_0000, 0x5_0002].map(|own| own + to.offset()) {
+            expected.put(own, before.stored(own, 1)?)?;
+        }
         assert!(after == expected, "{from} to {to}: the bytes");
 
         let pages = before.replacements(&after)?;
@@ -396,6 +405,117 @@ fn a_profile_that_was_not_read_is_not_copied() -> TestResult {
 }
 
 #[test]
+fn a_reset_profile_has_the_default_of_every_setting() -> TestResult {
+    let factory = factory()?;
+    for profile in Profile::ALL {
+        let mut memory = factory.configuration().clone();
+        for region in profile_menu(profile) {
+            memory.bytes_mut(region)?.fill(0x31);
+        }
+        memory.reset_profile(profile)?;
+        let settings = Settings::new(memory)?;
+        for setting in Setting::ALL
+            .iter()
+            .copied()
+            .filter(|setting| setting.is_per_profile())
+        {
+            let default = match setting {
+                Setting::TimeZone => Some("UTC-05:00"),
+                Setting::SpeedDistanceUnits => Some("mi/h, mile"),
+                Setting::AltitudeRainUnits => Some("feet, inch"),
+                Setting::TemperatureUnit => Some("\u{b0}F"),
+                _ => setting.factory_default_in(profile),
+            };
+            let default = setting.to(default.ok_or("no default")?)?;
+            let (held, wanted) = (settings.get_in(setting, profile), default.value());
+            // A default is written without a unit where the unit is a setting.
+            let same_number = wanted.unit().is_none()
+                && wanted.number().is_some()
+                && wanted.number() == held.number();
+            assert!(
+                held == *wanted || same_number,
+                "{setting} in {profile}: {held} in place of {wanted}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reset_changes_one_profile_and_nothing_else() -> TestResult {
+    let before = with_different_profiles()?;
+    for profile in Profile::ALL {
+        let mut after = before.clone();
+        after.reset_profile(profile)?;
+        let mut expected = before.clone();
+        for region in profile_menu(profile) {
+            assert_ne!(after.bytes(region)?, before.bytes(region)?, "{profile}");
+            expected.put(region.start(), after.bytes(region)?)?;
+        }
+        assert!(after == expected, "{profile}: only its settings");
+
+        let vfo = VfoMemory::read(&after, profile)?;
+        for (band, megahertz) in [(Band::A, 144), (Band::B, 440)] {
+            assert_eq!(vfo.tuning_mode(band), TuningMode::Vfo, "{profile} {band}");
+            assert_eq!(
+                vfo.in_use(band).receive_frequency.as_hz(),
+                megahertz * 1_000_000,
+                "{profile} {band}"
+            );
+            assert_eq!(
+                vfo.in_use(band),
+                vfo.band(vfo.selected(band)).record(),
+                "{profile} {band}: its VFO band"
+            );
+        }
+        for band in VfoBand::ALL {
+            let limits = vfo.band(band).limits();
+            assert_eq!(
+                (limits.lower_mhz(), limits.upper_mhz() + 1),
+                band.range_mhz(),
+                "{profile}: the whole range of {band:?}"
+            );
+        }
+        let again = after.clone();
+        after.reset_profile(profile)?;
+        assert!(after == again, "{profile}: a second reset");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_profile_is_reset_only_with_all_its_bytes_and_known_defaults() -> TestResult {
+    let mut memory = filled(&profile_menu(Profile::Pm1), 1)?;
+    let before = memory.clone();
+    let [missing, ..] = profile_menu(Profile::Pm2);
+    assert_eq!(
+        memory.reset_profile(Profile::Pm2),
+        Err(ConfigurationError::NotRead(NotRead { region: missing })),
+        "a profile that was not read"
+    );
+    assert_eq!(memory, before, "nothing is changed");
+    memory.reset_profile(Profile::Pm1)?;
+
+    let pages: Vec<(Page, Vec<u8>)> = before
+        .pages()
+        .map(|(page, bytes)| (page, bytes.to_vec()))
+        .collect();
+    let mut european = Configuration::from_pages(other_identity("1.03", "E,2,1")?, pages)?;
+    let before = european.clone();
+    let refused = european.reset_profile(Profile::Pm1);
+    assert_eq!(
+        refused.map_err(|error| error.to_string()),
+        Err(
+            "the defaults of a radio of type E,2,1 are not known, only those of type K,2,1"
+                .to_owned()
+        ),
+        "another market"
+    );
+    assert_eq!(european, before, "nothing is changed");
+    Ok(())
+}
+
+#[test]
 fn the_pages_to_write_are_those_with_a_changed_byte() -> TestResult {
     let before = whole(0x11)?;
     assert_eq!(before.replacements(&before)?, [], "nothing changed");
@@ -406,7 +526,7 @@ fn the_pages_to_write_are_those_with_a_changed_byte() -> TestResult {
         56,
         0x4_9300,
         0x4_93FF,
-        327_681,
+        327_680,
         327_935,
         1_929_215 - 102_400,
     ];
@@ -423,7 +543,7 @@ fn the_pages_to_write_are_those_with_a_changed_byte() -> TestResult {
             page(8, 40)?,
             page(56, 200)?,
             page(0x4_9300, 256)?,
-            page(327_681, 255)?,
+            page(327_680, 256)?,
             page(1_826_560, 256)?,
         ],
         "each page once, in address order"
@@ -554,19 +674,19 @@ fn a_comparison_names_every_changed_byte() -> TestResult {
     let before = standard(0x11)?;
     let same = before.diff(&before)?;
     assert_eq!(same.compared_pages(), 1_138, "the pages of a backup");
-    assert_eq!(same.compared_bytes(), 289_962, "the bytes of a backup");
+    assert_eq!(same.compared_bytes(), 289_968, "the bytes of a backup");
     assert_eq!(same.changed_bytes(), 0, "nothing changed");
     assert_eq!(same.pages(), [], "nor did a page");
 
     let mut after = before.clone();
-    let addresses = [8, 47, 56, 327_681, 327_935, 376_319];
+    let addresses = [8, 47, 56, 327_680, 327_935, 376_319];
     for address in addresses.into_iter().rev() {
         after.put(address, &[0x22])?;
     }
     for (earlier, later, old, new) in [(&before, &after, 0x11, 0x22), (&after, &before, 0x22, 0x11)]
     {
         let diff = earlier.diff(later)?;
-        assert_eq!(diff.compared_bytes(), 289_962, "all bytes are compared");
+        assert_eq!(diff.compared_bytes(), 289_968, "all bytes are compared");
         assert_eq!(diff.changed_bytes(), addresses.len(), "six bytes differ");
         assert_eq!(diff.pages().len(), 4, "in four pages");
         let changes: Vec<ChangedByte> = diff
@@ -604,7 +724,7 @@ fn a_comparison_names_every_changed_byte() -> TestResult {
 fn a_comparison_looks_at_the_first_and_the_last_byte_of_each_page() -> TestResult {
     let diff = standard(0)?.diff(&standard(255)?)?;
     assert_eq!(diff.pages().len(), 1_138, "every page changed");
-    assert_eq!(diff.changed_bytes(), 289_962, "every byte changed");
+    assert_eq!(diff.changed_bytes(), 289_968, "every byte changed");
     for changed in diff.pages() {
         let addresses = || changed.changes().iter().map(|change| change.address());
         assert_eq!(addresses().count(), changed.page().len(), "{changed:?}");

@@ -21,7 +21,7 @@
 //!
 //! The protocol also has an answer to `R` with `Z` and one byte, for a page
 //! whose bytes are all equal. Firmware 1.02 does not send it, but
-//! [`McpSession`](crate::radio::McpSession) takes it.
+//! [`McpSession`](crate::radio::programming::McpSession) takes it.
 
 use std::collections::BTreeMap;
 
@@ -100,7 +100,7 @@ impl From<HeaderCommand> for u8 {
 ///
 /// ```
 /// use kenwood_tmd750::protocol::mcp::{Header, HeaderCommand};
-/// use kenwood_tmd750::{Address, Page};
+/// use kenwood_tmd750::types::{Address, Page};
 ///
 /// let page = Page::new(Address::new(512)?, 256)?;
 /// let header = Header::new(HeaderCommand::Read, page);
@@ -253,7 +253,7 @@ impl BytePatch {
 ///
 /// ```
 /// use kenwood_tmd750::protocol::mcp::{BytePatch, PagePatch};
-/// use kenwood_tmd750::{Address, Page};
+/// use kenwood_tmd750::types::{Address, Page};
 ///
 /// let page = Page::new(Address::new(512)?, 256)?;
 /// let patch = PagePatch::new(page, vec![BytePatch::new(3, 0x0F, 0x05)?])?;
@@ -412,9 +412,10 @@ pub mod regions {
     /// read.
     pub(crate) const SMALLEST_PAGE: Page = Page::const_new(480, 32);
 
-    /// The settings of PM Off.
+    /// The settings of PM Off. The official program leaves out the first byte,
+    /// which is the key lock.
     const PROFILE_MENU_BASE: [Region; 4] = [
-        Region::const_new(327_681, 327_936),
+        Region::const_new(327_680, 327_936),
         Region::const_new(327_936, 332_032),
         Region::const_new(332_800, 332_928),
         Region::const_new(333_824, 335_360),
@@ -449,8 +450,10 @@ pub mod regions {
     /// The two ranges that the radio refuses to read.
     ///
     /// It answers a request that touches one of them with [`NAK`](super::NAK) and
-    /// goes on. [`McpSession::read_page`](crate::radio::McpSession::read_page)
-    /// returns an error for such a page and sends nothing.
+    /// goes on. [`McpSession::read_page`] returns an error for such a page and
+    /// sends nothing.
+    ///
+    /// [`McpSession::read_page`]: crate::radio::programming::McpSession::read_page
     pub const REFUSED: [Region; 2] = [
         Region::const_new(416, 480),
         Region::const_new(1_929_216, 1_929_472),
@@ -491,6 +494,12 @@ pub mod regions {
     pub const LINK_HISTORY: Region = Region::const_new(0x2_3200, 0x2_3300);
 
     /// The settings of `profile`.
+    ///
+    /// The first byte is the key lock, 0 or 1
+    /// ([`Setting::KeyLock`](crate::Setting::KeyLock)). Never write another value
+    /// there. A radio that finds one in the first byte of PM Off when it starts
+    /// resets PM 1 to PM 5, and hides every frequency range of PM Off (firmware
+    /// 1.03 in an emulator).
     #[must_use]
     pub fn profile_menu(profile: Profile) -> [Region; 4] {
         PROFILE_MENU_BASE.map(|region| region.offset_by(profile.offset()).unwrap_or(region))
@@ -742,7 +751,7 @@ mod tests {
     #[test]
     fn each_profile_has_its_own_menu_blocks() -> TestResult {
         let pm5 = profile_menu(Profile::Pm5);
-        assert_eq!(pm5.first().copied(), Some(Region::new(368_641, 368_896)?));
+        assert_eq!(pm5.first().copied(), Some(Region::new(368_640, 368_896)?));
         assert_eq!(menu_regions().len(), GLOBAL_SETTINGS.len() + 6 * 4);
         Ok(())
     }
@@ -750,10 +759,10 @@ mod tests {
     #[test]
     fn writable_pages_follow_the_region_walk() -> TestResult {
         let inside = writable_page_for(Address::new(327_700)?).ok_or("page missing")?;
-        assert_eq!(inside.address().as_u32(), 327_681);
-        assert_eq!(inside.len(), 255);
+        assert_eq!(inside.address().as_u32(), 327_680);
+        assert_eq!(inside.len(), 256);
         assert!(is_writable_page(inside));
-        let straddling = Page::new(Address::new(327_680)?, 256)?;
+        let straddling = Page::new(Address::new(327_681)?, 256)?;
         assert!(!is_writable_page(straddling));
         for (address, start) in [(311_300, 311_296), (314_600, 314_368), (315_200, 315_136)] {
             let page = writable_page_for(Address::new(address)?).ok_or("position page")?;

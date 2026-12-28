@@ -22,6 +22,7 @@ mod find;
 mod kiss;
 mod memory;
 mod ports;
+mod ready;
 mod reset;
 mod settings;
 mod startup_picture;
@@ -231,10 +232,48 @@ async fn a_call_runs_in_a_task_of_its_own() -> TestResult {
     Ok(())
 }
 
+/// The future of a call is part of that of its caller, which Clippy finds too
+/// large from 16 KiB.
+#[test]
+fn the_future_of_a_call_is_small() {
+    fn size<'radio, F: Future>(_call: impl FnOnce(&'radio mut TmD750) -> F) -> usize {
+        size_of::<F>()
+    }
+
+    for (call, size) in [
+        ("wait", size(|radio| radio.wait_until_ready(Duration::ZERO))),
+        ("connect", size(TmD750::connect)),
+        ("read settings", size(TmD750::read_settings)),
+        ("read one", size(|radio| radio.read_setting(Setting::Beep))),
+        ("read status", size(TmD750::read_status)),
+        ("watch", size(TmD750::watch)),
+        ("read position", size(TmD750::read_position)),
+        ("KISS", size(|radio| radio.enter_kiss(Band::A))),
+        ("change", size(|radio| radio.change_settings("a", []))),
+        ("read memory", size(|radio| radio.read_memory(&[]))),
+        (
+            "change memory",
+            size(|radio| radio.change_memory("a", |_memory| Ok(()))),
+        ),
+        ("back up", size(|radio| radio.back_up("a"))),
+        ("restore", size(|radio| radio.restore("a", "b"))),
+        ("read picture", size(TmD750::read_startup_picture)),
+        ("reset", size(|radio| radio.reset("a", ResetKind::Vfo))),
+        ("terminal", size(|radio| radio.start_terminal("a"))),
+        (
+            "terminal program",
+            size(|radio| radio.run_terminal("a", async |_terminal| Ok(()))),
+        ),
+    ] {
+        assert!(size <= 8 * 1024, "{call}: {size} bytes");
+    }
+}
+
 /// Every call on a real port can move between threads. This only has to
 /// compile.
 const _: fn(TmD750) = |mut radio| {
     let _task = tokio::spawn(async move {
+        let _identity = radio.wait_until_ready(Duration::ZERO).await?;
         let _connection = radio.connect().await?;
         let _settings = radio.read_settings().await?;
         let _value = radio.read_setting(Setting::Beep).await?;

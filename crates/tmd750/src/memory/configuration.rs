@@ -21,17 +21,21 @@ use crate::protocol::mcp::regions::{
 use crate::radio::Identity;
 use crate::radio::backup::McpBackupReport;
 use crate::radio::programming::PageReplacement;
-use crate::types::{Address, Page, Profile, Region};
+use crate::settings::Change;
+use crate::types::{Address, PROFILE_STRIDE, Page, Profile, RadioType, Region};
 
 pub use diff::{ChangedByte, ChangedPage, ConfigurationDiff};
 
 mod diff;
 #[cfg(test)]
 pub(crate) mod fixture;
+mod new_profile;
 mod order;
 #[cfg(test)]
 mod tests;
 
+/// Where PM Off has the key lock.
+const KEY_LOCK: u32 = 0x5_0000;
 /// Where PM Off says whether it shows its start-up picture.
 const CUSTOM_STARTUP_SCREEN: u32 = 0x5_0002;
 
@@ -43,7 +47,7 @@ const CUSTOM_STARTUP_SCREEN: u32 = 0x5_0002;
 /// were not read.
 ///
 /// `Debug` shows no byte, because the memory holds passwords.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Configuration {
     identity: Identity,
     /// Whether it comes from a file. The firmware of the identity can then be
@@ -51,7 +55,29 @@ pub struct Configuration {
     from_file: bool,
     pages: Vec<Page>,
     parts: Vec<Part>,
+    /// The changes of [`Self::change_settings`] with a permission.
+    permitted: Vec<Change>,
 }
+
+/// Two are equal when they hold the same bytes of the same radio. The
+/// permissions given to [`Configuration::change_settings`] do not count.
+impl PartialEq for Configuration {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            identity,
+            from_file,
+            pages,
+            parts,
+            permitted: _,
+        } = self;
+        *identity == other.identity
+            && *from_file == other.from_file
+            && *pages == other.pages
+            && *parts == other.parts
+    }
+}
+
+impl Eq for Configuration {}
 
 /// Bytes that follow one another without a gap.
 #[derive(Clone, PartialEq, Eq)]
@@ -115,6 +141,7 @@ impl Configuration {
             from_file: false,
             pages: read,
             parts,
+            permitted: Vec::new(),
         })
     }
 
@@ -152,6 +179,10 @@ impl Configuration {
     /// A list without a paired device or an empty list of access points can look
     /// like that, too. Of [`MemoryPart::ReceivedLists`], the APRS stations, the
     /// APRS messages and the D-STAR histories count separately then.
+    ///
+    /// The official program does not read the key lock. A file that has another
+    /// value than 0 or 1 there counts as one without the lock
+    /// ([`Setting::KeyLock`](crate::Setting::KeyLock)).
     ///
     /// # Errors
     ///
@@ -198,11 +229,17 @@ impl Configuration {
                 .unwrap_or_else(|| unreachable!("every file holds the standard regions"));
             (page, bytes.to_vec())
         });
-        let read = Self::from_pages(identity.map_err(ConfigurationError::FileHeader)?, pages)?;
-        Ok(Self {
-            from_file: true,
-            ..read
-        })
+        let mut read = Self::from_pages(identity.map_err(ConfigurationError::FileHeader)?, pages)?;
+        read.from_file = true;
+        for profile in Profile::ALL {
+            let start = KEY_LOCK + profile.offset();
+            if let Ok([lock]) = read.bytes_mut(Region::const_new(start, start + 1))
+                && *lock > 1
+            {
+                *lock = 0;
+            }
+        }
+        Ok(read)
     }
 
     /// Put these bytes into a `.d750` file, as far as it reaches. What was not
@@ -385,6 +422,17 @@ impl Configuration {
         Ok(())
     }
 
+    /// The changes of [`Self::change_settings`] with a permission, in their order.
+    /// Each setting of a profile names that.
+    pub(crate) fn permitted(&self) -> &[Change] {
+        &self.permitted
+    }
+
+    /// Keep the permissions of `changes`, each of which names its profile.
+    pub(crate) fn permit(&mut self, changes: impl IntoIterator<Item = Change>) {
+        self.permitted.extend(changes);
+    }
+
     /// Copy the profile `from` to `to`:
     ///
     /// ```no_run
@@ -404,8 +452,8 @@ impl Configuration {
     /// # }
     /// ```
     ///
-    /// If `from` is in use ([`Settings::active_profile`]), this is what `PM.IN`
-    /// does at the radio: it stores the present settings as one of PM 1 to PM 5.
+    /// If `from` is in use ([`Self::active_profile`]), this is what `PM.IN` does at
+    /// the radio: it stores the present settings as one of PM 1 to PM 5.
     ///
     /// The copy has all settings of which each profile has its own, the function
     /// keys, and what the bands use ([`VfoMemory`](super::vfo::VfoMemory),
@@ -416,34 +464,124 @@ impl Configuration {
     /// - the start-up picture, which [`StartupPicture`](crate::StartupPicture)
     ///   copies, and
     ///   [`Setting::CustomStartupScreen`](crate::Setting::CustomStartupScreen),
-    /// - the key lock.
+    /// - the key lock ([`Setting::KeyLock`](crate::Setting::KeyLock)).
     ///
     /// These stay as they are in `to`. The channels and the lists belong to all
     /// profiles.
     ///
     /// [`TmD750::change_memory`](crate::TmD750::change_memory) checks a copied
-    /// setting like one that is changed alone. It refuses the copy when the radio
-    /// would transmit by itself with `to`, for example with VOX on, and did not
-    /// before.
+    /// setting like one that is changed alone. It refuses the copy when `from` has
+    /// a value that
+    /// [needs a permission](crate::settings#values-that-need-a-permission) and `to`
+    /// another one: VOX on for example, or the TNC in APRS or KISS mode
+    /// ([`Setting::TncMode`](crate::Setting::TncMode)). Allow the value in `to` in
+    /// the same call:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::{Profile, Setting, TmD750};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let vox = Setting::Vox.to("On (AF)")?.in_profile(Profile::Pm3);
+    /// let report = TmD750::find()?
+    ///     .change_memory("before.d750", move |memory| {
+    ///         memory.copy_profile(Profile::PmOff, Profile::Pm3)?;
+    ///         memory.change_settings([vox.allow_transmit()])?;
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    /// println!("{report}");
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
     /// Returns [`NotRead`] unless both profiles were read whole, as a standard
     /// backup does. Nothing is copied then.
-    ///
-    /// [`Settings::active_profile`]: crate::Settings::active_profile
     pub fn copy_profile(&mut self, from: Profile, to: Profile) -> Result<(), NotRead> {
         let (source, target) = (profile_menu(from), profile_menu(to));
         self.require(&source)?;
         self.require(&target)?;
-        let start = CUSTOM_STARTUP_SCREEN + to.offset();
-        let shows_picture = Region::const_new(start, start + 1);
-        let kept: [u8; 1] = self.array(shows_picture)?;
+        let own = [KEY_LOCK, CUSTOM_STARTUP_SCREEN].map(|first| {
+            let start = first + to.offset();
+            Region::const_new(start, start + 1)
+        });
+        let mut kept = Vec::new();
+        for place in own {
+            kept.push((place, self.bytes(place)?.to_vec()));
+        }
         for (source, target) in source.into_iter().zip(target) {
             let bytes = self.bytes(source)?.to_vec();
             self.bytes_mut(target)?.copy_from_slice(&bytes);
         }
-        self.bytes_mut(shows_picture)?.copy_from_slice(&kept);
+        for (place, bytes) in kept {
+            self.bytes_mut(place)?.copy_from_slice(&bytes);
+        }
+        Ok(())
+    }
+
+    /// Put `profile` back to what it is in a new TM-D750A:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::TmD750;
+    /// use kenwood_tmd750::types::Profile;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut radio = TmD750::find()?;
+    /// let report = radio
+    ///     .change_memory("before.d750", |memory| {
+    ///         memory.reset_profile(Profile::Pm3)?;
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    /// println!("{report}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The radio itself resets PM 1 to PM 5 only together: its PM Reset (Menu 999),
+    /// for which there is no command, is this call for each of them.
+    ///
+    /// The profile gets the [default](crate::Setting::factory_default_in) of every
+    /// setting of which each profile has its own, with miles, feet, °F and a time
+    /// zone of UTC-05:00. Band A is on 144 MHz and band B on 440 MHz, both in VFO
+    /// mode. The name of the profile stays, and so do the picture of
+    /// [`StartupPicture`](crate::StartupPicture), which is no longer shown, and
+    /// what all profiles share: the channels, the lists, and which profile is in
+    /// use.
+    ///
+    /// [`TmD750::change_memory`](crate::TmD750::change_memory) refuses this while
+    /// the profile has TX Inhibit on ([`Setting::TxInhibit`]), because the default
+    /// is Off, which
+    /// [needs a permission](crate::settings#values-that-need-a-permission). Give it
+    /// to a change of that setting in the same call, as [`Self::copy_profile`]
+    /// shows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigurationError::UnknownDefaults`] unless the radio is of type
+    /// `K,2,1`, and [`ConfigurationError::NotRead`] unless the profile was read
+    /// whole, as a standard backup does. Nothing is changed then.
+    ///
+    /// [`Setting::TxInhibit`]: crate::Setting::TxInhibit
+    pub fn reset_profile(&mut self, profile: Profile) -> Result<(), ConfigurationError> {
+        if self.identity.radio_type.as_str() != new_profile::RADIO_TYPE {
+            return Err(ConfigurationError::UnknownDefaults {
+                radio_type: self.identity.radio_type.clone(),
+            });
+        }
+        let regions = profile_menu(profile);
+        self.require(&regions)?;
+        let start = new_profile::START + profile.offset();
+        let new = Part {
+            region: Region::const_new(start, start + PROFILE_STRIDE),
+            bytes: new_profile::bytes(profile),
+        };
+        for region in regions {
+            let bytes = new.place(region).and_then(|place| new.bytes.get(place));
+            let bytes = bytes.unwrap_or_else(|| unreachable!("the profile has the region"));
+            self.bytes_mut(region)?.copy_from_slice(bytes);
+        }
         Ok(())
     }
 
@@ -468,8 +606,8 @@ impl Configuration {
     /// `changed`.
     ///
     /// Each has these bytes as [`PageReplacement::expected`], which
-    /// [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages)
-    /// compares with the radio before it writes.
+    /// [`McpSession::compare_exchange_pages`] compares with the radio before it
+    /// writes.
     ///
     /// They are in the order in which they are written, so that an interrupted
     /// write leaves an empty channel and not one without a frequency: first the
@@ -478,6 +616,8 @@ impl Configuration {
     /// cleared. Each of the three is in address order. A page has the data of six
     /// channels. If one of them is stored and another one cleared, the page is
     /// among the first.
+    ///
+    /// [`McpSession::compare_exchange_pages`]: crate::radio::programming::McpSession::compare_exchange_pages
     ///
     /// # Errors
     ///
@@ -609,8 +749,8 @@ pub struct NotRead {
     pub region: Region,
 }
 
-/// Why pages, a backup or a file make no [`Configuration`], or why two of them
-/// cannot be compared.
+/// Why pages, a backup or a file make no [`Configuration`], why two of them
+/// cannot be compared, or why a profile of one cannot be reset.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConfigurationError {
@@ -653,5 +793,15 @@ pub enum ConfigurationError {
     NotWritable {
         /// Its address.
         address: u32,
+    },
+    /// A profile cannot be reset, because the defaults of this type of radio are
+    /// not known.
+    #[error(
+        "the defaults of a radio of type {radio_type} are not known, only those of type {}",
+        new_profile::RADIO_TYPE
+    )]
+    UnknownDefaults {
+        /// The type of the radio.
+        radio_type: RadioType,
     },
 }

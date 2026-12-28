@@ -18,11 +18,12 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
+use kenwood_tmd750::error::{AckStage, McpError, ProtocolError};
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header, NAK};
-use kenwood_tmd750::{
-    AckStage, Address, Error, McpError, McpProbeOutcome, McpProbeStage, Page, ProtocolError, Radio,
-    SessionExit,
-};
+use kenwood_tmd750::radio::probe::{McpProbeOutcome, McpProbeStage};
+use kenwood_tmd750::radio::programming::SessionExit;
+use kenwood_tmd750::types::{Address, Page};
+use kenwood_tmd750::{Error, Radio};
 use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

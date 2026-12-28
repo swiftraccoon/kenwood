@@ -107,6 +107,13 @@ impl TmD750Error {
         &self.0.failure
     }
 
+    /// What failed, to take the error of a program's own function out of
+    /// [`Failure::Change`].
+    #[must_use]
+    pub fn into_failure(self) -> Failure {
+        self.0.failure
+    }
+
     /// Whether anything was written.
     #[must_use]
     pub const fn written(&self) -> Written {
@@ -137,6 +144,10 @@ impl TmD750Error {
     /// written, and for [`TmD750::restore`](crate::TmD750::restore) and
     /// [`TmD750::change_memory`](crate::TmD750::change_memory), which only the
     /// backup takes back.
+    ///
+    /// As with [`ChangeReport::undo`], an old value that
+    /// [needs a permission](crate::settings#values-that-need-a-permission) needs it
+    /// here, too, and one that is not recognized is left out.
     #[must_use]
     pub fn undo(&self) -> Vec<Change> {
         self.0.undo.clone()

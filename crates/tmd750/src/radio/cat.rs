@@ -26,11 +26,17 @@ use super::exchange::SCAN_END;
 /// This was tried with firmware 1.02 and 1.03 in an emulator.
 const STEP_SPACING: Duration = Duration::from_millis(50);
 
-/// How often a command for steps is sent while the band stays where it is.
+/// How long the radio is left alone before a command for steps is sent again,
+/// because the band stays where it is.
 ///
-/// A radio with firmware 1.03 acknowledged 2 of 4,800 steps without going, and
-/// did not go later either.
-const STEP_ATTEMPTS: usize = 2;
+/// A radio with firmware 1.03 acknowledged 4 of about 11,000 steps without
+/// going, two of them one after the other, and did not go later either. The
+/// reason is not known, so each pause is longer than the one before.
+const STEP_PAUSES: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+];
 
 /// The last year that the clock keeps. It goes to 2038-01-19 03:14:07 UTC, as a
 /// radio with firmware 1.03 showed.
@@ -410,6 +416,26 @@ impl<T: Transport> Radio<T> {
     /// }
     /// ```
     ///
+    /// The record of a band in Memory or CALL mode is that of its channel. This
+    /// copies it to the VFO, to tune on from there, as `[M>V]` does at the radio:
+    ///
+    /// ```rust,no_run
+    /// use kenwood_tmd750::types::{Band, ChannelTransmit, TransmitSetting, TuningMode};
+    /// use kenwood_tmd750::{Error, Radio};
+    /// use kenwood_transport::Transport;
+    ///
+    /// async fn to_vfo<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
+    ///     let mut record = radio.get_channel_record(Band::A).await?;
+    ///     if matches!(record.transmit, TransmitSetting::Split(_)) {
+    ///         // Only a channel can transmit on a frequency of its own.
+    ///         record.set_transmit(ChannelTransmit::Simplex);
+    ///     }
+    ///     radio.set_tuning_mode(Band::A, TuningMode::Vfo).await?;
+    ///     let _kept = radio.set_channel_record(Band::A, &record).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
     /// The radio keeps an empty URCALL as `CQCQCQ`. It refuses the record
     /// ([`ProtocolError::NotAvailable`]) while the band is not in VFO mode, for a
     /// mode that is no [`SelectableMode`](crate::types::SelectableMode), and for a
@@ -582,7 +608,7 @@ impl<T: Transport> Radio<T> {
     /// It lasts until somebody turns the `[SQL]` control of the band or the radio
     /// starts again, as it does after programming mode, after a reset and when it
     /// is turned on. At every start the radio takes the level from the position of
-    /// the control.
+    /// the control. In an emulator, that was up to a second after its first answer.
     ///
     /// # Errors
     ///
@@ -613,12 +639,30 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Set the volume of `band` (`AG`).
+    /// Set the volume of `band` (`AG`) until the radio goes back to its control.
     ///
-    /// It lasts until somebody turns the `[VOL]` control of the band or the radio
-    /// starts again, as it does after programming mode, after a reset and when it
-    /// is turned on. At every start the radio takes the volume from the position of
-    /// the control.
+    /// It does so when somebody turns the `[VOL]` control of the band, but also by
+    /// itself. With firmware 1.03, these can make it go back within 0.2 seconds:
+    ///
+    /// - The band begins to be heard in FM.
+    /// - A program sets the [power](Self::set_power_level) of a band, another
+    ///   [display](Self::set_band_display), other bands for
+    ///   [control and PTT](Self::set_band_control), or another
+    ///   [tuning mode](Self::set_tuning_mode) of the control band. Then both bands
+    ///   go back.
+    ///
+    /// So for another volume while a band is heard, set it each time, 0.2 seconds
+    /// after [`Self::get_busy`] has become true.
+    ///
+    /// The radio also goes back at every start, such as after programming mode or a
+    /// reset. In an emulator, that was up to a second after its first answer.
+    ///
+    /// The call returns [`ProtocolError::ReadbackMismatch`] when the radio goes
+    /// back before the new volume is confirmed.
+    ///
+    /// Do not send every step of a slider, but the value where it stops: some
+    /// hundred changes within three seconds, sent as bare commands, silenced a
+    /// radio until both of its USB ports had gone and come back.
     ///
     /// An `ID` follows the change, because the radio answers the next command
     /// twice. If a program on another port of the radio sends a command in between,
@@ -789,18 +833,25 @@ impl<T: Transport> Radio<T> {
     /// ([`Self::set_band_control`]). In Memory mode it takes one channel at a time,
     /// about 50 ms each. In VFO mode band B goes on with the step and in the mode
     /// of the next [`StepSegment`](crate::memory::vfo::StepSegment) when it comes
-    /// to one, such as at 148 MHz. Its narrow FM can end, as
-    /// [`Self::set_frequency`] says.
+    /// to one, such as at 148 MHz or at the other end of its range. Its narrow FM
+    /// can end, as [`Self::set_frequency`] says.
     ///
     /// A few times in ten thousand the radio acknowledges a step and stays where it
-    /// is. Such a step is sent once more. In DR mode it cannot be told, because the
-    /// next repeater can have the same frequency.
+    /// is. Such a step is sent again, up to three times in half a second. In DR
+    /// mode it cannot be told, because the next repeater can have the same
+    /// frequency.
+    ///
+    /// A radio that is locked ([`Setting::KeyLock`](crate::Setting::KeyLock)), with
+    /// the Frequency Lock of Menu 960 on as in a new one, acknowledges every step
+    /// and stays where it is. [`Self::set_frequency`] and
+    /// [`Self::recall_channel`] work then.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NotControlBand`] for the other band, and
-    /// [`Error::StepNotApplied`] when the band stays where it is twice, such as
-    /// with Menu 202 on Current Band and a single channel there.
+    /// [`Error::StepNotApplied`] when the band stays where it is each time, such as
+    /// with the key lock, or with Menu 202 on Current Band and a single channel
+    /// there.
     ///
     /// While the radio scans it refuses the step ([`ProtocolError::NotAvailable`])
     /// and ends the scan. That step is not sent again, because the band is then
@@ -868,18 +919,22 @@ impl<T: Transport> Radio<T> {
         count: StepCount,
         position: Stepped,
     ) -> Result<Stepped, Error> {
-        for _ in 0..STEP_ATTEMPTS {
+        let mut pauses = STEP_PAUSES.into_iter();
+        loop {
             self.send_step(direction, count).await?;
             let reached = self.position(band, mode).await?;
             if reached != position || mode == TuningMode::DStarRepeater {
                 return Ok(reached);
             }
+            let Some(pause) = pauses.next() else {
+                return Err(Error::StepNotApplied {
+                    band,
+                    direction,
+                    position,
+                });
+            };
+            tokio::time::sleep(pause).await;
         }
-        Err(Error::StepNotApplied {
-            band,
-            direction,
-            position,
-        })
     }
 
     /// Where `band` is, which is in `mode`.
@@ -1290,7 +1345,11 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns the [errors of every command](Self#errors).
+    /// Returns the [errors of every command](Self#errors), among them
+    /// [`ProtocolError::FieldCount`] when the memo has a comma, and
+    /// [`ProtocolError::NonAsciiLine`] when it has a letter outside ASCII. The menu
+    /// of the radio can store such a memo, and
+    /// [`MyCallsignList`](crate::memory::MyCallsignList) reads it.
     pub async fn get_dstar_callsign(
         &mut self,
         slot: DstarSlot,
@@ -1910,8 +1969,9 @@ impl<T: Transport> Radio<T> {
     /// these.
     ///
     /// ```rust,no_run
+    /// use kenwood_tmd750::Radio;
+    /// use kenwood_tmd750::protocol::cat::Response;
     /// use kenwood_tmd750::protocol::line::CatLine;
-    /// use kenwood_tmd750::{Radio, Response};
     /// use kenwood_transport::Transport;
     ///
     /// async fn ask<T: Transport>(radio: &mut Radio<T>) -> Result<(), Box<dyn std::error::Error>> {

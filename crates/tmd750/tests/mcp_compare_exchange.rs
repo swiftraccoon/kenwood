@@ -28,9 +28,12 @@ use std::slice::from_ref;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
+use kenwood_tmd750::error::McpError;
 use kenwood_tmd750::protocol::mcp::{ACK, Header, NAK};
-use kenwood_tmd750::radio::programming::{McpJournal, PageReplacement};
-use kenwood_tmd750::{Address, Error, McpError, Page, Progress, Radio};
+use kenwood_tmd750::radio::Progress;
+use kenwood_tmd750::radio::programming::{McpCompareExchangeReport, McpJournal, PageReplacement};
+use kenwood_tmd750::types::{Address, Page};
+use kenwood_tmd750::{Error, Radio};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
 type TestError = Box<dyn std::error::Error>;
@@ -415,7 +418,7 @@ async fn a_change_that_changes_nothing_reads_only() -> TestResult {
             .compare_exchange_pages(from_ref(&equal), save, silent)
             .await;
         if firmware == "1.02" {
-            assert_eq!(empty?, kenwood_tmd750::McpCompareExchangeReport::default());
+            assert_eq!(empty?, McpCompareExchangeReport::default());
             let compared = compared?;
             assert_eq!(compared.compared_pages, [equal.page()]);
             assert_eq!(compared.unchanged_pages, [equal.page()]);

@@ -8,10 +8,10 @@ use crate::error::ValidationError;
 use crate::memory::gateway_destination::set_kind_of_destination;
 use crate::protocol::mcp::regions::pages_holding;
 use crate::types::{
-    BandCode, ChannelName, ChannelRepeater, ChannelTone, ChannelTransmit, CrossTone, DigitalCode,
-    DigitalSquelch, Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode, Page,
-    PhysicalChannel, ShiftDirection, StepSize, StoredCallsign, StoredChannel, StoredMode, ToneMode,
-    TransmitSetting, UrCallsign,
+    BandCode, CatChannelRecord, ChannelName, ChannelRepeater, ChannelTone, ChannelTransmit,
+    CrossTone, DigitalCode, DigitalSquelch, Frequency, MemoryChannelAddress, OffsetFrequency,
+    OperatingMode, Page, PhysicalChannel, SelectableMode, ShiftDirection, StepSize, StoredCallsign,
+    StoredChannel, StoredMode, ToneMode, TransmitSetting, Tuning, UrCallsign,
 };
 
 /// Store the signaling and its codes in `channel`.
@@ -59,7 +59,9 @@ fn set_tone(channel: &mut StoredChannel, tone: ChannelTone) {
 /// One change to a memory channel, applied by [`Channels::edit`].
 ///
 /// What the edit does not name stays as it is in the channel. An empty channel
-/// needs a [`source`](Self::source).
+/// needs a [`frequency`](Self::frequency) or a [`source`](Self::source). With a
+/// frequency alone it becomes an FM channel without an offset and without a
+/// tone.
 ///
 /// ```
 /// use kenwood_tmd750::memory::{ChannelEdit, Channels};
@@ -70,8 +72,8 @@ fn set_tone(channel: &mut StoredChannel, tone: ChannelTone) {
 /// fn repeater(channels: &mut Channels) -> Result<(), Box<dyn std::error::Error>> {
 ///     let edit = ChannelEdit {
 ///         frequency: Some(Frequency::from_mhz_str("146.940")?),
-///         transmit: Some(ChannelTransmit::Minus(OffsetFrequency::new(600_000)?)),
-///         tone: Some(ChannelTone::Tone(ToneCode::from_decihertz(885).ok_or("tone")?)),
+///         transmit: Some(ChannelTransmit::Minus(OffsetFrequency::from_mhz_str("0.6")?)),
+///         tone: Some(ChannelTone::Tone(ToneCode::from_hz_str("100.0")?)),
 ///         name: Some("Club".parse()?),
 ///         ..ChannelEdit::default()
 ///     };
@@ -93,7 +95,7 @@ fn set_tone(channel: &mut StoredChannel, tone: ChannelTone) {
 /// fn dstar(channels: &mut Channels) -> Result<(), Box<dyn std::error::Error>> {
 ///     let edit = ChannelEdit {
 ///         frequency: Some(Frequency::from_mhz_str("442.100")?),
-///         transmit: Some(ChannelTransmit::Plus(OffsetFrequency::new(5_000_000)?)),
+///         transmit: Some(ChannelTransmit::Plus(OffsetFrequency::from_mhz_str("5")?)),
 ///         mode: Some(OperatingMode::Dv),
 ///         repeater: Some(ChannelRepeater::Gateway {
 ///             repeater: StoredCallsign::new("W1AW   B")?,
@@ -146,6 +148,19 @@ pub struct ChannelEdit {
 }
 
 impl ChannelEdit {
+    /// The record that an empty channel starts from: the frequency with the mode,
+    /// as [`Channels::set`] stores them. `None` without a frequency.
+    fn new_record(&self) -> Result<Option<StoredChannel>, ValidationError> {
+        self.frequency
+            .map(|frequency| {
+                let mut channel =
+                    CatChannelRecord::from(Tuning::new(frequency, SelectableMode::Fm));
+                channel.mode = self.mode.unwrap_or(channel.mode);
+                StoredChannel::from_cat_record(&channel.into())
+            })
+            .transpose()
+    }
+
     fn apply(&self, record: &mut StoredChannel) -> Result<(), ValidationError> {
         let before = (record.mode, record.ur_call, record.route);
         if let Some(frequency) = self.frequency {
@@ -228,7 +243,7 @@ impl Channels {
     /// On error nothing changes. Returns
     ///
     /// - [`ChannelsError::Empty`] for an empty channel and an edit without a
-    ///   source,
+    ///   frequency and without a source,
     /// - [`ChannelsError::GroupFixed`] for a group and
     ///   [`ChannelsError::NoLockout`] for a lockout of another channel than 000 to
     ///   999,
@@ -246,15 +261,17 @@ impl Channels {
             return Err(ChannelsError::GroupFixed { channel });
         }
         check_lockout(address, edit.scan_lockout == Some(true))?;
+        let invalid = |source| ChannelsError::Channel { channel, source };
         let mut record = if let Some(source) = &edit.source {
             // It also replaces a record that cannot be read.
             source.clone()
+        } else if let Some(stored) = self.entry(address)?.record() {
+            stored.clone()
         } else {
-            let stored = self.entry(address)?.record().cloned();
-            stored.ok_or(ChannelsError::Empty { channel })?
+            let new = edit.new_record().map_err(invalid)?;
+            new.ok_or(ChannelsError::Empty { channel })?
         };
-        edit.apply(&mut record)
-            .map_err(|source| ChannelsError::Channel { channel, source })?;
+        edit.apply(&mut record).map_err(invalid)?;
         if edit.mode == Some(OperatingMode::Dr) && !has_repeater(&record) {
             return Err(ChannelsError::NoRepeater { channel });
         }

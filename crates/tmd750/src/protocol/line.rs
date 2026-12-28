@@ -21,7 +21,7 @@ const RESERVED: [&str; 8] = ["0G", "0M", "BE", "GE", "SR", "TN 2", "TX", "US"];
 /// let line = CatLine::new("VM 0")?;
 /// assert_eq!(line.mnemonic().as_str(), "VM");
 /// assert!(CatLine::new("SR 2").is_err());
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 ///
 /// Lines that begin like these are refused, because after them the radio
@@ -94,7 +94,7 @@ impl CatLine {
 /// digit.
 ///
 /// [`CatLine::mnemonic`] returns them. An error about such a line has them in
-/// [`CommandName::Raw`](crate::CommandName::Raw).
+/// [`CommandName::Raw`](crate::error::CommandName::Raw).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CatMnemonic([u8; 2]);
 

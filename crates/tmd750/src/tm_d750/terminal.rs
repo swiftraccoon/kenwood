@@ -128,7 +128,7 @@ impl<H: ControlHost> TmD750<H> {
     /// A stop does not end the work after that. If the radio was turned off and on
     /// meanwhile, this waits for it up to a minute.
     ///
-    /// Do not drop the future of this call, as [`tokio::time::timeout`] does: the
+    /// Do not drop the future of this call, as `tokio::time::timeout` does: the
     /// radio stays a modem then. To end after some time, use
     /// `radio.stop_when(tokio::time::sleep(time))`.
     ///
@@ -371,9 +371,9 @@ impl<H: ControlHost> TmD750<H> {
             self.close(radio.into_transport()).await?;
             self.other_ports(first).into_iter().next()
         } else {
-            let mut others = self.others_of(&mut radio, first).await;
+            let others = self.others_of(&mut radio, first).await;
             self.close(radio.into_transport()).await?;
-            match self.open_next(&mut others).await? {
+            match self.open_next(&mut others?).await? {
                 Some((port, other)) => {
                     self.close(other.into_transport()).await?;
                     Some(port)

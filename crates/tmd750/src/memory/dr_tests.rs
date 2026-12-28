@@ -214,8 +214,9 @@ fn a_selection_that_is_stored_again_changes_nothing() -> TestResult {
 #[test]
 fn a_repeater_is_found_by_its_callsign() -> TestResult {
     let memory = memory()?;
+    let listed = DstarCallsign::new;
     let find = |kind, text| -> Fixture<Result<DrSelection, DrError>> {
-        Ok(DrSelection::find(&memory, kind, callsign(text)?))
+        Ok(DrSelection::find(&memory, kind, listed(text)?))
     };
     let (repeater, hotspot) = (RepeaterListKind::Repeater, RepeaterListKind::Hotspot);
     assert_eq!(
@@ -232,7 +233,7 @@ fn a_repeater_is_found_by_its_callsign() -> TestResult {
         find(repeater, "N0CALL B")?,
         Err(DrError::NotListed {
             kind: repeater,
-            callsign: callsign("N0CALL B")?
+            callsign: listed("N0CALL B")?
         }),
         "the hotspot is in the other list"
     );
@@ -240,7 +241,7 @@ fn a_repeater_is_found_by_its_callsign() -> TestResult {
         find(repeater, "W1AW")?,
         Err(DrError::NotListed {
             kind: repeater,
-            callsign: callsign("W1AW")?
+            callsign: listed("W1AW")?
         }),
         "a callsign without a module"
     );
@@ -248,7 +249,7 @@ fn a_repeater_is_found_by_its_callsign() -> TestResult {
     assert_eq!(
         twice,
         Err(DrError::ListedTwice {
-            callsign: callsign("W1AW   B")?,
+            callsign: listed("W1AW   B")?,
             first: slot(0)?,
             second: slot(6)?
         }),
@@ -505,7 +506,7 @@ fn an_analog_repeater_is_no_selection() -> TestResult {
         "slot 0 is selected"
     );
     assert_eq!(
-        DrSelection::find(&memory, kind, callsign("W1AW   B")?),
+        DrSelection::find(&memory, kind, DstarCallsign::with_module("W1AW", 'B')?),
         Ok(DrSelection::new(slot(6)?)),
         "the other one with this callsign"
     );

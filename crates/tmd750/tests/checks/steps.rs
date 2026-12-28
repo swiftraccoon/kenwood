@@ -44,6 +44,11 @@ pub(crate) async fn steps_count_and_go_round<T: Transport>(
 ) -> TestResult {
     let (up, down) = (StepDirection::Up, StepDirection::Down);
     for (band, other) in [(Band::A, Band::B), (Band::B, Band::A)] {
+        // Band B goes on with the step that it has at the other end.
+        for end in [136_000_000, 173_995_000] {
+            let end = fm(end)?.step(StepSize::Hz5000);
+            let _record = radio.tune(band, &end).await?;
+        }
         for (from, direction, count, to) in [
             (146_520_000, up, 1, 146_525_000),
             (146_520_000, up, 5, 146_545_000),

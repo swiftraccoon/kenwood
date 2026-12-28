@@ -8,7 +8,7 @@ use kenwood_tmd750::types::{
     SquelchLevel, StepCount, StepDirection, StepSize, Stepped, TncMode, TncState, Tuning,
     TuningMode, VolumeLevel, WeatherChannel,
 };
-use kenwood_tmd750::{Change, Radio, Setting};
+use kenwood_tmd750::{Change, Error, Radio, Setting};
 use kenwood_transport::Transport;
 
 use super::values::values;
@@ -110,6 +110,56 @@ pub(crate) async fn the_volume_is_set<T: Transport>(
             [band],
             levels.iter().copied()
         );
+    }
+    Ok(())
+}
+
+/// The volumes of both bands.
+async fn volumes<T: Transport>(radio: &mut Radio<T>) -> Result<[VolumeLevel; 2], Error> {
+    let [a, b] = BANDS;
+    Ok([radio.get_volume(a).await?, radio.get_volume(b).await?])
+}
+
+/// Change the display, and wait until the radio has gone back to the volumes of
+/// its knobs.
+async fn show<T: Transport>(radio: &mut Radio<T>, display: BandDisplay) -> Result<(), Error> {
+    radio.set_band_display(display).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    Ok(())
+}
+
+/// The volumes at which the knobs of the panel stand. Both bands are shown
+/// afterwards.
+pub(crate) async fn volumes_at_the_knobs<T: Transport>(
+    radio: &mut Radio<T>,
+) -> Result<[VolumeLevel; 2], Failure> {
+    show(radio, BandDisplay::Single).await?;
+    show(radio, BandDisplay::Dual).await?;
+    Ok(volumes(radio).await?)
+}
+
+/// While the squelch is closed, a volume stays as it was set. When the display
+/// changes, both bands go back to their knobs.
+pub(crate) async fn the_display_brings_back_the_volumes_of_the_knobs<T: Transport>(
+    radio: &mut Radio<T>,
+    findings: &mut Findings,
+) -> TestResult {
+    for band in BANDS {
+        radio.set_squelch(band, SquelchLevel::new(31)?).await?;
+    }
+    let knobs = volumes_at_the_knobs(radio).await?;
+    let [low, high] = [VolumeLevel::new(1)?, VolumeLevel::new(2)?];
+    let others = knobs.map(|level| if level == low { high } else { low });
+    for display in [BandDisplay::Single, BandDisplay::Dual] {
+        for (band, level) in BANDS.into_iter().zip(others) {
+            radio.set_volume(band, level).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let what = format!("before the display is {display:?}");
+        findings.equal(what, volumes(radio).await, &others);
+        show(radio, display).await?;
+        let what = format!("after the display is {display:?}");
+        findings.equal(what, volumes(radio).await, &knobs);
     }
     Ok(())
 }

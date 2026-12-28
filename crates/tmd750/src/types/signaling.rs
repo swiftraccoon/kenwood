@@ -16,7 +16,7 @@ use crate::error::{SettingName, ValidationError};
 /// let tone = ToneCode::from_hz_str("88.5")?;
 /// assert_eq!(tone.to_string(), "88.5 Hz");
 /// assert_eq!(tone.as_raw(), 8);
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 ///
 /// A command carries the place of the tone in
@@ -122,7 +122,7 @@ impl fmt::Display for ToneCode {
 /// let code = DcsCode::from_code_str("023")?;
 /// assert_eq!(code.to_string(), "D023");
 /// assert_eq!(code.as_raw(), 0);
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 ///
 /// A command carries the place of the code in
@@ -315,7 +315,9 @@ impl fmt::Display for CrossTone {
 ///
 /// Make it from a [`CrossTone`] with [`From`]. In DR mode the radio reports `9`
 /// to `D` for a destination from its Reflector menu, and `8` for another one:
-/// [`StoredChannel::cross_tone`](crate::types::StoredChannel) lists them.
+/// [`StoredChannel::cross_tone`](crate::types::StoredChannel) lists them. The
+/// weather channels have [`ToneMode::CrossTone`] with `7`, whose meaning is
+/// unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CrossToneField(u8);
 

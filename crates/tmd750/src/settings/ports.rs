@@ -3,7 +3,7 @@
 use super::Setting;
 use super::change::{Change, Effect};
 use super::plan::{Plan, PlanError};
-use super::view::Settings;
+use super::view::{Difference, Settings};
 use crate::transport::Interface;
 use crate::types::Profile;
 
@@ -57,6 +57,13 @@ pub(super) fn effect_of_moving(
         settings.effect_of(mode, profile).filter(|_| is_on)
     });
     before.and(after)
+}
+
+/// Whether one of the changes allows the radio to end the connection.
+fn allow_disconnect(changes: &[Change]) -> bool {
+    changes
+        .iter()
+        .any(|change| change.allows(Effect::Disconnects))
 }
 
 /// The setting that ends commands at `interface`, and the value with which it
@@ -129,9 +136,7 @@ impl Settings {
         interface: Option<Interface>,
         changes: Vec<Change>,
     ) -> Result<Plan, PlanError> {
-        let is_allowed = changes
-            .iter()
-            .any(|change| change.allows(Effect::Disconnects));
+        let is_allowed = allow_disconnect(&changes);
         let plan = self.plan(changes)?;
         if !is_allowed {
             self.check_port(interface, plan.after())?;
@@ -139,13 +144,24 @@ impl Settings {
         Ok(plan)
     }
 
-    /// Check that the radio still takes commands at `interface` with the settings
-    /// `after`, if it does with these.
-    pub(crate) fn check_port(
+    /// [`Self::check_changed`] for a computer that is connected to `interface`.
+    /// [`Configuration::change_settings`](crate::memory::Configuration::change_settings)
+    /// has to have been allowed it when the settings `after` end commands there.
+    pub(crate) fn check_changed_at(
         &self,
         interface: Option<Interface>,
         after: &Self,
-    ) -> Result<(), PlanError> {
+    ) -> Result<Vec<Difference>, PlanError> {
+        let differences = self.check_changed(after)?;
+        if !allow_disconnect(after.configuration().permitted()) {
+            self.check_port(interface, after)?;
+        }
+        Ok(differences)
+    }
+
+    /// Check that the radio still takes commands at `interface` with the settings
+    /// `after`, if it does with these.
+    fn check_port(&self, interface: Option<Interface>, after: &Self) -> Result<(), PlanError> {
         let taken = |settings: &Self| settings.port_taken_by(interface?);
         match taken(after) {
             Some(setting) if taken(self).is_none() => Err(PlanError::NotAllowed {

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 use crate::Setting;
 use crate::error::ValidationError;
@@ -248,17 +250,23 @@ fn a_backup_of_a_radio_in_aprs_mode_turns_nothing_on() -> TestResult {
 #[test]
 fn a_value_that_needs_permission_is_not_restored() -> TestResult {
     let radio = factory()?;
+    let mut effects = HashSet::new();
     for setting in Setting::ALL {
         let names: Vec<&str> = match setting.accepts() {
             Accepts::Switch => vec!["Off", "On"],
             Accepts::Choice(choices) => choices.iter().collect(),
+            Accepts::Text(_) => vec!["a;b"; Profile::ALL.len()],
             _ => continue,
         };
         for (name, profile) in names.into_iter().zip(Profile::ALL.into_iter().cycle()) {
-            let change = setting.to(name)?.in_profile(profile);
+            let Ok(change) = setting.to(name) else {
+                continue;
+            };
+            let change = change.in_profile(profile);
             if change.effect().is_none() || radio.get_in(*setting, profile) == name {
                 continue;
             }
+            effects.extend(change.effect());
             let saved = Settings::new(stored(radio.configuration(), &[change])?)?;
             let plan = plan(&radio, &saved)?;
             assert_eq!(plan.replacements(), [], "{setting}: {name} in {profile}");
@@ -268,6 +276,25 @@ fn a_value_that_needs_permission_is_not_restored() -> TestResult {
             assert_eq!((kept.setting(), kept.after().as_str()), (*setting, name));
         }
     }
+    assert_eq!(effects.len(), 3, "each kind: {effects:?}");
+    Ok(())
+}
+
+/// No change can have such a time server, but a file can.
+#[test]
+fn a_time_server_for_a_shell_is_not_restored() -> TestResult {
+    let radio = factory()?;
+    let start = address_of("radio.NtpServerAddress")?;
+    let server: Vec<(u32, u8)> = (start..).zip(*b"a;b\0").collect();
+    let saved = with(&radio, &server)?;
+    let plan = plan(&radio, &saved)?;
+    assert_eq!(plan.replacements(), [], "the radio keeps its own");
+    let [kept] = plan.kept() else {
+        return Err(format!("one setting is kept: {:?}", plan.kept()).into());
+    };
+    assert_eq!(kept.setting(), Setting::NtpServer);
+    let asked = RestorePlan::new(&radio, &saved, &[], OperatingModes::Restore)?;
+    assert_eq!(asked.kept(), [], "it is restored when asked for");
     Ok(())
 }
 
@@ -308,6 +335,31 @@ fn a_file_restores_what_a_standard_backup_reads() -> TestResult {
         let plan = plan(&current, &saved)?;
         assert_eq!(changes(&plan), [(0x40, 0x00, 0x31)], "{layout:?}");
         assert_eq!(plan.kept(), [], "{layout:?}");
+    }
+    Ok(())
+}
+
+/// A radio that finds the fill of a file in place of the key lock resets its
+/// profiles.
+#[test]
+fn a_restore_takes_a_key_lock_but_no_fill() -> TestResult {
+    let locks = |value: u8| [(0x5_0000, value), (0x5_4000, value)];
+    let (open, locked) = (standard(&[])?, standard(&locks(1))?);
+    let file = d750(D750Layout::Program, "K,2,1", &locks(0xFF))?;
+    let shown = |settings: &Settings| {
+        [Profile::PmOff, Profile::Pm1, Profile::Pm2]
+            .map(|profile| settings.get_in(Setting::KeyLock, profile).to_string())
+    };
+    assert_eq!(shown(&locked), ["On", "Off", "On"]);
+    assert_eq!(shown(&file), ["Off"; 3]);
+    for (current, saved, expected) in [
+        (&open, &locked, vec![(0x5_0000, 0, 1), (0x5_4000, 0, 1)]),
+        (&open, &file, vec![]),
+        (&locked, &file, vec![(0x5_0000, 1, 0), (0x5_4000, 1, 0)]),
+    ] {
+        let plan = plan(current, saved)?;
+        assert_eq!(changes(&plan), expected);
+        assert_eq!(kept(&plan), [""; 0]);
     }
     Ok(())
 }
@@ -416,6 +468,27 @@ fn a_part_has_to_be_in_both() -> TestResult {
             "{name}: {refused:?}"
         );
     }
+    Ok(())
+}
+
+/// Security 0 is WPA2. The rest of the slot is empty.
+#[test]
+fn a_wifi_password_that_may_be_a_command_is_refused() -> TestResult {
+    let parts = [MemoryPart::AccessPoints];
+    let current = whole(0, &parts)?;
+    let password: Vec<(u32, u8)> = (0x5_1521..0x5_1561).map(|place| (place, b';')).collect();
+    let saved = with(&current, &password)?;
+    let refused = plan_with(&current, &saved, &parts);
+    let source = Box::new(AccessPointError::InvalidWpa2Password);
+    assert_eq!(
+        refused,
+        Err(RestoreError::AccessPoints(AccessPointError::Entry {
+            slot: 1,
+            source
+        }))
+    );
+    let without = plan(&current, &saved)?;
+    assert_eq!(without.replacements(), [], "the networks stay");
     Ok(())
 }
 

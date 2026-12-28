@@ -27,7 +27,9 @@
 //!
 //! What a standard backup reads: the settings of all six profiles, the
 //! channels, the lists and the state of the bands. A [`MemoryPart`] is restored
-//! besides when it is asked for.
+//! besides when it is asked for. The Wi-Fi networks are refused when the
+//! operation panel may run a password as a command
+//! ([`AccessPointError::InvalidWpa2Password`]).
 //!
 //! A restore never makes the radio send an APRS message. One that was being
 //! sent when the configuration was saved ([`MessageState::Sending`]) keeps the
@@ -38,9 +40,11 @@
 //! keep the value that the radio has, unless [`OperatingModes::Restore`] asks
 //! for them. They decide which profile is in use, what the radio transmits by
 //! itself, how it connects to other devices and when it turns itself off. Any
-//! other setting keeps its value as well when the saved one needs
-//! [`Change::allow_transmit`] or [`Change::allow_disconnect`]. So a backup that
-//! was made in APRS mode turns on neither this mode nor the beacons.
+//! other setting keeps its value as well when the saved one
+//! [needs a permission](crate::settings#values-that-need-a-permission). So a
+//! backup that was made in APRS mode turns on neither this mode nor the
+//! beacons, and a file from somebody else cannot hide commands for the
+//! operation panel in an address.
 //!
 //! These always stay as they are in the radio:
 //!
@@ -55,9 +59,7 @@
 //! restored with them ([`MemoryPart::PositionMemory`]): a target point is the
 //! place of a position in that memory.
 //!
-//! [`Change::allow_disconnect`]: crate::Change::allow_disconnect
-//! [`Change::allow_transmit`]: crate::Change::allow_transmit
-//! [`McpSession::compare_exchange_pages`]: crate::radio::McpSession::compare_exchange_pages
+//! [`McpSession::compare_exchange_pages`]: crate::radio::programming::McpSession::compare_exchange_pages
 //! [`MessageState::NotAcknowledged`]: super::aprs_messages::MessageState::NotAcknowledged
 //! [`MessageState::Sending`]: super::aprs_messages::MessageState::Sending
 //! [`TmD750::restore`]: crate::TmD750::restore
@@ -65,7 +67,10 @@
 
 use super::aprs_messages::AprsMessages;
 use super::position::PositionMemory;
-use super::{Configuration, ConfigurationError, MemoryPart, MenuFieldId, MenuWritePolicy, NotRead};
+use super::{
+    AccessPointError, AccessPointList, Configuration, ConfigurationError, MemoryPart, MenuFieldId,
+    MenuWritePolicy, NotRead,
+};
 use crate::protocol::mcp::regions::menu_regions;
 use crate::radio::programming::PageReplacement;
 use crate::settings::{Difference, Settings};
@@ -91,9 +96,9 @@ pub enum OperatingModes {
     /// They keep the value that the radio has.
     #[default]
     Keep,
-    /// They get the value that was saved. The radio can then transmit by itself,
-    /// and a port can stop taking commands, if that was so when the
-    /// configuration was saved.
+    /// They get the value that was saved. The radio can then transmit by itself, a
+    /// port can stop taking commands, and the operation panel can run a part of an
+    /// address as a command, if the configuration was saved so.
     Restore,
 }
 
@@ -117,8 +122,9 @@ impl RestorePlan {
     /// Returns [`RestoreError::Configuration`] for a configuration of another
     /// radio, [`RestoreError::Incomplete`] when `saved` holds less than a standard
     /// backup, [`RestoreError::NotHeld`] when it does not hold one of the `parts`,
-    /// and [`RestoreError::RadioNotRead`] when `current` does not hold what is to
-    /// be restored.
+    /// [`RestoreError::AccessPoints`] when the operation panel may run a Wi-Fi
+    /// password in it as a command, and [`RestoreError::RadioNotRead`] when
+    /// `current` does not hold what is to be restored.
     pub fn new(
         current: &Settings,
         saved: &Settings,
@@ -164,6 +170,7 @@ impl RestorePlan {
         if modes == OperatingModes::Keep {
             keep_operating_modes(radio, &mut restored).map_err(RestoreError::RadioNotRead)?;
         }
+        AccessPointList::check_new_passwords(radio, &restored)?;
         let replacements = radio.replacements(&restored)?;
         let kept = current.with_pages(&replacements).differences(saved);
         Ok(Self { replacements, kept })
@@ -230,6 +237,10 @@ pub enum RestoreError {
         /// The part.
         part: MemoryPart,
     },
+    /// The operation panel may run the password of a Wi-Fi network in it as a
+    /// command.
+    #[error("the Wi-Fi networks of the saved configuration cannot be restored: {0}")]
+    AccessPoints(#[from] AccessPointError),
     /// The radio was not read where it is to be changed.
     #[error("the radio was not read where it is to be changed: {0}")]
     RadioNotRead(#[source] NotRead),

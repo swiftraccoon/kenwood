@@ -45,21 +45,30 @@
 //! - [`TmD750::reset`] refuses a partial and a full reset, which erase the
 //!   paired devices.
 //!
+//! A radio that was just turned on answers only seconds later:
+//! [`TmD750::wait_until_ready`] waits for that.
+//!
 //! # Commands and programming mode
 //!
 //! The radio takes [a few settings](crate::Setting::has_command) as normal
 //! commands and stays in operation. Everything else is read and written in
 //! programming mode: the radio stops receiving, and starts again afterwards. A
 //! call uses one programming session for all it has to do, and returns when the
-//! radio answers commands again. At every start the radio takes the volume and
-//! the squelch level of both bands from the controls on its panel, so what
-//! [`Radio::set_volume`] and [`Radio::set_squelch`] have set lasts only until
-//! then.
+//! radio answers commands again. At every start the radio takes the squelch
+//! level and the volume of both bands from the controls on its panel, so what
+//! [`Radio::set_squelch`] has set lasts only until then. A volume does not last
+//! that long: see [`Radio::set_volume`].
 //!
 //! A radio that gets no request for a second in programming mode answers
 //! nothing more. So a call needs the thread of your runtime that often. Do slow
-//! work that blocks a thread in [`tokio::task::spawn_blocking`] meanwhile. What
+//! work that blocks a thread in `tokio::task::spawn_blocking` meanwhile. What
 //! you give to [`TmD750::on_progress`] has a thread of its own.
+//!
+//! Turn the WLAN of the radio off at the radio (Menu 710) before such a call.
+//! With WLAN on, 2 of 27 programming sessions ended because the radio answered
+//! nothing more; with WLAN off, none of about 175 did. The cause is not proven.
+//! [`TmD750::change_settings`] is no way around it: it needs such a session
+//! itself.
 //!
 //! # Ending a call early
 //!
@@ -71,12 +80,17 @@
 //!   [`TmD750::stop_handle`] from another task. The call leaves programming
 //!   mode and returns [`Failure::Stopped`], within a second in most cases. One
 //!   that has begun to write finishes first.
-//! - A call that is dropped, by [`tokio::time::timeout`] or [`tokio::select!`],
-//!   is stopped in the same way. It ends in the background, and the next call
+//! - A call that is dropped, by `tokio::time::timeout` or `tokio::select!`, is
+//!   stopped in the same way. It ends in the background, and the next call
 //!   waits for that. Do not end the program before.
 //!
 //! If the program is killed in programming mode, turn the radio off and on. The
 //! backup has what the radio held before.
+//!
+//! After a call that has left the radio in programming mode, the next call
+//! waits up to 30 seconds for it, and then returns
+//! [`Failure::InProgrammingMode`]. A program at a radio that nobody can reach
+//! repeats its call until the radio has started again by itself.
 //!
 //! # Packets
 //!
@@ -106,9 +120,10 @@
 //! - Only the parts of the memory that change are written. Each is read again
 //!   just before, and compared with what the change was worked out from, and
 //!   read back afterwards.
-//! - Writing needs a radio of [`WRITE_TARGETS`](crate::WRITE_TARGETS).
-//! - Values with which the radio transmits by itself or loses the computer need
-//!   [`Change::allow_transmit`] or [`Change::allow_disconnect`].
+//! - Writing needs a radio of [`WRITE_TARGETS`](crate::radio::WRITE_TARGETS).
+//! - A value with which the radio transmits by itself, loses the computer or
+//!   runs a text as a command
+//!   [needs a permission](crate::settings#values-that-need-a-permission).
 //! - What another program sends to the radio could end programming mode
 //!   halfway. So a call keeps the other USB ports of the radio open meanwhile,
 //!   if they are connected, and fails before it begins if another program has
@@ -120,14 +135,15 @@
 //! [`TmD750Error`] says whether anything was written and what to do.
 //!
 //! [`Change::allow_disconnect`]: crate::Change::allow_disconnect
-//! [`Change::allow_transmit`]: crate::Change::allow_transmit
 //! [`Setting::to`]: crate::Setting::to
 
 use std::fmt;
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use tokio::task::JoinHandle;
 
+use crate::radio::programming::SessionExit;
 use crate::radio::readiness::{ControlHost, ControlStage, SystemControlHost};
 use crate::radio::{Identity, Radio};
 use crate::transport::reenumeration::OtherRadios;
@@ -137,7 +153,7 @@ use neighbors::Seen;
 use port::Condition;
 use stop::Observer;
 
-pub use crate::radio::session::{SessionExit, SessionReport, SessionStep};
+pub use crate::radio::session::{SessionReport, SessionStep};
 pub use error::{Failure, FindError, TerminalError, TmD750Error, Written};
 pub use memory::MemoryReport;
 pub use startup_picture::StartupPictureReport;
@@ -183,6 +199,8 @@ pub struct TmD750<H = SystemControlHost> {
     /// Whether the panel's port was steady since the radio started, as far as is
     /// known.
     is_steady: bool,
+    /// When a call has last waited until that port was steady.
+    settled_at: Option<Duration>,
     /// The radio that answered the last time.
     identity: Option<Identity>,
     /// Which one that was and where, if it is on USB.
@@ -221,6 +239,7 @@ impl<H: ControlHost> TmD750<H> {
             stop: StopHandle::default(),
             condition: Condition::Answers,
             is_steady: true,
+            settled_at: None,
             identity: None,
             seen: None,
             others: OtherRadios::default(),

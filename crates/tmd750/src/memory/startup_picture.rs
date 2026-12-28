@@ -1,34 +1,4 @@
 //! The picture for the screen that the radio shows when it is turned on.
-//!
-//! Each profile has one, PM Off included. The radio shows the one of the
-//! profile in use while
-//! [`Setting::CustomStartupScreen`](crate::Setting::CustomStartupScreen) is on
-//! there, and a built-in one otherwise.
-//!
-//! [`TmD750::change_startup_picture`](crate::TmD750::change_startup_picture)
-//! stores a picture in a radio and turns the setting on. This module makes the
-//! picture, and reads and stores it in memory that was read:
-//!
-//! ```
-//! use kenwood_tmd750::memory::{Configuration, StartupPicture};
-//! use kenwood_tmd750::types::Profile;
-//!
-//! fn copy_to_pm1(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
-//!     let picture = StartupPicture::read(memory, Profile::PmOff)?;
-//!     picture.store(memory, Profile::Pm1)?;
-//!     Ok(())
-//! }
-//! ```
-//!
-//! A standard backup does not hold the pictures; each is one of the
-//! [parts](crate::memory::MemoryPart) that a backup takes on request.
-//!
-//! # Stored format
-//!
-//! The picture of PM Off has 153,600 bytes from `0x60000` on, and that of each
-//! other profile begins 256,000 bytes after the one before it. The rows follow
-//! one another from the top, each with 320 pixels from the left. A pixel has
-//! two bytes, the lower first: 5 bits of red, 6 of green and 5 of blue.
 
 use std::fmt;
 
@@ -67,12 +37,41 @@ const RGB: usize = 3;
 ///
 /// let file = picture.to_bmp();
 /// assert_eq!(StartupPicture::from_bmp(&file)?, picture);
-/// # Ok::<(), kenwood_tmd750::StartupPictureError>(())
+/// # Ok::<(), kenwood_tmd750::memory::StartupPictureError>(())
 /// ```
 ///
 /// The radio stores 32 levels of red and blue and 64 of green. Each color
 /// becomes the nearest of them when the picture is made, so that what
 /// [`Self::to_rgb`] and [`Self::to_bmp`] give is what the radio gets.
+///
+/// Each profile has a picture, PM Off included. The radio shows the one of the
+/// profile in use while
+/// [`Setting::CustomStartupScreen`](crate::Setting::CustomStartupScreen) is on
+/// there, and a built-in one otherwise.
+/// [`TmD750::change_startup_picture`](crate::TmD750::change_startup_picture)
+/// stores a picture in a radio and turns the setting on. To use the pictures of
+/// memory that was read:
+///
+/// ```
+/// use kenwood_tmd750::memory::{Configuration, StartupPicture};
+/// use kenwood_tmd750::types::Profile;
+///
+/// fn copy_to_pm1(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
+///     let picture = StartupPicture::read(memory, Profile::PmOff)?;
+///     picture.store(memory, Profile::Pm1)?;
+///     Ok(())
+/// }
+/// ```
+///
+/// A standard backup does not hold the pictures; each is one of the
+/// [parts](crate::memory::MemoryPart) that a backup takes on request.
+///
+/// # Stored format
+///
+/// The picture of PM Off has 153,600 bytes from `0x60000` on, and that of each
+/// other profile begins 256,000 bytes after the one before it. The rows follow
+/// one another from the top, each with 320 pixels from the left. A pixel has
+/// two bytes, the lower first: 5 bits of red, 6 of green and 5 of blue.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StartupPicture {
     stored: Box<[u8; STORED]>,

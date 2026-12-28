@@ -16,13 +16,14 @@ use kenwood_tmd750::memory::tx_history::{LinkHistory, TxHistory};
 use kenwood_tmd750::memory::vfo::VfoMemory;
 use kenwood_tmd750::memory::voice_message::VoiceMessages;
 use kenwood_tmd750::memory::{AccessPointList, MyCallsignList, PairedDeviceList, StartupPicture};
+use kenwood_tmd750::radio::probe::McpProbeOutcome;
 use kenwood_tmd750::radio::readiness::{SystemControlHost, await_settled, verify_readiness};
 use kenwood_tmd750::settings::Settings;
 use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort};
-use kenwood_tmd750::types::{CatMemoryChannelRecord, DstarSlot, MemoryChannelAddress};
-use kenwood_tmd750::{
-    Channels, Configuration, McpProbeOutcome, MemoryPart, Profile, Radio, StoredChannel,
+use kenwood_tmd750::types::{
+    CatMemoryChannelRecord, DstarSlot, MemoryChannelAddress, StoredChannel,
 };
+use kenwood_tmd750::{Channels, Configuration, MemoryPart, Profile, Radio};
 use kenwood_transport::Transport;
 
 use crate::checks::commands::BANDS;

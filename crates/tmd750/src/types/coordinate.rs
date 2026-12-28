@@ -1,20 +1,5 @@
 //! Latitude and longitude, as the radio stores them for repeaters and
 //! positions.
-//!
-//! ```
-//! use kenwood_tmd750::types::{Coordinate, Latitude, LatitudeHemisphere, Place};
-//!
-//! let place = Place::from_degrees(41.7147, -72.7272)?;
-//! assert_eq!(place.to_string(), "N 41°42.8820' W 72°43.6320'");
-//!
-//! let half = Coordinate::new(41, 30, 0)?;
-//! assert_eq!(Latitude::new(LatitudeHemisphere::South, half)?.degrees(), -41.5);
-//! # Ok::<(), kenwood_tmd750::ValidationError>(())
-//! ```
-//!
-//! The memory has four bytes for an angle: the degrees, the minutes, and the
-//! ten-thousandths of a minute as a little-endian `u16`. The hemisphere is a
-//! bit in another byte.
 
 use std::fmt;
 
@@ -29,6 +14,18 @@ const LONGITUDE_LIMIT: u8 = 180;
 
 /// An angle in whole degrees, whole minutes, and ten-thousandths of a minute.
 /// It is shown as `41°42.8820'`.
+///
+/// The memory of the radio has four bytes for it: the degrees, the minutes, and
+/// the ten-thousandths of a minute as a little-endian `u16`. The hemisphere is
+/// a bit in another byte.
+///
+/// ```
+/// use kenwood_tmd750::types::{Coordinate, Latitude, LatitudeHemisphere};
+///
+/// let half = Coordinate::new(41, 30, 0)?;
+/// assert_eq!(Latitude::new(LatitudeHemisphere::South, half)?.degrees(), -41.5);
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Coordinate {
     degrees: u8,
@@ -378,7 +375,15 @@ impl fmt::Display for Longitude {
     }
 }
 
-/// A place on the earth. It is shown as `N 41°42.8820' W 72°43.6320'`.
+/// A place on the earth.
+///
+/// ```
+/// use kenwood_tmd750::types::Place;
+///
+/// let place = Place::from_degrees(41.7147, -72.7272)?;
+/// assert_eq!(place.to_string(), "N 41°42.8820' W 72°43.6320'");
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Place {
     /// The latitude.
@@ -419,7 +424,7 @@ impl fmt::Display for Place {
 /// let here = Position::from(Place::from_degrees(41.7147, -72.7272)?);
 /// let there = Position::from(Place::from_degrees(41.7147, -72.0)?);
 /// assert_eq!(here.distance_km(there).round(), 60.0);
-/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
 /// ```
 impl From<Place> for Position {
     fn from(place: Place) -> Self {

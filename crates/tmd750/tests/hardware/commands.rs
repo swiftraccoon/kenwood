@@ -19,7 +19,7 @@ async fn every_command_works() -> TestResult {
         return Ok(());
     }
     on_a_radio_like_new("commands", &[], async |like_new, findings| {
-        let mut radio = like_new.connect().await?;
+        let mut radio = like_new.tm_d750.connect().await?;
         // The first one needs a radio without regular channels.
         check_commands!(
             radio,
@@ -34,6 +34,7 @@ async fn every_command_works() -> TestResult {
                 steps::a_channel_in_use_changes_only_with_its_band,
                 commands::each_band_takes_every_value,
                 volumes_are_set,
+                commands::the_display_brings_back_the_volumes_of_the_knobs,
                 commands::the_whole_radio_takes_every_value,
                 commands::steps_are_as_large_as_the_step_size,
                 commands::settings_take_their_values,
@@ -45,6 +46,7 @@ async fn every_command_works() -> TestResult {
                 tuning::a_frequency_is_set_from_every_tuning_mode,
                 tuning::a_tuned_band_keeps_a_step_that_fits,
                 tuning::offset_tone_and_reverse_are_set_in_vfo_mode,
+                tuning::a_channel_is_copied_to_the_vfo,
                 tuning::narrow_fm_stays_on_band_b_when_it_was_tuned,
                 tuning::a_frequency_is_rounded_as_the_radio_does,
                 tuning::the_raster_of_the_air_band_is_exact,

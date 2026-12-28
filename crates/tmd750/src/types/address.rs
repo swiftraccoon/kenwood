@@ -1,13 +1,4 @@
 //! Places in the memory of the radio, which programming mode reads and writes.
-//!
-//! ```
-//! use kenwood_tmd750::types::Region;
-//!
-//! let region = Region::new(8, 600)?;
-//! let lengths: Vec<usize> = region.pages().iter().map(|page| page.len()).collect();
-//! assert_eq!(lengths, [256, 256, 80]);
-//! # Ok::<(), kenwood_tmd750::ValidationError>(())
-//! ```
 
 use checked_newtype::checked_integer_traits;
 
@@ -78,6 +69,17 @@ impl Address {
 
 /// The part of the memory from `start` up to, but not including, `end`. It has
 /// at least one byte.
+///
+/// Programming mode transfers it in pages:
+///
+/// ```
+/// use kenwood_tmd750::types::Region;
+///
+/// let region = Region::new(8, 600)?;
+/// let lengths: Vec<usize> = region.pages().iter().map(|page| page.len()).collect();
+/// assert_eq!(lengths, [256, 256, 80]);
+/// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Region {
     start: u32,

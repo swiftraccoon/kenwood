@@ -4,11 +4,12 @@ use std::num::NonZeroU32;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use kenwood_tmd750::protocol::mcp::{ACK, EXIT, READ, WRITE};
+use kenwood_tmd750::Radio;
+use kenwood_tmd750::protocol::mcp::{ACK, EXIT, READ, WRITE, regions};
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::radio::readiness::{ControlHost, await_settled, verify_readiness};
 use kenwood_tmd750::transport::{DEFAULT_BAUD, Endpoint};
 use kenwood_tmd750::types::Address;
-use kenwood_tmd750::{PageReplacement, Radio, regions};
 use kenwood_transport::{Transport, TransportError};
 
 use super::{Findings, TestResult};
