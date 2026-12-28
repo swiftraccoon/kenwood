@@ -1,5 +1,6 @@
 //! The interface between a session and the shell that moves its datagrams.
 
+use std::io;
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -35,7 +36,7 @@ pub struct Transmit {
 /// use std::net::UdpSocket;
 /// use std::time::{Duration, Instant};
 ///
-/// use dstar_gateway_core::{Driver, Event, StateError};
+/// use dstar_gateway_core::{Driver, Event, StateError, is_datagram_error};
 ///
 /// /// Runs a session until its link ends.
 /// fn run<D>(session: &mut D, socket: &UdpSocket) -> Result<(), Box<dyn Error>>
@@ -63,6 +64,7 @@ pub struct Transmit {
 ///                 session.handle_input(Instant::now(), peer, &buffer[..length])?;
 ///             }
 ///             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+///             Err(error) if is_datagram_error(&error) => {}
 ///             Err(error) => return Err(error.into()),
 ///         }
 ///         session.handle_timeout(Instant::now());
@@ -102,4 +104,44 @@ pub trait Driver {
     ///
     /// `None` as long as nothing but a call can change the session.
     fn poll_timeout(&self) -> Option<Instant>;
+}
+
+/// Whether the error of a UDP socket is about one datagram, so that the socket
+/// still works.
+///
+/// With such an error a shell goes on as if nothing had come. A session finds
+/// out by itself when nobody answers. Windows has three of them for a program
+/// that receives:
+///
+/// | Number | What happened |
+/// |---|---|
+/// | 10040 | a datagram was longer than the buffer |
+/// | 10052 | the time to live of a sent datagram ran out |
+/// | 10054 | a sent datagram found no program at its port |
+///
+/// Other systems have no errors with these numbers.
+#[must_use]
+pub fn is_datagram_error(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(10_040 | 10_052 | 10_054))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_about_a_datagram_is_known_by_its_number() {
+        for number in [10_040, 10_052, 10_054] {
+            let error = io::Error::from_raw_os_error(number);
+            assert!(is_datagram_error(&error), "{error:?}");
+        }
+        // WSAENETDOWN, WSAECONNABORTED and one without a number.
+        for error in [
+            io::Error::from_raw_os_error(10_050),
+            io::Error::from_raw_os_error(10_053),
+            io::ErrorKind::ConnectionReset.into(),
+        ] {
+            assert!(!is_datagram_error(&error), "{error:?}");
+        }
+    }
 }

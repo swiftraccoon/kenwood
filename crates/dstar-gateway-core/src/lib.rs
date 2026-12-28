@@ -12,7 +12,7 @@ pub use session::client::{
     StateOperation, VoiceEndReason,
 };
 pub use session::server::{RejectReason, ServerEvent, ServerSessionCore};
-pub use session::{Driver, Transmit};
+pub use session::{Driver, Transmit, is_datagram_error};
 pub use slowdata::{
     GpsLine, GpsLineError, SlowData, SlowDataBlock, SlowDataBlockKind, SlowDataCollector,
     SlowDataError, SlowDataTextMessage, descramble, scramble,

@@ -4,7 +4,7 @@
 //! a reflector with one of its stations. A shell drives a client session
 //! through the [`Driver`] trait.
 
-pub use driver::{Driver, Transmit};
+pub use driver::{Driver, Transmit, is_datagram_error};
 
 pub mod client;
 pub mod server;
