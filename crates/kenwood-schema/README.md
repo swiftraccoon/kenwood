@@ -5,13 +5,13 @@ booleans, texts and raw bytes. It also has the tables of CTCSS tones and DCS
 codes that the radios use.
 
 This crate knows the formats only. Where a field is, and what the radio accepts
-there, is in the module `memory::schema` of [`kenwood-thd75`] and
-[`kenwood-tmd750`]. Use that to change the settings of a radio; it takes and
-returns the types of this crate, also `MenuOption`, a choice of a setting, and
-`StorageTransform`, its unit.
+there, is in the module `memory::schema` of [`kenwood-thd75`] and in the module
+`memory` of [`kenwood-tmd750`]. Use those to change the settings of a radio;
+they take and return the types of this crate, also `MenuOption`, a choice of a
+setting, and `StorageTransform`, its unit.
 
 [`kenwood-thd75`]: https://swiftraccoon.github.io/kenwood/kenwood_thd75/memory/schema/index.html
-[`kenwood-tmd750`]: https://swiftraccoon.github.io/kenwood/kenwood_tmd750/memory/schema/index.html
+[`kenwood-tmd750`]: https://swiftraccoon.github.io/kenwood/kenwood_tmd750/memory/index.html
 
 ## Start
 
