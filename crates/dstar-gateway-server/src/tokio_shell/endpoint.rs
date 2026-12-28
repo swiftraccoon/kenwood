@@ -4,10 +4,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dstar_gateway_core::NullSink;
 use dstar_gateway_core::codec::{DecodeError, Packet};
 use dstar_gateway_core::session::server::{RejectReason, ServerEvent};
 use dstar_gateway_core::types::{Module, ProtocolKind, StreamId};
+use dstar_gateway_core::{NullSink, is_datagram_error};
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, broadcast, watch};
@@ -556,7 +556,14 @@ impl ProtocolEndpoint {
                     self.send_all(socket, &keepalives).await;
                 }
                 received = socket.recv_from(&mut buffer) => {
-                    let (length, peer) = received.map_err(ReflectorError::Receive)?;
+                    let (length, peer) = match received {
+                        Ok(received) => received,
+                        Err(error) if is_datagram_error(&error) => {
+                            tracing::debug!(protocol = %self.protocol, %error, "lost a datagram");
+                            continue;
+                        }
+                        Err(error) => return Err(ReflectorError::Receive(error)),
+                    };
                     let datagram = buffer.get(..length).unwrap_or_default();
                     self.serve_datagram(socket, datagram, peer, Instant::now()).await;
                 }
