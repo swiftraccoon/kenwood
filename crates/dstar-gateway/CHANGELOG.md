@@ -11,6 +11,17 @@ names a commit, and the headings here are days.
 - A `DPlus` session reports the calls of the linked module only. A reflector
   sends those of its other modules, too. Until now they were reported as calls
   of the linked module, and one that ran hid a call there.
+- `is_datagram_error` tells an error about one datagram from a socket that has
+  failed. Only Windows has such errors.
+
+### `dstar-gateway`
+
+- On Windows, a session with a reflector that is gone ends as on other systems:
+  with `DisconnectReason::KeepaliveInactivity`, not with `ShellError::Receive`.
+
+### `dstar-gateway-server`
+
+- On Windows, a station that is gone no longer stops the reflector.
 
 ## 2026-12-23
 

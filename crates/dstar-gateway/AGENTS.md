@@ -22,6 +22,8 @@ How the three D-STAR crates share the work, and why, is in `ARCHITECTURE.md`.
 - An error of `Session::handle_input` ends the session. A datagram that cannot
   be read is not one: the core ignores it. Keep that decision in the core, and
   do not catch errors in the loop.
+- On Windows, receiving fails when a sent datagram found no program. Ask
+  `is_datagram_error` of the core before an error of a socket ends anything.
 - These lines in the log tell what happened to a session:
 
 | Line | Meaning |

@@ -1,5 +1,7 @@
 //! Addresses and limits of a [`Connector`], with sockets on this computer.
 
+use dstar_gateway_core::DisconnectReason;
+
 use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -92,6 +94,36 @@ async fn a_lost_request_is_sent_again() -> TestResult {
         started.elapsed() >= Duration::from_secs(1),
         "the second request waits a second"
     );
+    Ok(())
+}
+
+/// On Windows, the socket of the station gets an error for each datagram that
+/// it sends to a port without a program.
+#[tokio::test]
+async fn a_reflector_that_is_gone_ends_the_link_by_its_silence() -> TestResult {
+    let reflector = UdpSocket::bind("127.0.0.1:0").await?;
+    let peer = reflector.local_addr()?;
+    // The socket is closed when the link is accepted.
+    let accepted = tokio::spawn(accept_one(reflector));
+    let mut session = Connector::new()
+        .link(
+            &target("reflector.example:30001")?,
+            peer,
+            HostDirectory::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await?;
+    accepted.await??;
+
+    // From now on the clock jumps to the next time for which something waits.
+    tokio::time::pause();
+    while session.next_event().await.is_some() {}
+    assert_eq!(
+        session.disconnect_reason(),
+        Some(DisconnectReason::KeepaliveInactivity),
+        "why the link ended"
+    );
+    session.join().await?;
     Ok(())
 }
 

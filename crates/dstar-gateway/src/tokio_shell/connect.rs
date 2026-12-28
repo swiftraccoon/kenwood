@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use dstar_gateway_core::session::Driver as _;
 use dstar_gateway_core::session::client::{
     ClientStateKind, Connected, Connecting, Protocol, Session, StateError,
 };
+use dstar_gateway_core::session::{Driver as _, is_datagram_error};
 use tokio::net::UdpSocket;
 
 use super::now;
@@ -93,6 +93,7 @@ pub async fn drive_connecting<P: Protocol>(
                 };
                 session.handle_input(now(), src, bytes)?;
             }
+            Ok(Err(error)) if is_datagram_error(&error) => {}
             Ok(Err(error)) => return Err(ConnectError::Io(error)),
             Err(_elapsed) => {}
         }

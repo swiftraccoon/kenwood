@@ -4,8 +4,8 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dstar_gateway_core::session::Driver;
 use dstar_gateway_core::session::client::{ClientStateKind, Connected, Event, Protocol, Session};
+use dstar_gateway_core::session::{Driver, is_datagram_error};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
@@ -89,6 +89,14 @@ impl<P: Protocol> SessionLoop<P> {
                 recv = self.socket.recv_from(&mut rx_buf) => {
                     let (n, peer) = match recv {
                         Ok(v) => v,
+                        Err(e) if is_datagram_error(&e) => {
+                            tracing::debug!(
+                                target: "dstar_gateway::tokio_shell",
+                                error = %e,
+                                "lost a datagram"
+                            );
+                            continue;
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 target: "dstar_gateway::tokio_shell",

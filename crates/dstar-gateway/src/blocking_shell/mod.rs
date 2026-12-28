@@ -14,6 +14,8 @@ use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use dstar_gateway_core::is_datagram_error;
+
 pub use connect::drive_connecting;
 pub use session::BlockingSession;
 
@@ -24,7 +26,7 @@ mod session;
 const BUFFER_BYTES: usize = 2048;
 
 /// Waits for a datagram until `wake`, but at least a millisecond. `None` means
-/// that none came.
+/// that none came. On Windows, the loss of a datagram ends the wait, too.
 fn receive<'a>(
     socket: &UdpSocket,
     buffer: &'a mut [u8; BUFFER_BYTES],
@@ -38,6 +40,7 @@ fn receive<'a>(
         Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
             Ok(None)
         }
+        Err(error) if is_datagram_error(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -63,6 +66,19 @@ mod tests {
             Some((b"W1AW".as_slice(), address)),
             "one datagram"
         );
+        Ok(())
+    }
+
+    /// On Windows, the socket gets an error for the datagram.
+    #[test]
+    fn a_datagram_to_a_port_without_a_program_is_no_failure() -> TestResult {
+        let gone = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let _sent = socket.send_to(b"W1AW", gone)?;
+        let mut buffer = [0; BUFFER_BYTES];
+        let wake = Instant::now() + Duration::from_millis(50);
+        let received = receive(&socket, &mut buffer, wake)?;
+        assert_eq!(received, None, "nobody answers");
         Ok(())
     }
 
