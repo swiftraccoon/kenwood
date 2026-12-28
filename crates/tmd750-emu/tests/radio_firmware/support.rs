@@ -7,12 +7,11 @@ use std::time::Duration;
 
 use ax25_codec::Ax25Packet;
 use kenwood_tmd750::memory::ChangedPage;
-use kenwood_tmd750::radio::McpSession;
+use kenwood_tmd750::protocol::mcp::regions;
+use kenwood_tmd750::radio::programming::{McpCompareExchangeReport, McpSession, PageReplacement};
 use kenwood_tmd750::transport::Endpoint;
 use kenwood_tmd750::types::Region;
-use kenwood_tmd750::{
-    Change, Configuration, McpCompareExchangeReport, PageReplacement, Radio, TmD750, regions,
-};
+use kenwood_tmd750::{Change, Configuration, Radio, TmD750};
 use kenwood_transport::{Transport, TransportError};
 use nmea_codec::RawSentence;
 use tmd750_emu::radio::{Connection, EmulatedHost, EmulatedRadio, Port};

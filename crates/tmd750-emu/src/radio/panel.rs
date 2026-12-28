@@ -69,6 +69,9 @@ mod from_unit {
     pub(super) const SETTINGS: u32 = 0x0030_0211;
     /// It sends bytes to the computer at the USB port.
     pub(super) const TO_USB: u32 = 0x0070_0401;
+    /// It connects the inputs and outputs of an audio chip of the panel in one of
+    /// several ways.
+    pub(super) const AUDIO_ROUTE: u32 = 0x00B2_6001;
     /// It changes the volume of a band.
     pub(super) const VOLUME: u32 = 0x00B2_6201;
     /// It switches Bluetooth on.
@@ -406,17 +409,19 @@ impl Panel {
         messages
     }
 
+    /// The positions of this knob of band A and of band B.
+    fn positions(&self, knob: Knob) -> Vec<Message> {
+        (0..)
+            .zip(self.knobs)
+            .map(|(band, knobs)| knobs.report(knob, band))
+            .collect()
+    }
+
     /// The end of the panel's start: the positions of all knobs, and that the
     /// unit can go on.
     fn started(&self) -> Vec<Message> {
-        let mut reports: Vec<Message> = [Knob::Volume, Knob::Squelch]
-            .into_iter()
-            .flat_map(|knob| {
-                (0..)
-                    .zip(self.knobs)
-                    .map(move |(band, knobs)| knobs.report(knob, band))
-            })
-            .collect();
+        let mut reports = self.positions(Knob::Volume);
+        reports.extend(self.positions(Knob::Squelch));
         reports.push(Message::new(
             part::SYSTEM,
             unit_part::SYSTEM,
@@ -484,16 +489,24 @@ impl Panel {
         })
     }
 
-    /// Take a message from the unit. [`Self::follow`] gives the answer.
+    /// Take a message from the unit. [`Self::follow`] gives the answers.
     pub(super) fn take(&mut self, message: &Message, now: u64) {
         #[cfg(test)]
         {
             self.messages.push(message.kind);
             self.details.push((message.kind, message.data.clone()));
         }
-        if let Some(answer) = self.answer(message, now) {
-            self.answers.push_back((now + ANSWER_COUNTS, answer));
-        }
+        let answers = match (message.kind, message.data.as_slice()) {
+            // With these routes of its second audio chip the panel takes both
+            // volumes from the knobs again, whatever the unit has set.
+            (from_unit::AUDIO_ROUTE, [1, 0 | 3, ..]) => self.positions(Knob::Volume),
+            _ => self.answer(message, now).into_iter().collect(),
+        };
+        self.answers.extend(
+            answers
+                .into_iter()
+                .map(|answer| (now + ANSWER_COUNTS, answer)),
+        );
     }
 
     /// Do what a message asks for. Gives the answer if there is one.
@@ -645,7 +658,7 @@ pub(super) fn port_bytes(data: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
     use crate::radio::time::COUNTS_PER_SECOND;
-    use kenwood_tmd750::ValidationError;
+    use kenwood_tmd750::error::ValidationError;
 
     fn ask(panel: &mut Panel, kind: u32, data: &[u8]) -> Option<Message> {
         panel.answer(&Message::new(0x05, 0x81, kind, data), 0)
@@ -802,6 +815,41 @@ mod tests {
         panel.count_start();
         assert!(!panel.start_pending(), "a restart cancels the old reports");
         assert_eq!(panel.follow(4 * START_COUNTS), [], "the unit has gone");
+    }
+
+    /// The unit has set another volume than the knobs have. It gets the levels of
+    /// the knobs back with some routes of the second audio chip only.
+    #[test]
+    fn a_unit_that_routes_the_audio_gets_the_volumes_of_the_knobs() {
+        let mut panel = Panel::new(Vec::new());
+        assert_eq!(panel.turn(Knob::Volume, 1, 7).len(), 2, "band B");
+        let set = ask(&mut panel, from_unit::VOLUME, &[1, 99, 0, 0]);
+        assert_eq!(
+            contents(set.as_slice()),
+            [(0x000B, 0x00B2_6303, &[1, 99, 0, 0][..])],
+            "the volume that the unit has set"
+        );
+        let of_the_knobs = [
+            (0x000B, 0x00B2_6303, &[0, 40, 0, 0][..]),
+            (0x000B, 0x00B2_6303, &[1, 7, 0, 0]),
+        ];
+        for (route, takes_the_knobs) in [
+            ([0, 2, 0, 0], false),
+            ([0, 0, 0, 0], false),
+            ([0, 3, 0, 0], false),
+            ([1, 5, 0, 0], false),
+            ([1, 0, 0, 0], true),
+            ([1, 3, 0, 0], true),
+        ] {
+            panel.take(&Message::new(0x05, 0x8B, from_unit::AUDIO_ROUTE, &route), 0);
+            let volumes = panel.follow(ANSWER_COUNTS);
+            let expected = if takes_the_knobs {
+                &of_the_knobs[..]
+            } else {
+                &[]
+            };
+            assert_eq!(contents(&volumes), expected, "route {route:?}");
+        }
     }
 
     #[test]

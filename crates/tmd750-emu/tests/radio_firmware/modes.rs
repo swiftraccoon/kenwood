@@ -3,17 +3,19 @@
 use std::fmt::Debug;
 use std::time::Duration;
 
+use kenwood_tmd750::error::ProtocolError;
 use kenwood_tmd750::settings::Difference;
 use kenwood_tmd750::transport::Interface;
 use kenwood_tmd750::types::{
-    BandControl, BandDisplay, CurrentMemorySelector, Frequency, MemoryChannelAddress, PowerLevel,
-    SelectableMode, SquelchLevel, StepCount, StepDirection, TuningMode,
+    BandControl, BandDisplay, CurrentMemorySelector, DvGatewayMode, Frequency,
+    MemoryChannelAddress, PowerLevel, SelectableMode, SquelchLevel, StepCount, StepDirection,
+    TuningMode,
 };
-use kenwood_tmd750::{Band, DvGatewayMode, Error, ProtocolError, Radio, Setting, TmD750};
-use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
+use kenwood_tmd750::{Band, Error, Radio, Setting, TmD750};
+use tmd750_emu::radio::{Connection, EmulatedRadio, Key, Port};
 use tokio::time::{sleep, timeout};
 
-use crate::checks::commands::BANDS;
+use crate::checks::commands::{self, BANDS};
 use crate::checks::random::settled;
 use crate::checks::tuning::fm;
 use crate::engine::{ON_BAND_A, SHORT, terminal_mode};
@@ -71,6 +73,46 @@ async fn direct_mode_takes_no_port() -> TestResult {
         .await?;
     assert_eq!(gateway, DvGatewayMode::Direct);
     check_ports(&emulated, "Direct Mode").await
+}
+
+/// A locked radio takes no key, but every command, except a step up or down
+/// while the frequency is locked.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_locked_radio_takes_commands_but_no_keys() -> TestResult {
+    let emulated = switch_on()?;
+    let mut findings = Findings::default();
+    for (lock, frequency_lock, after_the_key) in [
+        ("Off", "On", TuningMode::Call),
+        ("On", "On", TuningMode::Vfo),
+        ("On", "Off", TuningMode::Vfo),
+    ] {
+        let changes = [
+            Setting::KeyLock.to(lock)?,
+            Setting::KeyLockFrequency.to(frequency_lock)?,
+        ];
+        change_settings(&emulated, changes).await?;
+        let what = format!("the key lock {lock}, that of the frequency {frequency_lock}");
+        let mut radio = connect(&emulated, Port::PanelUsb).await?;
+        commands::each_band_takes_every_value(&mut radio, &mut findings).await?;
+        radio.set_band_control(ON_BAND_A).await?;
+        let _record = radio.tune(Band::A, &fm(146_520_000)?).await?;
+        let stepped = radio.step(Band::A, StepDirection::Up, StepCount::ONE).await;
+        let is_locked = (lock, frequency_lock) == ("On", "On");
+        findings.holds(
+            matches!(stepped, Err(Error::StepNotApplied { .. })) == is_locked,
+            format!("{what}: {stepped:?}"),
+        );
+        let _done = findings.value(&what, radio.transmit_for(Band::A, SHORT).await);
+
+        emulated
+            .hold_key(Key::Call, Duration::from_millis(100))
+            .await?;
+        sleep(Duration::from_millis(300)).await;
+        let mode = radio.get_tuning_mode(Band::A).await;
+        findings.equal(&what, mode, &after_the_key);
+    }
+    findings.conclude()
 }
 
 /// Check that the radio itself has refused a command.

@@ -15,12 +15,13 @@ use dstar_gateway_server::{
     AllowAllAuthorizer, FrameRate, Reflector as Server, ReflectorConfig, ShutdownHandle,
 };
 use dstar_station::{DialedCommand, DstarStation, Reflector, StationConfig, StationEvent};
+use kenwood_tmd750::error::ProtocolError;
 use kenwood_tmd750::memory::gateway_destination::{GatewayDestination, GatewayDestinations};
 use kenwood_tmd750::memory::rx_history::RxHistory;
 use kenwood_tmd750::radio::readiness::ControlHost;
 use kenwood_tmd750::tm_d750::TerminalError;
-use kenwood_tmd750::types::TncMode;
-use kenwood_tmd750::{Band, DvGatewayMode, Error, Profile, ProtocolError, Radio, Setting, TmD750};
+use kenwood_tmd750::types::{DvGatewayMode, TncMode};
+use kenwood_tmd750::{Band, Error, Profile, Radio, Setting, TmD750};
 use kenwood_transport::{StreamAdapter, Transport};
 use mmdvm::dstar::{DstarEvent, DstarModem, DstarModemConfig};
 use mmdvm::probe::probe_diagnostics;

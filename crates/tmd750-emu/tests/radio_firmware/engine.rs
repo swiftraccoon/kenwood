@@ -7,8 +7,12 @@ use std::io;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use kenwood_tmd750::error::{McpError, ProtocolError};
 use kenwood_tmd750::memory::MenuFieldId;
 use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
+use kenwood_tmd750::protocol::cat::Response;
+use kenwood_tmd750::protocol::line::CatLine;
+use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::radio::readiness::ControlHost;
 use kenwood_tmd750::transport::{Endpoint, SerialCandidate};
 use kenwood_tmd750::types::{
@@ -17,10 +21,7 @@ use kenwood_tmd750::types::{
     PowerLevel, Profile, SelectableMode, ShiftDirection, SquelchLevel, StepCount, StepDirection,
     StepSize, Tuning, TuningMode, VolumeLevel,
 };
-use kenwood_tmd750::{
-    CatLine, Error, McpError, ProtocolError, Radio, Response, Setting, StatusEvent, TmD750,
-    regions, tm_d750,
-};
+use kenwood_tmd750::{Error, Radio, Setting, StatusEvent, TmD750, tm_d750};
 use kenwood_transport::{Transport, TransportError};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Key, Port};
 use tokio::time::Instant;

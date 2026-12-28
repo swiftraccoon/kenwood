@@ -8,13 +8,14 @@ use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind, Repe
 use kenwood_tmd750::memory::tx_history::LinkHistory;
 use kenwood_tmd750::memory::vfo::{StepSegment, VfoBand, VfoMemory};
 use kenwood_tmd750::memory::{CallBand, CallChannel, CallMode, ChannelEdit, MemoryGroup};
+use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::types::{
     Band, CatChannelRecord, CatMemoryChannelRecord, ChannelRepeater, ChannelTransmit,
-    CurrentMemorySelector, Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode,
-    PhysicalChannel, Profile, Region, SelectableMode, ShiftDirection, StepSize, StoredCallsign,
-    StoredChannel, TransmitSetting, TuningMode, UrCallsign, WeatherChannel,
+    CurrentMemorySelector, DstarCallsign, Frequency, MemoryChannelAddress, OffsetFrequency,
+    OperatingMode, PhysicalChannel, Profile, Region, SelectableMode, ShiftDirection, StepSize,
+    StoredCallsign, StoredChannel, TransmitSetting, TuningMode, UrCallsign, WeatherChannel,
 };
-use kenwood_tmd750::{Channels, Configuration, Radio, Setting, regions};
+use kenwood_tmd750::{Channels, Configuration, Radio, Setting};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
 use crate::checks::commands::BANDS;
@@ -90,8 +91,7 @@ async fn a_channel_is_stored_as_the_command_stores_it() -> TestResult {
     let regular = MemoryChannelAddress::regular(5)?;
     let limit = MemoryChannelAddress::program_scan_lower(9)?;
     for address in [regular, limit] {
-        let record = CatMemoryChannelRecord::from_channel(plain(146_000_000)?, false);
-        channels.set(address, &record)?;
+        channels.set(address, plain(146_000_000)?)?;
         channels.set_name(address, "Name".parse()?);
     }
     channels.set_group(regular, MemoryGroup::new(17)?)?;
@@ -111,7 +111,7 @@ async fn a_channel_is_stored_as_the_command_stores_it() -> TestResult {
             (MemoryChannelAddress::program_scan_upper(index)?, false),
         ] {
             let record = CatMemoryChannelRecord::from_channel(record.clone(), lockout);
-            channels.set(address, &record)?;
+            channels.set(address, record.clone())?;
             // What the radio has stored is compared below.
             let _returned = radio.write_memory_channel(address, record).await;
             changed.push(address);
@@ -686,9 +686,10 @@ async fn the_memory_selects_the_repeater_of_dr_mode() -> TestResult {
             repeater("On the road", "W1AW   A", 146_000_000)?,
         ],
     )?;
-    let callsign = StoredCallsign::new;
-    let (newington, hartford) = (callsign("W1AW   C")?, callsign("W1AW   B")?);
-    let link = callsign("REF030CL")?;
+    let [newington, hartford, on_road] =
+        ['C', 'B', 'A'].map(|module| DstarCallsign::with_module("W1AW", module));
+    let (newington, hartford, on_road) = (newington?, hartford?, on_road?);
+    let link = StoredCallsign::new("REF030CL")?;
 
     // Band A goes to DR mode. Band B stays in VFO mode, and is ready for it.
     let mut radio = find_radio(&emulated).await?;
@@ -699,7 +700,6 @@ async fn the_memory_selects_the_repeater_of_dr_mode() -> TestResult {
             let on_a = DrSelection::find(memory, RepeaterListKind::Repeater, hartford)?;
             let on_a = on_a.through_gateway(link);
             on_a.activate(memory, Profile::PmOff, Band::A)?;
-            let on_road = StoredCallsign::new("W1AW   A")?;
             let on_b = DrSelection::find(memory, RepeaterListKind::Hotspot, on_road)?;
             on_b.store(memory, Profile::PmOff, Band::B)?;
             Ok([(Band::A, on_a), (Band::B, on_b)])
@@ -721,7 +721,10 @@ async fn the_memory_selects_the_repeater_of_dr_mode() -> TestResult {
 
     // The bands stay in DR mode, and get each of the four routes.
     for routes in [
-        [DrRoute::IntraZone(newington), DrRoute::DirectInput(link)],
+        [
+            DrRoute::IntraZone(newington.into()),
+            DrRoute::DirectInput(link),
+        ],
         [DrRoute::Repeater, DrRoute::InterZone],
     ] {
         let mut changed = selections;
@@ -759,7 +762,7 @@ async fn a_link_in_dr_mode_is_one_of_the_last_reflectors() -> TestResult {
         .change_memory(files.path().join("before.d750"), move |memory| {
             repeaters.store(memory)?;
             memory.change_settings([Setting::DvMyCallsign1.to("K1ZZ")?])?;
-            let hartford = StoredCallsign::new("W1AW   B")?;
+            let hartford = DstarCallsign::with_module("W1AW", 'B')?;
             let selection = DrSelection::find(memory, RepeaterListKind::Repeater, hartford)?;
             let selection = selection.through_gateway(link);
             Ok(selection.activate(memory, Profile::PmOff, Band::A)?)
@@ -791,7 +794,7 @@ async fn dr_mode_falls_back_to_the_first_repeater() -> TestResult {
             repeater("Hartford", "W1AW   B", 444_150_000)?,
         ],
     )?;
-    let hartford = StoredCallsign::new("W1AW   B")?;
+    let hartford = DstarCallsign::with_module("W1AW", 'B')?;
     let nothing = |memory: &Configuration, why| {
         let selection = DrSelection::read(memory, Profile::PmOff, Band::A)?;
         assert_eq!(selection, None, "{why}");
@@ -920,4 +923,97 @@ async fn a_copied_profile_is_used_like_the_first() -> TestResult {
         assert_eq!(memory.bytes(from)?, memory.bytes(to)?, "{from:?}");
     }
     Ok(())
+}
+
+/// The bytes of a profile that the radio itself changes while it is in use, at
+/// their addresses in PM Off: both squelch levels, and five without a known
+/// meaning. The last ones are the slots of the hotspots.
+const CHANGED_IN_USE: [u32; 7] = [
+    0x5_015B, 0x5_016B, 0x5_0197, 0x5_01B1, 0x5_01BA, 0x5_01BB, 0x5_01BD,
+];
+
+/// The bytes of `profile`, without those that the radio itself changes.
+fn lasting(memory: &Configuration, profile: Profile) -> Result<Vec<(u32, u8)>, Failure> {
+    let mut lasting = Vec::new();
+    for region in regions::profile_menu(profile) {
+        let addresses = region.start() - profile.offset()..;
+        let bytes = memory.bytes(region)?.iter().copied();
+        lasting.extend(
+            addresses
+                .zip(bytes)
+                .filter(|(address, _)| !CHANGED_IN_USE.contains(address)),
+        );
+    }
+    Ok(lasting)
+}
+
+/// A profile that was reset has each byte that it has in a new radio, whatever
+/// it held before, and the radio works with it.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_reset_profile_is_that_of_a_new_radio() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let emulated = switch_on()?;
+    let mut radio = find_radio(&emulated).await?;
+    let new = radio.read_memory(&regions::menu_regions()).await?;
+    let mut findings = Findings::default();
+    for profile in Profile::ALL {
+        let mut reset = new.clone();
+        for region in regions::profile_menu(profile) {
+            reset.bytes_mut(region)?.fill(0x42);
+        }
+        reset.reset_profile(profile)?;
+        for ((address, held), (_, wanted)) in lasting(&reset, profile)?
+            .into_iter()
+            .zip(lasting(&new, profile)?)
+        {
+            findings.holds(
+                held == wanted,
+                format!("{profile}: {address:#x} is {held:#04x}, not {wanted:#04x}"),
+            );
+        }
+    }
+
+    let _report = radio
+        .change_memory(files.path().join("before.d750"), |memory| {
+            memory.change_settings([
+                Setting::ActiveProfile.to("PM3")?,
+                Setting::Profile3Name.to("CAR")?,
+                Setting::Beep.to("Off")?.in_profile(Profile::Pm3),
+                Setting::PowerOnMessage.to("HI")?.in_profile(Profile::Pm3),
+            ])?;
+            Ok(())
+        })
+        .await?;
+    let mut control = radio.connect().await?;
+    control
+        .set_frequency(Band::A, Frequency::new(147_390_000)?)
+        .await?;
+    drop(control);
+    let report = radio
+        .change_memory(files.path().join("changed.d750"), |memory| {
+            memory.reset_profile(Profile::Pm3)?;
+            Ok(())
+        })
+        .await?;
+    findings.holds(report.memory_changed(), "the frequency was stored");
+
+    let mut control = radio.connect().await?;
+    for (band, frequency) in BANDS.into_iter().zip([144_000_000, 440_000_000]) {
+        let held = control.get_frequency(band).await;
+        findings.equal(format!("band {band}"), held, &Frequency::new(frequency)?);
+    }
+    drop(control);
+    let after = radio.read_memory(&regions::menu_regions()).await?;
+    findings.holds(
+        lasting(&after, Profile::Pm3)? == lasting(&new, Profile::Pm3)?,
+        "PM3 is as in a new radio",
+    );
+    let settings = radio.read_settings().await?;
+    findings.holds(settings.active_profile() == Profile::Pm3, "PM3 is in use");
+    findings.holds(
+        settings.get(Setting::Profile3Name) == "CAR",
+        "PM3 keeps its name",
+    );
+    findings.conclude()
 }

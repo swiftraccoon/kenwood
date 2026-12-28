@@ -5,16 +5,17 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::radio::readiness::ControlHost;
 use kenwood_tmd750::settings::Difference;
 use kenwood_tmd750::tm_d750::Failure as CallFailure;
 use kenwood_tmd750::transport::{
     Endpoint, Interface, KENWOOD_VID, SerialCandidate, TMD750_MAIN_PID,
 };
-use kenwood_tmd750::types::{Frequency, MemoryChannelAddress, Region, SelectableTncMode};
-use kenwood_tmd750::{
-    Band, Change, Channels, DvGatewayMode, MemoryPart, ResetKind, Setting, TmD750, regions,
+use kenwood_tmd750::types::{
+    DvGatewayMode, Frequency, MemoryChannelAddress, Region, ResetKind, SelectableTncMode,
 };
+use kenwood_tmd750::{Band, Change, Channels, MemoryPart, Setting, TmD750};
 use kenwood_transport::{Transport, TransportError};
 use tmd750_emu::radio::{Direction, EmulatedHost, EmulatedRadio, Fault, Port};
 
@@ -118,6 +119,8 @@ macro_rules! leaves_no_trace {
 
 leaves_no_trace! {
     a_call_is_dropped_anywhere,
+    a_profile_is_reset,
+    a_radio_that_starts_is_waited_for,
     a_signal_stops_a_call,
     a_slow_display_does_not_end_a_call,
     settings_are_changed_in_direct_mode,

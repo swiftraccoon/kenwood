@@ -40,6 +40,11 @@ const PANEL_USB_PATH: &str = "tmd750-emu/panel-usb";
 /// # Ok(())
 /// # }
 /// ```
+///
+/// The emulated radio has no serial number, by which `TmD750` knows two ports
+/// of one radio. So the calls that need a second port, such as `run_terminal`,
+/// fail with this host. A `ControlHost` of your own can wrap this one and
+/// answer the command `AE`, such as with `AE A1234567,K01`.
 #[derive(Debug, Clone)]
 pub struct EmulatedHost {
     radio: EmulatedRadio,

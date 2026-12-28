@@ -11,7 +11,7 @@ use kenwood_tmd750::memory::repeater_list::{
 };
 use kenwood_tmd750::memory::rx_history::{ReceivedCall, RxHistory};
 use kenwood_tmd750::memory::tx_history::{LinkHistory, TxHistory};
-use kenwood_tmd750::regions;
+use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::types::{
     Band, DstarCallsign, Frequency, Region, ResetKind, ShiftDirection, StoredCallsign, TuningMode,
 };

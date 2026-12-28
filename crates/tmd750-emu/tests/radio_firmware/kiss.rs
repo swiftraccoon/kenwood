@@ -3,10 +3,11 @@
 use std::time::Duration;
 
 use ax25_codec::Ax25Packet;
+use kenwood_tmd750::error::ProtocolError;
 use kenwood_tmd750::types::{
     Frequency, PacketDataRate, SelectableMode, SelectableTncMode, TncMode, TncState, TuningMode,
 };
-use kenwood_tmd750::{Band, Error, KissSession, ProtocolError, Radio, Setting, tm_d750};
+use kenwood_tmd750::{Band, Error, KissSession, Radio, Setting, tm_d750};
 use kenwood_transport::{Transport, TransportError};
 use kiss_link::{
     DataRate, Duplex, KissLink, KissLinkError, KissSettings, Persistence, Received, SlotTime,

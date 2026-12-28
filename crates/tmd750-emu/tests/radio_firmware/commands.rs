@@ -17,6 +17,7 @@ use crate::support::{
 
 run_on!(new_radio() => commands::{
     each_band_takes_every_value,
+    the_display_brings_back_the_volumes_of_the_knobs,
     the_whole_radio_takes_every_value,
     settings_take_their_values,
     steps_are_as_large_as_the_step_size,

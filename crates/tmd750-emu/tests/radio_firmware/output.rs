@@ -2,11 +2,14 @@
 
 use std::time::Duration;
 
+use kenwood_tmd750::protocol::cat::Response;
+use kenwood_tmd750::protocol::line::CatLine;
+use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::types::{
     Address, Band, Frequency, GpsSettings, NmeaSentence, NmeaSentences, SelectableTncMode,
     SquelchLevel,
 };
-use kenwood_tmd750::{CatLine, Error, PcOutput, Radio, Response, Setting, StatusEvent, regions};
+use kenwood_tmd750::{Error, PcOutput, Radio, Setting, StatusEvent};
 use nmea_codec::{NmeaError, RawSentence, Sentence, Waypoint};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
@@ -110,6 +113,31 @@ async fn the_position_is_read_with_one_call() -> TestResult {
     radio.set_gps_settings(gps_off).await?;
     let off = radio.read_position().await;
     assert!(matches!(off, Err(Error::GpsOff)), "{off:?}");
+    Ok(())
+}
+
+/// While the output is on, one call after the other returns every position of
+/// the receiver, and none twice. Every second one of them is a fix.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_radio_that_moves_is_followed() -> TestResult {
+    let (emulated, mut radio) = talkative().await?;
+    let readings = async {
+        let mut fixes = Vec::new();
+        for _ in 0..20 {
+            fixes.push(radio.read_position().await?);
+        }
+        Ok::<_, Failure>(fixes)
+    };
+    let fixes = tokio::select! {
+        ended = gps_receiver(&emulated) => return Err(format!("{ended:?}").into()),
+        fixes = readings => fixes?,
+    };
+    let mut neighbors = fixes.iter().zip(fixes.iter().skip(1));
+    assert!(
+        neighbors.all(|(one, next)| one.is_some() != next.is_some()),
+        "{fixes:?}"
+    );
     Ok(())
 }
 

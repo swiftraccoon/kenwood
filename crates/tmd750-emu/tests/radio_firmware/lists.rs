@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use kenwood_tmd750::error::ProtocolError;
 use kenwood_tmd750::memory::callsign_list::{CallsignEntry, CallsignList};
 use kenwood_tmd750::memory::dtmf::{DtmfChannel, DtmfEntry, DtmfMemories};
 use kenwood_tmd750::memory::gateway_destination::{GatewayDestination, GatewayDestinations};
@@ -21,7 +22,7 @@ use kenwood_tmd750::types::{
     OperatingMode, Place, Profile, RealTimeClock, Region, SelectableMode, ShiftDirection,
     TransmitSetting, TuningMode,
 };
-use kenwood_tmd750::{Channels, Configuration, Error, ProtocolError, Setting};
+use kenwood_tmd750::{Channels, Configuration, Error, Setting};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::{EmulatedRadio, Port};
 
@@ -307,7 +308,7 @@ fn set_channels(channels: &mut Channels) -> TestResult {
         (MemoryChannelAddress::Priority, plain(146_520_000)?, false),
     ] {
         let record = CatMemoryChannelRecord::from_channel(record, lockout);
-        channels.set(address, &record)?;
+        channels.set(address, record)?;
     }
     Ok(())
 }

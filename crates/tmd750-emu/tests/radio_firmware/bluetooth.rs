@@ -8,14 +8,13 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::radio::readiness::ControlHost;
 use kenwood_tmd750::settings::Difference;
 use kenwood_tmd750::tm_d750::{Failure as CallFailure, Written};
 use kenwood_tmd750::transport::{Endpoint, SerialCandidate};
-use kenwood_tmd750::types::TncMode;
-use kenwood_tmd750::{
-    Band, Change, DvGatewayMode, Error, MemoryPart, ResetKind, Setting, TmD750, regions,
-};
+use kenwood_tmd750::types::{DvGatewayMode, ResetKind, TncMode};
+use kenwood_tmd750::{Band, Change, Error, MemoryPart, Setting, TmD750};
 use kenwood_transport::{Transport, TransportError};
 use tmd750_emu::radio::{EmulatedHost, EmulatedRadio, Port};
 use tokio::time::{Instant, sleep, sleep_until};
@@ -202,6 +201,8 @@ macro_rules! without_a_cable {
 
 without_a_cable!(one_call::{
     a_call_is_dropped_anywhere,
+    a_profile_is_reset,
+    a_radio_that_starts_is_waited_for,
     a_signal_stops_a_call,
     every_part_is_put_back,
     settings_are_changed_in_direct_mode,
@@ -209,6 +210,8 @@ without_a_cable!(one_call::{
 
 without_a_cable!(tasks::{
     a_change_is_an_event,
+    a_locked_radio_takes_commands,
+    a_repeater_is_stored_in_an_empty_channel,
     a_startup_picture_is_changed,
     a_vfo_reset_keeps_the_rest,
     kiss_mode_begins_and_ends,

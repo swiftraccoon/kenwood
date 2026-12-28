@@ -9,7 +9,7 @@ use kenwood_tmd750::memory::rx_history::RxHistory;
 use kenwood_tmd750::memory::{
     AccessPoint, AccessPointList, AccessPointSecurity, ChannelEdit, MemoryGroup, PairedDeviceList,
 };
-use kenwood_tmd750::settings::Settings;
+use kenwood_tmd750::settings::{Difference, Settings};
 use kenwood_tmd750::types::{
     Band, CatMemoryChannelRecord, ChannelTone, ChannelTransmit, DstarCallsignEntry,
     DstarCallsignText, DstarSlot, Frequency, MemoryChannelAddress, OffsetFrequency, PowerLevel,
@@ -68,6 +68,50 @@ async fn changes_are_undone_and_a_backup_is_restored() -> TestResult {
         read_memory(&emulated).await? == memory,
         "every byte is as before"
     );
+    Ok(())
+}
+
+/// The operation panel may run a part of such an address as a command.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn an_address_with_a_command_is_stored_only_when_allowed() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let file = |name: &str| files.path().join(name);
+    let mut radio = find_radio(&switch_on()?).await?;
+    let settings = radio.read_settings().await?;
+    let setting = Setting::ReflectorHostsUrl;
+    let address = setting
+        .to("'http://example.com/a?b&c'")?
+        .in_profile(Profile::Pm4);
+    let refused = radio
+        .change_settings(file("refused.d750"), [address.clone()])
+        .await;
+    let error = refused.err().ok_or("it has to be allowed")?;
+    assert!(
+        error.to_string().contains("Change::allow_shell_commands"),
+        "{error}"
+    );
+
+    let allowed = address.clone().allow_shell_commands();
+    let _report = radio
+        .change_memory(file("before.d750"), move |memory| {
+            Ok(memory.change_settings([allowed])?)
+        })
+        .await?;
+    let found = radio.read_settings().await?;
+    assert_eq!(found.get_in(setting, Profile::Pm4), *address.value());
+    let _saved = radio.back_up(file("with it.d750")).await?;
+    let _report = radio
+        .restore(file("between.d750"), file("before.d750"))
+        .await?;
+
+    let report = radio
+        .restore(file("changed.d750"), file("with it.d750"))
+        .await?;
+    let kept: Vec<Setting> = report.kept().iter().map(Difference::setting).collect();
+    assert_eq!(kept, [setting], "{report}");
+    let restored = radio.read_settings().await?;
+    assert_eq!(settings.differences(&restored), [], "as before");
     Ok(())
 }
 

@@ -5,13 +5,14 @@
 use std::iter;
 use std::time::Duration;
 
+use kenwood_tmd750::error::ProtocolError;
 use kenwood_tmd750::memory::aprs_messages::{AprsMessage, AprsMessages};
 use kenwood_tmd750::memory::aprs_stations::{AprsStation, AprsStations};
 use kenwood_tmd750::settings::{Difference, InvalidValue, Value};
-use kenwood_tmd750::types::{SelectableTncMode, StepCount, StepDirection, StepSize};
-use kenwood_tmd750::{
-    Band, Change, Error, Frequency, ProtocolError, SelectableMode, Setting, TmD750, TuningMode,
+use kenwood_tmd750::types::{
+    Frequency, SelectableMode, SelectableTncMode, StepCount, StepDirection, StepSize, TuningMode,
 };
+use kenwood_tmd750::{Band, Change, Error, Setting, TmD750};
 use nmea_codec::RawSentence;
 use tmd750_emu::radio::{EmulatedRadio, Port};
 use tokio::time::{Instant, sleep};

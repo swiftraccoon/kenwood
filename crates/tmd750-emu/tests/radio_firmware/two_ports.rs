@@ -4,12 +4,12 @@
 
 use std::time::Duration;
 
-use kenwood_tmd750::protocol::mcp::ENTER;
+use kenwood_tmd750::protocol::mcp::{ENTER, regions};
 use kenwood_tmd750::types::{
     Address, AprsCallsign, Band, BeaconMethod, CurrentMemorySelector, Frequency,
     MemoryChannelAddress, SelectableMode, SelectableTncMode, SquelchLevel, TuningMode, VolumeLevel,
 };
-use kenwood_tmd750::{Error, Setting, regions};
+use kenwood_tmd750::{Error, Setting};
 use kenwood_transport::{Transport, TransportError};
 use tmd750_emu::radio::{Connection, Direction, Fault, Port};
 use tokio::time::sleep;

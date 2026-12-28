@@ -356,7 +356,12 @@ impl EmulatedRadio {
     }
 
     /// Turn the volume knob of a band. The radio takes the positions of its
-    /// knobs when they are turned, and all of them again at every start.
+    /// knobs when they are turned, and all of them again at every start. It also
+    /// goes back to the positions of the volume knobs when the display changes
+    /// between one band and both.
+    ///
+    /// A real radio goes back to them more often, such as when a band begins to be
+    /// heard. That needs the signal processor, which does not run here.
     ///
     /// # Errors
     /// Returns [`EmuError::RadioStopped`] when the radio does not run.

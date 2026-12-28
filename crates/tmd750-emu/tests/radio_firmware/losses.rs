@@ -9,12 +9,15 @@ use std::future::ready;
 use std::slice::from_ref;
 use std::time::Duration;
 
-use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, FILL, HEADER_LEN, Header, NAK, READ, WRITE};
-use kenwood_tmd750::radio::McpSession;
+use kenwood_tmd750::error::McpError;
+use kenwood_tmd750::protocol::mcp::{
+    ACK, ENTER, EXIT, FILL, HEADER_LEN, Header, NAK, READ, WRITE, regions,
+};
+use kenwood_tmd750::radio::programming::{McpSession, PageReplacement};
 use kenwood_tmd750::types::{
     Address, CatMemoryChannelRecord, ChannelName, MemoryChannelAddress, Page, Region,
 };
-use kenwood_tmd750::{Channels, Error, McpError, PageReplacement, Radio, regions};
+use kenwood_tmd750::{Channels, Error, Radio};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::Direction::{self, ToComputer, ToRadio};
 use tmd750_emu::radio::{EmulatedRadio, Fault, Port};
@@ -597,12 +600,12 @@ async fn an_interrupted_change_is_finished_or_taken_back() -> TestResult {
 #[ignore = "requires a TM-D750 deck image"]
 async fn an_interrupted_change_leaves_no_broken_channel() -> TestResult {
     let address = MemoryChannelAddress::regular(5)?;
-    let record = CatMemoryChannelRecord::from_channel(plain(146_940_000)?, false);
+    let record = CatMemoryChannelRecord::from(plain(146_940_000)?);
     let emulated = switch_on()?;
     let empty = read_memory(&emulated).await?;
     let mut stored = empty.clone();
     let mut channels = Channels::read(&stored)?;
-    channels.set(address, &record)?;
+    channels.set(address, record.clone())?;
     channels.set_name(address, ChannelName::new("Club")?);
     channels.store(&mut stored)?;
     let store = empty.replacements(&stored)?;

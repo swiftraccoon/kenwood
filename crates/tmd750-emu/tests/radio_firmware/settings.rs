@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kenwood_tmd750::settings::Settings;
 use kenwood_tmd750::transport::Interface;
-use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress};
-use kenwood_tmd750::{Channels, Market, Profile, Setting};
+use kenwood_tmd750::types::{Market, MemoryChannelAddress};
+use kenwood_tmd750::{Channels, Profile, Setting};
 use tmd750_emu::radio::{EmulatedRadio, Port};
 
 use crate::checks::records::plain;
-use crate::checks::rounds::{self, PROFILES_FOR_A_VALUE, is_held};
+use crate::checks::rounds::{self, PROFILES_FOR_A_VALUE};
 use crate::checks::values::values;
 use crate::support::{
     Failure, Findings, TestResult, connect, read_memory, switch_on, write_memory,
@@ -62,21 +62,13 @@ async fn a_new_radio_holds_the_factory_defaults() -> TestResult {
         (Setting::TemperatureUnit, "°F"),
     ];
     let settings = Settings::new(memory)?;
-    for setting in Setting::ALL.iter().copied() {
+    for difference in settings.differences_from_defaults() {
+        findings.holds(false, difference);
+    }
+    for (setting, wanted) in of_the_market {
         for profile in Profile::ALL {
-            let default = setting.factory_default_in(profile).or_else(|| {
-                let (_, value) = of_the_market.iter().find(|(other, _)| *other == setting)?;
-                Some(value)
-            });
-            let wanted = setting.to(default.ok_or("no factory default")?)?;
             let found = settings.get_in(setting, profile);
-            findings.holds(
-                is_held(&found, wanted.value()),
-                format!(
-                    "{setting} in {profile}: {found} instead of {}",
-                    wanted.value()
-                ),
-            );
+            findings.holds(found == wanted, format!("{setting} in {profile}: {found}"));
         }
     }
     findings.conclude()
@@ -88,8 +80,7 @@ pub(crate) async fn prepared_radio() -> Result<(EmulatedRadio, Settings), Failur
     let emulated = switch_on()?;
     let new = read_memory(&emulated).await?;
     let mut channels = Channels::read(&new)?;
-    let record = CatMemoryChannelRecord::from_channel(plain(146_520_000)?, false);
-    channels.set(MemoryChannelAddress::Priority, &record)?;
+    channels.set(MemoryChannelAddress::Priority, plain(146_520_000)?)?;
     let mut prepared = new.clone();
     channels.store(&mut prepared)?;
     let prepared = write_memory(&emulated, &new.replacements(&prepared)?).await?;

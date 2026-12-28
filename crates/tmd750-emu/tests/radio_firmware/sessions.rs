@@ -3,12 +3,14 @@
 use std::time::Duration;
 
 use kenwood_tmd750::memory::{ChangedPage, MenuFieldId};
-use kenwood_tmd750::protocol::mcp::{ACK, WRITE};
-use kenwood_tmd750::radio::SESSION_RESTART_TIME;
+use kenwood_tmd750::protocol::mcp::{ACK, WRITE, regions};
+use kenwood_tmd750::radio::probe::McpProbeOutcome;
+use kenwood_tmd750::radio::programming::{PageReplacement, SESSION_RESTART_TIME};
 use kenwood_tmd750::types::{
-    Address, Band, Frequency, PowerLevel, SelectableMode, SquelchLevel, TuningMode, VolumeLevel,
+    Address, Band, DvGatewayMode, Frequency, PowerLevel, SelectableMode, SquelchLevel, TuningMode,
+    VolumeLevel,
 };
-use kenwood_tmd750::{DvGatewayMode, McpProbeOutcome, PageReplacement, Profile, Radio, regions};
+use kenwood_tmd750::{Profile, Radio};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::Port;
 use tokio::time::{Instant, sleep_until};

@@ -2,13 +2,15 @@
 
 use std::time::Duration;
 
+use kenwood_tmd750::error::ProtocolError;
 use kenwood_tmd750::memory::vfo::{VfoBand, VfoMemory};
+use kenwood_tmd750::protocol::cat::Response;
 use kenwood_tmd750::protocol::line::CatLine;
 use kenwood_tmd750::types::{
-    Band, BandControl, CatMemoryChannelRecord, ChannelTransmit, CurrentMemorySelector, Frequency,
-    MemoryChannelAddress, OffsetFrequency, Profile, StepCount, StepDirection, StepSize, TuningMode,
+    Band, BandControl, ChannelTransmit, CurrentMemorySelector, Frequency, MemoryChannelAddress,
+    OffsetFrequency, Profile, StepCount, StepDirection, StepSize, TuningMode,
 };
-use kenwood_tmd750::{Channels, Error, ProtocolError, Radio, Response, Setting};
+use kenwood_tmd750::{Channels, Error, Radio, Setting};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 use tokio::time::sleep;
 
@@ -26,6 +28,7 @@ use crate::support::{
 run_on!(new_radio() => tuning::{
     a_tuned_band_keeps_a_step_that_fits,
     offset_tone_and_reverse_are_set_in_vfo_mode,
+    a_channel_is_copied_to_the_vfo,
     narrow_fm_stays_on_band_b_when_it_was_tuned,
     a_frequency_is_rounded_as_the_radio_does,
     the_raster_of_the_air_band_is_exact,
@@ -83,8 +86,7 @@ async fn steps_in_memory_mode_go_from_channel_to_channel() -> TestResult {
         (MemoryChannelAddress::program_scan_upper(49)?, 148_000_000),
         (MemoryChannelAddress::Priority, PRIORITY),
     ] {
-        let record = CatMemoryChannelRecord::from_channel(plain(hz)?, false);
-        channels.set(address, &record)?;
+        channels.set(address, plain(hz)?)?;
     }
     let _memory = write(&emulated, &memory, |memory| channels.store(memory)).await?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
