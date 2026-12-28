@@ -4,13 +4,13 @@
 use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
-use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::error::ValidationError;
 use kenwood_tmd750::memory::StoredText;
 use kenwood_tmd750::memory::repeater_list::{
     REPEATER_TEXT_SIZE, RepeaterFrequency, RepeaterList, RepeaterListKind, RepeaterMode,
     RepeaterNames, RepeaterOffset, RepeaterPlace, RepeaterRecord, RepeaterShift, RepeaterSlot,
 };
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::types::DstarCallsign;
 use serde_json::{Map, Value, json};
 

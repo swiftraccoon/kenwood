@@ -22,11 +22,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cli_console::{aeprintln, aprintln};
+use kenwood_tmd750::error::McpError;
+use kenwood_tmd750::radio::Progress;
+use kenwood_tmd750::radio::menu::{MenuUpdateError, MenuUpdatePlan};
+use kenwood_tmd750::radio::programming::{PageReplacement, SessionExit};
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, TMD750_MAIN_PID, TMD750_PANEL_PID};
-use kenwood_tmd750::{
-    DvGatewayMode, Error, Identity, McpError, MenuUpdateError, MenuUpdatePlan, Page,
-    PageReplacement, Progress, Radio, SessionExit, Setting,
-};
+use kenwood_tmd750::types::{DvGatewayMode, Page};
+use kenwood_tmd750::{Error, Identity, Radio, Setting};
 use kenwood_transport::Transport;
 use serde::Serialize;
 use serde_json::{Map, Value};

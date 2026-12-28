@@ -5,12 +5,12 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
-use kenwood_tmd750::memory::CallChannel;
+use kenwood_tmd750::Channels;
+use kenwood_tmd750::memory::{CallChannel, ChannelsError};
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::{
     OperatingMode, PhysicalChannel, StoredCallsign, StoredChannel, WeatherChannel,
 };
-use kenwood_tmd750::{Channels, ChannelsError};
 
 use super::snapshot::Snapshot;
 use crate::{AppResult, CommandError};

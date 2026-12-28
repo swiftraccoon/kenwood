@@ -53,7 +53,8 @@ enum SettingsCommand {
     },
     /// Print the values in a backup or a `.d750` file.
     Show(ShowRequest),
-    /// List the settings that differ between two backups or `.d750` files.
+    /// List the settings that differ between two backups or `.d750` files, or
+    /// between one and a new radio.
     ///
     /// Memory channels and lists are not compared.
     Compare(CompareRequest),
@@ -79,10 +80,12 @@ struct ShowRequest {
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct CompareRequest {
-    /// The `report.json` of a backup or a `.d750` file, with the earlier values.
+    /// The `report.json` of a backup or a `.d750` file, with the earlier values
+    /// [default: those of a new radio].
     #[arg(long, value_name = "FILE")]
-    before: PathBuf,
+    before: Option<PathBuf>,
     /// The same, with the later values.
     #[arg(long, value_name = "FILE")]
     after: PathBuf,
@@ -106,6 +109,10 @@ struct ChangeSelection {
     /// Terminal Mode or Mass Storage.
     #[arg(long)]
     allow_disconnect: bool,
+    /// Accept an address of a host list of which the operation panel can run a
+    /// part as a command.
+    #[arg(long)]
+    allow_shell_commands: bool,
     /// A setting with its new value, such as 921=3 or "Beep Volume=Level 3";
     /// several are written together.
     #[arg(required = true, value_name = "SETTING=VALUE")]
@@ -273,12 +280,14 @@ fn about(setting: Setting) -> Vec<String> {
     for effect in [Effect::Transmits, Effect::Disconnects] {
         let words = words_with(setting, effect);
         if !words.is_empty() {
-            lines.push(format!(
-                "With {} {}.",
-                words.join(" or "),
-                consequence(effect)
-            ));
+            lines.push(format!("With {} {}.", words.join(" or "), refused(effect)));
         }
+    }
+    if effect_of(setting, ";") == Some(Effect::RunsShellCommands) {
+        lines.push(format!(
+            "With other signs than letters, digits and -._~:/?=%+@, {}.",
+            refused(Effect::RunsShellCommands)
+        ));
     }
     lines.extend(in_a_new_radio(setting));
     lines.push(if setting.is_per_profile() {
@@ -319,11 +328,14 @@ fn words_with(setting: Setting, effect: Effect) -> Vec<&'static str> {
     };
     words
         .into_iter()
-        .filter(|word| {
-            let change = setting.to(word);
-            change.is_ok_and(|change| change.effect() == Some(effect))
-        })
+        .filter(|word| effect_of(setting, word) == Some(effect))
         .collect()
+}
+
+/// What the radio does with the value `text` of `setting` that has to be
+/// allowed.
+fn effect_of(setting: Setting, text: &str) -> Option<Effect> {
+    setting.to(text).ok()?.effect()
 }
 
 /// The setting that `text` names, or every one that it may stand for: those of
@@ -416,11 +428,17 @@ impl ShowRequest {
 
 impl CompareRequest {
     fn lines(&self) -> AppResult<Vec<String>> {
-        let before = load(&self.before)?;
-        let differences = before.differences(&load(&self.after)?);
+        let after = load(&self.after)?;
+        let (differences, same) = if let Some(before) = &self.before {
+            let differences = load(before)?.differences(&after);
+            (differences, "Every setting holds the same value in both.")
+        } else {
+            let differences = after.differences_from_defaults();
+            (differences, "Every setting holds the value of a new radio.")
+        };
         let mut lines: Vec<String> = differences.iter().map(changed).collect();
         lines.push(match differences.len() {
-            0 => "Every setting holds the same value in both.".to_owned(),
+            0 => same.to_owned(),
             1 => "1 value differs.".to_owned(),
             count => format!("{count} values differ."),
         });
@@ -448,6 +466,9 @@ impl ChangeSelection {
             }
             if self.allow_disconnect {
                 change = change.allow_disconnect();
+            }
+            if self.allow_shell_commands {
+                change = change.allow_shell_commands();
             }
             if let Some(profile) = self.profile.filter(|_| setting.is_per_profile()) {
                 change = change.in_profile(profile);
@@ -537,28 +558,42 @@ fn refusal(error: &PlanError) -> String {
             setting,
             value,
             effect,
-        } => format!("{setting}: with {value} {}", consequence(*effect)),
+        } => format!(
+            "{setting}: with {} {}",
+            shown(*setting, value),
+            refused(*effect)
+        ),
         PlanError::Recall {
             profile,
             setting,
             value,
             effect,
         } => format!(
-            "{profile} sets {setting} to {value}: then {}",
-            consequence(*effect)
+            "{profile} sets {setting} to {}: then {}",
+            shown(*setting, value),
+            refused(*effect)
         ),
         other => other.to_string(),
     }
 }
 
-/// What the radio does with a value, and how to set it all the same.
+/// What happens with a value.
 const fn consequence(effect: Effect) -> &'static str {
     match effect {
-        Effect::Transmits => {
-            "the radio may transmit by itself or call for help; --allow-transmit accepts that"
-        }
-        _ => "the port in use can stop taking commands; --allow-disconnect accepts that",
+        Effect::Transmits => "the radio may transmit by itself or call for help",
+        Effect::Disconnects => "the port in use can stop taking commands",
+        Effect::RunsShellCommands => "the operation panel can run a part of the text as a command",
     }
+}
+
+/// What happens with a value, and how to set it all the same.
+fn refused(effect: Effect) -> String {
+    let option = match effect {
+        Effect::Transmits => "--allow-transmit",
+        Effect::Disconnects => "--allow-disconnect",
+        Effect::RunsShellCommands => "--allow-shell-commands",
+    };
+    format!("{}; {option} accepts that", consequence(effect))
 }
 
 /// Values from the backup and the plan, printed before any radio I/O.
@@ -581,13 +616,17 @@ fn planned_changes(settings: &Settings, changes: &[Change], plan: &Plan) -> Vec<
                 "The backup already holds {setting}{place} at {}.",
                 shown(setting, &value)
             ));
-        } else if change.effect() == Some(Effect::Transmits) {
+        } else if let Some(effect) = change.effect()
+            && effect != Effect::Disconnects
+        {
             lines.push(format!(
-                "With {setting} at {} the radio may transmit by itself or call for help.",
-                change.value()
+                "With {setting} at {} {}.",
+                shown(setting, change.value()),
+                consequence(effect)
             ));
         }
     }
+    // Whether a port is lost depends on more than one change.
     for (interface, place) in [
         (Interface::MainUnitUsb, "at the USB port of the main unit"),
         (
@@ -653,9 +692,9 @@ fn description(settings: &Settings, plan: &Plan) -> Map<String, Value> {
     Map::from_iter([("settings".to_owned(), recorded(settings, plan.changed()))])
 }
 
-/// What differs from `settings`, in a journal: each setting with its text before
-/// and after, and in `slot` the number of the profile, or `null` for a value of
-/// the whole radio.
+/// What differs from `settings`, in a journal: each setting with its text
+/// before and after, and in `slot` the number of the profile, or `null` for a
+/// value of the whole radio.
 pub(super) fn recorded(settings: &Settings, differences: &[Difference]) -> Value {
     let recorded = differences.iter().map(|difference| {
         let setting = difference.setting();

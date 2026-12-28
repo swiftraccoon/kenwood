@@ -105,6 +105,7 @@ fn offline_commands_need_no_port() -> TestResult {
         &["describe", "921"],
         &["show", "--backup", "report.json"],
         &["compare", "--before", "one.json", "--after", "two.json"],
+        &["compare", "--after", "two.json"],
         &["preview", "--backup", "report.json", "921=3"],
     ] {
         let request = request(arguments)?;
@@ -163,6 +164,15 @@ fn describe_tells_what_a_setting_is() -> TestResult {
              that."
         );
         assert!(printed(&["describe", menu])?.contains(&line), "{line}");
+    }
+    let commands = "With other signs than letters, digits and -._~:/?=%+@, the operation panel \
+                    can run a part of the text as a command; --allow-shell-commands accepts that.";
+    for (name, may_run) in [("ReflectorHostsUrl", true), ("NtpServer", false)] {
+        assert_eq!(
+            printed(&["describe", name])?.contains(&commands.to_owned()),
+            may_run,
+            "{name}: a time server with such a sign is refused"
+        );
     }
     let whole_radio = printed(&["describe", "ActiveProfile"])?;
     assert!(
@@ -311,6 +321,23 @@ fn compare_lists_each_value_that_differs() -> TestResult {
 }
 
 #[test]
+fn compare_without_an_earlier_file_takes_a_new_radio() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let after = beeps(directory.path())?.display().to_string();
+    let lines = printed(&["compare", "--after", &after])?;
+    let of_the_first_two = |line: &&String| {
+        line.starts_with("Menu 921 Beep Volume: ")
+            || line.starts_with("Menu 921 Beep Volume in PM1: ")
+    };
+    assert_eq!(
+        lines.iter().filter(of_the_first_two).collect::<Vec<_>>(),
+        ["Menu 921 Beep Volume in PM1: from Level 5 to Level 1."],
+        "PM Off holds the default, Level 5"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_kiss_route_from_a_backup_is_only_a_plan() -> TestResult {
     let directory = tempfile::tempdir()?;
     let report = backup(
@@ -385,6 +412,21 @@ fn preview_shows_what_changes_and_what_stays() -> TestResult {
             "The backup already holds these values; apply would write nothing.",
         ]
     );
+    let with_command = printed(&[
+        "preview",
+        "--backup",
+        &report,
+        "--allow-shell-commands",
+        "Reflector Hosts URL=http://example.com/a;b",
+    ])?;
+    assert_eq!(
+        with_command.get(2).map(String::as_str),
+        Some(
+            "With Reflector Hosts URL at \"http://example.com/a;b\" the operation panel can run a \
+             part of the text as a command."
+        ),
+        "{with_command:?}"
+    );
     Ok(())
 }
 
@@ -415,6 +457,15 @@ fn refusals_name_what_helps_here() -> TestResult {
             &["650=Terminal Mode"],
             "Menu 650 DV Gateway Mode: with Terminal Mode the port in use can stop taking \
              commands; --allow-disconnect accepts that",
+        ),
+        (
+            &[
+                "--allow-transmit",
+                "--allow-disconnect",
+                "Reflector Hosts URL=http://example.com/a;b",
+            ],
+            "Reflector Hosts URL: with \"http://example.com/a;b\" the operation panel can run a \
+             part of the text as a command; --allow-shell-commands accepts that",
         ),
         (
             &["921=3", "beep volume=4"],

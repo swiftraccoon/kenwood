@@ -3,8 +3,8 @@
 //! Other programs read them. They do not follow the `Display` of a type, and a
 //! change of one raises the `format_version` of its report.
 
-use kenwood_tmd750::RadioModel;
 use kenwood_tmd750::memory::repeater_list::{RepeaterListKind, RepeaterMode, RepeaterShift};
+use kenwood_tmd750::types::RadioModel;
 
 pub(crate) const fn model(value: RadioModel) -> &'static str {
     match value {

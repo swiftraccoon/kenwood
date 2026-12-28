@@ -519,7 +519,7 @@ fn native_backup_startup_reaches_its_distinct_configuration_report() -> TestResu
         report.get("operation"),
         Some(&serde_json::json!({"kind":"configuration_backup"}))
     );
-    assert_eq!(report.get("format_version"), Some(&serde_json::json!(4)));
+    assert_eq!(report.get("format_version"), Some(&serde_json::json!(5)));
     assert_eq!(
         report.get("first_reply_timeout_milliseconds"),
         Some(&serde_json::json!(10_000))

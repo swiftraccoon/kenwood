@@ -141,7 +141,7 @@ fn duplicate_source_and_nested_fields_retain_specific_rejection() -> TestResult 
     let object = encoded.strip_prefix('{').ok_or("fixture object missing")?;
     for (field, value) in [
         ("transport", "\"native_bluetooth\""),
-        ("format_version", "4"),
+        ("format_version", "5"),
     ] {
         let duplicate = format!("{{\"{field}\":{value},{object}");
         let error = read_document(duplicate.as_bytes())
@@ -188,7 +188,7 @@ fn native_snapshot_preserves_bytes_and_cannot_supply_usb_write_provenance() -> T
     assert_eq!(
         snapshot
             .configuration()
-            .bytes(kenwood_tmd750::Region::new(8, 48)?)?,
+            .bytes(kenwood_tmd750::types::Region::new(8, 48)?)?,
         [0x42; 40]
     );
     assert!(snapshot.configuration().is_standard());
@@ -606,7 +606,7 @@ fn duplicate_fields_and_absent_native_policy_are_not_silently_normalized() -> Te
     let source = fixture()?;
     let encoded = serde_json::to_string(&source)?;
     let duplicate = format!(
-        "{{\"format_version\":4,{}",
+        "{{\"format_version\":5,{}",
         encoded.strip_prefix('{').ok_or("fixture object missing")?
     );
     assert!(

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header};
 use kenwood_tmd750::transport::{KENWOOD_VID, SerialCandidate, TMD750_MAIN_PID};
-use kenwood_tmd750::{Address, Page};
+use kenwood_tmd750::types::{Address, Page};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 use serde_json::Value;
 

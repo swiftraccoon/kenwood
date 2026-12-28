@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use clap::error::ErrorKind;
-use kenwood_tmd750::Region;
 use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::transport::{DEFAULT_BAUD, KENWOOD_VID, TMD750_MAIN_PID};
+use kenwood_tmd750::types::Region;
 
 use super::*;
 use crate::mcp::snapshot::tests::{changed_backup, fixture_with, patched_backup, write_new};
@@ -366,7 +366,7 @@ fn apply_writes_the_picture_before_the_setting_that_shows_it() -> TestResult {
             // The layout of the memory and the profile in use, compared only.
             (8, false),
             (0x4_F000, false),
-            (0x5_A001, true),
+            (0x5_A000, true),
         ]
     );
     let first = prepared.replacements.first().ok_or("a page")?;

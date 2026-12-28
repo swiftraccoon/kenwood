@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
 use cli_console::{aeprintln, aprintln};
+use kenwood_tmd750::radio::Progress;
+use kenwood_tmd750::radio::backup::{McpBackupOutcome, McpBackupReport, McpBackupStage};
+use kenwood_tmd750::radio::programming::SessionExit;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{
-    Identity, McpBackupOutcome, McpBackupReport, McpBackupStage, MemoryPart, Profile, Progress,
-    Radio, SessionExit,
-};
+use kenwood_tmd750::{Identity, MemoryPart, Profile, Radio};
 use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -34,16 +34,16 @@ use crate::{AppResult, CommandError};
 /// The `format_version` of a backup report, over USB and over native Bluetooth.
 ///
 /// A change of the report raises it, and [`super::snapshot`] reads no other.
-pub(crate) const REPORT_FORMAT: u8 = 4;
+pub(crate) const REPORT_FORMAT: u8 = 5;
 
 /// The separate USB report that includes saved Wi-Fi passwords.
 pub(super) const WIFI_OPERATION: &str = "wifi_backup";
-pub(super) const WIFI_FORMAT: u8 = 1;
+pub(super) const WIFI_FORMAT: u8 = 2;
 
 /// Read the configuration of the radio into a report.
 ///
 /// Reads the settings of all six profiles, the memory channels and the lists:
-/// 1138 pages, 289,962 bytes. Writes nothing to the radio. The report,
+/// 1138 pages, 289,968 bytes. Writes nothing to the radio. The report,
 /// `report.json`, is what the other `mcp` commands read. It can hold callsigns,
 /// messages and positions.
 ///

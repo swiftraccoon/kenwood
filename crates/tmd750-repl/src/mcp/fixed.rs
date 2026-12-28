@@ -5,7 +5,8 @@ use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use kenwood_tmd750::{McpProbeReport, Radio};
+use kenwood_tmd750::Radio;
+use kenwood_tmd750::radio::probe::McpProbeReport;
 use kenwood_transport::Transport;
 
 use crate::capture::{CaptureTransport, Failure, TranscriptSummary};

@@ -2,7 +2,9 @@
 //! probe, close and transcript states let a post-exit verification start.
 
 use super::*;
-use kenwood_tmd750::{Address, FirmwareIdentity, McpProbeSegment, Page, RadioModel, RadioType};
+use kenwood_tmd750::error::{AckStage, TimeoutOperation};
+use kenwood_tmd750::radio::probe::McpProbeSegment;
+use kenwood_tmd750::types::{Address, FirmwareIdentity, Page, RadioModel, RadioType};
 use reconnect::VerificationOutcome;
 use std::error::Error as StdError;
 
@@ -55,9 +57,7 @@ fn only_complete_detached_evidence_permits_verification() -> TestResult {
         McpProbeOutcome::Failed {
             stage: McpProbeStage::Exit,
             error: kenwood_tmd750::Error::Timeout {
-                operation: kenwood_tmd750::TimeoutOperation::Acknowledgement(
-                    kenwood_tmd750::AckStage::Exit,
-                ),
+                operation: TimeoutOperation::Acknowledgement(AckStage::Exit),
                 timeout: Duration::from_millis(1),
             },
         },

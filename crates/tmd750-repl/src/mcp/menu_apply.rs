@@ -1,7 +1,8 @@
 //! `mcp menu apply`, as a [`PagePlan`] whose journal has the fields and values.
 
+use kenwood_tmd750::Profile;
+use kenwood_tmd750::radio::menu::MenuUpdatePlan;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{MenuUpdatePlan, Profile};
 use kenwood_transport::bluetooth::BluetoothAddress;
 use serde::Serialize;
 use serde_json::{Map, Value};

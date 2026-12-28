@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cli_console::{aeprintln, aprintln};
-use kenwood_tmd750::{DvGatewayMode, Radio};
+use kenwood_tmd750::Radio;
+use kenwood_tmd750::types::DvGatewayMode;
 use kenwood_transport::Transport;
 use kenwood_transport::bluetooth::BluetoothService;
 use serde::Serialize;

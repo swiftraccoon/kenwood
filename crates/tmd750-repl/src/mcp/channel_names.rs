@@ -6,10 +6,11 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
+use kenwood_tmd750::Channels;
 use kenwood_tmd750::memory::CallChannel;
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::{ChannelName, MemoryChannelAddress, WeatherChannel};
-use kenwood_tmd750::{Channels, PageReplacement};
 use serde_json::{Map, Value, json};
 
 use super::call_channel;

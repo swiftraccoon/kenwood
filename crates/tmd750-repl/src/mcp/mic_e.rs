@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cli_console::aprintln;
-use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::mic_e::{
     MIC_E_TABLE_ENTRIES, MicEFamily, MicETypeCode, MicETypeCodeError, MicETypeCodeTables,
 };
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::SerialCandidate;
 use serde_json::{Map, Value, json};
 

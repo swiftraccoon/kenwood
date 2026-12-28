@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
 use kenwood_schema::{CodecSpec, DecodedFieldValue, Endian, FieldCodec};
+use kenwood_tmd750::Profile;
 use kenwood_tmd750::memory::{
     MCP_D750_MENU_FIELDS, MenuField, MenuWritePolicy, PatchPlanner, menu_field,
 };
+use kenwood_tmd750::radio::menu::{MenuAssignment, MenuUpdatePlan, ScopedMenuField};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{
-    MenuAssignment, MenuUpdatePlan, Profile, RadioModel, Region, ScopedMenuField,
-};
+use kenwood_tmd750::types::{RadioModel, Region};
 use kenwood_transport::bluetooth::BluetoothAddress;
 use serde::Serialize;
 

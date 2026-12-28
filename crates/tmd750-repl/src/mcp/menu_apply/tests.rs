@@ -14,13 +14,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kenwood_tmd750::protocol::mcp::{ACK, Header, NAK};
+use kenwood_tmd750::radio::menu::{MenuAssignment, MenuUpdatePlan};
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::{
     DEFAULT_BAUD, KENWOOD_VID, SerialCandidate, TMD750_MAIN_PID, TMD750_PANEL_PID,
 };
-use kenwood_tmd750::{
-    Address, Configuration, FirmwareIdentity, Identity, MenuAssignment, MenuUpdatePlan, Page,
-    PageReplacement, Profile, RadioModel, RadioType,
+use kenwood_tmd750::types::{
+    Address, DvGatewayMode, FirmwareIdentity, Page, RadioModel, RadioType,
 };
+use kenwood_tmd750::{Configuration, Identity, Profile};
 use kenwood_transport::bluetooth::{BluetoothService, RfcommChannel};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 use serde_json::Value;
@@ -1222,7 +1224,7 @@ async fn panel_endpoint_retries_a_silent_identity_then_requires_gateway_off() ->
     };
     assert_eq!(
         check.gateway_off_evidence(),
-        Some((harness.plan.identity(), kenwood_tmd750::DvGatewayMode::Off)),
+        Some((harness.plan.identity(), DvGatewayMode::Off)),
         "the check read the identity and Gateway Off"
     );
     assert_eq!(

@@ -8,6 +8,7 @@
 use std::time::{Duration, SystemTime};
 
 use cli_console::aprintln;
+use kenwood_tmd750::error::{ProtocolError, ValidationError};
 use kenwood_tmd750::types::{
     AmHighCut, AprsCallsign, BacklightControl, BandControl, BandDisplay, BeaconMethod,
     ChannelSelector, ChannelTone, ChannelTransmit, DcsCode, DstarCallsignEntry, DstarCallsignText,
@@ -17,7 +18,7 @@ use kenwood_tmd750::types::{
     TncMode, TncState, ToneCode, Tuning, TuningMode, VolumeLevel, VoxDelay, VoxGain, VoxMode,
     WeatherChannel,
 };
-use kenwood_tmd750::{Band, Error, ProtocolError, Radio, ValidationError};
+use kenwood_tmd750::{Band, Error, Radio};
 use kenwood_transport::Transport;
 
 use crate::{AppResult, CommandError, CommandPolicy};

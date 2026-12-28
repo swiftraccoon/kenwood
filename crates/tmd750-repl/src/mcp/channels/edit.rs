@@ -1,8 +1,9 @@
 //! `mcp channels preview` and `apply` edit, store and clear channels.
 //!
 //! A store starts with the whole record of the source, its D-STAR repeaters
-//! too, and an edit with that of the channel. Both keep the name and the group
-//! of the channel unless a new one is given.
+//! too, and an edit with that of the channel, or with the frequency that is
+//! given for an empty one. Both keep the name and the group of the channel
+//! unless a new one is given.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,12 +11,13 @@ use std::path::PathBuf;
 use clap::Args;
 use cli_console::aprintln;
 use kenwood_tmd750::memory::vfo::VfoMemory;
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::{
     Band, CatMemoryChannelRecord, MemoryChannelAddress, Page, PhysicalChannel, StoredChannel,
     StoredChannelEntry,
 };
-use kenwood_tmd750::{Channels, PageReplacement, Profile};
+use kenwood_tmd750::{Channels, Profile};
 use serde_json::{Map, Value, json};
 
 use crate::cat::parse_address;
@@ -37,7 +39,8 @@ pub(super) struct EditSelection {
     /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Edit one stored channel in place. Supply at least one channel field.
+    /// Edit one channel. Supply at least one channel field. An empty channel needs
+    /// --frequency, and is FM without an offset and a tone unless you give them.
     /// The same fields can be used with a single --store instead.
     #[arg(long, value_name = "CHANNEL", value_parser = parse_address, conflicts_with_all = ["store", "clear"])]
     edit: Option<MemoryChannelAddress>,

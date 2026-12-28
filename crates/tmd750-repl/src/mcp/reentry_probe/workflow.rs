@@ -5,8 +5,10 @@ use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cli_console::{aeprintln, aprintln};
+use kenwood_tmd750::Radio;
+use kenwood_tmd750::radio::probe::McpProbeReport;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{DvGatewayMode, McpProbeReport, Radio};
+use kenwood_tmd750::types::DvGatewayMode;
 use kenwood_transport::Transport;
 use serde::Serialize;
 

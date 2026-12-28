@@ -4,7 +4,8 @@
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kenwood_tmd750::{Identity, McpBackupReport, Radio};
+use kenwood_tmd750::radio::backup::McpBackupReport;
+use kenwood_tmd750::{Identity, Radio};
 use kenwood_transport::Transport;
 
 use crate::capture::{CaptureTransport, Failure, TranscriptSummary};

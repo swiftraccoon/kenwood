@@ -5,7 +5,8 @@ use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use kenwood_tmd750::{Band, DvGatewayMode, Identity, OperatingMode, Radio, Status};
+use kenwood_tmd750::types::{DvGatewayMode, OperatingMode};
+use kenwood_tmd750::{Band, Identity, Radio, Status};
 use kenwood_transport::Transport;
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};

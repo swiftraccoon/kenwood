@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use kenwood_tmd750::radio::readiness::{ATTEMPT_ALLOWANCE, GATEWAY_ATTEMPT_ALLOWANCE};
 use kenwood_tmd750::transport::{KENWOOD_VID, TMD750_MAIN_PID, TMD750_PANEL_PID};
-use kenwood_tmd750::{FirmwareIdentity, RadioModel, RadioType};
+use kenwood_tmd750::types::{FirmwareIdentity, RadioModel, RadioType};
 use kenwood_transport::MockTransport;
 use serde_json::Value;
 

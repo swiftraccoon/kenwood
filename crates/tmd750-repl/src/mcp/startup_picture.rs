@@ -13,9 +13,11 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
+use kenwood_tmd750::Profile;
+use kenwood_tmd750::memory::{StartupPicture, StartupPictureError};
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::settings::{Plan, Setting, Settings};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{PageReplacement, Profile, StartupPicture, StartupPictureError};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};

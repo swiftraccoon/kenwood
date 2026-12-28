@@ -8,11 +8,11 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
-use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::StoredText;
 use kenwood_tmd750::memory::callsign_list::{
     CALLSIGN_LIST_CAPACITY, CallsignEntry, CallsignList, CallsignSlot,
 };
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::DstarCallsign;
 use serde_json::{Map, Value, json};

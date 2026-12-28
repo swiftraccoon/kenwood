@@ -7,8 +7,10 @@ use std::error::Error as StdError;
 use std::sync::Mutex;
 
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
+use kenwood_tmd750::radio::backup::McpBackupReport;
 use kenwood_tmd750::transport::{DEFAULT_BAUD, KENWOOD_VID, TMD750_MAIN_PID, TMD750_PANEL_PID};
-use kenwood_tmd750::{Address, McpBackupReport, MemoryPart, Page, Profile, Region};
+use kenwood_tmd750::types::{Address, Page, Region};
+use kenwood_tmd750::{MemoryPart, Profile};
 use kenwood_transport::{MockTransport, TransportError};
 use reconnect::{VerificationOutcome, VerificationStage};
 
@@ -640,7 +642,7 @@ async fn backup_silent_id_recovery_preserves_pages_and_roundtrips_the_production
         None,
     );
     let document = serde_json::to_value(&report)?;
-    assert_eq!(document.get("format_version"), Some(&serde_json::json!(4)));
+    assert_eq!(document.get("format_version"), Some(&serde_json::json!(5)));
     assert_eq!(
         document.pointer("/post_exit_verification/attempts/0/outcome/status"),
         Some(&serde_json::json!("failed")),
@@ -714,7 +716,7 @@ async fn a_backup_reads_and_reports_what_its_flags_ask_for() -> TestResult {
         assert_eq!(
             (document.get("format_version"), document.get("scope")),
             (
-                Some(&serde_json::json!(4)),
+                Some(&serde_json::json!(5)),
                 Some(&serde_json::json!(format!(
                     "{label}; unread gaps are absent, not zero-filled"
                 )))

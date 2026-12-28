@@ -22,7 +22,8 @@ use cli_console::{
 use kenwood_tmd750::transport::{
     DEFAULT_BAUD, RadioPort, SerialCandidate, discover_serial, named_port,
 };
-use kenwood_tmd750::{Band, DvGatewayMode, Identity, OperatingMode, Radio, SelectableMode};
+use kenwood_tmd750::types::{DvGatewayMode, OperatingMode, SelectableMode};
+use kenwood_tmd750::{Band, Identity, Radio};
 use kenwood_transport::Transport;
 use kenwood_transport::bluetooth::BluetoothAddress;
 use rustyline::DefaultEditor;

@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cli_console::{aeprintln, aprintln};
+use kenwood_tmd750::Identity;
 use kenwood_tmd750::radio::{
     BLUETOOTH_EXIT_REPLY_BOUND, BLUETOOTH_FIRST_REPLY_TIMEOUT, DEFAULT_TIMEOUT,
     bluetooth_first_reply_timeout_after_exit,
 };
-use kenwood_tmd750::{DvGatewayMode, Identity};
+use kenwood_tmd750::types::DvGatewayMode;
 use kenwood_transport::Transport;
 use kenwood_transport::bluetooth::BluetoothService;
 use serde::Serialize;

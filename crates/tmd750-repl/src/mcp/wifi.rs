@@ -6,10 +6,12 @@ use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cli_console::aprintln;
-use kenwood_tmd750::memory::access_point::ACCESS_POINT_LIST_ENTRIES;
-use kenwood_tmd750::memory::{AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity};
+use kenwood_tmd750::MemoryPart;
+use kenwood_tmd750::memory::{
+    ACCESS_POINT_LIST_ENTRIES, AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity,
+};
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{MemoryPart, PageReplacement};
 use serde_json::{Map, Value};
 
 use super::page_apply::{self, PagePlan, PlanKind};
@@ -98,8 +100,10 @@ struct Edit {
     /// Network security. Use open to remove the stored password.
     #[arg(long, value_enum)]
     security: Option<Security>,
-    /// Read one nonempty password from redirected standard input, up to 64
-    /// printable ASCII bytes followed by an optional LF or CRLF.
+    /// Read the password from standard input, which must come from a file or a
+    /// pipe: one line of 1 to 64 printable ASCII characters. Spaces belong to the
+    /// password. With wpa2 it has 8 to 63 characters or is a key of 64 hexadecimal
+    /// digits. Alone with --slot, this changes only the password.
     #[arg(long)]
     password_stdin: bool,
     /// Whether the radio connects to this network by itself, as Auto Reconnect in
@@ -246,21 +250,22 @@ impl Edit {
                 return Err(refuse("the slot has no network; supply --ssid and --security").into());
             }
         };
-        let was_open = network.security() == AccessPointSecurity::Open;
-        if let Some(security) = self.security {
-            network.set_security(security.into());
-        }
-        if network.security() == AccessPointSecurity::Open {
+        let before = network.security();
+        let security = self.security.map_or(before, AccessPointSecurity::from);
+        if security == AccessPointSecurity::Open {
             if self.password_stdin {
                 return Err(refuse("an open network takes no password").into());
             }
             if self.security.is_some() {
-                network.set_password("")?;
+                network.set_security(security, "")?;
             }
         } else if self.password_stdin {
-            network.set_password(&read_password(input)?)?;
-        } else if renamed || was_open || network.password().is_empty() {
+            network.set_security(security, &read_password(input)?)?;
+        } else if renamed || before == AccessPointSecurity::Open || network.password().is_empty() {
             return Err(refuse("supply --password-stdin for a secured network").into());
+        } else if security != before {
+            let password = network.password().to_owned();
+            network.set_security(security, &password)?;
         }
         if let Some(on) = self.auto_reconnect {
             network.set_auto_reconnect(on);

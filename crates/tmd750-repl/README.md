@@ -44,29 +44,25 @@ line of the output:
 tmd750-repl watch
 # Type commands at a prompt; help lists them, quit ends:
 tmd750-repl
-# Save the settings, memory channels and lists of the radio:
+# Save the settings, memory channels and lists of the radio. First turn WLAN off
+# at the radio (Menu 710):
 tmd750-repl --port /dev/cu.usbmodem101 mcp backup --output backup-01
 # Show a setting in that backup, here Beep Volume by its menu number:
 tmd750-repl mcp settings show --backup backup-01/report.json 921
 # Change it on the radio:
 tmd750-repl --port /dev/cu.usbmodem101 \
   mcp settings apply --backup backup-01/report.json --apply 921=3
-# Later, put the saved configuration back:
-tmd750-repl --port /dev/cu.usbmodem101 mcp backup --output now
-tmd750-repl --port /dev/cu.usbmodem101 mcp restore apply \
-  --backup now/report.json --from backup-01/report.json --apply
 ```
 
-This page shows the common tasks. The help of the program has all commands and
-options:
+[Back up and restore](#back-up-and-restore) says how to put the saved
+configuration back. This page shows the common tasks. The help has all commands
+and options:
 
-| Command | What it explains |
-|---|---|
-| `tmd750-repl --help` | The options, such as the port and the log |
-| `tmd750-repl help` | The commands at the prompt |
-| `tmd750-repl mcp --help` | Settings, backups, memory channels, lists and files |
-| `tmd750-repl mcp settings apply --help` | One command, here `mcp settings apply` |
-| `tmd750-repl dstar --help` | D-STAR reflectors, with the radio as the modem |
+- `tmd750-repl --help`: the options, such as the port and the log
+- `tmd750-repl help`: the commands at the prompt
+- `tmd750-repl mcp --help`: settings, backups, memory channels, lists and files
+- `tmd750-repl dstar --help`: D-STAR reflectors, with the radio as the modem
+- `tmd750-repl mcp settings apply --help`: one command, here for settings
 
 ## Connect
 
@@ -94,12 +90,8 @@ takes the paired one over Bluetooth, on macOS.
 ### Bluetooth on macOS
 
 Pair the radio with the Mac in System Settings, and leave DV Gateway Mode (Menu
-650) Off.
-
-```sh
-tmd750-repl --bluetooth status
-tmd750-repl --bluetooth mcp backup --output bluetooth-backup-01
-```
+650) Off. Then put the option in front of a command, such as
+`tmd750-repl --bluetooth status`.
 
 - The program looks for a paired radio with the name `TM-D750` or
   `stm32mp1-ex5240`. When it finds several, it lists them and ends: name one
@@ -109,7 +101,7 @@ tmd750-repl --bluetooth mcp backup --output bluetooth-backup-01
 - To write over Bluetooth, make the backup over Bluetooth, too. To write over
   USB, make it over USB.
 - The first answer takes up to 5 seconds when the last connection ended a moment
-  ago, and about 20 seconds after programming mode.
+  ago, and about 20 seconds after [programming mode](#back-up-and-restore).
 - When a program has left KISS mode on over Bluetooth, the radio does not answer
   there. `tnc off` over USB ends it.
 - A command that fails ends the session.
@@ -119,12 +111,8 @@ tmd750-repl --bluetooth mcp backup --output bluetooth-backup-01
 ```text
 tmd750> freq b 446.100
 Band B frequency: 446.100000 MHz (write and readback verified).
-tmd750> power b medium
-Band B power: Medium (write and readback verified).
 tmd750> memory 021
 Memory 021: 446.000000 MHz FM, simplex, step 5 kHz.
-tmd750> bands
-Band roles: control B, PTT A.
 tmd750> quit
 ```
 
@@ -149,9 +137,10 @@ the session, which are not saved. A command also runs once, without the prompt:
   VFO, the radio tunes to one nearby. The command then fails and names it.
 - `up` and `down` move the control band, by one step or as many as they name. In
   tuning mode `memory` they go to the next channels.
-- `volume` and `squelch` last until the `[VOL]` or `[SQL]` control is turned or
-  the radio starts again, as it does after each `mcp` command that reads or
-  writes the radio.
+- `squelch` lasts until the `[SQL]` control is turned or the radio starts again,
+  as it does after programming mode.
+- `volume` lasts only until the band begins to be heard, or until `power`,
+  `display`, `bands` or `tuning`. Then it goes back to the `[VOL]` control.
 - `store` saves what the band has now, which `channel` shows. The name of the
   channel stays, and its group becomes the first digit of its number. `clear`
   erases the name, too.
@@ -184,17 +173,14 @@ Band A squelch: closed -> open
 
 - `watch all` adds the signal strength, which moves for as long as a band
   receives something.
-- `--timestamps` in front of `watch` puts the time (UTC) before each line.
 - GPS data and received packets appear, too, when the radio sends them to this
   port (Menus 403 and 590).
 - The radio does not report its changes. The program reads some ten values,
   waits for a tenth of a second and goes on, and so misses what is over sooner.
+- No command tells whether the radio transmits, or whose D-STAR call it
+  receives.
 - Stop `watch` before another program uses programming mode, even over the other
   USB port.
-
-What it cannot show, such as whether the radio transmits, is described in the
-library's module
-[`status`](https://swiftraccoon.github.io/kenwood/kenwood_tmd750/status/).
 
 ## Settings
 
@@ -213,14 +199,6 @@ tmd750-repl --port /dev/cu.usbmodem101 \
   "Beep Volume=Level 3" 500=N0CALL-9
 ```
 
-`show` prints:
-
-```text
-TM-D750 / 1.02 / K,2,1; profile in use: PM Off.
-Menu 921 Beep Volume: Level 5.
-Menu 500 APRS My Callsign: "N0CALL".
-```
-
 - Name a setting by its menu number or its name. Capitals, spaces and
   punctuation do not matter. When a menu holds several settings, a change needs
   the name.
@@ -235,14 +213,22 @@ Menu 500 APRS My Callsign: "N0CALL".
 - `apply` takes a value with which the port in use can stop taking commands,
   such as `"650=Terminal Mode"`, only with `--allow-disconnect`. Change it back
   over the other USB port or at the radio.
+- `apply` takes the address of a host list that the operation panel can run as a
+  command, such as one with a `;`, only with `--allow-shell-commands`.
 - `mcp settings compare --before FILE --after FILE` prints what differs between
-  two backups or `.d750` files.
+  two backups or `.d750` files, or from a new radio without `--before`.
 
-`mcp menu` changes settings, too. It is for a program that works with the
-numbers in memory: `describe` prints JSON, and `apply` also writes over
-Bluetooth.
+`mcp menu` is for a program that works with the numbers in memory: `describe`
+prints JSON, and `apply` also writes over Bluetooth.
 
 ## Back up and restore
+
+An `mcp` command that reads or writes the radio, and `dstar`, put it into
+programming mode. It does not receive then, and starts again afterwards. Turn
+WLAN off at the radio before that (Menu 710), and on again later. With WLAN on,
+the radio answered nothing more in 2 of 27 sessions in this mode, and switched
+itself off three minutes later. With WLAN off, none of about 175 sessions ended
+like that. The cause is not proven.
 
 ```sh
 # The settings of all profiles, the memory channels and the lists:
@@ -252,8 +238,7 @@ tmd750-repl --port /dev/cu.usbmodem101 \
   mcp backup --position-memory --startup-pictures --output backup-02
 ```
 
-The backup is the file `report.json` in the new directory. The radio does not
-receive while the program reads, and starts again afterwards. End a run with
+The backup is the file `report.json` in the new directory. End a run with
 Ctrl-C. If the program is killed, turn the radio off and on.
 
 To put a backup back, first make another one of the radio as it is now:
@@ -277,66 +262,46 @@ tmd750-repl --port /dev/cu.usbmodem101 mcp restore apply \
 
 ## Saved Wi-Fi networks
 
-Menu 711 has seven slots numbered 0 to 6. Use a separate USB backup for
-`mcp wifi`. Its report and transcripts include **plaintext passwords**.
-The write journal and transcripts also contain them. Keep these directories
-private. The standard backup, restore and export commands omit these networks.
+`mcp wifi` changes the seven networks of Menu 711, slots 0 to 6. It needs a
+backup of its own, because the other commands leave these networks out. All
+files of these runs hold the **passwords as plain text**: keep them private.
 
 ```sh
-tmd750-repl --port /dev/cu.usbmodem101 mcp backup --access-points --output private-wifi
+tmd750-repl --port /dev/cu.usbmodem101 \
+  mcp backup --access-points --output private-wifi
 tmd750-repl mcp wifi list --backup private-wifi/report.json
-tmd750-repl mcp wifi preview --backup private-wifi/report.json \
-  --slot 2 --auto-reconnect off
 tmd750-repl --port /dev/cu.usbmodem101 mcp wifi apply \
   --backup private-wifi/report.json --slot 2 --auto-reconnect off --apply
 ```
 
-List and preview show the name, the security and Auto Reconnect of each network,
-and say which slot is empty or cannot be read. To add or rename a network, give
-`--ssid NAME` and `--security wpa2`, `mixed`, `wpa3` or `open`.
-For a secured network also give `--password-stdin` and redirect a private
-file or pipe into each invocation. Supply one line of 1 to 64 printable
-ASCII bytes. Leading and trailing spaces are part of the password.
-The command refuses password input from a terminal.
-
-Use `--password-stdin` alone with the slot to change just its password.
-Selecting `--security open` removes the password. Use `--clear` to remove
-the entire entry. Apply compares all four pages before writing the changed
-page. Make a fresh private backup before another edit.
+A new network needs `--ssid`, `--security` and, unless it is open,
+`--password-stdin`, which reads the password from a file or a pipe:
+`tmd750-repl mcp wifi apply --help`.
 
 ## Before and after a write
 
-These rules hold for every `mcp` command with `apply` or `set`. It needs:
+An `mcp` command with `apply` or `set` writes to the radio. With `preview` in
+that place it shows the change without a radio. A write needs:
 
 - `--backup` with a new backup of this radio. Make another one after each
-  change.
-- `--apply`, and `--port` with either USB port of the radio at 9600 baud. `mcp
-  menu apply` also works with `--bluetooth`.
-- macOS or Linux, firmware 1.02 or 1.03, and radio type `K,2,1`. Over Bluetooth
-  DV Gateway Mode (Menu 650) has to be off.
+  change. It also shows what the radio has kept.
+- `--apply`, and `--port` with either USB port of the radio. `mcp menu apply`
+  also works with `--bluetooth`, while DV Gateway Mode (Menu 650) is off.
+- macOS or Linux, firmware 1.02 or 1.03, and radio type `K,2,1`.
 
-`preview` in place of `apply` or `set` shows the change without a radio.
-
-The first lines of `mcp settings apply` describe the plan from the backup.
-The program counts a page as verified only after the radio has returned the
-expected bytes. After restart the program checks identity and DV Gateway Mode.
-Compare a fresh backup to check which settings persisted.
-
-The radio stops receiving. The program compares every page that it will change
-with the backup and writes nothing when one holds something else. It skips a
-page that an interrupted run has written already, writes every other one and
-reads it back. The radio starts again, and the program waits until it answers,
-some 10 to 16 seconds. Ctrl-C ends a run before its first write; after that the
-run goes on to its end. A terminal window that you close does the same as
-Ctrl-C.
+First the program compares every page that it will change with the backup, and
+writes nothing when one holds something else. It reads back each page that it
+writes. Then it waits until the radio answers again, some 10 to 16 seconds.
+Ctrl-C ends a run before its first write, and so does a terminal window that you
+close. After that the run goes on to its end.
 
 When a run fails, its last line tells what to do:
 
 | Last line | What to do |
 |---|---|
-| `may still be in programming mode` | Send no more commands. Turn the radio off and on, before anything else in this table. |
-| `in the wrong place` | A request was damaged on its way inside the radio. Make a new backup, and [put the old one back](#back-up-and-restore). Then repeat. |
-| `possibly written` | Once the radio is ready, give the same command with the same backup again. It skips the pages that are written already and finishes the change. |
+| `may still be in programming mode` | Send no more commands. Turn the radio off and on, before anything else in this table |
+| `in the wrong place` | A request was damaged on its way inside the radio. Make a new backup, [put the old one back](#back-up-and-restore) and repeat |
+| `possibly written` | Give the same command with the same backup again when the radio is ready. It skips what is written already and finishes the change |
 | `no longer matches the backup` | Make a new backup and repeat |
 | `incomplete; nothing was written` | Remove the cause that the lines above name, and repeat |
 
@@ -348,9 +313,8 @@ page as it was.
 | Command | What it lists and changes |
 |---|---|
 | `mcp channels` | Memory channels, also the priority channel; lists the CALL and weather channels, too |
-| `mcp channel-names` | Names of memory, CALL and weather channels |
+| `mcp channel-names`, `mcp group-names` | Names of memory, CALL and weather channels, and of the groups |
 | `mcp channel-groups` | The group of a memory channel |
-| `mcp group-names` | Names of the memory groups and of the weather group |
 | `mcp call-channel` | Frequencies of the CALL channels |
 | `mcp vfo` | What each band uses, VFO frequencies and band limits, for each profile |
 | `mcp repeater` | D-STAR repeater and hotspot lists; names and voice codes of countries and groups |
@@ -360,60 +324,42 @@ page as it was.
 | `mcp dtmf` | DTMF and EchoLink memories |
 | `mcp mic-e` | Your own Mic-E type codes for radio models |
 
-Most have `list`, which prints what a backup holds, `preview` and `apply` or
-`set`. For example:
+`list` prints what a backup holds, and `preview` shows a change without a radio.
+To make the change, put `--port` in front of `mcp`, `apply` in place of
+`preview`, and `--apply` at the end:
 
 ```sh
 tmd750-repl mcp channels list --backup backup-01/report.json
 # Copy channel 040 to 041, and the VFO of band A in PM Off to 042:
 tmd750-repl mcp channels preview \
   --backup backup-01/report.json --store 041 040 --store 042 a
-# Start with the PM Off VFO of band A and program a repeater in one change.
+tmd750-repl --port /dev/cu.usbmodem101 mcp channels apply \
+  --backup backup-01/report.json --store 041 040 --store 042 a --apply
+# Program a repeater:
 tmd750-repl mcp channels preview --backup backup-01/report.json \
-  --store 041 a --frequency 146.940 --mode fm --offset=-0.600 \
-  --tone 88.5 --name "Club repeater" --group 12 --lockout off
+  --edit 043 --frequency 146.940 --mode fm --offset=-0.600 \
+  --tone 88.5 --name "Club repeater" --group 12
 # A D-STAR repeater with its gateway, for calls to a reflector:
 tmd750-repl mcp channels preview --backup backup-01/report.json \
-  --store 043 a --frequency 145.110 --mode dv --offset=-0.600 \
+  --edit 044 --frequency 145.110 --mode dv --offset=-0.600 \
   --repeater "N0CALL C" --gateway "N0CALL G" --urcall CQCQCQ
-# Edit a stored channel in place, keeping its name, group and repeaters.
+# Change some fields of a stored channel, and keep the others:
 tmd750-repl mcp channels preview --backup backup-01/report.json \
-  --edit 040 --mode dv --split 446.100 --urcall CQCQCQ \
-  --digital-squelch code --digital-code 7
-tmd750-repl mcp channel-names preview --backup backup-01/report.json \
-  --set 001 "Club repeater" --set vhf-fm "Calling" --clear 040
-tmd750-repl mcp channel-groups preview \
-  --backup backup-01/report.json --set 001 12
-tmd750-repl mcp repeater preview \
-  --backup backup-01/report.json --slot 1 --frequency 448.380
+  --edit 040 --offset 0 --tone off --name "Simplex"
 # Add a hotspot to the list of Menu 230:
 tmd750-repl mcp repeater preview --backup backup-01/report.json \
   --hotspots --add --callsign "N0CALL B" --gateway "N0CALL G" \
   --frequency 433.6125 --name "At home"
-tmd750-repl mcp callsign-list preview --backup backup-01/report.json \
-  --add "REF001 C" REF001CL "Link reflector 1 C"
-# What PTT calls in Reflector TERM Mode, which `dstar start` uses:
-tmd750-repl mcp gateway-destination preview \
-  --backup backup-01/report.json --reflector-terminal "use reflector"
-# Tune the VFO of band B, and take the band off its memory channel:
-tmd750-repl mcp vfo preview \
-  --backup backup-01/report.json --tune b 223.040 --vfo-mode
 # Store a position under the lowest free number, and lead to position 1 in PM1:
 tmd750-repl mcp position preview --backup backup-02/report.json \
   --add HOME 41.7147 -72.7272 --target pm1 1
 ```
 
-A `--store` copies the whole channel, its D-STAR repeaters too. Use fields with
-one `--edit` or one `--store`. Frequencies and signed offsets are in MHz. Use
-`--offset 0` for simplex, `--tone off` for no analog signaling, `--ctcss 100.0`
-for CTCSS, `--dcs 023` for DCS or `--cross 88.5/D023` to send a tone and require
-DCS. Run `mcp channels preview --help` for every field.
-
-To write the previewed change, use the same arguments with `mcp channels apply`,
-`--apply` and an explicit USB port. The radio must still match the backup on
-each destination page and each source channel or VFO page. Only changed pages
-are written. The prompt command `store` resets the group and stores a D-STAR
-channel without repeaters.
+`--store` copies a channel with its D-STAR repeaters, and the target keeps its
+name and group. The command `store` at the prompt changes the group, and stores
+a D-STAR channel without repeaters. `mcp repeater`, `mcp call-channel` and
+`mcp vfo` have `set` in place of `apply`. The help of each command has all its
+fields, such as `tmd750-repl mcp channels preview --help`.
 
 ## Start-up picture
 
@@ -421,14 +367,12 @@ Each profile can show a picture of yours when the radio is turned on. It is a
 BMP file of 320 by 240 pixels, not compressed.
 
 ```sh
-tmd750-repl --port /dev/cu.usbmodem101 \
-  mcp backup --startup-pictures --output backup-01
-# Save the picture that is there now:
+# Save the picture that is there now, from a backup with --startup-pictures:
 tmd750-repl mcp export startup-picture \
-  --backup backup-01/report.json --out old-picture.bmp
+  --backup backup-02/report.json --out old-picture.bmp
 # Store a new one and turn Custom Start-up Screen on:
 tmd750-repl --port /dev/cu.usbmodem101 mcp startup-picture apply \
-  --backup backup-01/report.json --apply new-picture.bmp
+  --backup backup-02/report.json --apply new-picture.bmp
 ```
 
 `apply` with the old file puts the old picture back. The built-in picture
@@ -441,8 +385,6 @@ Menu 800, and the official program MCP-D750 saves such files.
 
 ```sh
 tmd750-repl mcp export d750 --backup backup-01/report.json --out program.d750
-tmd750-repl mcp export d750 --layout radio \
-  --backup backup-01/report.json --out radio.d750
 tmd750-repl mcp export repeater-list \
   --backup backup-01/report.json --out repeaters.tsv
 # The D-STAR calls that the radio has received and sent, and the last
@@ -452,15 +394,14 @@ tmd750-repl mcp dstar-history list --file from-the-card.d750
 tmd750-repl mcp aprs-history list --file from-the-card.d750
 ```
 
-- `mcp export callsign-list` and `hotspot-list` write the other two lists as the
-  radio does with Menus 803 and 804.
-- `mcp settings show`, `mcp settings compare` and `mcp restore` read `.d750`
-  files, too.
-- A backup does not have every byte of a `.d750` file. `mcp export d750` prints
-  how many are missing and fills them. Do not import such a file at the radio
-  (Menu 810): the fill would replace the paired Bluetooth devices and the Wi-Fi
+- `mcp export d750` makes a file as the official program saves it, or with
+  `--layout radio` one as Menu 800 does.
+- A backup does not have every byte of a `.d750` file. The command prints how
+  many are missing and fills them. Do not import such a file at the radio (Menu
+  810): the fill would replace the paired Bluetooth devices and the Wi-Fi
   networks, for example.
-- No export overwrites a file.
+- `mcp export repeater-list`, `callsign-list` and `hotspot-list` write what the
+  radio does with Menus 802, 803 and 804.
 
 ## D-STAR reflectors
 
@@ -506,16 +447,9 @@ that has to know runs one command at a time.
 
 `--trace` writes a log with every byte that was exchanged, `--log-level info` a
 shorter one. The program prints the path of the file on stderr. The log can hold
-callsigns and messages. Old logs stay until you remove them:
-
-| System | Directory |
-|---|---|
-| macOS | `~/Library/Logs/tmd750-repl/` |
-| Linux | `$XDG_STATE_HOME/tmd750-repl/` or `~/.local/state/tmd750-repl/` |
-| Windows | `%LOCALAPPDATA%\tmd750-repl\logs\` |
-
-With `RUST_LOG=kenwood_tmd750=trace,kenwood_transport=trace` in the environment
-the same events go to stderr.
+callsigns and messages, and stays until you remove it. With
+`RUST_LOG=kenwood_tmd750=trace,kenwood_transport=trace` in the environment the
+same events go to stderr.
 
 ## Files of a run
 
@@ -530,12 +464,11 @@ exist, or one below `captures` in the current directory.
 - `dstar` leaves two backups of the radio instead: `before.d750`, and
   `before-end.d750` from its time as a modem.
 
-They contain callsigns, messages, positions and settings. Check them before
-sharing. Keep captures from `mcp backup --access-points` and `mcp wifi apply`
-private. A `.d750` file that the radio wrote can contain both Wi-Fi passwords
-and paired Bluetooth devices.
-The program sends the files nowhere and never deletes them. On macOS and Linux
-only you can read them.
+They contain callsigns, messages and positions, and those of `mcp wifi` the
+passwords, too. A `.d750` file that the radio wrote can have the Wi-Fi passwords
+and the paired Bluetooth devices. Look into a file before you share it. On macOS
+and Linux only you can read the files of a run. The program sends them nowhere
+and never deletes them.
 
 [`REPORTS.md`](https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750-repl/REPORTS.md)
 describes their fields.
@@ -545,27 +478,23 @@ describes their fields.
 Writing the memory needs firmware 1.02 or 1.03 and radio type `K,2,1`. Commands
 without a radio read backups and `.d750` files of any TM-D750.
 
-| System | What works |
+| System | What the program can do there |
 |---|---|
 | macOS | Everything |
-| Linux | Everything but the test `mcp reentry-probe` and Bluetooth, which only `dstar` takes. That has not been tried |
-| Windows | The prompt, `mcp backup`, `mcp probe` and commands without a radio; no `mcp` command that writes. `dstar` has not been tried |
+| Linux | Everything but the test `mcp reentry-probe`; over Bluetooth only `dstar` |
+| Windows | The prompt, `mcp backup`, `mcp probe`, `dstar` and commands without a radio; no `mcp` command that writes |
 
-On Linux, `ModemManager` can take the port of the radio for some seconds. The
+A radio was connected to a Mac only, never to Linux or Windows. On Linux,
+`ModemManager` can take the port of the radio for some seconds. The
 [library](https://github.com/swiftraccoon/kenwood/tree/main/crates/tmd750#limits)
 says how to prevent that.
 
 [`HARDWARE.md`](https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750/HARDWARE.md)
 of the library lists what was tried on a radio. These were not:
 
-- `status` and `watch` over Bluetooth, apart from a simulated radio.
-- `mcp menu apply` over Bluetooth with firmware 1.03.
-- `dstar start` and `dstar probe`, over USB or Bluetooth. The library calls that
-  they use carried calls both ways with the firmware in an emulator, to and from
-  a reflector on the same computer.
-- Loading a file of `mcp export d750` with the radio or the official program,
-  and restoring a file that the official program saved.
-- A hotspot list with entries: the radio has written none to compare with. Its
-  rows were compared with those of the firmware in an emulator. For a list of
-  1,455 repeaters the exported file was the one that the radio writes, byte for
-  byte.
+- `dstar start` and `dstar probe`. With the firmware in an emulator, the library
+  calls behind them carried calls to and from a reflector on the same computer.
+- `status` and `watch` over Bluetooth, apart from a simulated radio, and
+  `mcp menu apply` over Bluetooth with firmware 1.03.
+- Loading a file of `mcp export` with the radio or the official program, and
+  restoring a `.d750` file that one of them wrote.

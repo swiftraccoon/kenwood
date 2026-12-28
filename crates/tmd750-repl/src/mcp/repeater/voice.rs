@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
-use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::repeater_list::{
     CountryIndex, GroupIndex, RegionIndex, RepeaterNames, VoiceCode,
 };
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::SerialCandidate;
 use serde_json::{Map, Value, json};
 

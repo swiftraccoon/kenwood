@@ -1,7 +1,7 @@
 //! What a write wants of the radio afterwards: its DV Gateway Mode, or no
 //! answer at a port that the new settings have taken away.
 
-use kenwood_tmd750::{DvGatewayMode, Setting};
+use kenwood_tmd750::Setting;
 use serde_json::json;
 
 use super::*;

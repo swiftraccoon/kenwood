@@ -12,9 +12,10 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use kenwood_tmd750::Identity;
 use kenwood_tmd750::radio::bluetooth_first_reply_timeout_after_exit;
 use kenwood_tmd750::transport::{SerialCandidate, TMD750_PANEL_PID};
-use kenwood_tmd750::{DvGatewayMode, Identity};
+use kenwood_tmd750::types::DvGatewayMode;
 use kenwood_transport::bluetooth::{BluetoothService, RfcommChannel};
 use serde::Serialize;
 use tokio::time::Instant;

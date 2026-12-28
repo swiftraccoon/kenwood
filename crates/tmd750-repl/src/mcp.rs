@@ -16,10 +16,13 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use cli_console::{aeprintln, aprintln};
-use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{
-    Identity, McpProbeOutcome, McpProbeReport, McpProbeSegment, McpProbeStage, SessionExit,
+use kenwood_tmd750::Identity;
+use kenwood_tmd750::radio::menu::MenuUpdatePlan;
+use kenwood_tmd750::radio::probe::{
+    McpProbeOutcome, McpProbeReport, McpProbeSegment, McpProbeStage,
 };
+use kenwood_tmd750::radio::programming::SessionExit;
+use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_transport::Transport;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -397,7 +400,7 @@ enum ProbeError {
 /// for. It goes to the radio of its backup only.
 pub(crate) struct NativeWrite<'a> {
     request: &'a menu::ApplyRequest,
-    plan: kenwood_tmd750::MenuUpdatePlan,
+    plan: MenuUpdatePlan,
     address: kenwood_transport::bluetooth::BluetoothAddress,
 }
 
@@ -784,7 +787,7 @@ pub(crate) async fn print_in_background(line: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kenwood_tmd750::{Address, McpProbeSegment, Page};
+    use kenwood_tmd750::types::{Address, Page};
     use std::error::Error as StdError;
     use tokio::sync::oneshot;
 

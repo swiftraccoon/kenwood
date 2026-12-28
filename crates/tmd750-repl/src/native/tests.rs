@@ -23,7 +23,7 @@ const TEST_BOUND: Duration = Duration::from_secs(2);
 
 #[test]
 fn mode_labels_keep_the_report_vocabulary() {
-    use kenwood_tmd750::OperatingMode;
+    use kenwood_tmd750::types::OperatingMode;
     for (mode, label) in [
         (OperatingMode::Fm, "FM"),
         (OperatingMode::Dv, "DV"),

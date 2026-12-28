@@ -166,6 +166,29 @@ fn editing_in_place_guards_unchanged_pages_and_previews_digital_fields() -> Test
 }
 
 #[test]
+fn an_edit_with_a_frequency_programs_an_empty_channel() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let snapshot = Snapshot::load(&backup(directory.path())?)?;
+    let repeater = ["--offset=-0.600", "--tone", "88.5", "--name", "Club"];
+    let edit = [&["--edit", "041", "--frequency", "146.940"], &repeater[..]].concat();
+    let prepared = request(&edit)?.prepare(&snapshot)?;
+    assert_eq!(pages(&prepared), [0x4600, 0x1_0200, 0x2000]);
+    let change = prepared.changes.first().ok_or("no edit")?;
+    assert_eq!(change.before, "empty");
+    let shown = "146.940000 MHz FM, offset -0.600000 MHz, step 5 kHz, tone 88.5 Hz, ";
+    assert!(change.after.starts_with(shown), "{}", change.after);
+    assert!(change.after.contains("name \"Club\""), "{}", change.after);
+
+    let refused = request(&[&["--edit", "041"], &repeater[..]].concat())?.prepare(&snapshot);
+    assert_eq!(
+        refused.err().map(|error| error.to_string()),
+        Some("channel 041 is empty; store a frequency in it first".to_owned()),
+        "without one"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_dstar_channel_gets_its_repeaters_and_a_copy_keeps_them() -> TestResult {
     let directory = tempfile::tempdir()?;
     let snapshot = Snapshot::load(&backup(directory.path())?)?;

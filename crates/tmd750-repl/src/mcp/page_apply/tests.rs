@@ -2,9 +2,22 @@
 //! the reports.
 
 use super::*;
+use crate::mcp::backup::{REPORT_FORMAT, WIFI_FORMAT};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
+
+#[test]
+fn the_documentation_has_the_version_of_each_backup() {
+    let documentation = include_str!("../../../REPORTS.md");
+    for row in [
+        format!("| `configuration_backup` | `mcp backup` | {REPORT_FORMAT} | |"),
+        format!("| `wifi_backup` | `mcp backup --access-points` | {WIFI_FORMAT} | |"),
+        format!("| `{{\"kind\": \"configuration_backup\"}}` | `mcp backup` | {REPORT_FORMAT} |"),
+    ] {
+        assert!(documentation.lines().any(|line| line == row), "{row}");
+    }
+}
 
 #[test]
 fn the_documentation_has_the_version_and_the_journal_of_each_report() {

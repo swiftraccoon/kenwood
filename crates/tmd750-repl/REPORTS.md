@@ -55,7 +55,7 @@ the radio's Menu 800: `before.d750` from before Terminal Mode is turned on, and
 | `slot` | The profile: 0 is PM Off, 1 to 5 are PM1 to PM5, `null` is a value of the whole radio |
 | DV Gateway Mode | 0 Off, 1 Direct, 2 Terminal; in some places `{"state", "raw"}` with that number in `raw` and `off`, `direct`, `terminal` or `unnamed` in `state` |
 | `exit` | `not_entered`, `acknowledged`, `not_acknowledged` (the radio did not confirm the end of programming mode) or `recovery_required` (it may still be in it) |
-| `scope`, `verification_scope`, `identity_assurance`, `limitations` | Fixed texts that say what the run covers |
+| `scope`, `verification_scope`, `identity_assurance` | Fixed texts that say what the run covers |
 
 A check after a session looks for the same port or Bluetooth address and the
 same `identity`. It does not compare the serial number.
@@ -101,8 +101,8 @@ can look the same. Transcripts have no spaces after colons and commas.
 
 | `operation` | Command | `format_version` | Journal |
 |---|---|---|---|
-| `configuration_backup` | `mcp backup` | 4 | |
-| `wifi_backup` | `mcp backup --access-points` | 1 | |
+| `configuration_backup` | `mcp backup` | 5 | |
+| `wifi_backup` | `mcp backup --access-points` | 2 | |
 | `wifi_update` | `mcp wifi apply` | 2 | `wifi-journal.jsonl` |
 | (no field) | `mcp probe` | 3 | |
 | `settings_update` | `mcp settings apply` | 2 | `settings-journal.jsonl` |
@@ -127,13 +127,14 @@ These are over native Bluetooth:
 
 | `operation` | Command | `format_version` |
 |---|---|---|
-| `{"kind": "configuration_backup"}` | `mcp backup` | 4 |
+| `{"kind": "configuration_backup"}` | `mcp backup` | 5 |
 | `{"kind": "fixed_mcp"}` | `mcp probe` | 3 |
 | `{"kind": "cat", "scope": …}` | `identity`, `gateway` or `status` after the options | 3 |
 | `cat_session` | A session, a script, or another command after the options | 1 |
 
-`format_version` changes when a field or a text gets another name or meaning. A
-program that reads a report should check it.
+`format_version` changes when a field or a text gets another name or meaning, or
+when a backup has other pages. A program that reads a report should check it, as
+this one does: it takes a backup of the present version only.
 
 Every report has `started_at_utc` and `finished_at_utc`, those over USB and
 those of a change also `software_version`. `signal_error` says why the program
@@ -163,12 +164,12 @@ A command takes a report as `--backup` only when it is a regular file of at
 most 32 MiB, all pages are present in order, the transcripts are complete,
 nothing failed and the radio answered after the session.
 
-`mcp wifi` takes only a USB `wifi_backup` of version 1. Its scope is
+`mcp wifi` takes only a `wifi_backup`, made over USB. Its scope is
 `standard_configuration_and_access_points`. The four extra pages cover
-`0x51480..0x51800` in lengths of 256, 256, 256 and 128 bytes. The other
-commands take `configuration_backup` version 4. Keep the Wi-Fi report,
-transcripts and write journal private. The journal records all four pages,
-including unchanged passwords, in `expected` and `replacement`.
+`0x51480..0x51800` in lengths of 256, 256, 256 and 128 bytes. The other commands
+take a `configuration_backup`. Keep the Wi-Fi report, transcripts and write
+journal private. The journal records all four pages, including unchanged
+passwords, in `expected` and `replacement`.
 
 ### A change
 
@@ -218,11 +219,11 @@ The journal has four kinds of lines:
 | `mcp group-names apply` | `group_names` | A list of `{"group", "before", "after"}`. The group is a number from 0 to 29, or `"wx"` for the weather channels |
 | `mcp call-channel set` | `call_channel` | `channel`, `before_hz`, `after_hz` |
 | `mcp vfo set` | `vfo` | `slot`, and `change` with either `tune` or `limits` (`vfo_band`, `before_mhz`, `after_mhz`). `tune` has `band`, `vfo_band`, the frequencies of the VFO in `before_hz` and `after_hz`, and what the band uses in `before_tuning_mode` and `after_tuning_mode`: `vfo`, `memory`, `call` or `dr` |
-| `mcp repeater set` | `repeater` | `list`, `slot` (here the number in the list), and the record in `before` and `after`. In version 2 `before` is `null` for an added record and `after` for a removed one, `shift` is `off`, `minus` or `plus`, `mode` is `dv`, `fm` or `nfm`, `locked_out` is there, and `gateway`, `region`, `country` and `group` are `null` for none; the last three count from 0 |
+| `mcp repeater set` | `repeater` | `list`, `slot` (here the number in the list), and the record in `before` and `after`. `before` is `null` for an added record and `after` for a removed one. `shift` is `off`, `minus` or `plus`, and `mode` is `dv`, `fm` or `nfm`. `gateway`, `region`, `country` and `group` are `null` for none; the last three count from 0 |
 | `mcp repeater voice set` | `voice` | `table` (`country` or `group`), `index`, `name`, `before`, `after` |
 | `mcp callsign-list apply` | `callsign_list` | The whole list in `before` and `after` |
 | `mcp gateway-destination apply` | `gateway_destination` | `slot`, and in `before` and `after` the destinations `reflector_terminal`, `repeater_terminal` and `direct`. The `kind` of each is `use_reflector`, `link` with the `module`, `unlink`, `echo_test`, `reflector_info`, or `callsign` with the `callsign`; `null` for one that cannot be read |
-| `mcp position apply` | `position_memory` | The whole list in `before` and `after`. In version 2 each position has its `number`, and `null` for what it does not have. `targets_before` and `targets_after` are the numbers of the target points of PM Off and PM1 to PM5, `null` for none |
+| `mcp position apply` | `position_memory` | The whole list in `before` and `after`. Each position has its `number`, and `null` for what it does not have. `targets_before` and `targets_after` are the numbers of the target points of PM Off and PM1 to PM5, `null` for none |
 | `mcp dtmf apply` | `dtmf` | `memory`, `channel`, `before`, `after`; `null` for a channel that is empty or cannot be read |
 | `mcp mic-e apply` | `mic_e` | `family`, `position`, `before`, `after`; `null` for an entry that is empty or cannot be read |
 | `mcp startup-picture apply` | `startup_picture` | `slot`, `picture_pages`, `custom_startup_screen` with `before` and `after` |

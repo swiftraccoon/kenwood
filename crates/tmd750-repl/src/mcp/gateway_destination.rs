@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
+use kenwood_tmd750::Profile;
 use kenwood_tmd750::memory::gateway_destination::{GatewayDestination, GatewayDestinations};
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{PageReplacement, Profile};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};

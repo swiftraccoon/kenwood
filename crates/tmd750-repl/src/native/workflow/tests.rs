@@ -7,7 +7,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use kenwood_tmd750::protocol::mcp::{ACK, Header, NAK};
-use kenwood_tmd750::{Address, Page};
+use kenwood_tmd750::radio::backup::{McpBackupOutcome, McpBackupReport, McpBackupStage};
+use kenwood_tmd750::radio::probe::{McpProbeOutcome, McpProbeReport, McpProbeStage};
+use kenwood_tmd750::radio::programming::SessionExit;
+use kenwood_tmd750::types::{Address, Page, Region};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
 use super::*;
@@ -47,13 +50,13 @@ fn failed_cat() -> cat::Observation {
 }
 
 fn failed_fixed_probe() -> crate::mcp::ProbeEvidence {
-    (&kenwood_tmd750::McpProbeReport {
+    (&McpProbeReport {
         identity: None,
         entry_reply: None,
         segments: Vec::new(),
-        exit: kenwood_tmd750::SessionExit::NotEntered,
-        outcome: kenwood_tmd750::McpProbeOutcome::Failed {
-            stage: kenwood_tmd750::McpProbeStage::Identity,
+        exit: SessionExit::NotEntered,
+        outcome: McpProbeOutcome::Failed {
+            stage: McpProbeStage::Identity,
             error: TransportError::Read(io::Error::other("probe detail")).into(),
         },
     })
@@ -61,14 +64,14 @@ fn failed_fixed_probe() -> crate::mcp::ProbeEvidence {
 }
 
 fn failed_backup() -> BackupEvidence {
-    (&kenwood_tmd750::McpBackupReport {
+    (&McpBackupReport {
         identity: None,
         entry_reply: None,
         segments: Vec::new(),
         parts: Vec::new(),
-        exit: kenwood_tmd750::SessionExit::NotEntered,
-        outcome: kenwood_tmd750::McpBackupOutcome::Failed {
-            stage: kenwood_tmd750::McpBackupStage::Identity,
+        exit: SessionExit::NotEntered,
+        outcome: McpBackupOutcome::Failed {
+            stage: McpBackupStage::Identity,
             error: TransportError::Read(io::Error::other("backup detail")).into(),
         },
     })
@@ -389,7 +392,7 @@ fn page_read(script: &mut MockTransport, page: Page) {
 fn configuration_pages() -> Vec<Page> {
     kenwood_tmd750::protocol::mcp::regions::menu_regions()
         .into_iter()
-        .flat_map(kenwood_tmd750::Region::pages)
+        .flat_map(Region::pages)
         .collect()
 }
 
@@ -988,7 +991,7 @@ async fn configuration_backup_recovers_on_the_discovered_channel_and_loads_offli
     assert_eq!(opens(&events), 3);
     let pages = configuration_pages();
     assert_eq!(pages.len(), 1138);
-    assert_eq!(pages.iter().map(|page| page.len()).sum::<usize>(), 289_962);
+    assert_eq!(pages.iter().map(|page| page.len()).sum::<usize>(), 289_968);
     let original_writes = writes(&events, 0);
     assert_eq!(original_writes.len(), 5 + pages.len() * 2);
     assert_eq!(

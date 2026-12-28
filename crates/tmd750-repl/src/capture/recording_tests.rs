@@ -272,7 +272,7 @@ fn backup_fixture() -> Backup {
         radio_type: "K,2,1".to_owned(),
         pages: kenwood_tmd750::protocol::mcp::regions::menu_regions()
             .into_iter()
-            .flat_map(kenwood_tmd750::Region::pages)
+            .flat_map(kenwood_tmd750::types::Region::pages)
             .map(|page| (page.address().as_u32(), vec![0xA5; page.len()]))
             .collect(),
     }
@@ -304,7 +304,7 @@ fn benchmark_full_configuration_record() -> TestResult {
             .iter()
             .map(|(_, bytes)| bytes.len())
             .sum::<usize>(),
-        289_962
+        289_968
     );
     let directory = tempfile::tempdir()?;
     let mut elapsed = Vec::new();
@@ -325,7 +325,7 @@ fn benchmark_full_configuration_record() -> TestResult {
         let captured: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         assert_eq!(captured.get("event"), Some(&serde_json::to_value(&backup)?));
         aeprintln!(
-            "backup sample={sample} pages=1138 raw_bytes=289962 json_bytes={} writes={} flushes={} record_us={} sync_us={} total_us={}",
+            "backup sample={sample} pages=1138 raw_bytes=289968 json_bytes={} writes={} flushes={} record_us={} sync_us={} total_us={}",
             fs::metadata(&path)?.len(),
             recorder.writer.writes,
             recorder.writer.flushes,

@@ -9,12 +9,11 @@ use std::io::Read;
 use std::path::Path;
 
 use kenwood_tmd750::protocol::mcp::regions;
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::transport::reenumeration::{Reenumeration, select_pinned};
-use kenwood_tmd750::{
-    Address, Configuration, FirmwareIdentity, Identity, Page, PageReplacement, Profile, RadioModel,
-    RadioType, Region,
-};
+use kenwood_tmd750::types::{Address, FirmwareIdentity, Page, RadioModel, RadioType, Region};
+use kenwood_tmd750::{Configuration, Identity, Profile};
 use kenwood_transport::bluetooth::{BluetoothAddress, RfcommChannel};
 use serde::Deserialize;
 
@@ -729,9 +728,20 @@ pub(super) mod tests {
         let endpoint = serde_json::json!({
             "path":"/dev/cu.selected-radio","usb_vendor_id":0x2166,"usb_product_id":0x9030
         });
-        let segments: Vec<_> = regions::menu_regions().into_iter().flat_map(Region::pages).map(|page| {
-            serde_json::json!({"address":page.address().as_u32(),"length":page.len(),"data":vec![0x42;page.len()]})
-        }).collect();
+        let locks = Profile::ALL.map(|profile| regions::profile_menu(profile)[0].start());
+        let segments: Vec<_> = regions::menu_regions()
+            .into_iter()
+            .flat_map(Region::pages)
+            .map(|page| {
+                let address = page.address().as_u32();
+                let mut data = vec![0x42; page.len()];
+                // A profile begins with the key lock, which is 0 or 1.
+                if let Some(lock) = data.first_mut().filter(|_| locks.contains(&address)) {
+                    *lock = 1;
+                }
+                serde_json::json!({"address":address,"length":page.len(),"data":data})
+            })
+            .collect();
         serde_json::json!({
             "format_version":REPORT_FORMAT,"operation":"configuration_backup","endpoint":endpoint,
             "transcript":{"complete":true,"error":null},

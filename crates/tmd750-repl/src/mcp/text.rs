@@ -271,7 +271,7 @@ mod tests {
     use super::super::snapshot::tests::{fixture, write_new};
     use super::*;
     use kenwood_tmd750::memory::menu_field;
-    use kenwood_tmd750::{Address, FirmwareIdentity, Page, RadioModel, RadioType};
+    use kenwood_tmd750::types::{Address, FirmwareIdentity, Page, RadioModel, RadioType};
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 

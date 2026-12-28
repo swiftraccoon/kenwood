@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp::backup::{REPORT_FORMAT, WIFI_FORMAT};
 use crate::mcp::snapshot::tests::{patched_fixture, replace, write_new};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -8,7 +9,7 @@ type TestResult = AppResult<()>;
 fn fixture() -> AppResult<Value> {
     let mut report = patched_fixture(&BTreeMap::from([(10, 0)]))?;
     replace(&mut report, "/operation", json!("wifi_backup"))?;
-    replace(&mut report, "/format_version", json!(1))?;
+    replace(&mut report, "/format_version", json!(WIFI_FORMAT))?;
     let pages: Vec<_> = MemoryPart::AccessPoints
         .pages()
         .into_iter()
@@ -54,7 +55,7 @@ fn incomplete_or_mislabelled_networks_are_refused() -> TestResult {
     };
     let mut mislabeled = report.clone();
     replace(&mut mislabeled, "/operation", json!("configuration_backup"))?;
-    replace(&mut mislabeled, "/format_version", json!(4))?;
+    replace(&mut mislabeled, "/format_version", json!(REPORT_FORMAT))?;
     check("standard", &mislabeled)?;
     assert!(
         Snapshot::load(&dir.path().join("standard")).is_err(),
@@ -202,6 +203,31 @@ fn an_empty_slot_needs_a_whole_network() -> TestResult {
     let open = edit(&["--ssid", "Test", "--security", "open"])?.network(None, io::empty())?;
     assert!(open.auto_reconnect(), "a new network starts with on");
     assert_eq!(open.ssid(), "Test", "an open network needs no password");
+    Ok(())
+}
+
+/// The operation panel may run a WPA2 password of 64 characters as a command
+/// when it is no key.
+#[test]
+fn a_wpa2_password_has_to_fit() -> TestResult {
+    let (key, text) = ("0aF9".repeat(16), "a b;".repeat(16));
+    for (security, password, is_taken) in [
+        ("wpa2", "7 chars", false),
+        ("wpa2", "a b;a b;", true),
+        ("wpa2", key.as_str(), true),
+        ("wpa2", text.as_str(), false),
+        ("mixed", text.as_str(), true),
+        ("wpa3", text.as_str(), true),
+    ] {
+        let flags = ["--ssid", "Test", "--security", security, "--password-stdin"];
+        let network = edit(&flags)?.network(None, password.as_bytes());
+        assert_eq!(network.is_ok(), is_taken, "{security}: {password}");
+    }
+    // The password that stays has to fit the new security, too.
+    let mixed = AccessPoint::new("Test", AccessPointSecurity::WpaPskSae, &text)?;
+    let refused = edit(&["--security", "wpa2"])?.network(Some(&mixed), io::empty());
+    assert!(refused.is_err(), "{refused:?}");
+    let _wpa3 = edit(&["--security", "wpa3"])?.network(Some(&mixed), io::empty())?;
     Ok(())
 }
 

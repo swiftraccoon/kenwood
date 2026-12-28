@@ -1,8 +1,8 @@
 //! Changes that can take a port from the computer, and what `apply` expects of
 //! the radio after them.
 
-use kenwood_tmd750::DvGatewayMode;
 use kenwood_tmd750::transport::TMD750_PANEL_PID;
+use kenwood_tmd750::types::DvGatewayMode;
 
 use super::*;
 

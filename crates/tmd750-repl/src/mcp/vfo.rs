@@ -7,10 +7,11 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use cli_console::aprintln;
+use kenwood_tmd750::Profile;
 use kenwood_tmd750::memory::vfo::{StepSegment, VfoBand, VfoMemory};
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::{Band, Frequency, OperatingMode, StoredChannel, TuningMode};
-use kenwood_tmd750::{PageReplacement, Profile};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};

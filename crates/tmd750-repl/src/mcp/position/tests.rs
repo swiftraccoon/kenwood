@@ -118,7 +118,7 @@ fn a_removed_position_leaves_its_number_free_and_is_no_target() -> TestResult {
     assert_eq!(changed("/targets_after/1"), Some(json!(2)));
 
     let prepared = edit(report.clone(), &[2], &[], &[]).prepare(&snapshot)?;
-    assert_eq!(pages(&prepared), [0x4_CF00, 0x5_2001]);
+    assert_eq!(pages(&prepared), [0x4_CF00, 0x5_2000]);
     assert_eq!(prepared.after.target(Profile::Pm1), None);
 
     let add = [["NEW", "1", "2"]];

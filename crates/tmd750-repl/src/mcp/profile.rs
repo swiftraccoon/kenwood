@@ -1,6 +1,6 @@
 //! `--profile`: the profile, PM Off or PM1 to PM5, that a command means.
 
-use kenwood_tmd750::{Profile, Settings};
+use kenwood_tmd750::Profile;
 
 use super::snapshot::Snapshot;
 use crate::{AppResult, CommandError};
@@ -36,7 +36,7 @@ pub(super) fn check(name: &str, per_profile: bool, given: Option<Profile>) -> Ap
 pub(super) fn or_in_use(given: Option<Profile>, snapshot: &Snapshot) -> AppResult<Profile> {
     match given {
         Some(profile) => Ok(profile),
-        None => Ok(Settings::new(snapshot.configuration().clone())?.active_profile()),
+        None => Ok(snapshot.configuration().active_profile()?),
     }
 }
 

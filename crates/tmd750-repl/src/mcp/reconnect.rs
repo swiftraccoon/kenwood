@@ -14,13 +14,14 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use kenwood_tmd750::Identity;
 use kenwood_tmd750::radio::readiness::{
     ReadinessError, SETTLE, SETTLE_BUDGET, SETTLE_QUIET, SettleOutcome,
     await_continuous_enumeration,
 };
 use kenwood_tmd750::transport::reenumeration::OtherRadios;
 use kenwood_tmd750::transport::{Endpoint, RadioPort, SerialCandidate, discover_serial};
-use kenwood_tmd750::{DvGatewayMode, Identity};
+use kenwood_tmd750::types::DvGatewayMode;
 use kenwood_transport::{Transport, TransportError};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
@@ -510,7 +511,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use kenwood_tmd750::transport::{KENWOOD_VID, TMD750_MAIN_PID};
-    use kenwood_tmd750::{FirmwareIdentity, RadioModel, RadioType};
+    use kenwood_tmd750::types::{FirmwareIdentity, RadioModel, RadioType};
     use kenwood_transport::MockTransport;
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;

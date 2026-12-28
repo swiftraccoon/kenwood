@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use kenwood_tmd750::Region;
+use kenwood_tmd750::types::Region;
 
 use super::*;
 use crate::mcp::snapshot::tests::{changed_backup, fixture};
