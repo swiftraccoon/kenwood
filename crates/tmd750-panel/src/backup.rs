@@ -28,6 +28,7 @@ use std::fmt;
 
 use crate::Error;
 use crate::binary::{Binary, decode, encode, read_choice, write_choice};
+use crate::overlay::Overlay;
 use crate::value::{checked_text, in_range, text_enum};
 
 checked_text! {
@@ -101,9 +102,10 @@ text_enum! {
         /// The root file system, which is read-only. It has the files of a new
         /// radio.
         Rootfs = "rootfs",
-        /// The changed files of `/etc`.
+        /// The changed files of `/etc`, in the directory of [`Overlay::Etc`].
         EtcOverlay = "etc-overlay",
-        /// The changed files of `/var/lib/bluetooth`.
+        /// The changed files of `/var/lib/bluetooth`, in the directory of
+        /// [`Overlay::Bluetooth`].
         BluetoothOverlay = "bluetooth-overlay",
         /// A directory for running programs, such as `/run` or `/tmp`.
         Runtime = "runtime",
@@ -115,8 +117,8 @@ impl Source {
     #[must_use]
     pub const fn directory(self) -> Option<&'static str> {
         match self {
-            Self::EtcOverlay => Some("/mnt/upper"),
-            Self::BluetoothOverlay => Some("/mnt/BT"),
+            Self::EtcOverlay => Some(Overlay::Etc.upper()),
+            Self::BluetoothOverlay => Some(Overlay::Bluetooth.upper()),
             Self::Rootfs | Self::Runtime => None,
         }
     }

@@ -11,6 +11,7 @@ pub mod gnss;
 pub mod gpio;
 pub mod head;
 pub mod imgutil;
+pub mod overlay;
 pub mod profile;
 pub mod services;
 pub mod snapshot;

@@ -220,6 +220,25 @@ fn a_bad_download_keeps_the_previous_reflectors() -> TestResult {
 }
 
 #[test]
+fn a_download_has_the_address_without_quotes() {
+    for (agent, name) in [
+        (UserAgent::Firmware102, "JKC/000"),
+        (UserAgent::Firmware103, "TM-D750/v1"),
+    ] {
+        let date = "Sun, 27 Dec 2026 00:00:00 GMT";
+        assert_eq!(
+            download_command(agent, "http://192.0.2.1/a; echo b", date),
+            format!(
+                "curl -s -i -H \"Accept-Language: ja-JP\" -H \"User-Agent: {name}\" \
+                 -H \"If-Modified-Since: {date}\" http://192.0.2.1/a; echo b"
+            ),
+            "command of {agent:?}"
+        );
+        assert_eq!(name.parse(), Ok(agent), "a server knows {name}");
+    }
+}
+
+#[test]
 fn a_cache_has_a_number() -> TestResult {
     assert_eq!(
         cache_path(CacheKind::Reflector, CacheSlot::new(0)?),

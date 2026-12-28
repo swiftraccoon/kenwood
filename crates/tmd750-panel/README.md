@@ -33,11 +33,12 @@ assert_eq!(start.to_string(), "/sbin/stm32_usbotg_msc_config.sh start");
 | `bluetooth` | The settings of `BlueZ` for the adapter and for paired devices |
 | `config_file` | Files with lines of the form `name=value` and their settings |
 | `dstar_gateway` | The settings of the D-STAR gateway `ircddbgateway` |
-| `dstar_hosts` | The files with the hosts of D-STAR reflectors and repeaters |
+| `dstar_hosts` | The files with the hosts of D-STAR reflectors and repeaters, and how the panel downloads them |
 | `gnss` | The sentences of the GNSS receiver and the program that starts it |
 | `gpio` | The GPIO lines of the processor |
 | `head` | The command server `ex5240-head` on the serial ports, and a client |
 | `imgutil` | The program that copies boot snapshots |
+| `overlay` | The partition that keeps changed files, and where each one is on it |
 | `profile` | The login profile script that starts `ex5240-Head_main` |
 | `services` | The services with their programs, units and files |
 | `snapshot` | The script that makes boot snapshots, and the state of its driver |
@@ -63,6 +64,28 @@ assert!(cache.replace(b"<html>Unavailable</html>").is_err());
 assert_eq!(cache.lookup(&ReflectorName::new("XLX001")?).count(), 2);
 # Ok::<(), tmd750_panel::Error>(())
 ```
+
+## Find a changed file
+
+The root file system is read-only. The panel keeps changed files of `/etc` on a
+partition of its own, `/dev/mmcblk1p19`, and mounts it over `/etc` when
+`ex5240-Head_main` starts. The update from firmware 1.02 to 1.03 leaves this
+partition as it is.
+
+```rust
+use tmd750_panel::overlay::{Overlay, stored_path};
+
+let mounts = "overlay /etc overlay rw,upperdir=/mnt/upper,workdir=/mnt/work 0 0";
+assert!(Overlay::Etc.is_mounted(mounts));
+let stored = stored_path(&"/etc/ntp.conf".parse()?);
+assert_eq!(stored, Some("/mnt/upper/ntp.conf".parse()?));
+# Ok::<(), tmd750_panel::Error>(())
+```
+
+`systemd` reads its units before that. So a unit that is only on the partition
+does not start with the system. The panel restarts
+`wpa_supplicant@wlan0.service` each time WLAN is turned on, and `systemd` reads
+a drop-in for that unit from the partition.
 
 ## Guard the panel profile
 

@@ -21,10 +21,14 @@ use crate::binary::{Binary, decode, encode, read_choice, write_choice};
 use crate::value::{checked_text, text_enum};
 use crate::{bluetooth, dstar_gateway, dstar_hosts, wlan};
 
-/// The unit of `Dropbear`. It is a changed file of `/etc`; whether a new radio
-/// has it is unverified.
+/// The place for a unit of `Dropbear`.
+///
+/// The firmware has none, so its SSH server does not start by itself. A unit
+/// that is only on the [`overlay`](crate::overlay) does not start with the
+/// system either: something has to start it once the overlay is there.
 pub const DROPBEAR_UNIT: &str = "/etc/systemd/system/dropbear.service";
-/// The public keys with which users can log in over SSH.
+/// The place for the public keys with which users can log in over SSH. The
+/// firmware has none.
 pub const DROPBEAR_AUTHORIZED_KEYS: &str = "/etc/dropbear/authorized_keys";
 /// The configuration of `Avahi`.
 pub const AVAHI_CONFIG: &str = "/etc/avahi/avahi-daemon.conf";
@@ -46,7 +50,8 @@ pub const HOSTAPD_CONFIG: &str = "/etc/hostapd.conf";
 text_enum! {
     /// A service of the panel.
     pub enum ServiceKind: "service" {
-        /// The SSH server `Dropbear`.
+        /// The SSH server `Dropbear`. Firmware 1.02 has the program without a
+        /// unit; firmware 1.03 does not have it.
         Dropbear = "dropbear",
         /// The mDNS server `Avahi`.
         Avahi = "avahi",
@@ -81,7 +86,7 @@ impl ServiceKind {
     pub fn service(self) -> Service {
         let enabled = |name: &str| Some((name.to_owned(), true));
         let (unit, executable) = match self {
-            Self::Dropbear => (enabled("dropbear.service"), "/usr/sbin/dropbear"),
+            Self::Dropbear => (None, "/usr/sbin/dropbear"),
             Self::Avahi => (enabled("avahi-daemon.service"), "/usr/sbin/avahi-daemon"),
             Self::Timesyncd => (
                 enabled("systemd-timesyncd.service"),
@@ -273,12 +278,14 @@ impl Inventory {
 /// The configuration files of the services, of WLAN and Bluetooth, of the DNS
 /// resolver and of `hostapd`. They are the files for a
 /// [`Backup`](crate::backup::Backup); it can have others, too.
+///
+/// [`wlan::SUPPLICANT_CONFIG`] is not among them, because the panel makes it
+/// anew each time.
 #[must_use]
 pub fn config_paths() -> BTreeSet<AbsolutePath> {
     let kinds = ServiceKind::ALL.iter();
     let mut paths: BTreeSet<_> = kinds.flat_map(|kind| kind.config_paths()).collect();
     paths.extend(known_paths(&[
-        wlan::SUPPLICANT_CONFIG,
         wlan::NETWORK_CONFIG,
         bluetooth::MAIN_CONFIG,
         RESOLVER_CONFIG,

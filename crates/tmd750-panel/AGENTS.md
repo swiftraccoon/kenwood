@@ -4,8 +4,8 @@
   file access, no processes, no clock.
 - No dependency on `kenwood-tmd750`. What a user reaches through a port of the
   radio belongs there, also when the panel's Linux stores it.
-- State facts as those of firmware 1.02 and mark what is unverified. Name no
-  source that is not public.
+- A fact without a version is one of firmware 1.02. Name the version of every
+  other fact and mark what is unverified. Name no source that is not public.
 - Never put a passphrase, a password or a link key into an error or into
   `Debug` output. A value that can be one gets `Error::InvalidSecret`.
 - Text that a program of the panel reads has `Display` and `FromStr`. Use the

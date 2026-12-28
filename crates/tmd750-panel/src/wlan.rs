@@ -5,9 +5,11 @@
 //! network. [`NETWORK_CONFIG`] is a [`ConfigFile`] with the settings
 //! [`INTERFACE`] and [`DHCP`].
 //!
-//! The panel does not write the block of a [`network`] itself. It gives every
-//! setting to `wpa_supplicant` as an argument of the program `wpa_cli`, in
-//! quotes as [`shell_quote`] writes them.
+//! When WLAN is turned on, `ex5240-Head_main` restarts
+//! `systemd-networkd.service` and [`SUPPLICANT_UNIT`]. Then it starts
+//! `wpa_supplicant` itself, unless that runs. It does not write the block of a
+//! [`network`]: it gives every setting to `wpa_supplicant` as an argument of
+//! the program `wpa_cli`, in quotes as [`shell_quote`] writes them.
 
 use std::fmt;
 use std::str::FromStr;
@@ -16,22 +18,40 @@ use crate::Error;
 use crate::config_file::{ConfigFile, Key};
 
 /// The path of the configuration of `wpa_supplicant`.
-pub const SUPPLICANT_CONFIG: &str = "/etc/wpa_supplicant.conf";
+///
+/// The panel writes [`INITIAL_SUPPLICANT_CONFIG`] to it before it starts the
+/// program, and `wpa_supplicant` can add the networks with their passwords.
+/// `/tmp` is in memory, so the file does not outlast the running system. The
+/// root file system also has `/etc/wpa_supplicant.conf`, which the panel does
+/// not use.
+pub const SUPPLICANT_CONFIG: &str = "/tmp/wpa_supplicant.conf";
 /// The path of the configuration of `systemd-networkd`.
+///
+/// The panel writes [`INITIAL_NETWORK_CONFIG`] to it each time it starts. For
+/// static IP settings firmware 1.03 leaves only the line `[Match]` and sets the
+/// addresses with the program `ip`.
 pub const NETWORK_CONFIG: &str = "/etc/WLAN/lib/systemd/network/51-wireless.network";
+/// The unit of `systemd` that belongs to `wpa_supplicant`.
+///
+/// The panel enables it, unless it is enabled, and restarts it each time WLAN
+/// is turned on and each time its IP settings change. With firmware 1.02 and
+/// 1.03 the unit fails: it names the configuration
+/// `/etc/wpa_supplicant/wpa_supplicant-wlan0.conf`, which the root file system
+/// does not have.
+///
+/// `systemd` does not load the unit before the panel restarts it. So a drop-in
+/// for it on the [`overlay`](crate::overlay) counts, although the overlay is
+/// not there when `systemd` starts.
+pub const SUPPLICANT_UNIT: &str = "wpa_supplicant@wlan0.service";
 
-/// The factory version of [`SUPPLICANT_CONFIG`].
-pub const FACTORY_SUPPLICANT_CONFIG: &str = "\
+/// The first text of [`SUPPLICANT_CONFIG`], which has no network.
+pub const INITIAL_SUPPLICANT_CONFIG: &str = "\
 ctrl_interface=/var/run/wpa_supplicant
 ctrl_interface_group=0
 update_config=1
-
-network={
-        key_mgmt=NONE
-}
 ";
-/// The factory version of [`NETWORK_CONFIG`].
-pub const FACTORY_NETWORK_CONFIG: &str = "\
+/// The first text of [`NETWORK_CONFIG`].
+pub const INITIAL_NETWORK_CONFIG: &str = "\
 [Match]
 Name=wlan0
 [Network]
@@ -156,9 +176,9 @@ pub fn network(ssid: &str, password: &str, security: Security) -> Result<ConfigF
 /// when a block has no end.
 ///
 /// ```
-/// use tmd750_panel::wlan::{FACTORY_SUPPLICANT_CONFIG, Security, SupplicantConfig, network};
+/// use tmd750_panel::wlan::{INITIAL_SUPPLICANT_CONFIG, Security, SupplicantConfig, network};
 ///
-/// let mut config: SupplicantConfig = FACTORY_SUPPLICANT_CONFIG.parse()?;
+/// let mut config: SupplicantConfig = INITIAL_SUPPLICANT_CONFIG.parse()?;
 /// config.networks = vec![network("Cafe", "secret", Security::Wpa2)?];
 /// assert_eq!(config.to_string().parse(), Ok(config));
 /// # Ok::<(), tmd750_panel::Error>(())

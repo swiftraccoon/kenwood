@@ -9,7 +9,7 @@ fn a_service_has_a_program_and_files() -> TestResult {
     for (name, unit, executable, files) in [
         (
             "dropbear",
-            Some(("dropbear.service", true)),
+            None,
             "/usr/sbin/dropbear",
             [
                 "/etc/dropbear/authorized_keys",
@@ -163,10 +163,11 @@ fn every_known_path_is_absolute() {
         "/etc/hostapd.conf",
         "/etc/resolv-conf.systemd",
         "/etc/resolv.conf",
-        "/etc/wpa_supplicant.conf",
     ] {
         assert!(paths.contains(&AbsolutePath::known(path)), "missing {path}");
     }
+    let in_memory = AbsolutePath::known(wlan::SUPPLICANT_CONFIG);
+    assert!(!paths.contains(&in_memory), "a file with passwords");
 }
 
 #[test]
@@ -175,6 +176,13 @@ fn an_inventory_has_a_known_binary_form() -> TestResult {
     let mut inventory = Inventory {
         services: kinds.map(|kind| (kind, kind.service())).into(),
     };
+    // Somebody gave the SSH server a unit.
+    if let Some(dropbear) = inventory.services.get_mut(&ServiceKind::Dropbear) {
+        dropbear.unit = Some(Unit {
+            name: "dropbear.service".parse()?,
+            enabled: Some(true),
+        });
+    }
     let ntp = inventory.services.get_mut(&ServiceKind::Ntp);
     if let Some(unit) = ntp.and_then(|service| service.unit.as_mut()) {
         unit.enabled = None;

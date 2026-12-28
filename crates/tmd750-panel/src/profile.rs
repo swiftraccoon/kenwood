@@ -1,9 +1,13 @@
 //! The login profile script that starts the panel program.
 //!
-//! In firmware 1.03, `/etc/profile` sources `/etc/profile.d/ex5240-head.sh` for
-//! every login shell. The script starts `ex5240-Head_main` in the background,
-//! so an interactive SSH login starts a second instance unless the script
-//! checks for a running one.
+//! `systemd` starts a login shell for root on the serial port `ttySTM0`,
+//! without a password. In every login shell `/etc/profile` runs
+//! [`HEAD_PROFILE`], and that starts `ex5240-Head_main` in the background. This
+//! is how the panel program starts when the radio is turned on. An interactive
+//! SSH login therefore starts a second instance, unless the script checks for a
+//! running one.
+//!
+//! Firmware 1.02 and 1.03 have the same script.
 
 use crate::Error;
 

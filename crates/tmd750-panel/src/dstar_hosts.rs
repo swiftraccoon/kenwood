@@ -4,6 +4,8 @@
 //! [`RepeaterHost`]. [`read_lines`] and [`write_lines`] work with both.
 //! [`cache_path`] names the numbered caches. For reflector text with a
 //! module letter use [`ReflectorCache`]. [`CacheRecord`] is a binary record.
+//! [`download_command`] says how the panel downloads a list, and which answers
+//! it takes.
 //!
 //! ```
 //! use tmd750_panel::dstar_hosts::{Host, HostFile, read_lines, write_lines};
@@ -39,17 +41,18 @@ text_enum! {
         DummyXlx = "/etc/dstar/irc_hotst/Dummy_XLX_Hosts.txt",
         /// The gateways that `ircddbgatewayd` reads.
         Gateway = "/etc/dstar/irc_hotst/Gateway_Hosts.txt",
-        /// The download with the hosts of several networks.
-        Combined = "/etc/USTrust_Hosts_get.txt",
+        /// D-STAR repeaters. Their names are callsigns.
+        Repeaters = "/etc/USTrust_Hosts_get.txt",
     }
 }
 
 impl HostFile {
-    /// The file for the network of a host, `None` when the start of the name
-    /// belongs to none of the first four files.
+    /// The file for the network of a reflector, `None` when the start of the
+    /// name belongs to none of the first four files.
     ///
-    /// The panel divides [`HostFile::Combined`] in this way into the files for
-    /// `REF`, `DCS` and `XRF`; whether it also does so for `CCS` is unverified.
+    /// The panel divides a downloaded list of reflectors in this way into the
+    /// files for `REF`, `DCS` and `XRF`. It drops every other name, also those
+    /// that start with `CCS` or `XLX`.
     #[must_use]
     pub fn for_reflector(name: &HostName) -> Option<Self> {
         let files = [
@@ -67,6 +70,76 @@ impl HostFile {
 
 /// The file with one [`RepeaterHost`] in every line.
 pub const REPEATER_HOSTS: &str = "/etc/rept_hostfile.json";
+
+text_enum! {
+    /// What the panel calls itself when it downloads a list of hosts.
+    pub enum UserAgent: "user agent" {
+        /// Firmware 1.02.
+        Firmware102 = "JKC/000",
+        /// Firmware 1.03.
+        Firmware103 = "TM-D750/v1",
+    }
+}
+
+impl UserAgent {
+    /// The largest list of hosts that this firmware takes from a server, in
+    /// bytes.
+    #[must_use]
+    pub const fn max_download(self) -> usize {
+        match self {
+            Self::Firmware102 => 61_440,
+            Self::Firmware103 => 102_400,
+        }
+    }
+}
+
+/// The command line with which the panel downloads a list of hosts: the
+/// reflectors, [`HostFile::Repeaters`] or [`REPEATER_HOSTS`].
+///
+/// A shell runs it as root. The address stands in it as the radio stores it,
+/// without quotes, so the shell also runs what follows a `;` in the address.
+/// `modified` is the `Last-Modified` of the last list that the panel took, or
+/// empty.
+///
+/// The panel takes an answer with a status of 200 to 299 and a list of at most
+/// [`UserAgent::max_download`] bytes. With 304 its old list counts as up to
+/// date, and after any other answer it keeps the old one. Firmware 1.02 checks
+/// nothing else, so a list that is empty or was cut off replaces the old one.
+/// Firmware 1.03 also wants all of this:
+///
+/// - The command line ends with the exit code 0.
+/// - The header has at most 8,192 bytes.
+/// - The list has as many bytes as `Content-Length` says, if the header has
+///   that.
+/// - At least one line has a host. For reflectors this is a name of `REF`,
+///   `DCS` or `XRF` and three digits, white space and an address. For
+///   [`HostFile::Repeaters`] it is a name of up to eight letters, digits and
+///   spaces with at least one letter and one digit, one tab or comma, and an
+///   address. The panel does not check [`REPEATER_HOSTS`].
+///
+/// An address has letters, digits, `-` and `.`, with a letter or a digit at the
+/// start and at the end.
+///
+/// ```
+/// use tmd750_panel::dstar_hosts::{UserAgent, download_command};
+///
+/// let command = download_command(UserAgent::Firmware103, "http://192.0.2.1/hosts", "");
+/// assert_eq!(
+///     command,
+///     "curl -s -i -H \"Accept-Language: ja-JP\" -H \"User-Agent: TM-D750/v1\" \
+///      -H \"If-Modified-Since: \" http://192.0.2.1/hosts"
+/// );
+/// ```
+#[must_use]
+pub fn download_command(agent: UserAgent, address: &str, modified: &str) -> String {
+    let headers = [
+        "Accept-Language: ja-JP".to_owned(),
+        format!("User-Agent: {agent}"),
+        format!("If-Modified-Since: {modified}"),
+    ];
+    let options = headers.map(|header| format!(" -H \"{header}\"")).concat();
+    format!("curl -s -i{options} {address}")
+}
 
 /// The paths of all files with hosts: every [`HostFile`], [`REPEATER_HOSTS`]
 /// and the files of the caches.
@@ -164,8 +237,8 @@ fn is_dns_name(name: &str) -> bool {
 ///
 /// `Display` writes a tab between the name and the address. `FromStr` takes any
 /// number of tabs, spaces and commas there and fails with
-/// [`Error::InvalidValue`]. In [`HostFile::Combined`] the panel takes only a
-/// tab or a comma.
+/// [`Error::InvalidValue`]. In [`HostFile::Repeaters`] the panel takes only one
+/// tab or one comma.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Host {
     /// The name.

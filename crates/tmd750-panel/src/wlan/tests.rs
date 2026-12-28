@@ -3,8 +3,8 @@ use super::*;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn the_factory_configuration_has_one_open_network() -> TestResult {
-    let config: SupplicantConfig = FACTORY_SUPPLICANT_CONFIG.parse()?;
+fn the_first_configuration_has_no_network() -> TestResult {
+    let config: SupplicantConfig = INITIAL_SUPPLICANT_CONFIG.parse()?;
     let interface = config.settings.get(&CONTROL_INTERFACE)?;
     assert_eq!(
         interface.as_deref(),
@@ -14,12 +14,8 @@ fn the_factory_configuration_has_one_open_network() -> TestResult {
     let group = config.settings.get(&CONTROL_INTERFACE_GROUP)?;
     assert_eq!(group.as_deref(), Some("0"), "group");
     assert_eq!(config.settings.get(&UPDATE_CONFIG)?, Some(true), "update");
-    let [network] = config.networks.as_slice() else {
-        return Err("one network".into());
-    };
-    let key_management = network.get(&KEY_MANAGEMENT)?;
-    assert_eq!(key_management.as_deref(), Some("NONE"), "key management");
-    assert_eq!(config.to_string(), FACTORY_SUPPLICANT_CONFIG, "text");
+    assert_eq!(config.networks, [], "networks");
+    assert_eq!(config.to_string(), INITIAL_SUPPLICANT_CONFIG, "text");
     Ok(())
 }
 
@@ -163,13 +159,13 @@ fn an_error_does_not_show_a_password() -> TestResult {
 
 #[test]
 fn the_interface_gets_an_ipv4_address() -> TestResult {
-    let mut config = ConfigFile::from(FACTORY_NETWORK_CONFIG);
+    let mut config = ConfigFile::from(INITIAL_NETWORK_CONFIG);
     assert_eq!(config.get(&INTERFACE)?.as_deref(), Some("wlan0"), "name");
     assert_eq!(config.get(&DHCP)?.as_deref(), Some("ipv4"), "DHCP");
     config.set(&DHCP, "yes")?;
     assert_eq!(
         config.to_string(),
-        FACTORY_NETWORK_CONFIG.replace("ipv4", "yes"),
+        INITIAL_NETWORK_CONFIG.replace("ipv4", "yes"),
         "changed file"
     );
     Ok(())
