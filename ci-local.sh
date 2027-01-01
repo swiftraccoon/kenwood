@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs the Ubuntu and Fedora checks in pods of a Kubernetes cluster, before a
-# push. Needs kubectl with access to the cluster. `lint.sh` checks macOS.
+# Checks before a push: the commits that it would publish, here, and the tree on
+# Ubuntu and Fedora, in pods of a Kubernetes cluster. Needs kubectl with access
+# to the cluster. `lint.sh` checks macOS.
 #
 # A tool that a pod lacks is a failure, never a skipped check.
 set -euo pipefail
@@ -32,6 +33,11 @@ run() {
 
 # A pod of a run that was killed would collide with the new one.
 cleanup_pods
+
+# --- Commits (local) ---
+# Signatures, scopes, sizes and private texts. A finding does not keep the pods
+# from checking the tree.
+run cargo run --quiet -p workspace-policy -- commits
 
 # --- macOS (local) ---
 # echo "========== macOS (local) =========="

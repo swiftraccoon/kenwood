@@ -6,9 +6,15 @@
   portable paths without parent traversal.
 - A lint exception identifies one package, group, lint, effective setting and
   reason. Unused exceptions fail the check.
-- `ci` checks the policy first, runs each package in its own directory and stops
-  at the first failing Cargo command. It must work without Git; only `prose` and
-  `wrap` need a checkout.
+- `boundaries.rs` reads the manifests and the sources as text and calls no
+  Cargo. A module of a file hides a library with the same name there.
+- `ci` checks the policy first and runs each package in its own directory. It
+  goes on after a Cargo command that fails, because a run on Windows takes long
+  and has to show every failure. It must work without Git; only `prose`, `wrap`
+  and `commits` need a checkout.
+- `commits` never prints a private text or the line that has it, only where both
+  stand. What it cannot read of Git's answers is an error, never skipped.
+- Ask Git through `git.rs`, which keeps the user's settings out of its answers.
 - The feature sets to check stand in the policy file only. The platform
   workflows run `ci`, and scripts take the sets from `features`. Leave out a
   feature that reaches a real radio, a reflector or the network.

@@ -406,6 +406,7 @@ const fn policy(generated: Vec<PathBuf>) -> Policy {
         fuzz: std::collections::BTreeSet::new(),
         generated,
         deviations: Vec::new(),
+        commits: None,
     }
 }
 
@@ -634,10 +635,14 @@ fn the_line_ends_of_windows_stay() -> PolicyResult<()> {
     Ok(())
 }
 
+/// The folder for temporary files can lie in another checkout. Git finds that
+/// one from a folder without `.git`, but not from one with a broken `.git`.
 #[test]
-fn a_folder_without_git_is_an_error() -> PolicyResult<()> {
+fn a_broken_checkout_is_an_error() -> PolicyResult<()> {
     let project = Project::new()?;
-    fs::remove_dir_all(project.root.join(".git"))?;
+    let git = project.root.join(".git");
+    fs::remove_dir_all(&git)?;
+    fs::write(git, "gitdir: missing\n")?;
     let error = rejected(&project.root, &policy(Vec::new()))?;
     assert!(error.contains("git cannot list the files"), "{error}");
     Ok(())

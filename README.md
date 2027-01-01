@@ -115,7 +115,8 @@ ranges than the TH-D75A and remains untested.
 | --- | --- |
 | [`dstar-gateway-core`](crates/dstar-gateway-core/) | Handles DPlus, DExtra and DCS packets, sessions and slow data without I/O |
 | [`dstar-gateway`](crates/dstar-gateway/) | Connects to reflectors with Tokio or the optional `blocking` feature |
-| [`dstar-gateway-server`](crates/dstar-gateway-server/) | Serves all three protocols and includes the `polaris` test reflector |
+| [`dstar-gateway-server`](crates/dstar-gateway-server/) | Lets a program be a reflector for all three protocols, with Tokio |
+| [`polaris`](crates/polaris/) | Runs a reflector for tests on your own computer |
 | [`dstar-station`](crates/dstar-station/) | Passes calls on between a reflector and a radio that is an MMDVM modem, with Tokio |
 | [`sextant`](crates/sextant/) | Lets you listen and talk on a reflector from a desktop computer |
 | [`stargazer`](crates/stargazer/) | Records calls and surveys reflector activity |
@@ -136,7 +137,7 @@ ranges than the TH-D75A and remains untested.
 | [`durable-file`](crates/durable-file/) | Creates, replaces and locks files |
 | [`recorder-core`](crates/recorder-core/) | Shares archive formats, recording files and reconnect delays between Pulsar and Stargazer |
 | [`checked-newtype`](crates/checked-newtype/) | Implements standard traits for validated values through macros |
-| [`workspace-policy`](crates/workspace-policy/) | Checks the package list, lint settings, feature sets and documentation |
+| [`workspace-policy`](crates/workspace-policy/) | Checks the package list, lint settings, feature sets, documentation and commits |
 
 ## Building
 

@@ -7,6 +7,13 @@ generated = [
   "crates/tmd750/src/memory/menu_fields.rs",
 ]
 
+[commits]
+fewest_lines = 1000
+tiny_lines = 250
+scopes = ["README", "build", "ci", "docs", "lint"]
+folders = { azimuth = "apps/azimuth", lodestar = "apps/lodestar" }
+shared = ["crates/dstar-gateway/CHANGELOG.md", "crates/dstar-gateway/REFERENCES.md"]
+
 [[packages]]
 name = "checked-newtype"
 path = "crates/checked-newtype"
@@ -32,6 +39,7 @@ features = [
   "--no-default-features --features native-bluetooth",
   "--all-features",
 ]
+uses = ["checked-newtype"]
 
 [[packages]]
 name = "kenwood-card"
@@ -41,52 +49,125 @@ path = "crates/kenwood-card"
 name = "kenwood-thd75"
 path = "crates/thd75"
 features = ["--no-default-features", "--no-default-features --features dstar"]
+uses = [
+  "ax25-codec",
+  "checked-newtype",
+  "dstar-gateway-core",
+  "durable-file",
+  "kenwood-card",
+  "kenwood-schema",
+  "kenwood-transport",
+  "kiss-link",
+  "kiss-tnc",
+  "mmdvm",
+  "mmdvm-core",
+  "nmea-codec",
+]
+tests_use = ["aprs-station", "cli-console"]
 
 [[packages]]
 name = "thd75-tui"
 path = "crates/thd75-tui"
+uses = [
+  "aprs",
+  "aprs-station",
+  "ax25-codec",
+  "cli-console",
+  "durable-file",
+  "kenwood-schema",
+  "kenwood-thd75",
+  "kenwood-transport",
+  "kiss-link",
+  "nmea-codec",
+]
+tests_use = ["kiss-tnc"]
 
 [[packages]]
 name = "thd75-repl"
 path = "crates/thd75-repl"
 features = ["--features testing"]
+uses = [
+  "aprs",
+  "aprs-is",
+  "aprs-station",
+  "ax25-codec",
+  "cli-console",
+  "dstar-gateway-core",
+  "durable-file",
+  "kenwood-schema",
+  "kenwood-thd75",
+  "kenwood-transport",
+  "kiss-link",
+  "mmdvm",
+  "mmdvm-core",
+  "nmea-codec",
+]
+tests_use = ["kiss-tnc"]
 
 [[packages]]
 name = "dstar-gateway"
 path = "crates/dstar-gateway"
 features = ["--all-features"]
+uses = ["dstar-gateway-core"]
+tests_use = ["aprs"]
 
 [[packages]]
 name = "dstar-gateway-core"
 path = "crates/dstar-gateway-core"
+uses = ["checked-newtype"]
 
 [[packages]]
 name = "dstar-gateway-server"
 path = "crates/dstar-gateway-server"
+uses = ["checked-newtype", "dstar-gateway-core"]
 
 [[packages]]
 name = "dstar-station"
 path = "crates/dstar-station"
+uses = ["dstar-gateway", "dstar-gateway-core", "kenwood-transport", "mmdvm"]
+tests_use = ["dstar-gateway-server"]
+
+[[packages]]
+name = "polaris"
+path = "crates/polaris"
+uses = ["cli-console", "dstar-gateway-core", "dstar-gateway-server"]
 
 [[packages]]
 name = "if-dsp"
 path = "crates/if-dsp"
+uses = ["checked-newtype"]
 
 [[packages]]
 name = "thd75-listen"
 path = "crates/thd75-listen"
+uses = [
+  "checked-newtype",
+  "cli-console",
+  "dstar-gateway",
+  "dstar-gateway-core",
+  "if-dsp",
+  "kenwood-thd75",
+  "kenwood-transport",
+  "mbelib-rs",
+  "mmdvm",
+  "mmdvm-core",
+]
 
 [[packages]]
 name = "aprs"
 path = "crates/aprs"
+uses = ["ax25-codec", "checked-newtype", "nmea-codec"]
 
 [[packages]]
 name = "aprs-is"
 path = "crates/aprs-is"
+uses = ["ax25-codec", "checked-newtype", "nmea-codec"]
 
 [[packages]]
 name = "aprs-station"
 path = "crates/aprs-station"
+uses = ["aprs", "aprs-is", "ax25-codec", "kiss-link", "nmea-codec"]
+tests_use = ["kenwood-transport", "kiss-tnc"]
 
 [[packages]]
 name = "ax25-codec"
@@ -95,6 +176,7 @@ path = "crates/ax25-codec"
 [[packages]]
 name = "kiss-link"
 path = "crates/kiss-link"
+uses = ["ax25-codec", "checked-newtype", "kenwood-transport", "kiss-tnc"]
 
 [[packages]]
 name = "kiss-tnc"
@@ -112,34 +194,78 @@ features = ["--features encoder", "--features kenwood-tables", "--all-features"]
 [[packages]]
 name = "mcp-d75-extract"
 path = "crates/mcp-d75-extract"
+uses = ["cli-console", "durable-file"]
 
 [[packages]]
 name = "kenwood-tmd750"
 path = "crates/tmd750"
 features = ["--features bluetooth"]
+uses = [
+  "ax25-codec",
+  "checked-newtype",
+  "durable-file",
+  "kenwood-card",
+  "kenwood-schema",
+  "kenwood-transport",
+  "kiss-link",
+  "kiss-tnc",
+  "mmdvm",
+  "nmea-codec",
+]
+tests_use = ["dstar-gateway-core", "dstar-station", "mcp-d75-extract"]
 
 [[packages]]
 name = "tmd750-repl"
 path = "crates/tmd750-repl"
+uses = [
+  "cli-console",
+  "dstar-station",
+  "durable-file",
+  "kenwood-tmd750",
+  "kenwood-transport",
+  "mmdvm",
+]
 
 [[packages]]
 name = "tmd750-fw"
 path = "crates/tmd750-fw"
 features = ["--features testing"]
+uses = ["checked-newtype", "durable-file"]
 
 [[packages]]
 name = "tmd750-fw-cli"
 path = "crates/tmd750-fw-cli"
+uses = ["cli-console", "durable-file", "tmd750-fw"]
 
 [[packages]]
 name = "tmd750-emu"
 path = "crates/tmd750-emu"
 features = ["--features unicorn"]
+uses = [
+  "checked-newtype",
+  "dstar-gateway-core",
+  "durable-file",
+  "kenwood-tmd750",
+  "kenwood-transport",
+  "tmd750-fw",
+  "tmd750-panel",
+]
+tests_use = [
+  "ax25-codec",
+  "dstar-gateway",
+  "dstar-gateway-server",
+  "dstar-station",
+  "kiss-link",
+  "kiss-tnc",
+  "mmdvm",
+  "nmea-codec",
+]
 
 [[packages]]
 name = "tmd750-emu-cli"
 path = "crates/tmd750-emu-cli"
 features = ["--features unicorn"]
+uses = ["cli-console", "durable-file", "kenwood-transport", "tmd750-emu", "tmd750-fw"]
 
 [[packages]]
 name = "tmd750-panel"
@@ -153,47 +279,94 @@ features = [
   "--no-default-features --features probe",
   "--no-default-features --features dstar",
 ]
+uses = ["checked-newtype", "dstar-gateway-core", "kenwood-transport", "mmdvm-core"]
 
 [[packages]]
 name = "mmdvm-core"
 path = "crates/mmdvm-core"
+uses = ["checked-newtype"]
 
 [[packages]]
 name = "dmr-rewind"
 path = "crates/dmr-rewind"
+uses = ["checked-newtype", "dmr-rewind-core"]
 
 [[packages]]
 name = "dmr-rewind-core"
 path = "crates/dmr-rewind-core"
+uses = ["checked-newtype"]
 
 [[packages]]
 name = "pulsar"
 path = "crates/pulsar"
+uses = ["checked-newtype", "cli-console", "dmr-rewind", "dmr-rewind-core", "recorder-core"]
 
 [[packages]]
 name = "recorder-core"
 path = "crates/recorder-core"
+uses = ["durable-file"]
 
 [[packages]]
 name = "sextant"
 path = "crates/sextant"
+uses = [
+  "aprs",
+  "cli-console",
+  "dstar-gateway",
+  "dstar-gateway-core",
+  "durable-file",
+  "mbelib-rs",
+  "nmea-codec",
+]
 
 [[packages]]
 name = "stargazer"
 path = "crates/stargazer"
+uses = [
+  "aprs",
+  "checked-newtype",
+  "cli-console",
+  "dstar-gateway",
+  "dstar-gateway-core",
+  "durable-file",
+  "mbelib-rs",
+  "recorder-core",
+]
 
 [[packages]]
 name = "lodestar-core"
 path = "crates/lodestar-core"
+uses = [
+  "aprs",
+  "checked-newtype",
+  "dstar-gateway",
+  "dstar-gateway-core",
+  "mbelib-rs",
+  "mmdvm-core",
+  "nmea-codec",
+]
+tests_use = ["kenwood-thd75"]
 
 [[packages]]
 name = "azimuth-core"
 path = "crates/azimuth-core"
 features = ["--features bindgen-cli"]
+uses = [
+  "aprs",
+  "ax25-codec",
+  "checked-newtype",
+  "if-dsp",
+  "kenwood-schema",
+  "kenwood-thd75",
+  "kenwood-transport",
+  "kiss-link",
+  "nmea-codec",
+]
 
 [[packages]]
 name = "workspace-policy"
 path = "crates/workspace-policy"
+uses = ["cli-console"]
 
 [[fuzz]]
 manifest = "crates/aprs/fuzz/Cargo.toml"

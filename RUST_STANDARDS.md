@@ -1,8 +1,8 @@
 # Rust standards
 
-This policy defines the Rust source, API and review requirements for the
-workspace. New and changed code must satisfy applicable rules. Review changed
-APIs, implementation and documentation through the contributor workflow.
+Requirements for Rust source, public APIs, documents and reviews in this
+workspace. New and changed code must meet every rule that applies.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the workflow and the review questions.
 
 ## Adopted sources
 
@@ -38,17 +38,17 @@ Apply requirements in this order:
 2. The adopted Rust Style Guide and applicable Rust API Guidelines.
 3. The enumerated Google additions.
 
-Record a conflict explicitly. Readability is a criterion for choosing a compliant
-design, not permission to remove validation or suppress a lint. Experimental
-APIs may change to improve correctness and clarity; migrate workspace consumers
-without compatibility shims.
+Record a conflict explicitly. Readability is a criterion for choosing a
+compliant design, not permission to remove validation or suppress a lint.
+Experimental APIs may change to improve correctness and clarity; migrate
+workspace consumers without compatibility shims.
 
 ## Source conventions
 
 | Identifier | Requirement | Verification |
 | --- | --- | --- |
 | `S-FORMAT` | Follow the adopted Rust source layout, using the pinned formatter for mechanical layout. Record formatter limitations or overrides. | rustfmt checks in the local gate and CI, including each fuzz workspace. |
-| `S-COMMENTS` | Apply the guide's comment placement, punctuation and line-width recommendations, with the workspace's contract-focused prose rules. | Review; formatter coverage is partial. |
+| `S-COMMENTS` | Apply the guide's comment placement and punctuation, and the rules for prose under [Documents](#documents). | `workspace-policy prose` for line width and em dashes; review for the rest. |
 | `S-MANIFEST` | Apply the guide's Cargo manifest formatting and metadata conventions. | Taplo, Cargo checks and review of conventions outside formatter coverage. |
 | `S-NAMES` | Follow Rust naming, expression and module conventions. | Compiler and Clippy checks plus review. |
 
@@ -57,15 +57,39 @@ manifest ordering and public naming require review.
 
 The root `rustfmt.toml` fixes language and style editions at 2024, line width at
 100, and field-initializer shorthand. The root Taplo configuration uses four
-spaces for Cargo manifests and sorts ordinary table keys. Review package keys
-in the guide's special order: `name`, `version`, remaining keys in version order,
+spaces for Cargo manifests and sorts ordinary table keys. Review package keys in
+the guide's special order: `name`, `version`, remaining keys in version order,
 then `description`. Author entries retain verified contributor identifiers;
 invented names or contact details must not be added to match a preferred format.
 This author-format deviation is reconsidered when publishing metadata changes.
 
+## Documents
+
+For Markdown, rustdoc and comments. `workspace-policy prose` checks the first
+four rules, `workspace-policy wrap` repairs the first; review covers the rest.
+
+| Identifier | Requirement |
+| --- | --- |
+| `D-WIDTH` | A line has at most 80 columns. The indentation of a Rust comment does not count, and no comment passes column 100. Tables, headings, links and code may be wider. |
+| `D-LENGTH` | A Markdown file has at most 500 lines. |
+| `D-DASH` | No em dash (U+2014). |
+| `D-LINK` | A link in Markdown to a file of the repository, or to a heading, leads there. |
+| `D-ORDER` | A README says what the crate is in one to three sentences, then how to start (commands or a program that works as shown), then one section per task, then the limits: tested firmware and platforms. |
+| `D-PLACE` | A fact has one home, and other places link to it. |
+| `D-PLAIN` | Short sentences in plain words. No promotion, no history, no reasons for a past fix. Lists and tables where a reader looks something up. |
+
+| Information | Home |
+| --- | --- |
+| What a crate does, how to start, one example per task | its `README.md` |
+| Units, bounds, errors, timing and byte layout of an item | the rustdoc of the item or of its module |
+| Commands of a program | its `help`, and a file beside the README if they need more than a line |
+| Facts without an item, such as tested hardware | a file beside the README, with a link from it |
+| Rules for people who change a crate | its `AGENTS.md` |
+
 ## API applicability and adaptations
 
-Review every entry of the adopted [checklist](https://github.com/rust-lang/api-guidelines/blob/19f0f62ecd0f56a0b7adaa332c352bc2476506ea/src/checklist.md).
+Review every entry of the adopted
+[checklist](https://github.com/rust-lang/api-guidelines/blob/19f0f62ecd0f56a0b7adaa332c352bc2476506ea/src/checklist.md).
 Read the corresponding chapter before deciding applicability. A checklist title
 is not a substitute for its qualifications and examples.
 
@@ -92,10 +116,11 @@ when its semantics support the crate's contract.
 
 The governing principle is:
 
-> Style rules should prioritize readability and maintainability over writeability.
+> Style rules should prioritize readability and maintainability over
+> writeability.
 
-The following identifiers select additional review requirements from the
-[adopted Google guide](https://github.com/google/styleguide/blob/3cf4f72013826804b7442896ce84d3777cf89ae0/rustguide.md).
+The following identifiers select additional review requirements from the adopted
+[Google guide](https://github.com/google/styleguide/blob/3cf4f72013826804b7442896ce84d3777cf89ae0/rustguide.md).
 
 | Identifier | Requirement |
 | --- | --- |
@@ -118,9 +143,9 @@ workspace documentation and panic rules remain in force.
 Use the [contributor workflow](CONTRIBUTING.md) for every change. Preserve the
 denied lint groups and run the complete local gate on the finished working tree
 before committing. Reuse its result while only commit boundaries change; check
-new intermediate API combinations according to the contributor workflow. Validate
-relevant platform and isolated feature configurations, and run cross-platform
-local CI before pushing.
+new intermediate API combinations according to the contributor workflow.
+Validate relevant platform and isolated feature configurations, and run
+cross-platform local CI before pushing.
 
 Automation checks syntax, selected contracts and exercised behavior. Review
 establishes applicability, useful examples, API discoverability, trait semantics

@@ -53,11 +53,37 @@ impl Fixture {
         fs::create_dir(&root)?;
         let fixture = Self { root };
         fs::create_dir(fixture.root.join(".config"))?;
-        fs::create_dir(fixture.root.join("alpha"))?;
+        fs::create_dir_all(fixture.root.join("alpha/src"))?;
         fixture.write("Cargo.toml", ROOT_MANIFEST)?;
         fixture.write("alpha/Cargo.toml", MEMBER_MANIFEST)?;
         fixture.write(".config/rust-policy.toml", POLICY)?;
         Ok(fixture)
+    }
+
+    /// A workspace in which `alpha` and `beta` depend on nothing yet.
+    fn with_beta() -> PolicyResult<Self> {
+        let fixture = Self::new()?;
+        fs::create_dir_all(fixture.root.join("beta/src"))?;
+        fixture.write(
+            "Cargo.toml",
+            &ROOT_MANIFEST.replace(r#"["alpha"]"#, r#"["alpha", "beta"]"#),
+        )?;
+        fixture.write("beta/Cargo.toml", &MEMBER_MANIFEST.replace("alpha", "beta"))?;
+        fixture.list("")?;
+        Ok(fixture)
+    }
+
+    /// Write the policy with these lines in the entry of `alpha`.
+    fn list(&self, lines: &str) -> PolicyResult<()> {
+        self.write(
+            ".config/rust-policy.toml",
+            &format!("{POLICY}{lines}\n\n[[packages]]\nname = \"beta\"\npath = \"beta\"\n"),
+        )
+    }
+
+    /// Write the manifest of `alpha` with these lines after its lints.
+    fn depend(&self, lines: &str) -> PolicyResult<()> {
+        self.write("alpha/Cargo.toml", &format!("{MEMBER_MANIFEST}\n{lines}\n"))
     }
 
     fn write(&self, path: &str, source: &str) -> PolicyResult<()> {
@@ -508,22 +534,34 @@ fn each_feature_set_is_linted_and_tested_after_the_default_one() -> PolicyResult
     fixture.check()?;
     let policy = config::Policy::read(&fixture.root)?;
     let packages = policy.select(&["alpha".to_owned()])?;
-    let run: Vec<_> = packages
-        .into_iter()
-        .flat_map(commands)
-        .map(|command| command.join(" "))
-        .collect();
+    let run = |target| -> Vec<_> {
+        packages
+            .iter()
+            .flat_map(|package| commands(package, target))
+            .map(|command| command.join(" "))
+            .collect()
+    };
     assert_eq!(
-        run,
+        run(Some("x86_64-pc-windows-gnu")),
+        [
+            "clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings",
+            "clippy --all-targets --target x86_64-pc-windows-gnu --no-default-features -- -D warnings",
+            "clippy --all-targets --target x86_64-pc-windows-gnu --no-default-features --features one,two -- -D warnings",
+            "clippy --all-targets --target x86_64-pc-windows-gnu --all-features -- -D warnings",
+        ],
+        "no test runs for another system"
+    );
+    assert_eq!(
+        run(None),
         [
             "clippy --all-targets -- -D warnings",
-            "test",
+            "test --no-fail-fast",
             "clippy --all-targets --no-default-features -- -D warnings",
-            "test --no-default-features",
+            "test --no-fail-fast --no-default-features",
             "clippy --all-targets --no-default-features --features one,two -- -D warnings",
-            "test --no-default-features --features one,two",
+            "test --no-fail-fast --no-default-features --features one,two",
             "clippy --all-targets --all-features -- -D warnings",
-            "test --all-features",
+            "test --no-fail-fast --all-features",
         ],
         "all sets in their order"
     );
@@ -560,6 +598,151 @@ fn a_feature_set_has_the_words_of_cargo_and_defined_features() -> PolicyResult<(
         &with_features(r#"["--features one"]"#),
     )?;
     rejects(fixture.check(), "alpha has no feature one")
+}
+
+#[test]
+fn the_rules_for_commits_name_what_exists() -> PolicyResult<()> {
+    let fixture = Fixture::new()?;
+    let with_rules = |rules: &str| {
+        fixture.write(
+            ".config/rust-policy.toml",
+            &format!("{POLICY}\n[commits]\n{rules}\n"),
+        )
+    };
+    assert_eq!(config::Policy::read(&fixture.root)?.commits, None);
+    with_rules(
+        r#"fewest_lines = 7
+tiny_lines = 7
+scopes = ["docs"]
+folders = { app = "alpha" }
+shared = ["alpha/Cargo.toml"]"#,
+    )?;
+    fixture.check()?;
+    assert_eq!(
+        config::Policy::read(&fixture.root)?.commits,
+        Some(config::CommitRules {
+            fewest_lines: 7,
+            tiny_lines: 7,
+            scopes: ["docs".to_owned()].into(),
+            folders: [("app".to_owned(), PathBuf::from("alpha"))].into(),
+            shared: [PathBuf::from("alpha/Cargo.toml")].into(),
+        })
+    );
+    for (rules, diagnostic) in [
+        ("tiny_lines = 1", "fewest_lines must be a number of lines"),
+        (
+            "fewest_lines = -1",
+            "fewest_lines must be a number of lines",
+        ),
+        ("fewest_lines = 1", "tiny_lines must be a number of lines"),
+        (
+            "fewest_lines = 1\ntiny_lines = 2",
+            "tiny_lines is more than fewest_lines",
+        ),
+        ("most = 2", "unknown policy field most"),
+    ] {
+        with_rules(rules)?;
+        rejects(config::Policy::read(&fixture.root).map(|_| ()), diagnostic)?;
+    }
+    let with_lines =
+        |rules: &str| with_rules(&format!("fewest_lines = 1\ntiny_lines = 1\n{rules}"));
+    for (rules, diagnostic) in [
+        ("scopes = [1]", "a scope must be a string"),
+        ("scopes = [\"a\", \"a\"]", "duplicate scope a"),
+        ("folders = { app = \"../app\" }", "portable relative path"),
+        ("shared = [\"a\", \"a\"]", "duplicate shared path"),
+    ] {
+        with_lines(rules)?;
+        rejects(config::Policy::read(&fixture.root).map(|_| ()), diagnostic)?;
+    }
+    for rules in ["folders = { app = \"gone\" }", "shared = [\"gone\"]"] {
+        with_lines(rules)?;
+        rejects(fixture.check(), "commits names gone, which does not exist")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_package_uses_exactly_the_packages_of_its_entry() -> PolicyResult<()> {
+    let fixture = Fixture::with_beta()?;
+    fixture.check()?;
+    let missing = "alpha depends on beta, which its `uses` in the policy file does not list";
+    let unused = "alpha does not depend on beta, which its `uses` in the policy file lists";
+    for dependency in [
+        "[dependencies]\nbeta = { path = \"../beta\" }",
+        "[dependencies]\nother = { package = \"beta\", path = \"../beta\" }",
+        "[dependencies.beta]\npath = \"../beta\"\noptional = true",
+        "[build-dependencies]\nbeta = { path = \"../beta\" }",
+        "[target.'cfg(unix)'.dependencies]\nbeta = { path = \"../beta\" }",
+        // The tests may use what the package itself uses.
+        "[dependencies]\nbeta.path = \"../beta\"\n[dev-dependencies]\nbeta.path = \"../beta\"",
+    ] {
+        fixture.list("")?;
+        fixture.depend(dependency)?;
+        rejects(fixture.check(), missing)?;
+        fixture.list("uses = [\"beta\"]")?;
+        fixture.check()?;
+        fixture.depend("[dependencies]\ntoml = \"1\"")?;
+        rejects(fixture.check(), unused)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn packages_of_the_tests_have_a_list_of_their_own() -> PolicyResult<()> {
+    let fixture = Fixture::with_beta()?;
+    fixture.depend("[dev-dependencies]\nbeta = { path = \"../beta\" }")?;
+    rejects(
+        fixture.check(),
+        "alpha depends on beta, which its `tests_use` in the policy file does not list",
+    )?;
+    fixture.list("uses = [\"beta\"]")?;
+    rejects(fixture.check(), "which its `uses` in the policy file lists")?;
+    fixture.list("tests_use = [\"beta\"]")?;
+    fixture.check()
+}
+
+#[test]
+fn a_list_of_used_packages_is_sorted() -> PolicyResult<()> {
+    let fixture = Fixture::with_beta()?;
+    for (list, diagnostic) in [
+        (r#"["beta", "alpha"]"#, "uses must be sorted"),
+        (r#"["beta", "beta"]"#, "uses must be sorted"),
+        ("[1]", "a used package must be a string"),
+        (r#""beta""#, "uses must be an array"),
+    ] {
+        fixture.list(&format!("uses = {list}"))?;
+        rejects(config::Policy::read(&fixture.root).map(|_| ()), diagnostic)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn no_package_hands_out_the_items_of_another() -> PolicyResult<()> {
+    let fixture = Fixture::with_beta()?;
+    fs::create_dir(fixture.root.join("alpha/src/inner"))?;
+    let path = PathBuf::from("alpha")
+        .join("src")
+        .join("inner")
+        .join("mod.rs");
+    let source = "use beta::Item;\n\npub use beta::Other;\n";
+    fixture.write("alpha/src/inner/mod.rs", source)?;
+    rejects(
+        fixture.check(),
+        &format!(
+            "{}:3: `pub use` of beta; its users import it from there",
+            path.display()
+        ),
+    )?;
+    // The name in the source is that of the library.
+    let manifest = MEMBER_MANIFEST.replace("alpha", "beta");
+    fixture.write(
+        "beta/Cargo.toml",
+        &format!("{manifest}\n[lib]\nname = \"gamma\"\n"),
+    )?;
+    fixture.check()?;
+    fixture.write("alpha/src/inner/mod.rs", &source.replace("beta", "gamma"))?;
+    rejects(fixture.check(), ":3: `pub use` of gamma")
 }
 
 #[test]

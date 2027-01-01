@@ -2,12 +2,12 @@
 //! and no links that lead nowhere.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use crate::PolicyResult;
 use crate::config::Policy;
+use crate::{PolicyResult, git};
 
 mod comments;
 mod links;
@@ -22,7 +22,7 @@ const WIDTH: usize = 80;
 /// The longest Markdown file in lines.
 const MAX_DOCUMENT_LINES: usize = 500;
 
-const EM_DASH: char = '\u{2014}';
+pub(crate) const EM_DASH: char = '\u{2014}';
 
 /// What a line can break.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,28 +114,15 @@ fn files(root: &Path, paths: &[PathBuf]) -> PolicyResult<Vec<PathBuf>> {
     if let Some(missing) = paths.iter().find(|path| !root.join(path).exists()) {
         return Err(format!("{} does not exist", missing.display()).into());
     }
-    let listing = Command::new("git")
-        .args([
-            "--literal-pathspecs",
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-        ])
-        .args(paths)
-        .current_dir(root)
-        .output()?;
-    if !listing.status.success() {
-        return Err(format!(
-            "git cannot list the files of {}: {}",
-            root.display(),
-            String::from_utf8_lossy(&listing.stderr).trim()
-        )
-        .into());
-    }
-    Ok(String::from_utf8(listing.stdout)?
+    let command = ["ls-files", "--cached", "--others", "--exclude-standard"];
+    let arguments = command
+        .iter()
+        .chain(&["-z", "--"])
+        .map(OsStr::new)
+        .chain(paths.iter().map(|path| path.as_os_str()));
+    let listing = git::run(root, arguments)
+        .map_err(|error| format!("git cannot list the files of {}: {error}", root.display()))?;
+    Ok(String::from_utf8(listing)?
         .split_terminator('\0')
         .map(PathBuf::from)
         // Git still lists a file that was deleted in the working tree.

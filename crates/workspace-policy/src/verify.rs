@@ -6,7 +6,7 @@ use std::path::Path;
 use toml::Value;
 
 use crate::config::{self, FeatureSet, Policy};
-use crate::{PolicyResult, lints};
+use crate::{PolicyResult, boundaries, lints};
 
 pub(crate) fn check(root: &Path, policy: &Policy) -> PolicyResult<()> {
     let (_source, document) = config::read(&root.join("Cargo.toml"))?;
@@ -49,6 +49,17 @@ pub(crate) fn check(root: &Path, policy: &Policy) -> PolicyResult<()> {
     check_fuzz(root, policy)?;
     for package in &policy.packages {
         check_package(root, package)?;
+    }
+    boundaries::check(root, policy)?;
+    if let Some(rules) = &policy.commits {
+        // An old name here would let a commit change the files under the new one.
+        for path in rules.folders.values().chain(&rules.shared) {
+            if !root.join(path).exists() {
+                return Err(
+                    format!("commits names {}, which does not exist", path.display()).into(),
+                );
+            }
+        }
     }
     let defaults = workspace
         .get("lints")

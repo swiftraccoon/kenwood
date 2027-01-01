@@ -1055,7 +1055,7 @@ async fn bounded_wait_services_keepalive_and_preserves_next_event() -> TestResul
     let server_task = tokio::spawn(serve_bounded_wait(socket));
     let config = ClientConfig::new(server_address, SUBSCRIBER, PASSWORD.to_owned())?
         .with_keepalive_interval(Duration::from_millis(20))?
-        .with_timeout(Duration::from_millis(500))?;
+        .with_timeout(IO_TIMEOUT)?;
     let mut client = timeout(IO_TIMEOUT, Client::connect(config)).await??;
     let before_report = client.next_event_for(Duration::from_millis(50)).await?;
     assert!(
@@ -1063,7 +1063,7 @@ async fn bounded_wait_services_keepalive_and_preserves_next_event() -> TestResul
         "bounded wait must return None at its own deadline"
     );
     let Some(EventKind::Report(report)) = client
-        .next_event_for(Duration::from_millis(200))
+        .next_event_for(IO_TIMEOUT)
         .await?
         .map(Event::into_kind)
     else {
@@ -1078,10 +1078,10 @@ async fn bounded_wait_services_keepalive_and_preserves_next_event() -> TestResul
     Ok(())
 }
 
-async fn serve_silent_session(socket: UdpSocket) -> TestResult {
+/// The task keeps the returned socket open until the test takes its result.
+async fn serve_silent_session(socket: UdpSocket) -> TestResult<UdpSocket> {
     let _peer = accept_handshake(&socket, &[], false, false).await?;
-    sleep(Duration::from_millis(150)).await;
-    Ok(())
+    Ok(socket)
 }
 
 #[tokio::test]
@@ -1089,7 +1089,8 @@ async fn reports_session_timeout_despite_periodic_keepalives() -> TestResult {
     let socket = UdpSocket::bind("127.0.0.1:0").await?;
     let server_address = socket.local_addr()?;
     let server_task = tokio::spawn(serve_silent_session(socket));
-    let session_timeout = Duration::from_millis(80);
+    // Each answer of the login has to come within this time, too.
+    let session_timeout = Duration::from_millis(500);
     let config = ClientConfig::new(server_address, SUBSCRIBER, PASSWORD.to_owned())?
         .with_keepalive_interval(Duration::from_millis(20))?
         .with_timeout(session_timeout)?;
@@ -1103,7 +1104,7 @@ async fn reports_session_timeout_despite_periodic_keepalives() -> TestResult {
         ),
         "outbound keepalives must not conceal a silent server"
     );
-    server_task.await??;
+    let _socket = server_task.await??;
     Ok(())
 }
 

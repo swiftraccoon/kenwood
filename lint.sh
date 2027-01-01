@@ -26,10 +26,11 @@ while [ $# -gt 0 ]; do
             cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Checks the whole workspace: format, Clippy, tests, documentation, unsafe code,
-dependencies, shell scripts and TOML files. On macOS it also builds and tests
-Azimuth and Lodestar. Each package is checked with its default features, with all
-of them, and with every feature set that .config/rust-policy.toml lists for it.
+Checks the whole workspace: format, Clippy, tests, documentation, the form of
+documents and comments, unsafe code, dependencies, shell scripts and TOML files.
+On macOS it also builds and tests Azimuth and Lodestar. Each package is checked
+with its default features, with all of them, and with every feature set that
+.config/rust-policy.toml lists for it.
 
 Options:
   -p, --package CRATE  Check one package, for example kenwood-thd75, while you
@@ -38,8 +39,8 @@ Options:
                        everything before a commit.
   -q, --quiet          Print one line for each step, and the output of a failed
                        step.
-      --fix            First format the code and apply what Clippy can fix, then
-                       check.
+      --fix            First format the code, break the long lines of documents
+                       and comments and apply what Clippy can fix, then check.
   -h, --help           Print this help.
 
 Variables:
@@ -242,6 +243,7 @@ TEST_ENV=(env CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
     CARGO_BUILD_JOBS="$TEST_BUILD_JOBS")
 if [ "$FIX" -eq 1 ]; then
     run cargo fmt --all
+    run cargo run --quiet -p workspace-policy -- wrap
     run cargo clippy --fix --allow-dirty "${SCOPE[@]}" --all-targets \
         --target-dir "$CLIPPY_TARGET_DIR"
     run cargo clippy --fix --allow-dirty "${SCOPE[@]}" --all-targets --all-features \
@@ -291,66 +293,6 @@ check_unsafe_audit() {
 }
 
 run_named "unsafe audit (workspace-wide)" check_unsafe_audit
-
-# ---------- em-dash ban ----------
-# House style: no em dashes (U+2014) in committed prose, meaning doc
-# comments, code comments, READMEs, markdown, shell/TOML/YAML comments,
-# and user-facing string literals. Punctuation is chosen per sentence
-# (semicolon between independent clauses, colon before elaboration,
-# comma pair or parentheses for an aside, or a reword), so a mechanical
-# hyphen swap is never the fix. En dash ranges and box-drawing
-# separators are unaffected: only U+2014 is banned.
-#
-# The pattern is assembled from its UTF-8 bytes rather than written
-# literally, so this file does not trip its own check.
-#
-# Check tracked files and new, non-ignored files so new crates pass the
-# same gate before they are staged. Ignored local scratch stays excluded.
-# This gate requires a Git checkout to apply those exclusions reliably.
-#
-# Exempt, because their bytes are a contract rather than prose:
-#   crates/thd75/data/mcp_d75_menu_schema.json    generated TH-D75 menu manifest
-#   crates/tmd750/data/mcp_d750_menu_schema.json  generated TM-D750 menu manifest
-#   crates/thd75/src/memory/menu_fields.rs        generated TH-D75 field registry
-#   crates/tmd750/src/memory/menu_fields.rs       generated TM-D750 field registry
-#   crates/mcp-d75-extract/tests/fixtures/        pinned decompilation fixtures
-check_em_dashes() {
-    local exempt='^crates/(thd75/data/mcp_d75_menu_schema\.json$|tmd750/data/mcp_d750_menu_schema\.json$|(thd75|tmd750)/src/memory/menu_fields\.rs$|mcp-d75-extract/tests/fixtures/)'
-    local em file file_list hits grep_status
-    local files=()
-    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        echo "ERROR: prose checks require a Git checkout to exclude ignored scratch."
-        return 1
-    fi
-    em=$(printf '\342\200\224')
-    file_list=$(mktemp "$TMP_DIR/files.XXXXXX") || return 1
-    # Capture first so a failed Git enumeration cannot look like an empty list.
-    if ! git ls-files --cached --others --exclude-standard -z >"$file_list"; then
-        echo "ERROR: unable to enumerate project files for prose checks."
-        rm -f "$file_list"
-        return 1
-    fi
-    while IFS= read -r -d '' file; do
-        if [ -f "$file" ] && [[ ! "$file" =~ $exempt ]]; then
-            files+=("$file")
-        fi
-    done <"$file_list"
-    rm -f "$file_list" || return 1
-    [ ${#files[@]} -gt 0 ] || return 0
-    grep_status=0
-    hits=$(grep -HnIF -- "$em" "${files[@]}") || grep_status=$?
-    [ "$grep_status" -le 1 ] || return 1
-    if [ -n "$hits" ]; then
-        echo "ERROR: em dash (U+2014) in project prose."
-        echo "Use a semicolon between independent clauses, a colon before an"
-        echo "elaboration, commas or parentheses for an aside, or reword."
-        echo "$hits"
-        return 1
-    fi
-    return 0
-}
-
-run_named "em-dash ban (tracked and new project files)" check_em_dashes
 
 # ---------- required external tools ----------
 # Without one of the tools the step fails: a check that is left out in silence
@@ -431,6 +373,10 @@ ensure_lockfiles() {
 run_named "Cargo lockfiles present" ensure_lockfiles
 
 run cargo run --quiet -p workspace-policy -- check
+
+# Line width, length of documents, em dashes and links, in tracked files and in
+# new ones that Git does not ignore. It needs a Git checkout.
+run cargo run --quiet -p workspace-policy -- prose
 
 # ---------- parallel job groups ----------
 # Checks that do not wait for each other run side by side, each as a job of one
@@ -660,6 +606,13 @@ doc() {
 # do not fit together. The two apps are built side by side, the commands of one
 # app one after the other: they share a build folder.
 
+# A test that hangs fails after a minute, the shortest time that Xcode takes.
+XCODE_TEST_LIMITS=(
+    -test-timeouts-enabled YES
+    -default-test-execution-time-allowance 60
+    -maximum-test-execution-time-allowance 60
+)
+
 check_azimuth_generated_plists() {
     local tmp mismatch=0
     tmp=$(mktemp -d "$TMP_DIR/plists.XXXXXX")
@@ -714,6 +667,7 @@ build_and_test_azimuth() {
         -destination 'platform=macOS' \
         -derivedDataPath target/xcode-derived/azimuth \
         -jobs "$XCODE_JOBS" \
+        "${XCODE_TEST_LIMITS[@]}" \
         COMPILER_INDEX_STORE_ENABLE=NO || return 1
     xcodebuild build \
         -project apps/azimuth/Azimuth.xcodeproj \
@@ -740,6 +694,7 @@ build_and_test_lodestar() {
         -destination 'platform=macOS' \
         -derivedDataPath target/xcode-derived/lodestar \
         -jobs "$XCODE_JOBS" \
+        "${XCODE_TEST_LIMITS[@]}" \
         COMPILER_INDEX_STORE_ENABLE=NO || return 1
     xcodebuild build \
         -project apps/lodestar/Lodestar.xcodeproj \

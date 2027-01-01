@@ -1,6 +1,6 @@
 //! Strict parsing of the declarative workspace inventory.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -95,6 +95,10 @@ pub(crate) struct Package {
     pub(crate) path: PathBuf,
     /// The feature sets to check besides the default one.
     pub(crate) features: Vec<FeatureSet>,
+    /// The packages of the workspace that it depends on.
+    pub(crate) uses: Vec<String>,
+    /// The packages that only its tests and examples depend on.
+    pub(crate) tests_use: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -105,6 +109,24 @@ pub(crate) struct Deviation {
     pub(crate) level: String,
 }
 
+/// What a commit of this workspace looks like.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CommitRules {
+    /// The fewest changed lines of a commit that is not the only one for its
+    /// package.
+    pub(crate) fewest_lines: usize,
+    /// The fewest changed lines of a commit beside one that has `fewest_lines`
+    /// and could take a smaller change along.
+    pub(crate) tiny_lines: usize,
+    /// The scopes besides the packages whose commits may change every file.
+    /// Together they count as one package.
+    pub(crate) scopes: BTreeSet<String>,
+    /// The scopes besides the packages that have a folder of their own.
+    pub(crate) folders: BTreeMap<String, PathBuf>,
+    /// The files of a package that the commits of other scopes may change.
+    pub(crate) shared: BTreeSet<PathBuf>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Policy {
     pub(crate) packages: Vec<Package>,
@@ -112,6 +134,7 @@ pub(crate) struct Policy {
     /// Files and directories whose text a program made.
     pub(crate) generated: Vec<PathBuf>,
     pub(crate) deviations: Vec<Deviation>,
+    pub(crate) commits: Option<CommitRules>,
 }
 
 /// Text and contents of a TOML file. Each error names the file.
@@ -145,7 +168,14 @@ impl Policy {
         let (_source, document) = read(&root.join(".config/rust-policy.toml"))?;
         keys(
             &document,
-            &["version", "generated", "packages", "fuzz", "deviations"],
+            &[
+                "version",
+                "generated",
+                "commits",
+                "packages",
+                "fuzz",
+                "deviations",
+            ],
         )?;
         if document.get("version").and_then(Value::as_integer) != Some(1) {
             return Err("rust policy needs version = 1".into());
@@ -174,18 +204,73 @@ impl Policy {
             .iter()
             .map(parse_deviation)
             .collect::<PolicyResult<Vec<_>>>()?;
+        let commits = document.get("commits").map(parse_commits).transpose()?;
         Ok(Self {
             packages,
             fuzz,
             generated,
             deviations,
+            commits,
         })
     }
 }
 
+fn parse_commits(value: &Value) -> PolicyResult<CommitRules> {
+    let record = value.as_table().ok_or("commits must be a table")?;
+    keys(
+        record,
+        &["fewest_lines", "tiny_lines", "scopes", "folders", "shared"],
+    )?;
+    let lines = |name: &str| {
+        record
+            .get(name)
+            .and_then(Value::as_integer)
+            .and_then(|lines| usize::try_from(lines).ok())
+            .ok_or_else(|| format!("{name} must be a number of lines"))
+    };
+    let fewest_lines = lines("fewest_lines")?;
+    let tiny_lines = lines("tiny_lines")?;
+    if tiny_lines > fewest_lines {
+        return Err("tiny_lines is more than fewest_lines".into());
+    }
+    let mut scopes = BTreeSet::new();
+    for scope in records(record, "scopes")? {
+        let scope = scope.as_str().ok_or("a scope must be a string")?;
+        if !scopes.insert(scope.to_owned()) {
+            return Err(format!("duplicate scope {scope}").into());
+        }
+    }
+    let folders = match record.get("folders") {
+        None => BTreeMap::new(),
+        Some(folders) => folders
+            .as_table()
+            .ok_or("folders must be a table")?
+            .iter()
+            .map(|(name, path)| {
+                let path = path.as_str().ok_or("the folder of a scope is a string")?;
+                Ok((name.clone(), relative_path(path)?))
+            })
+            .collect::<PolicyResult<_>>()?,
+    };
+    let mut shared = BTreeSet::new();
+    for path in records(record, "shared")? {
+        let path = relative_path(path.as_str().ok_or("a shared path must be a string")?)?;
+        if !shared.insert(path) {
+            return Err("duplicate shared path".into());
+        }
+    }
+    Ok(CommitRules {
+        fewest_lines,
+        tiny_lines,
+        scopes,
+        folders,
+        shared,
+    })
+}
+
 fn parse_package(value: &Value) -> PolicyResult<Package> {
     let record = value.as_table().ok_or("package record must be a table")?;
-    keys(record, &["name", "path", "features"])?;
+    keys(record, &["name", "path", "features", "uses", "tests_use"])?;
     let mut features = Vec::new();
     for value in records(record, "features")? {
         let set = FeatureSet::parse(value)?;
@@ -198,7 +283,21 @@ fn parse_package(value: &Value) -> PolicyResult<Package> {
         name: string(record, "name")?.to_owned(),
         path: relative_path(string(record, "path")?)?,
         features,
+        uses: package_names(record, "uses")?,
+        tests_use: package_names(record, "tests_use")?,
     })
+}
+
+/// The names in an array of a package, which are sorted.
+fn package_names(record: &Table, field: &str) -> PolicyResult<Vec<String>> {
+    let names = records(record, field)?
+        .iter()
+        .map(|name| name.as_str().ok_or("a used package must be a string"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !names.is_sorted_by(|first, second| first < second) {
+        return Err(format!("{field} must be sorted and name a package once").into());
+    }
+    Ok(names.into_iter().map(str::to_owned).collect())
 }
 
 fn parse_deviation(value: &Value) -> PolicyResult<Deviation> {

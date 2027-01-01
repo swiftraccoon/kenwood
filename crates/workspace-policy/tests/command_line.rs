@@ -22,6 +22,8 @@ fn a_wrong_command_line_ends_with_the_usage_code() -> TestResult {
         &["chekc"][..],
         &["check", "--root"],
         &["ci", "--now"],
+        &["ci", "--target"],
+        &["commits", "HEAD", "HEAD~1"],
         &["prose", "--all"],
     ] {
         let _message = final_error(&policy(arguments).output()?, Exit::Usage)?;
@@ -55,6 +57,36 @@ fn the_feature_sets_of_a_package_are_arguments_for_cargo() -> TestResult {
     let output = policy(&["features", "--root", root, "absent"]).output()?;
     let error = final_error(&output, Exit::Failure)?;
     assert_eq!(error, "no package absent in the workspace");
+    Ok(())
+}
+
+/// This program stands in for Cargo here. It knows none of these commands, so
+/// each of them fails.
+#[test]
+fn a_failure_does_not_hide_the_next_one() -> TestResult {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let output = policy(&["ci", "--root", root, "ax25-codec", "nmea-codec"])
+        .env("CARGO", env!("CARGO_BIN_EXE_workspace-policy"))
+        .output()?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = String::from_utf8(output.stderr)?;
+    let (_, failed) = text
+        .split_once("Error: failed commands: 4\n")
+        .ok_or_else(|| format!("not all of them are named: {text}"))?;
+    let failed: Vec<_> = failed
+        .lines()
+        .filter_map(|line| line.split_once(" failed with "))
+        .map(|(command, _)| command)
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            "ax25-codec: cargo clippy --all-targets -- -D warnings",
+            "ax25-codec: cargo test --no-fail-fast",
+            "nmea-codec: cargo clippy --all-targets -- -D warnings",
+            "nmea-codec: cargo test --no-fail-fast",
+        ]
+    );
     Ok(())
 }
 
