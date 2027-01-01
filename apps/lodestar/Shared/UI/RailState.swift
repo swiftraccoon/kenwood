@@ -59,7 +59,9 @@ struct RailState: Equatable {
         case .cat, .unrecognized: modeNeedsSetup = true
         case .mmdvm, .unknown: modeNeedsSetup = false
         }
-        let setupNeeded = radioConnected && (i.mcpStatus != .idle || modeNeedsSetup)
+        // During the set-up, and after one that has failed, the radio is not
+        // connected. The card says then what happens and what to do.
+        let setupNeeded = i.mcpStatus != .idle || (radioConnected && modeNeedsSetup)
 
         let reflectorConnected = i.reflector == .connected
 
@@ -75,6 +77,24 @@ struct RailState: Equatable {
             showsNowTransmitting: i.streamActive && reflectorConnected,
             showsHeardList: reflectorConnected || i.hasHeardHistory,
             mapDimmed: !reflectorConnected
+        )
+    }
+}
+
+extension RailState.Inputs {
+    /// The state of the app as it is now.
+    @MainActor
+    init(of session: SessionCoordinator, manualChainExpanded: Bool) {
+        self.init(
+            transport: session.transport.state,
+            radioMode: session.transport.radioMode,
+            mcpStatus: session.transport.mcpStatus,
+            hasProbeError: session.transport.lastProbeErrorText != nil,
+            reflector: session.reflector.state,
+            relay: session.relay.state,
+            streamActive: session.reflector.currentStream != nil,
+            hasHeardHistory: !session.reflector.recentlyHeard.isEmpty,
+            manualChainExpanded: manualChainExpanded
         )
     }
 }

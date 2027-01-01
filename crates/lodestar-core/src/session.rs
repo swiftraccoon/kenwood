@@ -257,9 +257,12 @@ enum TxCommand {
 pub enum DisconnectCause {
     /// The reflector confirmed the end.
     UnlinkAcked,
-    /// The reflector did not confirm the end within 2 seconds. Many never do, and
+    /// The reflector did not confirm the end within 2 seconds. Some never do, and
     /// the link is over all the same.
     DisconnectTimeout,
+    /// The reflector ended the link. Some do so when they stop, or when they have
+    /// not heard this station for too long.
+    EndedByReflector,
     /// Nothing came from the reflector for 30 seconds with `DPlus`, or 60 seconds
     /// with `DExtra` and DCS.
     KeepaliveTimeout,
@@ -820,6 +823,7 @@ fn handle_event(
 const fn map_disconnect_reason(reason: DisconnectReason) -> DisconnectCause {
     match reason {
         DisconnectReason::UnlinkAcked => DisconnectCause::UnlinkAcked,
+        DisconnectReason::EndedByReflector => DisconnectCause::EndedByReflector,
         DisconnectReason::KeepaliveInactivity => DisconnectCause::KeepaliveTimeout,
         DisconnectReason::DisconnectTimeout => DisconnectCause::DisconnectTimeout,
         _ => DisconnectCause::Unknown,
@@ -844,29 +848,32 @@ mod cause_mapping_tests {
 
     #[test]
     fn each_end_of_a_link_has_its_cause() {
-        assert_eq!(
-            map_disconnect_reason(DisconnectReason::UnlinkAcked),
-            DisconnectCause::UnlinkAcked
-        );
-        assert_eq!(
-            map_disconnect_reason(DisconnectReason::KeepaliveInactivity),
-            DisconnectCause::KeepaliveTimeout
-        );
-        assert_eq!(
-            map_disconnect_reason(DisconnectReason::DisconnectTimeout),
-            DisconnectCause::DisconnectTimeout
-        );
+        for (reason, cause) in [
+            (DisconnectReason::UnlinkAcked, DisconnectCause::UnlinkAcked),
+            (
+                DisconnectReason::EndedByReflector,
+                DisconnectCause::EndedByReflector,
+            ),
+            (
+                DisconnectReason::KeepaliveInactivity,
+                DisconnectCause::KeepaliveTimeout,
+            ),
+            (
+                DisconnectReason::DisconnectTimeout,
+                DisconnectCause::DisconnectTimeout,
+            ),
+        ] {
+            assert_eq!(map_disconnect_reason(reason), cause, "{reason}");
+        }
     }
 
     #[test]
     fn each_end_of_a_transmission_has_its_cause() {
-        assert_eq!(
-            map_voice_end_reason(VoiceEndReason::Eot),
-            VoiceEndCause::Eot
-        );
-        assert_eq!(
-            map_voice_end_reason(VoiceEndReason::Inactivity),
-            VoiceEndCause::Inactivity
-        );
+        for (reason, cause) in [
+            (VoiceEndReason::Eot, VoiceEndCause::Eot),
+            (VoiceEndReason::Inactivity, VoiceEndCause::Inactivity),
+        ] {
+            assert_eq!(map_voice_end_reason(reason), cause, "{reason}");
+        }
     }
 }

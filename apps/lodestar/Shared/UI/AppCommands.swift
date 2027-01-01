@@ -33,6 +33,7 @@ struct AppCommands: Commands {
                 NotificationCenter.default.post(name: .lodestarShowDevicePicker, object: nil)
             }
             .keyboardShortcut("k", modifiers: [.command])
+            .disabled(transport.mcpStatus.isRunning)
 
             Button("Re-probe Radio Mode") {
                 Task { await transport.probeRadioMode() }

@@ -13,6 +13,7 @@ private let log = Logger(subsystem: "org.swiftraccoon.lodestar", category: "noti
 protocol UserNotifier {
     func reflectorDisconnected(reason: String)
     func reflectorReconnected(name: String)
+    func reflectorGivenUp(name: String, reason: String)
     func radioDisconnected()
     func autoConnectFailed(what: String, reason: String)
 }
@@ -20,8 +21,8 @@ protocol UserNotifier {
 extension NotificationManager: UserNotifier {}
 
 /// Thin wrapper around `UNUserNotificationCenter` for the passive
-/// signals the app surfaces when its window isn't front-most:
-/// reflector disconnect, radio BT drop, auto-reconnect outcomes.
+/// signals the app surfaces when its window isn't front-most: the link to
+/// the reflector or to the radio is lost, or is not made again.
 ///
 /// Per Apple HIG: notifications should be infrequent, actionable,
 /// and mirror something the user could already see in the window
@@ -29,99 +30,118 @@ extension NotificationManager: UserNotifier {}
 /// station: that would become spam for any active reflector.
 @MainActor
 public final class NotificationManager {
-    public static let shared = NotificationManager()
+    public static let shared = NotificationManager(
+        ask: { await NotificationManager.askUser() },
+        add: { try await NotificationManager.addToCenter($0) }
+    )
 
-    /// Tracks whether permission was already requested this session,
-    /// so repeated authorization prompts don't stack up.
-    private var askedThisSession = false
+    /// One notification.
+    struct Message: Equatable, Sendable {
+        /// The kind of the message. One that comes later takes the place of
+        /// an earlier one of its kind in Notification Center.
+        let id: String
+        let title: String
+        let body: String
+        var hasSound = false
+    }
 
-    private init() {}
+    private let ask: @Sendable () async -> Void
+    private let add: @Sendable (Message) async throws -> Void
 
-    /// Request notification authorization once per session.
-    /// Safe to call repeatedly: the system coalesces and the
-    /// `askedThisSession` flag short-circuits further prompts.
-    public func requestAuthorizationIfNeeded() {
-        guard !askedThisSession else { return }
-        askedThisSession = true
-        Task {
-            do {
-                let ok = try await UNUserNotificationCenter.current()
-                    .requestAuthorization(options: [.alert, .sound])
-                log.info("Notification auth granted: \(ok)")
-            } catch {
-                log.error("Notification auth failed: \(error)")
-            }
-        }
+    /// Posts the newest message, after all those before it.
+    private var newest: Task<Void, Never>?
+
+    /// `ask` returns when the user has answered whether notifications may
+    /// appear, and `add` shows one. Tests pass stand-ins for both.
+    init(
+        ask: @escaping @Sendable () async -> Void,
+        add: @escaping @Sendable (Message) async throws -> Void
+    ) {
+        self.ask = ask
+        self.add = add
     }
 
     /// Reflector link dropped unexpectedly.
     public func reflectorDisconnected(reason: String) {
-        post(
+        post(Message(
             id: "reflector-disconnected",
             title: "Reflector disconnected",
             body: reason,
-            sound: .defaultCritical
-        )
+            hasSound: true
+        ))
     }
 
     /// Auto-reconnect succeeded after a prior failure.
     public func reflectorReconnected(name: String) {
-        post(
+        post(Message(
             id: "reflector-reconnected",
             title: "Reconnected to \(name)",
-            body: "Voice relay resumed.",
-            sound: nil
-        )
+            body: "The link is up again."
+        ))
     }
 
-    /// Radio BT link dropped unexpectedly.
+    /// The last attempt to make a broken link again has failed.
+    public func reflectorGivenUp(name: String, reason: String) {
+        post(Message(
+            id: "reflector-given-up",
+            title: "No link to \(name)",
+            body: "Lodestar has given up. The last attempt failed: \(reason)",
+            hasSound: true
+        ))
+    }
+
+    /// The Bluetooth or USB connection to the radio ended by itself.
     public func radioDisconnected() {
-        post(
+        post(Message(
             id: "radio-disconnected",
             title: "Radio disconnected",
-            body: "Bluetooth link to the TH-D75 was lost.",
-            sound: .defaultCritical
-        )
+            body: "The connection to the TH-D75 was lost. Lodestar tries to connect again.",
+            hasSound: true
+        ))
     }
 
-    /// Auto-connect on launch failed all retries.
+    /// The last attempt of auto-connect has failed.
     public func autoConnectFailed(what: String, reason: String) {
-        post(
+        post(Message(
             id: "autoconnect-failed-\(what)",
             title: "\(what) auto-connect failed",
-            body: reason,
-            sound: nil
-        )
+            body: reason
+        ))
     }
 
     // MARK: - Private
 
-    private func post(
-        id: String,
-        title: String,
-        body: String,
-        sound: UNNotificationSound?
-    ) {
-        requestAuthorizationIfNeeded()
-
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        if let sound {
-            content.sound = sound
-        }
-
-        // Stable id per notification kind; re-posting replaces the
-        // prior alert in Notification Center instead of stacking.
-        let request = UNNotificationRequest(
-            identifier: id,
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(request) { err in
-            if let err {
-                log.error("Failed to post notification \(id): \(err)")
+    /// Show the message after those before it. The first one asks the user,
+    /// and waits for the answer: the system drops what comes before that.
+    private func post(_ message: Message) {
+        let before = newest
+        newest = Task { [ask, add] in
+            if let before { await before.value } else { await ask() }
+            do {
+                try await add(message)
+            } catch {
+                log.error("Failed to post notification \(message.id): \(error)")
             }
         }
+    }
+
+    private nonisolated static func askUser() async {
+        do {
+            let isAllowed = try await UNUserNotificationCenter.current()
+                .requestAuthorization(options: [.alert, .sound])
+            log.info("Notification auth granted: \(isAllowed)")
+        } catch {
+            log.error("Notification auth failed: \(error)")
+        }
+    }
+
+    private nonisolated static func addToCenter(_ message: Message) async throws {
+        let content = UNMutableNotificationContent()
+        content.title = message.title
+        content.body = message.body
+        if message.hasSound { content.sound = .defaultCritical }
+        try await UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: message.id, content: content, trigger: nil)
+        )
     }
 }

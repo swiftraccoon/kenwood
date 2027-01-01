@@ -29,17 +29,7 @@ struct SessionCanvas: View {
     private var relay: RelayCoordinator { session.relay }
 
     private var railState: RailState {
-        RailState.derive(RailState.Inputs(
-            transport: transport.state,
-            radioMode: transport.radioMode,
-            mcpStatus: transport.mcpStatus,
-            hasProbeError: transport.lastProbeErrorText != nil,
-            reflector: reflector.state,
-            relay: relay.state,
-            streamActive: reflector.currentStream != nil,
-            hasHeardHistory: !reflector.recentlyHeard.isEmpty,
-            manualChainExpanded: manualChainExpanded
-        ))
+        RailState.derive(RailState.Inputs(of: session, manualChainExpanded: manualChainExpanded))
     }
 
     var body: some View {

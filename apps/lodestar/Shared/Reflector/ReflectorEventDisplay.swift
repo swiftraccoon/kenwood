@@ -9,6 +9,7 @@ extension DisconnectCause {
         switch self {
         case .unlinkAcked: return "unlinked"
         case .disconnectTimeout: return "disconnect not acknowledged"
+        case .endedByReflector: return "ended by the reflector"
         case .keepaliveTimeout: return "keepalive timeout"
         case .networkFailed: return "network failed"
         case .unknown: return "unknown reason"

@@ -41,8 +41,8 @@ public final class ReflectorCoordinator {
         didSet { UserDefaults.standard.set(reflectorModule, forKey: Self.reflectorModuleKey) }
     }
 
-    /// When `true`, `tryAutoConnect()` will reconnect on launch to the
-    /// last-used reflector. Persisted.
+    /// When `true`, the app links to the last-used reflector each time
+    /// that the user opens it. Persisted.
     public var autoConnectReflector: Bool {
         didSet { UserDefaults.standard.set(autoConnectReflector, forKey: Self.autoConnectKey) }
     }
@@ -134,16 +134,25 @@ public final class ReflectorCoordinator {
     /// A link is being made or ended.
     public var isBusy: Bool { state == .connecting || unlinking != nil }
 
-    /// A link is up, or a broken one is being made again. For that long
-    /// the app stays awake in the background, and `disconnect()` ends it.
-    public var wantsLink: Bool {
-        link?.session != nil || attempts?.occasion == .brokenLink
-    }
+    /// A link is up or being made, or attempts to make one run by
+    /// themselves. For that long the app stays awake in the background,
+    /// and `disconnect()` has something to end.
+    public var wantsLink: Bool { link != nil || attempts != nil }
 
     /// Every event of the present link is also forwarded to this hook
     /// (after state update). `RelayCoordinator` sets this to wire
     /// reflector→radio voice frames.
     public var relayHook: (@MainActor (ReflectorEvent) -> Void)?
+
+    /// Runs before the app ends the session of a link. The session still
+    /// takes packets then: `RelayCoordinator` ends the transmission of the
+    /// radio that runs on it.
+    var beforeUnlink: (@MainActor (any ReflectorSessionProtocol) async -> Void)?
+
+    /// Runs when no link is wanted any more, while the audio still keeps
+    /// the app awake. `SessionCoordinator` closes the radio here if the
+    /// app is in the background.
+    var beforeRest: (@MainActor () async -> Void)?
 
     /// The live session handle. Exposed so `RelayCoordinator` can call
     /// `sendHeader`/`sendVoice`/`sendEot` for the radio→reflector path.
@@ -263,18 +272,18 @@ public final class ReflectorCoordinator {
     public func connect(to reflector: Reflector) async {
         guard !callsign.isEmpty else {
             let message = "Enter your operator callsign first."
-            if link == nil { state = .failed(message) }
+            if !wantsLink { state = .failed(message) }
             lastError = message
             return
         }
         stopAttempts()
         _ = await makeLink(to: reflector)
-        updateKeepAlive()
+        await restIfIdle()
     }
 
-    /// Auto-reconnect to the remembered reflector on launch, if enabled
-    /// and the remembered name is present in the bundled directory.
-    /// Idempotent and silent when conditions aren't met.
+    /// Link to the remembered reflector, because the user has opened the
+    /// app. Does nothing if the setting is off, if a link is wanted
+    /// already, or if the bundled directory does not have the name.
     ///
     /// Makes four attempts within about half a minute: if the app was
     /// recently terminated without a graceful `disconnect()`, reflectors
@@ -282,7 +291,7 @@ public final class ReflectorCoordinator {
     /// keepalive timeout and reject fresh LINK attempts during that
     /// window.
     public func tryAutoConnect() async {
-        guard autoConnectReflector, attempts == nil, state == .disconnected else { return }
+        guard autoConnectReflector, !wantsLink else { return }
         guard let name = rememberedReflectorName else { return }
         guard !callsign.isEmpty else {
             // No callsign yet; can't connect. The user will configure
@@ -295,7 +304,7 @@ public final class ReflectorCoordinator {
             return
         }
 
-        await startAttempts(to: r, because: .launch).value
+        await startAttempts(to: r, because: .opening).value
     }
 
     /// End the link for the user, and the attempts that run by
@@ -307,7 +316,7 @@ public final class ReflectorCoordinator {
         link = nil
         state = .disconnected
         await unlink(former)
-        updateKeepAlive()
+        await restIfIdle()
     }
 
     public func clearHeardHistory() {
@@ -364,6 +373,7 @@ public final class ReflectorCoordinator {
         self.link = link
         state = .connecting
         lastError = nil
+        stayAwake()
         await unlink(former)
         guard self.link === link else { return false }
         do {
@@ -405,8 +415,10 @@ public final class ReflectorCoordinator {
         guard earlier != nil || former?.session != nil else { return }
         let task = Task {
             await earlier?.value
+            guard let session = former?.session else { return }
+            await beforeUnlink?(session)
             do {
-                try await former?.session?.disconnect()
+                try await session.disconnect()
             } catch {
                 log.warning("The link had ended before: \(error.displayMessage)")
             }
@@ -416,8 +428,8 @@ public final class ReflectorCoordinator {
         if unlinking == task { unlinking = nil }
     }
 
-    /// Try to link after each pause, until a link is up. This takes the
-    /// place of attempts that still run.
+    /// Try to link after each pause, until a link is up and has held for
+    /// the time of its trial. No other attempts may run.
     ///
     /// The task is cancelled as soon as the user acts, and touches
     /// nothing after that.
@@ -425,33 +437,35 @@ public final class ReflectorCoordinator {
     private func startAttempts(
         to reflector: Reflector, because occasion: Occasion
     ) -> Task<Void, Never> {
-        stopAttempts()
         let task = Task { @MainActor [weak self, wait] in
-            for pause in occasion.pauses {
+            for (number, pause) in zip(1..., occasion.pauses) {
+                guard !Task.isCancelled else { return }
+                self?.announce(number, of: occasion, to: reflector, after: pause)
                 await wait(pause)
                 guard let self, !Task.isCancelled else { return }
-                if occasion == .launch, !self.autoConnectReflector {
-                    self.attempts = nil
-                    return
+                if occasion == .opening, !self.autoConnectReflector {
+                    self.state = .disconnected
+                    break
                 }
-                let isLinked = await self.makeLink(to: reflector)
-                guard !Task.isCancelled else { return }
-                if isLinked { break }
+                if await self.makeLink(to: reflector), await self.linkHolds(for: occasion.trial) {
+                    break
+                }
             }
             guard let self, !Task.isCancelled else { return }
             self.attempts = nil
-            self.updateKeepAlive()
             switch (occasion, self.state) {
             case (.brokenLink, .connected):
                 self.notifier.reflectorReconnected(name: reflector.name)
-            case (.launch, .failed(let message)):
-                self.notifier.autoConnectFailed(what: "Reflector", reason: message)
+            case (.brokenLink, .failed(let reason)):
+                self.notifier.reflectorGivenUp(name: reflector.name, reason: reason)
+            case (.opening, .failed(let reason)):
+                self.notifier.autoConnectFailed(what: "Reflector", reason: reason)
             default:
                 break
             }
+            await self.restIfIdle()
         }
         attempts = (occasion, task)
-        updateKeepAlive()
         return task
     }
 
@@ -460,16 +474,50 @@ public final class ReflectorCoordinator {
         attempts = nil
     }
 
-    /// Let the audio run while a link is up, and while a broken one is
-    /// being made again: with it, the app stays awake in the background.
-    /// Without either, release it, so that the app can suspend.
-    private func updateKeepAlive() {
-        if wantsLink {
-            audio.beginKeepAlive()
-        } else if isKeptAwake {
-            audio.endKeepAlive()
-        }
-        isKeptAwake = wantsLink
+    /// Show in a pause which attempt follows and when, and why there is no
+    /// link now. The first attempt of auto-connect has no pause.
+    private func announce(
+        _ number: Int, of occasion: Occasion, to reflector: Reflector, after pause: Duration
+    ) {
+        guard pause > .zero, case .failed(let reason) = state else { return }
+        let now = Date()
+        state = .waiting(NextAttempt(
+            reflector: reflector.name,
+            reason: reason,
+            pause: now...(now + pause / .seconds(1)),
+            number: number,
+            count: occasion.pauses.count
+        ))
+    }
+
+    /// Wait until the present link has held for this time. Returns `false`
+    /// as soon as it ends.
+    private func linkHolds(for time: Duration) async -> Bool {
+        guard time > .zero else { return true }
+        guard let link else { return false }
+        let trial = Task { [wait] in await wait(time) }
+        link.trial = trial
+        await trial.value
+        return self.link === link
+    }
+
+    /// Let the audio run: with it, the app stays awake in the background.
+    /// An iPad lets it begin only while the app is in the foreground, so
+    /// this cannot wait until the link is up.
+    private func stayAwake() {
+        audio.beginKeepAlive()
+        isKeptAwake = true
+    }
+
+    /// Release the audio if no link is wanted any more, so that the app
+    /// can suspend.
+    private func restIfIdle() async {
+        guard !wantsLink, isKeptAwake else { return }
+        await beforeRest?()
+        // The user can have linked again meanwhile.
+        guard !wantsLink, isKeptAwake else { return }
+        audio.endKeepAlive()
+        isKeptAwake = false
     }
 
     // MARK: - Event application
@@ -490,6 +538,7 @@ public final class ReflectorCoordinator {
             break
 
         case .disconnected(let reason):
+            link.trial?.cancel()
             let reasonText = reason.displayText
             if let s = link.stream {
                 appendHeard(
@@ -504,8 +553,10 @@ public final class ReflectorCoordinator {
             // The link broke. The sound that is left is dropped with the
             // next stream.
             self.link = nil
-            state = .disconnected
+            state = .failed(reasonText)
             lastError = "reflector disconnected: \(reasonText)"
+            // While attempts run, this was one of them. They go on.
+            guard attempts == nil else { break }
             notifier.reflectorDisconnected(reason: reasonText)
             startAttempts(to: link.reflector, because: .brokenLink)
 
@@ -693,16 +744,26 @@ public final class ReflectorCoordinator {
 
     /// Why the app links without being asked.
     private enum Occasion {
-        /// The app has started, and shall use the last reflector again.
-        case launch
+        /// The user has opened the app, with auto-connect on.
+        case opening
         /// The link broke.
         case brokenLink
 
         /// Pauses before the attempts.
         var pauses: [Duration] {
             switch self {
-            case .launch: [.zero, .seconds(3), .seconds(10), .seconds(20)]
+            case .opening: [.zero, .seconds(3), .seconds(10), .seconds(20)]
             case .brokenLink: [.seconds(5), .seconds(15), .seconds(45)]
+            }
+        }
+
+        /// How long a new link has to hold until it counts. If it breaks
+        /// before that, the attempt has failed.
+        var trial: Duration {
+            switch self {
+            case .opening: .zero
+            // A silent link breaks after 60 seconds at the latest.
+            case .brokenLink: .seconds(90)
             }
         }
     }
@@ -715,6 +776,8 @@ public final class ReflectorCoordinator {
         /// `nil` until the reflector has accepted the link.
         var session: (any ReflectorSessionProtocol)?
         var stream: StreamSnapshot?
+        /// Waits until this link counts, if it was made again.
+        var trial: Task<Void, Never>?
 
         init(reflector: Reflector) {
             self.reflector = reflector
@@ -738,10 +801,34 @@ public final class ReflectorCoordinator {
     }
 
     public enum State: Equatable {
+        /// There is no link, and none is wanted.
         case disconnected
         case connecting
         case connected
+        /// There is no link. The app tries to make one after a pause.
+        case waiting(NextAttempt)
+        /// There is no link, for this reason: the last one broke, or could
+        /// not be made.
         case failed(String)
+    }
+
+    /// An attempt to link that follows by itself.
+    public struct NextAttempt: Equatable, Sendable {
+        /// The name of the reflector.
+        public let reflector: String
+        /// Why there is no link now.
+        public let reason: String
+        /// The attempt begins at the end of it.
+        public let pause: ClosedRange<Date>
+        /// Which one it is, from 1 on.
+        public let number: Int
+        /// How many there are at most.
+        public let count: Int
+
+        /// The time of day at which it begins.
+        public var time: String {
+            pause.upperBound.formatted(date: .omitted, time: .standard)
+        }
     }
 
     public struct StreamSnapshot: Identifiable, Equatable, Sendable {

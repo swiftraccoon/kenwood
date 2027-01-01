@@ -33,7 +33,7 @@ struct SettingsSheet: View {
                         ForEach(moduleLetters, id: \.self) { Text($0) }
                     }
                 }
-                Section("On launch") {
+                Section("When Lodestar opens") {
                     Toggle("Auto-connect radio", isOn: $transport.autoConnectRadio)
                     Toggle("Auto-connect reflector", isOn: $reflector.autoConnectReflector)
                 }

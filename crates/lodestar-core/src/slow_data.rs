@@ -37,7 +37,8 @@ pub struct GpsPosition {
     latitude: f64,
     /// Longitude in degrees, positive in the east.
     longitude: f64,
-    /// Code of the APRS symbol, such as `[` for a jogger.
+    /// The APRS symbol: the character of its table, then its code. `/>` is a
+    /// car.
     symbol: String,
     /// Comment of the report, if it has one.
     comment: Option<String>,
@@ -50,10 +51,11 @@ impl GpsPosition {
         let Ok(AprsData::Position(report)) = packet.data() else {
             return None;
         };
+        let symbol = report.symbol();
         let comment = report.comment();
         Some(Self {
             callsign: packet.source().as_str().to_owned(),
-            symbol: report.symbol().code_char().to_string(),
+            symbol: String::from_iter([symbol.table_char(), symbol.code_char()]),
             comment: (!comment.is_empty()).then(|| comment.to_owned()),
             ..report.position().into()
         })
@@ -74,7 +76,8 @@ impl GpsPosition {
     pub const fn longitude(&self) -> f64 {
         self.longitude
     }
-    /// Code of the APRS symbol, empty for a position of a GPS receiver.
+    /// The APRS symbol: the character of its table, then its code. Empty for a
+    /// position of a GPS receiver.
     #[must_use]
     pub fn symbol(&self) -> &str {
         &self.symbol
@@ -232,8 +235,23 @@ mod tests {
         assert_eq!(position.callsign(), "W1AW", "the source without its spaces");
         assert_eq!(position.latitude(), 40.5, "north is positive");
         assert_eq!(position.longitude(), -60.25, "west is negative");
-        assert_eq!(position.symbol(), ">", "the symbol code");
+        assert_eq!(position.symbol(), "/>", "the symbol");
         assert_eq!(position.comment(), Some("Test"), "the comment");
+        Ok(())
+    }
+
+    #[test]
+    fn a_symbol_has_its_table_and_its_code() -> TestResult {
+        // One of each table, and one with a letter on it.
+        for symbol in ["/>", r"\>", "I&"] {
+            let (table, code) = symbol.split_at(1);
+            let line = dprs(&format!("!4030.00N{table}06015.00W{code}"))?;
+            assert_eq!(
+                position_in(&line)?.as_ref().map(GpsPosition::symbol),
+                Some(symbol),
+                "{line}"
+            );
+        }
         Ok(())
     }
 

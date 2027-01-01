@@ -14,3 +14,8 @@ extension Error {
         return String(describing: self)
     }
 }
+
+extension String {
+    /// The text with a full stop, so that another sentence can follow.
+    var asSentence: String { hasSuffix(".") ? self : self + "." }
+}

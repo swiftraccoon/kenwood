@@ -4,6 +4,7 @@
 import XCTest
 @testable import Lodestar
 
+@MainActor
 final class StationMapModelTests: XCTestCase {
     private func entry(
         mycall: String,

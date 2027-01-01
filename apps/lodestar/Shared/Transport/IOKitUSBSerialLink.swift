@@ -1,12 +1,53 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
+import Foundation
+import OSLog
+import Synchronization
+
+/// The doorbells that have not rung yet.
+///
+/// The driver gets a number for each, never a pointer: it can ring before the
+/// call that arms a doorbell has returned, and even if that call fails. A
+/// number that has rung or was removed does nothing.
+final class Doorbells: Sendable {
+    typealias Handler = @Sendable (_ dataAvailable: Bool) -> Void
+
+    private struct Waiting {
+        var lastNumber: UInt = 0
+        var handlers: [UInt: Handler] = [:]
+    }
+
+    private let waiting = Mutex(Waiting())
+
+    /// Keep `onFire` for the ring. The number for it is never 0.
+    func add(_ onFire: @escaping Handler) -> UInt {
+        waiting.withLock {
+            $0.lastNumber += 1
+            $0.handlers[$0.lastNumber] = onFire
+            return $0.lastNumber
+        }
+    }
+
+    /// Run the handler of `number`, which has only one ring.
+    func ring(_ number: UInt, dataAvailable: Bool) {
+        take(number)?(dataAvailable)
+    }
+
+    /// Forget a doorbell that is not to ring any more.
+    func remove(_ number: UInt) {
+        _ = take(number)
+    }
+
+    private func take(_ number: UInt) -> Handler? {
+        waiting.withLock { $0.handlers.removeValue(forKey: number) }
+    }
+}
+
 #if os(iOS)
 
 // IOKit's C API arrives via the target bridging header (iPad/IOKitShim.h):
 // the iOS SDK has the headers but no `import IOKit` Swift module.
-import Foundation
-import OSLog
 
 private let log = Logger(subsystem: "org.swiftraccoon.lodestar", category: "usb-link")
 
@@ -16,29 +57,20 @@ private let log = Logger(subsystem: "org.swiftraccoon.lodestar", category: "usb-
 /// full write queue.
 private let ioReturnNoResources = IOReturn(bitPattern: 0xE00002BE)
 
-/// Box passed as the async-callback refcon so the C callback can reach
-/// the handler closure. Retained while a doorbell is armed; the retain
-/// is consumed by exactly one of: the callback firing, an arm failure,
-/// or `close()` reclaiming a never-fired doorbell.
-private final class DoorbellBox {
-    let onFire: @Sendable (Bool) -> Void
-    weak var owner: IOKitUSBSerialLink?
-    init(_ onFire: @escaping @Sendable (Bool) -> Void) { self.onFire = onFire }
-}
+/// The doorbells of all links, because a C callback cannot hold a link.
+private let doorbells = Doorbells()
 
-/// C-convention trampoline for the armed async completion. `result` is
-/// the IOReturn the dext passed to `AsyncCompletion`: success = data
-/// available, `kIOReturnAborted`/anything else = teardown.
+/// C-convention trampoline for the armed async completion. `refcon` is the
+/// number of the doorbell. `result` is the IOReturn the dext passed to
+/// `AsyncCompletion`: success = data available, `kIOReturnAborted`/anything
+/// else = teardown.
 private func doorbellCallback(
     refcon: UnsafeMutableRawPointer?,
     result: IOReturn,
     args: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
     numArgs: UInt32
 ) {
-    guard let refcon else { return }
-    let box = Unmanaged<DoorbellBox>.fromOpaque(refcon).takeRetainedValue()
-    box.owner?.doorbellConsumed(refcon)
-    box.onFire(result == kIOReturnSuccess)
+    doorbells.ring(UInt(bitPattern: refcon), dataAvailable: result == kIOReturnSuccess)
 }
 
 /// Real `USBSerialLink` over the IOKit user-client C API.
@@ -53,10 +85,8 @@ public final class IOKitUSBSerialLink: USBSerialLink, @unchecked Sendable {
     private var connection: io_connect_t = IO_OBJECT_NULL
     private var notifyPort: IONotificationPortRef?
     private let queue = DispatchQueue(label: "org.swiftraccoon.lodestar.usb-doorbell")
-    /// Opaque pointer of the currently armed (retained, unfired)
-    /// `DoorbellBox`, so `close()` can reclaim the retain when the
-    /// callback will never run. Cleared by the callback on delivery.
-    private var armedRefcon: UnsafeMutableRawPointer?
+    /// The number of the last armed doorbell, which `close()` removes.
+    private var armedDoorbell: UInt?
 
     public init() {}
 
@@ -109,29 +139,14 @@ public final class IOKitUSBSerialLink: USBSerialLink, @unchecked Sendable {
         lock.lock()
         let connect = connection
         let port = notifyPort
+        let doorbell = armedDoorbell
         connection = IO_OBJECT_NULL
         notifyPort = nil
+        armedDoorbell = nil
         lock.unlock()
+        if let doorbell { doorbells.remove(doorbell) }
         if let port { IONotificationPortDestroy(port) }
-        // Barrier: any doorbell callout already dispatched has now run
-        // (and consumed its refcon); after the destroy above no new one
-        // can be scheduled. Whatever is still recorded as armed will
-        // never fire, so reclaim its retain.
-        queue.sync {}
-        lock.lock()
-        let leftover = armedRefcon
-        armedRefcon = nil
-        lock.unlock()
-        if let leftover { Unmanaged<DoorbellBox>.fromOpaque(leftover).release() }
         if connect != IO_OBJECT_NULL { IOServiceClose(connect) }
-    }
-
-    /// Called from the doorbell callback: this refcon's retain was just
-    /// consumed by delivery, so `close()` must not release it again.
-    fileprivate func doorbellConsumed(_ refcon: UnsafeMutableRawPointer) {
-        lock.lock()
-        if armedRefcon == refcon { armedRefcon = nil }
-        lock.unlock()
     }
 
     public func write(_ bytes: [UInt8]) throws {
@@ -172,11 +187,11 @@ public final class IOKitUSBSerialLink: USBSerialLink, @unchecked Sendable {
             throw USBLinkError.notOpen
         }
         let machPort = IONotificationPortGetMachPort(port)
+        // Before the call below: the driver can ring before that returns.
+        let doorbell = doorbells.add(onFire)
+        armedDoorbell = doorbell
         lock.unlock()
 
-        let box = DoorbellBox(onFire)
-        box.owner = self
-        let refcon = Unmanaged.passRetained(box).toOpaque()
         // io_async_ref64_t layout per OSMessageNotification.h:
         // slot 0 = kIOAsyncReservedIndex (kernel-owned; the wake port
         // lands here), slot 1 = kIOAsyncCalloutFuncIndex (callback fn
@@ -186,19 +201,16 @@ public final class IOKitUSBSerialLink: USBSerialLink, @unchecked Sendable {
         var asyncRef: [UInt64] = Array(repeating: 0, count: 8)
         asyncRef[1] = UInt64(UInt(bitPattern: unsafeBitCast(
             doorbellCallback as IOAsyncCallback, to: Int.self)))
-        asyncRef[2] = UInt64(UInt(bitPattern: refcon))
+        asyncRef[2] = UInt64(doorbell)
 
         let kr = IOConnectCallAsyncStructMethod(
             connect, USBSerialSelector.armDoorbell.rawValue,
             machPort, &asyncRef, 3, nil, 0, nil, nil
         )
         guard kr == kIOReturnSuccess else {
-            Unmanaged<DoorbellBox>.fromOpaque(refcon).release()
+            doorbells.remove(doorbell)
             throw USBLinkError.callFailed(kern: kr)
         }
-        lock.lock()
-        armedRefcon = refcon
-        lock.unlock()
     }
 
     public func status() throws -> USBDextStatus? {

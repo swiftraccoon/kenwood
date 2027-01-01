@@ -42,7 +42,42 @@ public protocol RadioTransport: Sendable {
 
     /// Read at most `maxBytes` bytes. Blocks until at least 1 byte is available
     /// or the transport closes. Returns an empty array on clean close.
+    ///
+    /// Bytes come in the order in which the radio sent them. A read that is
+    /// cancelled returns an empty array and leaves its bytes for the next one,
+    /// or it returns those that it has already taken.
     func read(maxBytes: Int) async throws -> [UInt8]
+}
+
+public extension RadioTransport {
+    /// Read like `read(maxBytes:)`, but not past `deadline`.
+    ///
+    /// Returns `nil` if nothing came in time, and an empty array if the
+    /// transport is closed. Bytes that the read takes at the very moment of
+    /// the deadline are returned, so that none is lost.
+    func read(
+        maxBytes: Int,
+        until deadline: ContinuousClock.Instant
+    ) async throws -> [UInt8]? {
+        try await withThrowingTaskGroup(of: [UInt8]?.self) { group in
+            group.addTask {
+                try await self.read(maxBytes: maxBytes)
+            }
+            group.addTask {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                return nil
+            }
+            defer { group.cancelAll() }
+
+            let first: [UInt8]? = try await group.next() ?? nil
+            if let first { return first }
+
+            group.cancelAll()
+            let late: [UInt8]? = try? await group.next() ?? nil
+            guard let late, !late.isEmpty else { return nil }
+            return late
+        }
+    }
 }
 
 /// Errors surfaced by any `RadioTransport`.
@@ -53,4 +88,20 @@ public enum RadioTransportError: Error, Sendable, Equatable {
     case writeFailed(reason: String)
     case readFailed(reason: String)
     case deviceNotFound(address: String)
+}
+
+extension RadioTransportError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .notAvailableOnPlatform(let reason),
+             .openFailed(let reason),
+             .writeFailed(let reason),
+             .readFailed(let reason):
+            return reason
+        case .notConnected:
+            return "The radio is not connected."
+        case .deviceNotFound(let address):
+            return "Device not found: \(address)"
+        }
+    }
 }

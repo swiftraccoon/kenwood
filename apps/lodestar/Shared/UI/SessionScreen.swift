@@ -81,7 +81,8 @@ struct SessionScreen: View {
 
 }
 
-/// Firmware-qualified setup for the selected host interface and terminal mode.
+/// Sets the two menus that Reflector Terminal Mode needs, and says how far
+/// that is. It stays after a set-up that has failed, also without a radio.
 struct McpCard: View {
     let transport: TransportCoordinator
 
@@ -90,9 +91,10 @@ struct McpCard: View {
             VStack(alignment: .leading, spacing: 10) {
                 Label("Enable Reflector Terminal Mode", systemImage: "gearshape.2")
                     .font(.headline)
-                Text("Verifies the exact TH-D75 model and firmware, routes Menu 985 "
-                     + "to the connected transport, and enables Menu 650 "
-                     + "in one programming session.")
+                Text("Checks the model and the firmware of the TH-D75, then sets "
+                     + "\(TerminalModeMenu.dvGateway.name) to this connection and "
+                     + "\(TerminalModeMenu.dvGatewayMode.name) to Reflector TERM Mode. "
+                     + "The radio restarts after that.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
@@ -104,7 +106,7 @@ struct McpCard: View {
                     Label("Enable Terminal Mode", systemImage: "arrow.up.right.circle.fill")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(transport.isBusy)
+                .disabled(transport.isBusy || transport.state != .connected)
 
                 mcpStatus
             }
@@ -117,17 +119,23 @@ struct McpCard: View {
         case .idle:
             EmptyView()
         case .running(let msg):
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(msg).font(.caption.monospaced())
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(msg)
+                    if transport.isLeaving {
+                        Text("Lodestar quits as soon as the radio has left programming mode.")
+                            .bold()
+                    }
+                }
+                .font(.callout)
             }
         case .succeeded:
             VStack(alignment: .leading, spacing: 4) {
                 Label("Reflector Terminal Mode enabled", systemImage: "checkmark.seal.fill")
                     .foregroundStyle(.green)
                     .font(.callout)
-                Text("Menu 985 routes DV Gateway to this connection, Menu 650 is Reflector "
-                     + "Terminal Mode, and the same radio has reconnected with MMDVM framing.")
+                Text("The radio has restarted with its new settings, and is connected again.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button("OK") { transport.acknowledgeMcpStatus() }
@@ -135,12 +143,11 @@ struct McpCard: View {
             }
         case .failed(let msg):
             VStack(alignment: .leading, spacing: 4) {
-                Label("MCP failed", systemImage: "exclamationmark.triangle.fill")
+                Label("The set-up has failed", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
                     .font(.callout)
                 Text(msg)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .font(.callout)
                 Button("Dismiss") { transport.acknowledgeMcpStatus() }
                     .buttonStyle(.borderless)
             }

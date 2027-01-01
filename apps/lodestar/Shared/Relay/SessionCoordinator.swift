@@ -15,6 +15,9 @@ private let log = Logger(subsystem: "org.swiftraccoon.lodestar", category: "sess
 ///
 /// Users never toggle relay: they just connect a radio and pick a
 /// reflector, and audio flows.
+///
+/// Runs auto-connect each time that the user opens the app. Closes the
+/// radio when the app is in the background and no link keeps it awake.
 @Observable
 @MainActor
 public final class SessionCoordinator {
@@ -22,9 +25,39 @@ public final class SessionCoordinator {
     public let reflector: ReflectorCoordinator
     public let relay: RelayCoordinator
 
-    /// `true` between `activate()` and `deactivate()`; gates the
-    /// observation re-arm loop below.
-    private var preconditionsActive = false
+    /// The last phase of each window.
+    private var windows: [UUID: ScenePhase] = [:]
+
+    /// The phase of the app is that of its most active window. `nil`
+    /// before there is a window.
+    private var appPhase: ScenePhase? { windows.values.max() }
+
+    /// Whether auto-connect runs with the next active window. The radio and
+    /// the link each have their own, so that neither brings the other back.
+    private struct AutoConnect {
+        /// The user opens the app with that window.
+        var isOpening = true
+        /// It has failed since a window was active.
+        private var hasFailedUnseen = false
+        private var hadFailed = false
+
+        /// The state has changed. The user sees it if a window is active.
+        mutating func follow(hasFailed: Bool, isSeen: Bool) {
+            if hasFailed, !hadFailed { hasFailedUnseen = !isSeen }
+            hadFailed = hasFailed
+        }
+
+        /// A window is active. Returns whether to connect. A failure counts
+        /// only if nothing has come after it: the app can have connected
+        /// again by itself, and the user can have disconnected.
+        mutating func take(hasFailed: Bool) -> Bool {
+            defer { (isOpening, hasFailedUnseen) = (false, false) }
+            return isOpening || (hasFailedUnseen && hasFailed)
+        }
+    }
+
+    private var radioAutoConnect = AutoConnect()
+    private var linkAutoConnect = AutoConnect()
 
     public init(
         transport: TransportCoordinator,
@@ -33,54 +66,63 @@ public final class SessionCoordinator {
         self.transport = transport
         self.reflector = reflector
         self.relay = RelayCoordinator(transport: transport, reflector: reflector)
+        reflector.beforeRest = { [weak self] in
+            // Without a window, the user ends a link in the menu bar.
+            await self?.closeRadioIfIdle(userEndedLink: self?.reflector.state == .disconnected)
+        }
+        followFailures()
+        Task { [weak self] in await self?.followChanges() }
     }
 
-    /// Start watching for precondition changes. Idempotent.
+    /// A window has changed its phase.
+    public func window(_ id: UUID, changedTo phase: ScenePhase) {
+        windows[id] = phase
+        switch phase {
+        case .active:
+            autoConnect()
+            Task { await transport.handleScenePhaseActive() }
+        case .background:
+            Task { await closeRadioIfIdle() }
+        default:
+            // An inactive window is still in the foreground: Notification
+            // Center, a call, the app switcher.
+            break
+        }
+    }
+
+    /// Connect the radio and the reflector that are set to connect by
+    /// themselves, each if the user opens the app now or has not seen that
+    /// it failed. Does nothing more until one of the two is so again.
+    public func autoConnect() {
+        // The link does not wait for the radio, which can take 20 seconds.
+        if radioAutoConnect.take(hasFailed: transport.state.hasFailed) {
+            Task { await transport.tryAutoConnect() }
+        }
+        if linkAutoConnect.take(hasFailed: reflector.state.hasFailed) {
+            Task { await reflector.tryAutoConnect() }
+        }
+    }
+
+    /// Close the radio if the app is in the background and no link is
+    /// wanted. The return opens the app again, but does not make a link that
+    /// the user has ended meanwhile.
+    private func closeRadioIfIdle(userEndedLink: Bool = false) async {
+        guard appPhase == .background, !reflector.wantsLink else { return }
+        radioAutoConnect.isOpening = true
+        if !userEndedLink { linkAutoConnect.isOpening = true }
+        await transport.handleScenePhaseBackground()
+    }
+
+    /// End the link and the connection to the radio, because the app
+    /// quits. A transmission that runs gets its end first, on both sides,
+    /// and a radio in programming mode leaves it.
     ///
-    /// Also kicks off per-coordinator auto-connect attempts. Both are
-    /// guarded internally: `tryAutoConnect()` no-ops when its toggle
-    /// is off, when a session is already live, or when the remembered
-    /// identifier isn't available on the device.
-    public func activate() {
-        guard !preconditionsActive else { return }
-        preconditionsActive = true
-        // Kick off auto-connect in the background; it guards on its
-        // own preconditions, so this is safe to call unconditionally
-        // every time the view reappears.
-        let transport = self.transport
-        let reflector = self.reflector
-        Task { @MainActor in
-            await transport.tryAutoConnect()
-            await reflector.tryAutoConnect()
-        }
-
-        // Reconcile once for the current state, then react to changes
-        // via observation tracking instead of a polling loop.
-        Task { @MainActor [weak self] in
-            await self?.reconcileRelay()
-        }
-        observePreconditions()
-    }
-
-    /// Stop watching. Idempotent.
-    public func deactivate() {
-        preconditionsActive = false
-    }
-
-    /// Graceful shutdown: send the reflector unlink packet and close
-    /// the radio transport so the reflector clears the session
-    /// immediately instead of waiting ~30–60 s for keepalive timeout.
-    /// Called when the app goes to the background and wants no link, so
-    /// the next launch's auto-connect lands cleanly.
-    public func shutdown() async {
-        deactivate()
-        await relay.stop()
-        if reflector.state == .connected {
-            await reflector.disconnect()
-        }
-        if case .connected = transport.state {
-            await transport.disconnect()
-        }
+    /// Neither side waits for the other. Returns when the reflector has
+    /// confirmed the end or had its time for that, and the radio is closed.
+    func prepareToQuit() async {
+        async let link: Void = reflector.disconnect()
+        async let radio: Void = transport.shutDown()
+        _ = await (link, radio)
     }
 
     /// `true` iff the radio is in MMDVM mode and the reflector session
@@ -94,6 +136,7 @@ public final class SessionCoordinator {
     public var chainSummary: String {
         let radioPart: String
         switch transport.state {
+        case _ where transport.mcpStatus.isRunning: radioPart = "Radio being set up"
         case .disconnected:  radioPart = "No radio"
         case .connecting:    radioPart = "Radio connecting"
         case .failed:        radioPart = "Radio failed"
@@ -110,6 +153,7 @@ public final class SessionCoordinator {
         switch reflector.state {
         case .disconnected:   refPart = "no reflector"
         case .connecting:     refPart = "reflector connecting"
+        case .waiting(let next): refPart = "\(next.reflector) again at \(next.time)"
         case .failed:         refPart = "reflector failed"
         case .connected:
             if let r = reflector.connectedReflector {
@@ -124,25 +168,32 @@ public final class SessionCoordinator {
 
     // MARK: - Private
 
-    /// Re-arm `withObservationTracking` around the relay's inputs.
-    /// Each change runs one reconcile and re-arms; `reconcileRelay`
-    /// is idempotent so redundant wakeups are harmless. Observation
-    /// fires once per registration, hence the explicit re-arm after
-    /// every change.
-    private func observePreconditions() {
-        guard preconditionsActive else { return }
+    /// Follow the radio, the link and the relay for as long as the app
+    /// runs. A registration tells of one change only, so each change makes
+    /// the next one.
+    private func followChanges() async {
+        await reconcileRelay()
         withObservationTracking {
             _ = transport.radioMode
             _ = transport.state
             _ = reflector.state
             _ = relay.state
         } onChange: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.preconditionsActive else { return }
-                await self.reconcileRelay()
-                self.observePreconditions()
-            }
+            Task { @MainActor [weak self] in await self?.followChanges() }
         }
+    }
+
+    /// Follow the failures of the radio and of the link, for as long as the
+    /// app runs. The relay can take its time, so this does not wait for it.
+    private func followFailures() {
+        let (radio, link) = withObservationTracking {
+            (transport.state.hasFailed, reflector.state.hasFailed)
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in self?.followFailures() }
+        }
+        let isSeen = appPhase == .active
+        radioAutoConnect.follow(hasFailed: radio, isSeen: isSeen)
+        linkAutoConnect.follow(hasFailed: link, isSeen: isSeen)
     }
 
     /// Compare preconditions (`wantsRelay`) against the relay's
@@ -151,7 +202,7 @@ public final class SessionCoordinator {
     ///
     /// Nothing watches the preconditions while the relay starts or
     /// stops, so this compares again when they have changed meanwhile.
-    func reconcileRelay() async {
+    private func reconcileRelay() async {
         var want: Bool
         repeat {
             want = wantsRelay
@@ -164,5 +215,19 @@ public final class SessionCoordinator {
                 await relay.stop()
             }
         } while want != wantsRelay
+    }
+}
+
+private extension RadioTransportState {
+    /// The radio could not be connected, or not connected again.
+    var hasFailed: Bool {
+        if case .failed = self { true } else { false }
+    }
+}
+
+private extension ReflectorCoordinator.State {
+    /// The link could not be made, or not made again.
+    var hasFailed: Bool {
+        if case .failed = self { true } else { false }
     }
 }

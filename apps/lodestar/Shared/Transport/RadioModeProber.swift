@@ -47,11 +47,7 @@ public struct RadioModeProber {
         try Task.checkCancellation()
 
         let deadline = ContinuousClock.now.advanced(by: timeout)
-        let firstChunk = try await readChunkWithTimeout(
-            transport: transport,
-            maxBytes: 1,
-            deadline: deadline
-        )
+        let firstChunk = try await transport.read(maxBytes: 1, until: deadline)
         try Task.checkCancellation()
         guard let firstChunk, let first = firstChunk.first else {
             // No response at all. Radio either isn't listening, is
@@ -72,8 +68,8 @@ public struct RadioModeProber {
             while ContinuousClock.now < flushDeadline {
                 // `try?` flattens the timeout's nil and an error into
                 // one nil; either way there's nothing left to flush.
-                guard let chunk = try? await readChunkWithTimeout(
-                    transport: transport, maxBytes: 64, deadline: flushDeadline
+                guard let chunk = try? await transport.read(
+                    maxBytes: 64, until: flushDeadline
                 ), !chunk.isEmpty else { break }
                 log.info("radio-mode probe: flushed \(Self.hex(chunk))")
             }
@@ -113,46 +109,19 @@ public struct RadioModeProber {
     private func readOneByte(
         until deadline: ContinuousClock.Instant
     ) async throws -> UInt8? {
-        let chunk = try await readChunkWithTimeout(
-            transport: transport,
-            maxBytes: 1,
-            deadline: deadline
-        )
+        let chunk = try await transport.read(maxBytes: 1, until: deadline)
         try Task.checkCancellation()
-        guard let chunk else {
-            return nil
-        }
-        return chunk.first
+        return chunk?.first
     }
 
     private func drainCatLine(until deadline: ContinuousClock.Instant) async {
         while ContinuousClock.now < deadline {
-            guard let chunk = try? await readChunkWithTimeout(
-                transport: transport,
-                maxBytes: 64,
-                deadline: deadline
+            guard let chunk = try? await transport.read(
+                maxBytes: 64, until: deadline
             ), !chunk.isEmpty else {
                 return
             }
             if chunk.contains(0x0D) { return }
-        }
-    }
-
-    private func readChunkWithTimeout(
-        transport: RadioTransport,
-        maxBytes: Int,
-        deadline: ContinuousClock.Instant
-    ) async throws -> [UInt8]? {
-        try await withThrowingTaskGroup(of: [UInt8]?.self) { group in
-            group.addTask {
-                try await transport.read(maxBytes: maxBytes)
-            }
-            group.addTask {
-                try? await Task.sleep(until: deadline, clock: .continuous)
-                return nil
-            }
-            defer { group.cancelAll() }
-            return try await group.next() ?? nil
         }
     }
 

@@ -8,19 +8,41 @@ import Foundation
 @MainActor
 final class Gate {
     private(set) var isOpen = true
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var waiting: [(id: UUID, call: CheckedContinuation<Void, Never>)] = []
 
     func close() { isOpen = false }
 
     func open() {
         isOpen = true
-        waiting.forEach { $0.resume() }
+        letThrough()
+    }
+
+    /// Those that wait now go on. Later ones wait again.
+    func letThrough() {
+        let calls = waiting.map(\.call)
         waiting = []
+        calls.forEach { $0.resume() }
     }
 
     func pass() async {
         guard !isOpen else { return }
-        await withCheckedContinuation { waiting.append($0) }
+        await withCheckedContinuation { waiting.append((UUID(), $0)) }
+    }
+
+    /// Like `pass()`, but a task that is cancelled goes on at once.
+    func passUnlessCancelled() async {
+        guard !isOpen, !Task.isCancelled else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { waiting.append((id, $0)) }
+        } onCancel: {
+            Task { @MainActor in self.giveUp(id) }
+        }
+    }
+
+    private func giveUp(_ id: UUID) {
+        guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+        waiting.remove(at: index).call.resume()
     }
 }
 
@@ -40,10 +62,10 @@ final class FakeSession: ReflectorSessionProtocol {
 
     /// `disconnect()` returns before the events of the end have come.
     var reportsLate = false
+    /// The reflector does not take the end of a transmission.
+    var refusesEnds = false
     /// The confirmation of the reflector waits here.
     let unlinking = Gate()
-    /// The end of a transmission of the radio waits here.
-    let ending = Gate()
 
     let observer: any ReflectorObserver
 
@@ -81,7 +103,8 @@ final class FakeSession: ReflectorSessionProtocol {
     }
 
     func sendEot(streamId: VoiceStreamId, seq: VoiceSequence) async throws -> String? {
-        await ending.pass()
+        guard !calls.contains(.disconnect) else { throw ReflectorError.AlreadyDisconnected }
+        guard !refusesEnds else { throw FakeNetwork.Unreachable() }
         calls.append(.end(stream: streamId, seq: seq))
         return nil
     }
@@ -102,8 +125,9 @@ final class FakeNetwork {
     var failures = 0
     /// Runs at the start of every attempt.
     var onAttempt: @MainActor () -> Void = {}
-    /// The answer of the reflector waits here. The session exists before.
-    let handshake = Gate()
+    /// The answer of the reflector waits here. The session of a link that
+    /// it accepts exists before.
+    var handshake = Gate()
 
     func connect(
         _ configuration: ReflectorConnectionConfig, _ observer: any ReflectorObserver
@@ -112,6 +136,7 @@ final class FakeNetwork {
         onAttempt()
         guard failures == 0 else {
             failures -= 1
+            await handshake.pass()
             throw Unreachable()
         }
         let session = FakeSession(observer: observer)
@@ -150,24 +175,44 @@ final class FakeAudio: ReflectorAudioOutput {
 final class FakeNotifier: UserNotifier {
     private(set) var told: [String] = []
 
-    func reflectorDisconnected(reason: String) { told.append("disconnected: \(reason)") }
+    /// Runs when a link has broken, before the app tries to link again.
+    var onDisconnect: @MainActor () -> Void = {}
+    /// Runs when the radio is lost, before the app looks for it again.
+    var onRadioLoss: @MainActor () -> Void = {}
+
+    func reflectorDisconnected(reason: String) {
+        told.append("disconnected: \(reason)")
+        onDisconnect()
+    }
     func reflectorReconnected(name: String) { told.append("reconnected: \(name)") }
-    func radioDisconnected() { told.append("radio disconnected") }
+    func reflectorGivenUp(name: String, reason: String) {
+        told.append("given up: \(name), \(reason)")
+    }
+    func radioDisconnected() {
+        told.append("radio disconnected")
+        onRadioLoss()
+    }
     func autoConnectFailed(what: String, reason: String) {
         told.append("\(what) failed: \(reason)")
     }
 }
 
-/// Notes the pauses between attempts. They are over at once, unless the
-/// test closes the gate.
+/// Notes the pauses between attempts, and the trials of new links. They
+/// are over at once, unless the test closes their gate.
 @MainActor
 final class FakePauses {
-    private(set) var asked: [Duration] = []
-    let end = Gate()
+    /// How long a link has to hold that was made again.
+    static let trial = Duration.seconds(90)
 
-    func wait(_ pause: Duration) async {
-        asked.append(pause)
-        await end.pass()
+    private(set) var asked: [Duration] = []
+    /// The end of a pause.
+    let end = Gate()
+    /// The end of a trial.
+    let trialEnd = Gate()
+
+    func wait(_ time: Duration) async {
+        asked.append(time)
+        await (time == Self.trial ? trialEnd : end).passUnlessCancelled()
     }
 }
 
@@ -191,6 +236,13 @@ final class Station {
             wait: pauses.wait
         )
         coordinator.callsign = "W1AW"
+    }
+}
+
+extension ReflectorCoordinator {
+    /// The attempt that follows a pause, if there is a pause now.
+    var nextAttempt: NextAttempt? {
+        if case .waiting(let next) = state { next } else { nil }
     }
 }
 
@@ -261,4 +313,42 @@ func becomesTrue(_ condition: @MainActor () async -> Bool) async -> Bool {
 @MainActor
 func settle() async {
     try? await Task.sleep(for: .milliseconds(50))
+}
+
+/// A call that runs beside the test. The test asks whether it has returned,
+/// and never waits for it.
+@MainActor
+final class Call {
+    private(set) var hasReturned = false
+
+    init(_ work: @escaping @MainActor @Sendable () async -> Void) {
+        Task {
+            await work()
+            hasReturned = true
+        }
+    }
+}
+
+/// A task had no result within the limit of the test.
+struct Late: Error {}
+
+extension Task where Failure == any Error {
+    /// The result of the task. Throws `Late` if there is none within `limit`,
+    /// so that a test does not wait for a task that never ends.
+    func value(within limit: Duration) async throws -> Success {
+        let (results, continuation) = AsyncStream.makeStream(
+            of: Result<Success, any Error>.self
+        )
+        Task<Void, Never> {
+            continuation.yield(await result)
+            continuation.finish()
+        }
+        let end = Task<Void, Never> {
+            try? await Task<Never, Never>.sleep(for: limit)
+            continuation.finish()
+        }
+        defer { end.cancel() }
+        for await result in results { return try result.get() }
+        throw Late()
+    }
 }

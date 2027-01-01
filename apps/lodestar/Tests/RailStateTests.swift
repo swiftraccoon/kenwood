@@ -93,13 +93,23 @@ final class RailStateTests: XCTestCase {
         XCTAssertTrue(s.showsMcpCard)
     }
 
-    // In-flight MCP flow keeps the card visible regardless of mode.
-    func testMcpRunningShowsMcpCard() {
-        var i = healthy()
-        i.mcpStatus = .running("writing menu 650")
-        let s = RailState.derive(i)
-        XCTAssertTrue(s.showsMcpCard)
-        XCTAssertEqual(s.chain, .expanded)
+    // The radio is not connected during the set-up, nor after a failure. The
+    // card says what happens and what to do.
+    func testSetUpShowsMcpCardWithoutAConnectedRadio() {
+        for (transport, status) in [
+            (.disconnected, .running("Setting the menus.")),
+            (.connecting, .running("The radio restarts.")),
+            (.disconnected, .failed("Switch the radio off and on.")),
+        ] as [(RadioTransportState, TransportCoordinator.McpStatus)] {
+            var i = healthy()
+            i.transport = transport
+            i.radioMode = .unknown
+            i.relay = .stopped
+            i.mcpStatus = status
+            let s = RailState.derive(i)
+            XCTAssertTrue(s.showsMcpCard, "\(transport) \(status)")
+            XCTAssertEqual(s.chain, .expanded, "\(transport) \(status)")
+        }
     }
 
     // Spec §4 precedence: any failure expands the chain…
@@ -113,6 +123,20 @@ final class RailStateTests: XCTestCase {
     func testReflectorFailureExpandsChain() {
         var i = healthy()
         i.reflector = .failed("auth rejected")
+        i.relay = .stopped
+        let s = RailState.derive(i)
+        XCTAssertEqual(s.chain, .expanded)
+        XCTAssertTrue(s.mapDimmed)
+    }
+
+    // The expanded chain says when the next attempt to link begins.
+    func testAPauseBetweenAttemptsExpandsChain() {
+        var i = healthy()
+        let now = Date()
+        i.reflector = .waiting(ReflectorCoordinator.NextAttempt(
+            reflector: "REF900", reason: "network failed", pause: now...(now + 5),
+            number: 1, count: 3
+        ))
         i.relay = .stopped
         let s = RailState.derive(i)
         XCTAssertEqual(s.chain, .expanded)

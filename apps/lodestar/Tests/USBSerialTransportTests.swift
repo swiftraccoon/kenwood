@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
+import IOKit
 import XCTest
 @testable import Lodestar
 
@@ -18,6 +19,10 @@ final class MockUSBSerialLink: USBSerialLink, @unchecked Sendable {
     /// When true, `armDoorbell` throws, simulating a user-client call
     /// failing right after a successful `open()`.
     var failArmDoorbell = false
+    /// So many calls of `drain` succeed, and all after them fail with
+    /// `drainError`.
+    var drainsLeft = Int.max
+    var drainError: Int32 = -1
     private(set) var writes: [[UInt8]] = []
     private(set) var closeCount = 0
 
@@ -53,6 +58,8 @@ final class MockUSBSerialLink: USBSerialLink, @unchecked Sendable {
     func drain(maxBytes: Int) throws -> [UInt8] {
         lock.lock(); defer { lock.unlock() }
         guard opened else { throw USBLinkError.notOpen }
+        guard drainsLeft > 0 else { throw USBLinkError.callFailed(kern: drainError) }
+        drainsLeft -= 1
         let n = min(maxBytes, buffered.count)
         let chunk = Array(buffered.prefix(n))
         buffered.removeFirst(n)
@@ -85,6 +92,16 @@ final class MockUSBSerialLink: USBSerialLink, @unchecked Sendable {
         if wasEmpty { doorbell = nil }
         lock.unlock()
         bell?(true)
+    }
+
+    /// Simulate the end of the driver while it still holds `bytes`.
+    func driverEnds(holding bytes: [UInt8]) {
+        lock.lock()
+        buffered.append(contentsOf: bytes)
+        let bell = doorbell
+        doorbell = nil
+        lock.unlock()
+        bell?(false)
     }
 
     /// Simulate USB unplug: doorbell fires false, later calls fail.
@@ -190,6 +207,34 @@ final class USBSerialTransportTests: XCTestCase {
         XCTAssertEqual(state, .disconnected)
     }
 
+    /// A read that waits gets the bytes from before the end of the link, and
+    /// the next one learns of the end.
+    private func assertDelivers(
+        _ bytes: [UInt8], when linkEnds: (MockUSBSerialLink) -> Void
+    ) async throws {
+        let link = MockUSBSerialLink()
+        let t = USBSerialTransport(link: link)
+        try await t.open()
+        let read = Task { try await t.read(maxBytes: 64) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        linkEnds(link)
+        let got = try await read.value(within: .seconds(2))
+        XCTAssertEqual(got, bytes)
+        let end = try await t.read(maxBytes: 64, until: .now.advanced(by: .seconds(2)))
+        XCTAssertEqual(end, [])
+    }
+
+    func testBytesBeforeAFailingDrainAreDelivered() async throws {
+        try await assertDelivers([0x41, 0x42]) { link in
+            link.drainsLeft = 1
+            link.radioSends([0x41, 0x42])
+        }
+    }
+
+    func testBytesThatTheDriverHoldsAtItsEndAreDelivered() async throws {
+        try await assertDelivers([0x41, 0x42]) { $0.driverEnds(holding: [0x41, 0x42]) }
+    }
+
     func testCloseResumesParkedReadsEmpty() async throws {
         let link = MockUSBSerialLink()
         let t = USBSerialTransport(link: link)
@@ -230,7 +275,7 @@ final class USBSerialTransportTests: XCTestCase {
         link.radioSends([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
         let head = try await first
         XCTAssertEqual(head, [1, 2, 3, 4], "parked read must honor its maxBytes")
-        let rest = try await t.read(maxBytes: 64)
+        let rest = try await t.collect(6)
         XCTAssertEqual(rest, [5, 6, 7, 8, 9, 10], "remainder stays buffered")
     }
 
@@ -252,10 +297,70 @@ final class USBSerialTransportTests: XCTestCase {
         try await t.open()
         let big = [UInt8](repeating: 0x55, count: 10_000)
         link.radioSends(big)
-        var got: [UInt8] = []
-        while got.count < big.count {
-            got += try await t.read(maxBytes: 4096)
-        }
+        let got = try await t.collect(big.count)
         XCTAssertEqual(got, big)
+    }
+
+    /// The service of a driver that has given up the radio is still there.
+    func testADriverThatHasGivenUpTheRadioSaysWhatToDo() async {
+        let link = MockUSBSerialLink()
+        link.drainsLeft = 0
+        link.drainError = kIOReturnNotAttached
+        let t = USBSerialTransport(link: link)
+        do {
+            try await t.open()
+            XCTFail("open() should throw when the driver has no radio")
+        } catch {
+            XCTAssertEqual(
+                error.displayMessage,
+                "The USB connection to the radio has failed. "
+                    + "Unplug the radio and plug it in again."
+            )
+        }
+    }
+
+    func testErrorsHaveTheNamesOfIOKit() {
+        let names: [(IOReturn, String)] = [
+            (kIOReturnNoResources, "kIOReturnNoResources"),
+            (kIOReturnNoDevice, "kIOReturnNoDevice"),
+            (kIOReturnBadArgument, "kIOReturnBadArgument"),
+            (kIOReturnNotOpen, "kIOReturnNotOpen"),
+            (kIOReturnTimeout, "kIOReturnTimeout"),
+            (kIOReturnNotAttached, "kIOReturnNotAttached"),
+            (kIOReturnNotPermitted, "kIOReturnNotPermitted"),
+            (kIOReturnAborted, "kIOReturnAborted"),
+        ]
+        for (code, name) in names { XCTAssertEqual(kernReturnString(code), name) }
+    }
+}
+
+/// The driver rings a doorbell by its number.
+final class DoorbellsTests: XCTestCase {
+    func testADoorbellRingsOnlyOnce() {
+        let doorbells = Doorbells()
+        let other = expectation(description: "the other doorbell rings")
+        other.isInverted = true
+        _ = doorbells.add { _ in other.fulfill() }
+        let rang = expectation(description: "the doorbell rings")
+        let number = doorbells.add { dataAvailable in
+            XCTAssertTrue(dataAvailable)
+            rang.fulfill()
+        }
+        // Before the call that arms it returns, again, and after its removal.
+        doorbells.ring(number, dataAvailable: true)
+        doorbells.ring(number, dataAvailable: true)
+        doorbells.remove(number)
+        doorbells.ring(number, dataAvailable: false)
+        wait(for: [rang, other], timeout: 0.1)
+    }
+
+    func testARemovedDoorbellStaysSilent() {
+        let doorbells = Doorbells()
+        let rang = expectation(description: "the doorbell rings")
+        rang.isInverted = true
+        let number = doorbells.add { _ in rang.fulfill() }
+        doorbells.remove(number)
+        doorbells.ring(number, dataAvailable: true)
+        wait(for: [rang], timeout: 0.1)
     }
 }

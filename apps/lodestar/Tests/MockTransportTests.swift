@@ -4,6 +4,23 @@
 import XCTest
 @testable import Lodestar
 
+/// Holds back the first piece that comes from the helper, and no other.
+@MainActor
+private final class FirstPiece {
+    private let gate = Gate()
+    private(set) var hasCome = false
+
+    init() { gate.close() }
+
+    func pass() async {
+        guard !hasCome else { return }
+        hasCome = true
+        await gate.pass()
+    }
+
+    func letGo() { gate.open() }
+}
+
 final class MockTransportTests: XCTestCase {
     #if DEBUG && os(macOS)
     func testBluetoothHelperReadyEchoAndRawPipe() throws {
@@ -177,13 +194,55 @@ final class MockTransportTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(20))
         cancelledRead.cancel()
-        let cancelledResult = try await cancelledRead.value
+        let cancelledResult = try await cancelledRead.value(within: .seconds(2))
         XCTAssertEqual(cancelledResult, [])
 
         let payload = Array("FV\r".utf8)
         try await transport.write(payload)
-        let preserved = try await transport.read(maxBytes: 64)
+        let preserved = try await transport.collect(payload.count)
         XCTAssertEqual(preserved, payload)
+        await transport.close()
+    }
+
+    /// An open transport to which `bytes` have come. It takes them when `first`
+    /// lets go. What comes later could pass them until then.
+    @MainActor
+    private func openTransport(
+        with bytes: [UInt8], heldBy first: FirstPiece
+    ) async throws -> IOBluetoothTransport {
+        let transport = IOBluetoothTransport.helperTestTransport(
+            beforeEachPiece: { await first.pass() }
+        )
+        try await transport.open()
+        try await transport.write(bytes)
+        let hasCome = await becomesTrue { first.hasCome }
+        XCTAssertTrue(hasCome)
+        return transport
+    }
+
+    @MainActor
+    func testBluetoothKeepsTheOrderOfTheBytes() async throws {
+        let first = FirstPiece()
+        let transport = try await openTransport(with: [1, 2, 3, 4], heldBy: first)
+        try await transport.write([5, 6, 7, 8])
+        await settle()
+        first.letGo()
+        let received = try await transport.collect(8)
+        XCTAssertEqual(received, [1, 2, 3, 4, 5, 6, 7, 8])
+        await transport.close()
+    }
+
+    @MainActor
+    func testBluetoothDeliversWhatCameBeforeTheEnd() async throws {
+        let first = FirstPiece()
+        let transport = try await openTransport(with: [1, 2, 3, 4], heldBy: first)
+        await transport.endHelperInputForTesting()
+        await settle()
+        first.letGo()
+        let received = try await transport.collect(4)
+        XCTAssertEqual(received, [1, 2, 3, 4])
+        let end = try await transport.read(maxBytes: 1, until: .now.advanced(by: .seconds(2)))
+        XCTAssertEqual(end, [], "a reader must learn of the end")
         await transport.close()
     }
 
@@ -258,9 +317,29 @@ final class MockTransportTests: XCTestCase {
         await mock.push([0x10, 0x20, 0x30])
 
         let firstChunk = try await first.value
-        let remainder = try await mock.read(maxBytes: 8)
+        let remainder = try await mock.collect(2)
         XCTAssertEqual(firstChunk, [0x10])
         XCTAssertEqual(remainder, [0x20, 0x30])
+    }
+
+    /// Takes a byte at the moment in which its reader is cancelled.
+    private struct LateTransport: RadioTransport {
+        let device: BluetoothDevice = .mockTHD75
+        let pcOutputInterface: PcOutputInterface = .bluetooth
+        var state: RadioTransportState { get async { .connected } }
+        var stateStream: AsyncStream<RadioTransportState> { AsyncStream { $0.finish() } }
+        func open() async throws {}
+        func close() async {}
+        func write(_ bytes: [UInt8]) async throws {}
+        func read(maxBytes: Int) async throws -> [UInt8] {
+            try? await Task.sleep(for: .seconds(60))
+            return [0x06]
+        }
+    }
+
+    func testAByteThatComesAtTheDeadlineIsNotLost() async throws {
+        let late = try await LateTransport().read(maxBytes: 1, until: .now)
+        XCTAssertEqual(late, [0x06])
     }
 
     func testCancellingOneParkedReadDoesNotResumeItsSibling() async throws {
@@ -330,7 +409,7 @@ final class MockTransportTests: XCTestCase {
         )
 
         let mode = try await RadioModeProber(transport: mock).probe()
-        let unread = try await mock.read(maxBytes: following.count)
+        let unread = try await mock.collect(following.count)
 
         XCTAssertEqual(mode, .mmdvm)
         XCTAssertEqual(unread, following)
@@ -657,14 +736,20 @@ final class McpSessionTests: XCTestCase {
             XCTFail("second page failure must not report success")
         } catch let error as McpOrchestratorError {
             guard case .terminalSettingsUpdateFailed(
-                _, let possiblyWrittenPages, let verifiedWrittenPages
+                _, let possiblyWritten, let verified, let radio
             ) = error else {
                 return XCTFail("expected structured terminal update error, got \(error)")
             }
-            XCTAssertEqual(possiblyWrittenPages, [interfacePage, modePage])
-            XCTAssertEqual(verifiedWrittenPages, [interfacePage])
-            XCTAssertTrue(error.localizedDescription.contains("0x10, 0x1C"))
-            XCTAssertTrue(error.localizedDescription.contains("power-cycle"))
+            XCTAssertEqual(possiblyWritten, [.dvGateway, .dvGatewayMode])
+            XCTAssertEqual(verified, [.dvGateway])
+            XCTAssertEqual(radio, .mayBeProgramming)
+            let text = error.localizedDescription
+            for part in [
+                "Menu 985 (DV Gateway) is changed.", "Menu 650 (DV Gateway Mode) may be changed.",
+                "PROG MCP", "switch it off and on",
+            ] {
+                XCTAssertTrue(text.contains(part), text)
+            }
         }
         await assertClosedWithoutExit(session, over: mock)
     }
@@ -744,8 +829,10 @@ final class McpSessionTests: XCTestCase {
         do {
             try await entry.value
             XCTFail("cancelled settling must not leave a usable session")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("power-cycle"))
+        } catch let error as McpOrchestratorError {
+            guard case .entryUnconfirmed = error else {
+                return XCTFail("unexpected error \(error)")
+            }
         }
         await assertClosedWithoutExit(session, over: mock)
     }
@@ -766,7 +853,6 @@ final class McpSessionTests: XCTestCase {
                     XCTFail("unexpected error \(error)")
                     continue
                 }
-                XCTAssertTrue(error.localizedDescription.contains("power-cycle"))
             }
             await assertClosedWithoutExit(session, over: mock)
             let written = await mock.writtenBytes()
@@ -951,10 +1037,6 @@ final class McpSessionTests: XCTestCase {
             1,
             "an ambiguous or rejected E must never be resent"
         )
-        XCTAssertTrue(
-            McpOrchestratorError.badExitAck(actual: 0x15)
-                .localizedDescription.contains("power-cycle")
-        )
     }
 
     func testReadPageRejectsStaleEchoThenDrainsAndRetriesOnce() async throws {
@@ -1047,8 +1129,10 @@ final class McpSessionTests: XCTestCase {
         do {
             _ = try await session.readPage(page)
             XCTFail("partial W frame must fail")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("power-cycle"))
+        } catch let error as McpOrchestratorError {
+            guard case .pageExchangeUnconfirmed = error else {
+                return XCTFail("unexpected error \(error)")
+            }
         }
 
         let writes = await mock.writtenBytes()
@@ -1077,8 +1161,10 @@ final class McpSessionTests: XCTestCase {
         do {
             _ = try await session.readPage(page)
             XCTFail("malformed W frame must fail")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("power-cycle"))
+        } catch let error as McpOrchestratorError {
+            guard case .pageExchangeUnconfirmed = error else {
+                return XCTFail("unexpected error \(error)")
+            }
         }
 
         let writes = await mock.writtenBytes()
@@ -1103,8 +1189,10 @@ final class McpSessionTests: XCTestCase {
         do {
             _ = try await session.readPage(0x001C)
             XCTFail("unacknowledged retry must fail")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("power-cycle"))
+        } catch let error as McpOrchestratorError {
+            guard case .pageExchangeUnconfirmed = error else {
+                return XCTFail("unexpected error \(error)")
+            }
         }
         let writes = await mock.writtenBytes()
         XCTAssertEqual(Array(writes.suffix(4)), [request, [0x06], request, [0x06]])

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// App entry point. On macOS the app additionally registers:
 ///   * a `Settings` scene (⌘, opens the tabbed preferences window),
@@ -21,6 +24,10 @@ struct LodestarApp: App {
     @State private var session: SessionCoordinator
     @State private var directory: ReflectorDirectoryStore
 
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor private var quitDelegate: QuitDelegate
+    #endif
+
     init() {
         // Install the Rust → os_log bridge BEFORE any FFI call so
         // the first tokio runtime spin-up + reflector connect events
@@ -34,11 +41,22 @@ struct LodestarApp: App {
         let transport = TransportCoordinator()
         let reflector = ReflectorCoordinator()
         let session = SessionCoordinator(transport: transport, reflector: reflector)
-        session.activate()
+        session.autoConnect()
         _transport = State(initialValue: transport)
         _reflector = State(initialValue: reflector)
         _session = State(initialValue: session)
         _directory = State(initialValue: ReflectorDirectoryStore())
+        #if os(macOS)
+        quitDelegate.attach(to: session)
+        #else
+        // The user swipes the app away. The system waits for this for about
+        // five seconds.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification, object: nil, queue: nil
+        ) { _ in
+            MainActor.assumeIsolated { transport.endUpdateNow() }
+        }
+        #endif
     }
 
     var body: some Scene {

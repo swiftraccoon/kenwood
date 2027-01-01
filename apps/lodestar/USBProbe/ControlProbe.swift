@@ -288,12 +288,12 @@ enum ControlProbe {
     /// console reads without a lookup table.
     private static func returnName(_ kr: Int32) -> String {
         switch UInt32(bitPattern: kr) {
-        case 0xe000_02e2: "(kIOReturnNotPermitted)"
-        case 0xe000_02c0: "(kIOReturnUnsupported)"
-        case 0xe000_02d5: "(kIOReturnNoResources)"
-        case 0xe000_02c7: "(kIOReturnNoDevice)"
-        case 0xe000_02d4: "(kIOReturnNotPrivileged)"
         case 0xe000_02bc: "(kIOReturnError)"
+        case 0xe000_02be: "(kIOReturnNoResources)"
+        case 0xe000_02c0: "(kIOReturnNoDevice)"
+        case 0xe000_02c1: "(kIOReturnNotPrivileged)"
+        case 0xe000_02c7: "(kIOReturnUnsupported)"
+        case 0xe000_02e2: "(kIOReturnNotPermitted)"
         default: ""
         }
     }

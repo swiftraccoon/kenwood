@@ -27,11 +27,11 @@ enum AppRoute: String, CaseIterable, Hashable, Identifiable {
 }
 
 struct LodestarShell: View {
-    @Environment(TransportCoordinator.self) private var transport
-    @Environment(ReflectorCoordinator.self) private var reflector
     @Environment(SessionCoordinator.self) private var session
     @State private var route: AppRoute = .session
 
+    /// Tells this window from the others of the app.
+    @State private var window = UUID()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -43,48 +43,7 @@ struct LodestarShell: View {
             #endif
         }
         .onChange(of: scenePhase) { _, phase in
-            switch phase {
-            case .background:
-                // A linked app stays alive in the background: the
-                // running audio pipeline (UIBackgroundModes: audio)
-                // holds the process open, and with it the reflector
-                // UDP session and the USB user client, so the relay
-                // keeps relaying with the screen off. So does an app
-                // that makes a broken link again. Only an idle app (no
-                // reflector link) shuts down and suspends normally;
-                // without the graceful unlink, reflectors hold the
-                // stale session for 30–60 s and the next launch's
-                // auto-connect gets rejected.
-                if !reflector.wantsLink {
-                    Task { @MainActor in
-                        #if os(iOS)
-                        // USB user-client connections don't survive
-                        // app suspension, so tear down first and the
-                        // dext isn't left holding a doorbell for a
-                        // frozen process.
-                        await transport.handleScenePhaseBackground()
-                        #endif
-                        await session.shutdown()
-                    }
-                }
-            case .active:
-                // Both calls self-guard: activate() is idempotent,
-                // and the transport only reconnects if backgrounding
-                // actually tore a live link down.
-                session.activate()
-                #if os(iOS)
-                Task { @MainActor in
-                    // Rescan (radio may have been plugged in while
-                    // suspended) and restore the pre-background link.
-                    await transport.handleScenePhaseActive()
-                }
-                #endif
-            default:
-                // .inactive is transient: Notification Center pulls,
-                // incoming-call UI, the app switcher. Tearing down
-                // here killed live sessions on trivial interruptions.
-                break
-            }
+            session.window(window, changedTo: phase)
         }
     }
 

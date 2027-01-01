@@ -30,6 +30,7 @@ struct MenuBarExtraContent: View {
             NotificationCenter.default.post(name: .lodestarShowDevicePicker, object: nil)
         }
         .keyboardShortcut("k")
+        .disabled(transport.mcpStatus.isRunning)
 
         Divider()
 
@@ -55,7 +56,9 @@ struct MenuBarExtraContent: View {
         Divider()
 
         Button("Quit Lodestar") {
-            NSApplication.shared.terminate(nil)
+            // From the run loop: if a task called this, no other one would
+            // run while AppKit waits for `QuitDelegate`.
+            NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
         }
         .keyboardShortcut("q")
     }
@@ -67,6 +70,7 @@ struct MenuBarExtraContent: View {
 
     private var radioText: String {
         switch transport.state {
+        case _ where transport.mcpStatus.isRunning: return "Setting up radio…"
         case .disconnected: return "No radio"
         case .connecting:   return "Radio connecting…"
         case .failed:       return "Radio failed"
@@ -78,6 +82,7 @@ struct MenuBarExtraContent: View {
         switch reflector.state {
         case .disconnected: return "no reflector"
         case .connecting:   return "linking…"
+        case .waiting(let next): return "\(next.reflector) again at \(next.time)"
         case .failed:       return "link failed"
         case .connected:
             if let r = reflector.connectedReflector {

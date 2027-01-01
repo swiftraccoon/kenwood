@@ -77,7 +77,7 @@ private struct ConnectionsTab: View {
 
     var body: some View {
         Form {
-            Section("Auto-connect on launch") {
+            Section("Auto-connect when Lodestar opens") {
                 Toggle("Radio", isOn: $transport.autoConnectRadio)
                 if let name = transport.rememberedRadioName {
                     LabeledContent("Last used") {

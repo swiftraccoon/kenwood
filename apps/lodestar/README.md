@@ -31,13 +31,18 @@ M-series chip.
 | iPad | USB-C | Turn on the driver under Settings > General > Drivers, then use a cable that carries data. |
 | iPhone | none | iOS 27.3 found the radio but gave the app no serial connection. |
 
-Choose the radio and link a reflector. In Reflector Terminal mode the relay
-starts by itself. In another mode Lodestar reads and changes the radio's
-settings, without a key press on the radio.
+Choose the radio and link a reflector. In Reflector Terminal Mode the relay
+starts by itself. In another mode choose *Enable Terminal Mode*. Lodestar then
+sets Menu 985 (DV Gateway) and Menu 650 (DV Gateway Mode) for you. The radio
+shows `PROG MCP` meanwhile and restarts. Leave it on until Lodestar has
+connected to it again.
 
 If the link to the reflector breaks, Lodestar tries three times to make it
-again, after pauses of 5, 15 and 45 seconds. *Disconnect Reflector* or another
-choice ends the attempts.
+again, after pauses of 5, 15 and 45 seconds. The window shows why the link is
+gone and when the next attempt begins. A new link counts when it has held for 90
+seconds; if it breaks before that, the attempt has failed. A notification says
+when the link is back, or that Lodestar has given up. *Disconnect Reflector* or
+another choice ends the attempts.
 
 ## The screen
 
@@ -53,11 +58,23 @@ callsign, message, coordinates and Maps. A long press, or a right click on a
 Mac, opens the same actions as a menu. Radio diagnostics are in the inspector,
 which the toolbar shows and hides.
 
-## In the background on an iPad
+## In the background
 
-While a reflector is linked, sound and the USB relay go on with the screen off
-or another app in front, which uses more battery. This also holds while a broken
-link is made again. Without a link the app suspends.
+While a reflector is linked or a link is being made, sound and relay go on with
+another app in front, on an iPad also with the screen off, which uses more
+battery. Without a link, also after the last attempt has failed, the app closes
+the connection to the radio, and an iPad suspends the app. When you come back,
+the app connects the radio again.
+
+Auto-connect, which the settings turn on for the radio and for the reflector,
+runs at the start of the app and when it comes back from the background without
+a link. If only one of the two has failed while you were away, it runs for that
+one. A link that you have ended stays ended.
+
+On a Mac, *Quit Lodestar* first ends the link and closes the radio. It takes at
+most 2 seconds. During *Enable Terminal Mode* it also waits until the radio has
+left programming mode, which takes a few seconds. An iPad waits for that too
+before it suspends the app, and the set-up goes on when you come back.
 
 ## Bluetooth on a Mac
 

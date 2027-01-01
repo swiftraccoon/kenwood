@@ -105,7 +105,7 @@ final class TransportCoordinatorTests: XCTestCase {
         guard case .failed(let message) = coordinator.state else {
             return XCTFail("wrong model must fail connection")
         }
-        XCTAssertTrue(message.contains("not exact model TH-D75"), message)
+        XCTAssertTrue(message.contains("NOT-A-TH-D75, not a TH-D75"), message)
     }
 
     func testPickerCancellationPreventsStaleOpenFromPublishingConnection() async throws {
@@ -495,6 +495,108 @@ final class TransportCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.relayTransport)
     }
 
+    func testASecondCallInTheBackgroundDoesNotForgetTheRadio() async throws {
+        let coordinator = TransportCoordinator(notifier: notifier)
+        let radio = MockRadioTransport()
+        coordinator.transportFactory = { _ in radio }
+        coordinator.select(.mockTHD75)
+        await radio.script(response: mmdvmVersionResponse(), for: [0xE0, 0x03, 0x00])
+        await coordinator.connect()
+        XCTAssertEqual(coordinator.state, .connected)
+
+        await coordinator.handleScenePhaseBackground()
+        await coordinator.handleScenePhaseBackground()
+        XCTAssertEqual(coordinator.state, .disconnected)
+        await coordinator.handleScenePhaseActive()
+        XCTAssertEqual(coordinator.state, .connected)
+    }
+
+    func testAReturnWaitsUntilTheRadioIsClosed() async {
+        let closing = Gate()
+        let coordinator = await TransportCoordinator.connected(to: SlowRadio(closing: closing))
+        let next = SlowRadio()
+        await next.answerOnce()
+        var attempts = 0
+        coordinator.transportFactory = { _ in
+            attempts += 1
+            return next
+        }
+        closing.close()
+        let background = Task { await coordinator.handleScenePhaseBackground() }
+        await settle()
+        await coordinator.handleScenePhaseActive()
+        XCTAssertEqual(attempts, 0, "the radio takes one connection at a time")
+
+        closing.open()
+        await background.value
+        let isBack = await becomesTrue { coordinator.state == .connected }
+        XCTAssertTrue(isBack)
+        XCTAssertEqual(attempts, 1)
+    }
+
+    /// A coordinator with a radio that is lost when the test closes the
+    /// first connection. `next` makes the ones after it.
+    private func coordinatorWithARadio(
+        _ first: MockRadioTransport, next: @escaping @MainActor () -> RadioTransport
+    ) async -> TransportCoordinator {
+        let coordinator = TransportCoordinator(notifier: notifier)
+        coordinator.transportFactory = { _ in first }
+        coordinator.select(.mockTHD75)
+        await first.script(response: mmdvmVersionResponse(), for: [0xE0, 0x03, 0x00])
+        await coordinator.connect()
+        XCTAssertEqual(coordinator.state, .connected)
+        coordinator.transportFactory = { _ in next() }
+        return coordinator
+    }
+
+    func testALostRadioIsNotLookedForInTheBackground() async throws {
+        let first = MockRadioTransport()
+        let second = MockRadioTransport()
+        await second.script(response: mmdvmVersionResponse(), for: [0xE0, 0x03, 0x00])
+        var attempts = 0
+        let coordinator = await coordinatorWithARadio(first) {
+            attempts += 1
+            return second
+        }
+        coordinator.reconnectDelaysNs = [20_000_000, 20_000_000]
+        var background: Task<Void, Never>?
+        notifier.onRadioLoss = {
+            // This runs before the first pause begins.
+            background = Task { await coordinator.handleScenePhaseBackground() }
+        }
+        await first.simulateUnexpectedClose()
+        let isLost = await becomesTrue { background != nil }
+        XCTAssertTrue(isLost)
+        await background?.value
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(attempts, 0)
+
+        await coordinator.handleScenePhaseActive()
+        XCTAssertEqual(attempts, 1, "the app looks for it when the user is back")
+        XCTAssertEqual(coordinator.state, .connected)
+    }
+
+    func testARadioThatWasGivenUpIsNotLookedForAtTheReturn() async {
+        let first = MockRadioTransport()
+        var attempts = 0
+        let coordinator = await coordinatorWithARadio(first) {
+            attempts += 1
+            return FailingTransport()
+        }
+        coordinator.reconnectDelaysNs = [1_000_000, 1_000_000]
+        await first.simulateUnexpectedClose()
+        let isOver = await becomesTrue { attempts == 2 }
+        XCTAssertTrue(isOver)
+        await settle()
+
+        await coordinator.handleScenePhaseBackground()
+        await coordinator.handleScenePhaseActive()
+        XCTAssertEqual(attempts, 2)
+        guard case .failed = coordinator.state else {
+            return XCTFail("the reason stays, got \(coordinator.state)")
+        }
+    }
+
     func testMcpQualificationFailureKeepsProvenCatTransportConnected() async throws {
         let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport()
@@ -509,6 +611,8 @@ final class TransportCoordinatorTests: XCTestCase {
             response: Array("FV 1.04\r".utf8),
             for: Array("FV\r".utf8)
         )
+        // As with a user, the app waits for news of the connection by now.
+        await settle()
 
         await coordinator.enableReflectorTerminalMode()
 
@@ -520,6 +624,64 @@ final class TransportCoordinatorTests: XCTestCase {
         XCTAssertTrue(message.contains("firmware 1.04"))
         let writes = await mock.writtenBytes()
         XCTAssertFalse(writes.contains(Array(buildEnterCmd())))
+
+        // The app still follows this connection.
+        coordinator.reconnectDelaysNs = []
+        await mock.simulateUnexpectedClose()
+        let isLost = await becomesTrue { coordinator.relayTransport == nil }
+        XCTAssertTrue(isLost)
+        XCTAssertEqual(coordinator.state, .disconnected)
+        XCTAssertEqual(notifier.told, ["radio disconnected"])
+    }
+
+    func testDisconnectClosesTheRadioThatTheAppAsksForItsMode() async {
+        let radio = SlowRadio()
+        let coordinator = await TransportCoordinator.connected(to: radio)
+        // The radio does not answer, and the question takes 2 seconds.
+        let question = Call { await coordinator.probeRadioMode() }
+        let isAsking = await becomesTrue { coordinator.isProbingMode }
+        XCTAssertTrue(isAsking)
+
+        await coordinator.disconnect()
+        let connection = await radio.state
+        XCTAssertEqual(connection, .disconnected)
+        XCTAssertEqual(coordinator.state, .disconnected)
+        let isOver = await becomesTrue { question.hasReturned }
+        XCTAssertTrue(isOver)
+        XCTAssertEqual(coordinator.radioMode, .unknown, "nobody has a radio now")
+        XCTAssertNil(coordinator.lastProbeErrorText)
+    }
+
+    func testQuitClosesTheRadioThatTheUserAsksForItsModel() async {
+        let radio = SlowRadio()
+        let coordinator = await TransportCoordinator.connected(to: radio)
+        await radio.line.script(response: [], for: Array("ID\r".utf8))
+        let question = Call { await coordinator.sendIdentify() }
+        let isAsking = await becomesTrue { coordinator.isBusy }
+        XCTAssertTrue(isAsking)
+
+        await coordinator.shutDown()
+        let connection = await radio.state
+        XCTAssertEqual(connection, .disconnected)
+        let isOver = await becomesTrue { question.hasReturned }
+        XCTAssertTrue(isOver)
+        XCTAssertEqual(coordinator.lastResponseText, "", "a closed radio has no answer")
+
+        await coordinator.connect()
+        XCTAssertEqual(coordinator.state, .disconnected, "the app begins nothing new")
+    }
+
+    /// A radio in Terminal Mode is silent, over Bluetooth as over USB. No menu
+    /// for USB has to do with it.
+    func testASilentRadioSaysWhatToCheck() async {
+        let radio = SlowRadio()
+        let coordinator = await TransportCoordinator.connected(to: radio)
+        await radio.line.script(response: [], for: Array("ID\r".utf8))
+        await coordinator.sendIdentify()
+        let text = coordinator.lastResponseText
+        XCTAssertTrue(text.contains("did not answer"), text)
+        XCTAssertTrue(text.contains("TERM"), text)
+        XCTAssertFalse(text.contains("Menu"), text)
     }
 
     func testMcpRefusesToStartWhileIdentifyOwnsParkedRead() async throws {
@@ -793,25 +955,14 @@ final class TransportCoordinatorTests: XCTestCase {
         guard case .failed(let message) = coordinator.mcpStatus else {
             return XCTFail("expected failed MCP status, got \(coordinator.mcpStatus)")
         }
-        XCTAssertTrue(message.contains("power-cycle"), message)
+        XCTAssertTrue(message.contains("PROG MCP"), message)
+        XCTAssertTrue(message.contains("switch it off and on"), message)
         let writes = await mock.writtenBytes()
         XCTAssertEqual(
             writes.filter { $0 == [UInt8(ascii: "E")] }.count,
             1,
             "coordinator must not retry an ambiguous exit"
         )
-    }
-
-    /// Mock whose open() always throws, for failure-path tests.
-    private struct FailingTransport: RadioTransport {
-        let device: BluetoothDevice = .mockTHD75
-        let pcOutputInterface: PcOutputInterface = .bluetooth
-        var state: RadioTransportState { get async { .failed(message: "boom") } }
-        var stateStream: AsyncStream<RadioTransportState> { AsyncStream { $0.finish() } }
-        func open() async throws { throw RadioTransportError.openFailed(reason: "boom") }
-        func close() async {}
-        func write(_ bytes: [UInt8]) async throws { throw RadioTransportError.notConnected }
-        func read(maxBytes: Int) async throws -> [UInt8] { throw RadioTransportError.notConnected }
     }
 
     func testConnectFailureReleasesTransport() async throws {

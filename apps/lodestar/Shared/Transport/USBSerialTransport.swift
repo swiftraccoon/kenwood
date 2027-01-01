@@ -178,13 +178,14 @@ public actor USBSerialTransport: RadioTransport {
         }
     }
 
+    /// What was drained before an error is delivered too.
     private func drainAll() throws {
+        defer { deliverToParkedReads() }
         while true {
             let chunk = try link.drain(maxBytes: 4096)
             if chunk.isEmpty { break }
             buffer.append(contentsOf: chunk)
         }
-        deliverToParkedReads()
     }
 
     private func deliverToParkedReads() {
@@ -205,8 +206,10 @@ public actor USBSerialTransport: RadioTransport {
         reader.continuation.resume(returning: [])
     }
 
+    /// Readers get what the radio sent before the end, and then `[]`.
     private func handleLinkDrop() {
         guard !linkDown else { return }
+        try? drainAll()
         linkDown = true
         link.close()
         log.warning("USB link dropped (unplug or dext teardown)")
@@ -235,6 +238,9 @@ public actor USBSerialTransport: RadioTransport {
             return "Dext write queue full."
         case USBLinkError.notOpen:
             return "USB link is not open."
+        case USBLinkError.callFailed(kern: USBLinkError.notAttached):
+            return "The USB connection to the radio has failed. "
+                + "Unplug the radio and plug it in again."
         case USBLinkError.callFailed(let kern):
             return "Driver call failed: \(kernReturnString(kern))."
         default:

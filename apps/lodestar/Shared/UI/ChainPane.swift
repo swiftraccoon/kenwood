@@ -85,6 +85,12 @@ struct ChainPane: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Radio").font(.caption.bold()).foregroundStyle(.secondary)
                 switch transport.state {
+                case _ where transport.mcpStatus.isRunning:
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Setting up \(transport.selectedDevice?.name ?? "radio")…")
+                            .font(.headline)
+                    }
                 case .disconnected, .failed:
                     Text("Not connected").font(.headline)
                     if case .failed(let m) = transport.state {
@@ -125,6 +131,7 @@ struct ChainPane: View {
     }
 
     private var showsRadioConnectButton: Bool {
+        guard !transport.mcpStatus.isRunning else { return false }
         switch transport.state {
         case .disconnected, .failed: return true
         case .connecting, .connected: return false
@@ -134,6 +141,7 @@ struct ChainPane: View {
     private var a11yRadioLabel: String {
         var parts: [String] = ["Radio"]
         switch transport.state {
+        case _ where transport.mcpStatus.isRunning: parts.append("being set up")
         case .disconnected: parts.append("not connected")
         case .connecting:   parts.append("connecting")
         case .failed(let m): parts.append("failed: \(m)")
@@ -163,7 +171,7 @@ struct ChainPane: View {
                     .font(.caption)
                     .foregroundStyle(.green)
             case .cat:
-                Label("CAT mode · tap “Set up radio for USB relay” below to enable voice relay",
+                Label("CAT mode · choose “Enable Terminal Mode” below to relay voice",
                       systemImage: "text.bubble")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -196,7 +204,7 @@ struct ChainPane: View {
                 }
             }
             Divider()
-            Toggle("Auto-connect on launch", isOn: Binding(
+            Toggle("Auto-connect when Lodestar opens", isOn: Binding(
                 get: { transport.autoConnectRadio },
                 set: { transport.autoConnectRadio = $0 }
             ))
@@ -233,6 +241,11 @@ struct ChainPane: View {
                         ProgressView().controlSize(.small)
                         Text("Linking…").font(.headline)
                     }
+                case .waiting(let next):
+                    Text("No link to \(next.reflector)").font(.headline)
+                    Text("Attempt \(next.number) of \(next.count) in \(timerInterval: next.pause, countsDown: true)")
+                        .font(.caption.monospacedDigit())
+                    Text(next.reason).font(.caption).foregroundStyle(.secondary).lineLimit(3)
                 case .failed(let m):
                     Text("Link failed").font(.headline).foregroundStyle(.red)
                     Text(m).font(.caption).foregroundStyle(.secondary).lineLimit(3)
@@ -269,7 +282,7 @@ struct ChainPane: View {
 
     private var showsReflectorChooseButton: Bool {
         switch reflector.state {
-        case .disconnected, .failed: return true
+        case .disconnected, .waiting, .failed: return true
         case .connecting, .connected: return false
         }
     }
@@ -279,6 +292,9 @@ struct ChainPane: View {
         switch reflector.state {
         case .disconnected:  parts.append("not linked")
         case .connecting:    parts.append("linking")
+        case .waiting(let next):
+            parts.append("no link to \(next.reflector): \(next.reason)")
+            parts.append("attempt \(next.number) of \(next.count) at \(next.time)")
         case .failed(let m): parts.append("failed: \(m)")
         case .connected:
             if let r = reflector.connectedReflector {
@@ -294,7 +310,7 @@ struct ChainPane: View {
         Menu {
             Button("Switch reflector") { onChooseReflector() }
             Divider()
-            Toggle("Auto-connect on launch", isOn: Binding(
+            Toggle("Auto-connect when Lodestar opens", isOn: Binding(
                 get: { reflector.autoConnectReflector },
                 set: { reflector.autoConnectReflector = $0 }
             ))
@@ -415,6 +431,9 @@ struct ChainPane: View {
         case .failed(let msg):
             return msg
         case .stopped:
+            if transport.mcpStatus.isRunning {
+                return "The radio is being set up."
+            }
             if transport.state != .connected {
                 return "Connect a radio to start."
             }

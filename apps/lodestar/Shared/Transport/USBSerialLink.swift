@@ -99,12 +99,13 @@ public func kernReturnString(_ kern: Int32) -> String {
     case -305: return "MIG_NO_REPLY"
     case -304: return "MIG_BAD_ARGUMENTS"
     case Int32(bitPattern: 0xE00002BE): return "kIOReturnNoResources"
+    case Int32(bitPattern: 0xE00002C0): return "kIOReturnNoDevice"
     case Int32(bitPattern: 0xE00002C2): return "kIOReturnBadArgument"
-    case Int32(bitPattern: 0xE00002C9): return "kIOReturnNotAttached"
-    case Int32(bitPattern: 0xE00002CD): return "kIOReturnNotPermitted"
-    case Int32(bitPattern: 0xE00002D9): return "kIOReturnAborted"
-    case Int32(bitPattern: 0xE00002E2): return "kIOReturnNoDevice"
-    case Int32(bitPattern: 0xE00002EB): return "kIOReturnTimeout"
+    case Int32(bitPattern: 0xE00002CD): return "kIOReturnNotOpen"
+    case Int32(bitPattern: 0xE00002D6): return "kIOReturnTimeout"
+    case USBLinkError.notAttached: return "kIOReturnNotAttached"
+    case Int32(bitPattern: 0xE00002E2): return "kIOReturnNotPermitted"
+    case Int32(bitPattern: 0xE00002EB): return "kIOReturnAborted"
     default:
         return "0x\(String(UInt32(bitPattern: kern), radix: 16, uppercase: true)) (\(kern))"
     }
@@ -122,6 +123,10 @@ public enum USBLinkError: Error, Equatable {
     case backpressure
     /// Any other failed user-client call.
     case callFailed(kern: Int32)
+
+    /// `kIOReturnNotAttached`: the dext has given up the radio. It takes no
+    /// more calls until the radio is plugged in again.
+    static let notAttached = Int32(bitPattern: 0xE00002D9)
 }
 
 /// Seam between `USBSerialTransport` and the IOKit user-client calls.

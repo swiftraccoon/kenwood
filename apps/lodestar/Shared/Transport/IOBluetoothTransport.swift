@@ -38,6 +38,11 @@ public actor IOBluetoothTransport: RadioTransport {
     private var waitingReads: [WaitingRead] = []
     private var reservedReadID: UInt64?
     private var nextReadID: UInt64 = 1
+    #if DEBUG
+    /// Runs before the transport takes what the pipe has brought. A test
+    /// holds a piece back here.
+    private var beforeEachPiece: @Sendable () async -> Void = {}
+    #endif
     #endif
 
     public init(device: BluetoothDevice) {
@@ -66,20 +71,35 @@ public actor IOBluetoothTransport: RadioTransport {
     }
 
     #if DEBUG && os(macOS)
-    private init(testHelperMode: BluetoothHelperMode) {
+    private init(
+        testHelperMode: BluetoothHelperMode,
+        beforeEachPiece: @escaping @Sendable () async -> Void
+    ) {
         self.device = .mockTHD75
         self.configuredHelperMode = testHelperMode
+        self.beforeEachPiece = beforeEachPiece
         var continuation: AsyncStream<RadioTransportState>.Continuation!
         self.stateStream = AsyncStream { continuation = $0 }
         self.stateContinuation = continuation
     }
 
     nonisolated static func helperTestTransport(
-        wedged: Bool = false
+        wedged: Bool = false,
+        beforeEachPiece: @escaping @Sendable () async -> Void = {}
     ) -> IOBluetoothTransport {
         IOBluetoothTransport(
-            testHelperMode: wedged ? .hangTest : .echoTest
+            testHelperMode: wedged ? .hangTest : .echoTest,
+            beforeEachPiece: beforeEachPiece
         )
+    }
+
+    /// End the input of the echo helper. It sends back what it still has and
+    /// exits, as the helper of a radio does when the radio ends the link.
+    func endHelperInputForTesting() {
+        guard var current = helper, current.inputFD >= 0 else { return }
+        Darwin.close(current.inputFD)
+        current.inputFD = -1
+        helper = current
     }
 
     /// No-radio integration probe for the exact self-reexec/READY/raw-pipe
@@ -184,18 +204,16 @@ public actor IOBluetoothTransport: RadioTransport {
                 throw RadioTransportError.notConnected
             }
 
-            let outputFD = current.outputFD
+            let reader = BluetoothHelperPipeReader(descriptor: current.outputFD)
             current.outputFD = -1
-            current.reader = BluetoothHelperPipeReader(
-                descriptor: outputFD,
-                generation: generation,
-                owner: self
-            )
+            current.reader = reader
             process = current
             helper = process
             openInProgress = false
             poisoned = false
+            pendingBytes.removeAll(keepingCapacity: false)
             updateState(.connected)
+            follow(reader.events, generation: generation)
         } catch {
             await terminateHelper(
                 generation: generation,
@@ -204,9 +222,7 @@ public actor IOBluetoothTransport: RadioTransport {
             )
             if generation == helperGeneration {
                 openInProgress = false
-                let reason = (error as? RadioTransportError)?.displayMessage
-                    ?? error.localizedDescription
-                updateState(.failed(message: reason))
+                updateState(.failed(message: error.displayMessage))
             }
             throw error
         }
@@ -313,6 +329,7 @@ public actor IOBluetoothTransport: RadioTransport {
                 markPoisoned: true
             )
             if generation == helperGeneration {
+                wakeNextReaderIfPossible()
                 updateState(.failed(message:
                     "Bluetooth write outcome is unknown; reconnect required"
                 ))
@@ -336,9 +353,9 @@ public actor IOBluetoothTransport: RadioTransport {
            !pendingBytes.isEmpty {
             return takePendingBytes(maximum: maxBytes)
         }
-        guard case .connected = _state, helper != nil, !poisoned else {
-            return []
-        }
+        // What came before the end of the connection can still be read.
+        let isConnected = _state == .connected && helper != nil && !poisoned
+        guard isConnected || !pendingBytes.isEmpty else { return [] }
 
         let id = nextReadID
         nextReadID &+= 1
@@ -380,19 +397,35 @@ public actor IOBluetoothTransport: RadioTransport {
     }
 
     #if os(macOS)
-    fileprivate func receiveHelperEvent(
-        generation: UInt64,
-        bytes: [UInt8],
-        reachedEOF: Bool
+    /// Apply what the pipe brings, one event after the other. One task does it
+    /// for the whole connection: a task for each event could be overtaken by
+    /// that of the next one.
+    private func follow(
+        _ events: AsyncStream<BluetoothHelperPipeEvent>,
+        generation: UInt64
+    ) {
+        Task { [weak self] in
+            for await event in events {
+                await self?.apply(event, generation: generation)
+            }
+        }
+    }
+
+    private func apply(
+        _ event: BluetoothHelperPipeEvent,
+        generation: UInt64
     ) async {
+        #if DEBUG
+        await beforeEachPiece()
+        #endif
         guard let current = helper, current.generation == generation else {
             return
         }
-        if !bytes.isEmpty {
+        switch event {
+        case .bytes(let bytes):
             pendingBytes.append(contentsOf: bytes)
             wakeNextReaderIfPossible()
-        }
-        if reachedEOF {
+        case .end:
             if activeWriteGeneration == generation {
                 activeWriteGeneration = nil
             }
@@ -402,7 +435,7 @@ public actor IOBluetoothTransport: RadioTransport {
                 markPoisoned: true
             )
             guard generation == helperGeneration else { return }
-            finishReadsForClose()
+            wakeNextReaderIfPossible()
             updateState(.failed(message: "Bluetooth helper exited"))
         }
     }
@@ -512,8 +545,14 @@ public actor IOBluetoothTransport: RadioTransport {
         return result
     }
 
+    /// Hand the pending bytes to the reader that has waited longest. When the
+    /// helper has ended and no byte is left, all of them return empty.
     private func wakeNextReaderIfPossible() {
-        guard reservedReadID == nil, !pendingBytes.isEmpty else { return }
+        guard reservedReadID == nil else { return }
+        guard !pendingBytes.isEmpty else {
+            if helper == nil { finishReadsForClose() }
+            return
+        }
         while !waitingReads.isEmpty {
             let waiter = waitingReads.removeFirst()
             if waiter.gate.signal() {
@@ -552,19 +591,6 @@ public actor IOBluetoothTransport: RadioTransport {
     private func updateState(_ newState: RadioTransportState) {
         _state = newState
         stateContinuation.yield(newState)
-    }
-}
-
-private extension RadioTransportError {
-    var displayMessage: String {
-        switch self {
-        case .notAvailableOnPlatform(let reason): return reason
-        case .notConnected: return "Not connected"
-        case .openFailed(let reason): return reason
-        case .writeFailed(let reason): return reason
-        case .readFailed(let reason): return reason
-        case .deviceNotFound(let address): return "Device not found: \(address)"
-        }
     }
 }
 
@@ -1012,22 +1038,28 @@ private final class ReadCancellationGate: @unchecked Sendable {
     }
 }
 
-private final class BluetoothHelperPipeReader: @unchecked Sendable {
-    private let descriptor: Int32
-    private let generation: UInt64
-    private weak var owner: IOBluetoothTransport?
-    private let source: DispatchSourceRead
-    private let lock = NSLock()
-    private var stopped = false
+/// What the pipe of the helper has brought.
+private enum BluetoothHelperPipeEvent: Sendable {
+    case bytes([UInt8])
+    /// The helper has exited, or its pipe has failed. Nothing follows.
+    case end
+}
 
-    init(
-        descriptor: Int32,
-        generation: UInt64,
-        owner: IOBluetoothTransport
-    ) {
+/// Reads the pipe of the helper on one serial queue and closes it at the end.
+private final class BluetoothHelperPipeReader: @unchecked Sendable {
+    /// Every piece in the order of the pipe, then `.end`. One stream for both
+    /// keeps the order, and the end cannot overtake the last bytes. It
+    /// finishes after `.end` or `stop()`.
+    let events: AsyncStream<BluetoothHelperPipeEvent>
+    private let continuation: AsyncStream<BluetoothHelperPipeEvent>.Continuation
+    private let descriptor: Int32
+    private let source: DispatchSourceRead
+
+    init(descriptor: Int32) {
         self.descriptor = descriptor
-        self.generation = generation
-        self.owner = owner
+        (self.events, self.continuation) = AsyncStream.makeStream(
+            of: BluetoothHelperPipeEvent.self
+        )
         self.source = DispatchSource.makeReadSource(
             fileDescriptor: descriptor,
             queue: DispatchQueue(label: "org.swiftraccoon.lodestar.bt-helper-read")
@@ -1037,13 +1069,10 @@ private final class BluetoothHelperPipeReader: @unchecked Sendable {
         source.activate()
     }
 
+    /// Safe to call more than once.
     func stop() {
-        let shouldCancel = lock.withLock {
-            guard !stopped else { return false }
-            stopped = true
-            return true
-        }
-        if shouldCancel { source.cancel() }
+        source.cancel()
+        continuation.finish()
     }
 
     private func drain() {
@@ -1070,20 +1099,11 @@ private final class BluetoothHelperPipeReader: @unchecked Sendable {
             break
         }
 
-        if !received.isEmpty || reachedEOF {
-            let eventGeneration = generation
-            let eventBytes = received
-            let eventReachedEOF = reachedEOF
-            Task { @Sendable [weak owner] in
-                guard let owner else { return }
-                await owner.receiveHelperEvent(
-                    generation: eventGeneration,
-                    bytes: eventBytes,
-                    reachedEOF: eventReachedEOF
-                )
-            }
+        if !received.isEmpty { continuation.yield(.bytes(received)) }
+        if reachedEOF {
+            continuation.yield(.end)
+            stop()
         }
-        if reachedEOF { stop() }
     }
 
     deinit { stop() }

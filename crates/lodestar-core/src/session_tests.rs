@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use dstar_gateway::auth::{AuthError, AuthPhase};
 use dstar_gateway_core::codec::{
-    Packet, StreamEncoder, VoicePacket, encode_link_ack, encode_link_nak,
+    HEADER_COPIES, Packet, StreamEncoder, VoicePacket, dextra, encode_link_ack,
 };
 use dstar_gateway_core::{
     DExtra, Driver, HeaderFlags, NullSink, ProtocolKind, RepeaterIdentity, Session, SlowDataBlock,
@@ -137,7 +137,7 @@ async fn a_received_text_follows_the_frame_that_completes_it() -> TestResult {
         stream_id: STREAM,
         header,
     };
-    let mut packets = Vec::from_iter(stream.encode_header());
+    let mut packets = stream.encode_start();
     packets.extend(
         frames
             .iter()
@@ -277,15 +277,18 @@ async fn voice_of_the_radio_goes_out_and_its_text_comes_back() -> TestResult {
     let text = session.clone().send_eot(id, VoiceSequence::ZERO).await?;
     assert_eq!(text.as_deref(), Some("73"), "text of the radio");
 
-    let sent = receive(&link.reflector).await?;
-    assert!(
-        matches!(
-            &sent,
-            Packet::Voice(VoicePacket::Header { header, .. })
-                if header.rpt1.as_bytes() == b"W1AW   B" && header.rpt2.as_bytes() == b"XRF030 C"
-        ),
-        "the header is routed over the link: {sent:?}"
-    );
+    for _ in 0..HEADER_COPIES {
+        let sent = receive(&link.reflector).await?;
+        assert!(
+            matches!(
+                &sent,
+                Packet::Voice(VoicePacket::Header { header, .. })
+                    if header.rpt1.as_bytes() == b"W1AW   B"
+                        && header.rpt2.as_bytes() == b"XRF030 C"
+            ),
+            "the header is routed over the link: {sent:?}"
+        );
+    }
     for (_, frame) in frames_with("73")? {
         let sent = receive(&link.reflector).await?;
         assert!(
@@ -305,8 +308,7 @@ async fn voice_of_the_radio_goes_out_and_its_text_comes_back() -> TestResult {
             matches!(request, Packet::Unlink { station: Some(station) } if station == link.station),
             "{request:?}"
         );
-        let answer = encode_link_nak(link.station, None);
-        let _count = link.reflector.send(&answer).await?;
+        let _count = link.reflector.send(&dextra::UNLINKED).await?;
         TestResult::Ok(())
     };
     let (disconnected, acknowledged) = tokio::join!(session.clone().disconnect(), acknowledge);
@@ -502,7 +504,7 @@ fn a_failed_login_is_named_beside_the_failed_link() {
     let failure = || LinkFailure::Handshake(ConnectError::Rejected);
     assert_eq!(
         ReflectorError::from(LinkError::from(failure())),
-        ReflectorError::ConnectFailed("the reflector rejected the connection".to_owned()),
+        ReflectorError::ConnectFailed("the reflector refused the link".to_owned()),
         "without a login"
     );
     let error = ReflectorError::from(LinkError {
@@ -514,7 +516,7 @@ fn a_failed_login_is_named_beside_the_failed_link() {
     });
     let text = error.to_string();
     assert!(matches!(error, ReflectorError::AuthFailed(_)), "{error:?}");
-    for part in ["rejected", "timed out after 10s", "dstargateway.org"] {
+    for part in ["refused", "timed out after 10s", "dstargateway.org"] {
         assert!(text.contains(part), "{part:?} is missing in {text:?}");
     }
 }

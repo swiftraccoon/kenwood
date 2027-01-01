@@ -26,18 +26,57 @@ public actor McpSession {
         case terminal
     }
 
+    /// The longest time for each step, and the waits between steps, in seconds.
+    private enum Limit {
+        /// To send a CAT command, and again for its answer.
+        static let cat = 2.0
+        static let beforeEntry = 0.005
+        /// To send the request for programming mode, and again for its answer.
+        static let entry = 5.0
+        static let afterEntry = 0.05
+        /// To send a page or the request for one, and again for the answer.
+        static let page = 5.0
+        /// Between the bytes of the app and those of the radio.
+        static let turnaround = 0.01
+        /// To send one of the bytes that end a page or programming mode, and
+        /// again for the answer.
+        static let acknowledgement = 1.0
+        /// To close the connection.
+        static let close = 1.0
+    }
+
+    /// The longest time that `enableReflectorTerminalMode(on:)` can take: the
+    /// limits of all its steps together, with the one retry of each read. A
+    /// radio that answers needs a few seconds. One that falls silent ends the
+    /// update at that step, within about ten.
+    public static let longestUpdate: Duration = {
+        let qualification = 2 * 2 * Limit.cat
+        let entry = Limit.beforeEntry + 2 * Limit.entry + Limit.afterEntry
+        let pageRead = 2 * (Limit.page + Limit.turnaround + Limit.acknowledgement)
+        let pageWrite = 2 * Limit.page + Limit.turnaround
+        // Each of the two pages is read, written, and read again.
+        let pages = 2 * (2 * 2 * pageRead + pageWrite)
+        let exit = 2 * Limit.acknowledgement + Limit.close
+        return .seconds(qualification + entry + pages + exit)
+    }()
+
     private var phase: Phase = .inactive
     private var operationInFlight = false
     private var exclusiveFlowInProgress = false
+    /// The radio has been asked to enter programming mode.
+    private var entryRequested = false
     private var exitAcknowledged = false
+    /// `stayOut()` and `endEarly()` take these away.
+    private var mayEnter = true
+    private var mayBeginPage = true
     private let replies = mcpReplies()
     private let pageReadTimeoutSeconds: Double
     private let catTimeoutSeconds: Double
 
     public init(transport: RadioTransport) {
         self.transport = transport
-        self.pageReadTimeoutSeconds = 5
-        self.catTimeoutSeconds = 2
+        self.pageReadTimeoutSeconds = Limit.page
+        self.catTimeoutSeconds = Limit.cat
     }
 
     init(
@@ -48,6 +87,22 @@ public actor McpSession {
         self.transport = transport
         self.pageReadTimeoutSeconds = pageReadTimeoutSeconds
         self.catTimeoutSeconds = catTimeoutSeconds
+    }
+
+    // MARK: - Ending early
+
+    /// Do not enter programming mode from now on. An update for which the
+    /// radio has already been asked to enter it goes on to its end.
+    public func stayOut() {
+        mayEnter = false
+    }
+
+    /// End the update where the radio is whole. A page that is under way is
+    /// finished and checked. No other one begins, and the radio leaves
+    /// programming mode. The update then fails with `endedEarly`.
+    public func endEarly() {
+        mayEnter = false
+        mayBeginPage = false
     }
 
     // MARK: - Primitive steps
@@ -70,8 +125,10 @@ public actor McpSession {
         phase = .qualifying
         do {
             try await qualifyFirmwareOffsetTarget()
-            try await Task.sleep(for: .milliseconds(5))
+            try await Task.sleep(for: .seconds(Limit.beforeEntry))
             try Task.checkCancellation()
+            // Nothing suspends between this check and the request below.
+            guard mayEnter else { throw McpOrchestratorError.endedEarly }
         } catch {
             if isCompletedQualificationRejection(error) {
                 // The radio returned complete typed CAT lines and no MCP byte
@@ -88,18 +145,19 @@ public actor McpSession {
         }
 
         phase = .entering
+        entryRequested = true
         operationInFlight = true
         do {
             log.info("MCP enter: sending 0M PROGRAM to qualified MCP-D75 schema target")
             try await writeWithDeadline(
                 Array(buildEnterCmd()),
                 operation: "MCP entry",
-                timeoutNanoseconds: 5_000_000_000
+                timeoutSeconds: Limit.entry
             )
 
             let expected = Array(replies.enter)
             var buffer: [UInt8] = []
-            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(Limit.entry))
 
             while buffer != expected {
                 try Task.checkCancellation()
@@ -107,8 +165,8 @@ public actor McpSession {
                     log.error("MCP enter: timeout; received so far: \(Self.hex(buffer))")
                     throw McpOrchestratorError.enterTimeout(receivedSoFar: buffer)
                 }
-                guard let chunk = try await readRacingDeadline(
-                    maxBytes: 64, deadline: deadline
+                guard let chunk = try await transport.read(
+                    maxBytes: 64, until: deadline
                 ) else {
                     continue
                 }
@@ -121,7 +179,7 @@ public actor McpSession {
             }
             // The reply can precede the transition to binary mode. Keep
             // both page and exit commands blocked throughout the wait.
-            try await Task.sleep(for: .milliseconds(50))
+            try await Task.sleep(for: .seconds(Limit.afterEntry))
             try Task.checkCancellation()
             operationInFlight = false
             phase = .active
@@ -142,6 +200,7 @@ public actor McpSession {
     }
 
     private func readPageOwned(_ page: UInt16) async throws -> Data {
+        try requireMorePages()
         try beginActiveOperation("read MCP page")
         do {
             let data = try await readPageWithRetry(page)
@@ -165,6 +224,7 @@ public actor McpSession {
     }
 
     private func writePageOwned(_ page: UInt16, data: Data) async throws {
+        try requireMorePages()
         try beginActiveOperation("write MCP page")
         do {
             log.info("MCP write page 0x\(String(page, radix: 16, uppercase: true))")
@@ -174,11 +234,11 @@ public actor McpSession {
             try await writeWithDeadline(
                 Array(cmd),
                 operation: "MCP page write",
-                timeoutNanoseconds: 5_000_000_000
+                timeoutSeconds: Limit.page
             )
-            try await Task.sleep(nanoseconds: 10_000_000)
+            try await Task.sleep(for: .seconds(Limit.turnaround))
 
-            let ack = try await readExact(count: 1, timeoutSeconds: 5)
+            let ack = try await readExact(count: 1, timeoutSeconds: Limit.page)
             guard let actual = ack.first, actual == replies.acknowledgement else {
                 let got = ack.first ?? 0
                 log.error("MCP write: bad ACK 0x\(String(got, radix: 16))")
@@ -265,14 +325,18 @@ public actor McpSession {
     /// by read-back, then exits programming mode.
     /// Once programming entry begins, this session owns cleanup and closes the
     /// transport. A successful exit reboots the radio into the new mode.
+    ///
+    /// Do not cancel the task that runs this: the radio could stay in
+    /// programming mode until someone switches it off. Use `stayOut()` or
+    /// `endEarly()`. It ends by itself within `longestUpdate`.
     public func enableReflectorTerminalMode(
         on interface: PcOutputInterface
     ) async throws {
         try beginExclusiveFlow(operation: "enable Reflector Terminal Mode")
         defer { exclusiveFlowInProgress = false }
         let settings = reflectorTerminalSettings(interface: interface)
-        var possiblyWrittenPages: [UInt16] = []
-        var verifiedWrittenPages: [UInt16] = []
+        var possiblyWritten: [TerminalModeMenu] = []
+        var verified: [TerminalModeMenu] = []
         do {
             try await enterProgrammingOwned()
 
@@ -303,17 +367,19 @@ public actor McpSession {
             if currentInterface == patchedInterface {
                 log.info("MCP: Menu 985 already selects the requested interface")
             } else {
-                possiblyWrittenPages.append(interfacePage)
+                try requireMorePages()
+                possiblyWritten.append(.dvGateway)
                 try await writePageOwned(interfacePage, data: patchedInterface)
-                verifiedWrittenPages.append(interfacePage)
+                verified.append(.dvGateway)
             }
 
             if currentMode == patchedMode {
                 log.info("MCP: Menu 650 already selects Reflector Terminal Mode")
             } else {
-                possiblyWrittenPages.append(modePage)
+                try requireMorePages()
+                possiblyWritten.append(.dvGatewayMode)
                 try await writePageOwned(modePage, data: patchedMode)
-                verifiedWrittenPages.append(modePage)
+                verified.append(.dvGatewayMode)
             }
 
             try await exitProgrammingOwned()
@@ -321,10 +387,17 @@ public actor McpSession {
             let terminalError = await finishHighLevelFailure(error)
             throw McpOrchestratorError.terminalSettingsUpdateFailed(
                 detail: terminalError.displayMessage,
-                possiblyWrittenPages: possiblyWrittenPages,
-                verifiedWrittenPages: verifiedWrittenPages
+                possiblyWritten: possiblyWritten,
+                verified: verified,
+                radio: stateAfterUpdate
             )
         }
+    }
+
+    /// What this session has left behind.
+    private var stateAfterUpdate: RadioAfterUpdate {
+        if exitAcknowledged { return .restarts }
+        return entryRequested ? .mayBeProgramming : .untouched
     }
 
     // MARK: - Private helpers
@@ -366,7 +439,7 @@ public actor McpSession {
         try await writeWithDeadline(
             encodeCat(command: command),
             operation: "CAT \(String(describing: command))",
-            timeoutNanoseconds: UInt64(catTimeoutSeconds * 1_000_000_000)
+            timeoutSeconds: catTimeoutSeconds
         )
 
         var buffer: [UInt8] = []
@@ -380,8 +453,8 @@ public actor McpSession {
                     receivedSoFar: buffer
                 )
             }
-            guard let chunk = try await readRacingDeadline(
-                maxBytes: 256, deadline: deadline
+            guard let chunk = try await transport.read(
+                maxBytes: 256, until: deadline
             ) else {
                 continue
             }
@@ -406,7 +479,7 @@ public actor McpSession {
     private func isCompletedQualificationRejection(_ error: Error) -> Bool {
         guard let error = error as? McpOrchestratorError else { return false }
         switch error {
-        case .unexpectedCatResponse, .unsupportedModel, .unsupportedFirmware:
+        case .unexpectedCatResponse, .unsupportedModel, .unsupportedFirmware, .endedEarly:
             return true
         default:
             return false
@@ -431,9 +504,9 @@ public actor McpSession {
         try await writeWithDeadline(
             Array(buildReadPageCmd(page: page)),
             operation: "MCP page read request",
-            timeoutNanoseconds: 5_000_000_000
+            timeoutSeconds: Limit.page
         )
-        try await Task.sleep(nanoseconds: 10_000_000)
+        try await Task.sleep(for: .seconds(Limit.turnaround))
 
         let frame = try await readExact(
             count: Int(replies.pageFrameSize), timeoutSeconds: pageReadTimeoutSeconds
@@ -447,11 +520,13 @@ public actor McpSession {
         try await writeWithDeadline(
             [replies.acknowledgement],
             operation: "MCP page read ACK",
-            timeoutNanoseconds: 1_000_000_000
+            timeoutSeconds: Limit.acknowledgement
         )
-        try await Task.sleep(nanoseconds: 10_000_000)
+        try await Task.sleep(for: .seconds(Limit.turnaround))
         do {
-            let ack = try await readExact(count: 1, timeoutSeconds: 1)
+            let ack = try await readExact(
+                count: 1, timeoutSeconds: Limit.acknowledgement
+            )
             guard let actual = ack.first, actual == replies.acknowledgement else {
                 let got = ack.first ?? 0
                 throw McpOrchestratorError.badPageReadAck(
@@ -493,10 +568,12 @@ public actor McpSession {
             try await writeWithDeadline(
                 Array(buildExitCmd()),
                 operation: "MCP exit",
-                timeoutNanoseconds: 1_000_000_000
+                timeoutSeconds: Limit.acknowledgement
             )
 
-            let ack = try await readExact(count: 1, timeoutSeconds: 1)
+            let ack = try await readExact(
+                count: 1, timeoutSeconds: Limit.acknowledgement
+            )
             guard let actual = ack.first, actual == replies.acknowledgement else {
                 let got = ack.first ?? 0
                 log.error("MCP exit: bad ACK 0x\(String(got, radix: 16))")
@@ -583,6 +660,10 @@ public actor McpSession {
         operationInFlight = true
     }
 
+    private func requireMorePages() throws {
+        guard mayBeginPage else { throw McpOrchestratorError.endedEarly }
+    }
+
     private func requireNoExclusiveFlow(operation: String) throws {
         guard !exclusiveFlowInProgress else {
             throw McpOrchestratorError.operationInProgress(operation: operation)
@@ -612,7 +693,9 @@ public actor McpSession {
                 throw McpOrchestratorError.readTimeout(expected: count, got: buffer.count)
             }
             let remaining = count - buffer.count
-            guard let chunk = try await readRacingDeadline(maxBytes: remaining, deadline: deadline) else {
+            guard let chunk = try await transport.read(
+                maxBytes: remaining, until: deadline
+            ) else {
                 continue // timed out; top of loop throws readTimeout
             }
             if chunk.isEmpty {
@@ -627,7 +710,7 @@ public actor McpSession {
     private func writeWithDeadline(
         _ bytes: [UInt8],
         operation: String,
-        timeoutNanoseconds: UInt64
+        timeoutSeconds: Double
     ) async throws {
         let transport = self.transport
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -635,7 +718,7 @@ public actor McpSession {
                 try await transport.write(bytes)
             }
             group.addTask {
-                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                try await Task.sleep(for: .seconds(timeoutSeconds))
                 throw McpOrchestratorError.writeTimeout(operation: operation)
             }
             defer { group.cancelAll() }
@@ -643,28 +726,49 @@ public actor McpSession {
         }
     }
 
-    /// Race a blocking transport read against an absolute deadline;
-    /// nil means the deadline fired first. (Cancellation of the losing
-    /// read is safe: transports resume a cancelled read with `[]`
-    /// without disturbing other readers.)
-    private func readRacingDeadline(
-        maxBytes: Int, deadline: ContinuousClock.Instant
-    ) async throws -> [UInt8]? {
-        try await withThrowingTaskGroup(of: [UInt8]?.self) { group in
-            group.addTask { [transport] in
-                try await transport.read(maxBytes: maxBytes)
-            }
-            group.addTask {
-                try? await Task.sleep(until: deadline, clock: .continuous)
-                return nil
-            }
-            defer { group.cancelAll() }
-            return try await group.next() ?? nil
-        }
-    }
-
     private static func hex(_ bytes: [UInt8]) -> String {
         bytes.map { String(format: "%02x", $0) }.joined(separator: " ")
+    }
+}
+
+/// The two menus that Reflector Terminal Mode needs, in the order in which
+/// `McpSession` writes them.
+public enum TerminalModeMenu: Equatable, Sendable {
+    /// Menu 985: the interface that Reflector Terminal Mode uses.
+    case dvGateway
+    /// Menu 650: Reflector Terminal Mode itself.
+    case dvGatewayMode
+
+    /// The menu with its number and name on the display of the radio.
+    public var name: String {
+        switch self {
+        case .dvGateway: return "Menu 985 (DV Gateway)"
+        case .dvGatewayMode: return "Menu 650 (DV Gateway Mode)"
+        }
+    }
+}
+
+/// What a failed update has left behind in the radio.
+public enum RadioAfterUpdate: Equatable, Sendable {
+    /// The radio was never asked to enter programming mode.
+    case untouched
+    /// The radio has confirmed the end of programming mode, and restarts.
+    case restarts
+    /// Nothing says whether the radio is still in programming mode.
+    case mayBeProgramming
+
+    /// What the user has to know and to do.
+    var advice: String? {
+        switch self {
+        case .untouched:
+            return nil
+        case .restarts:
+            return "The radio has left programming mode and restarts. When it is ready, "
+                + "connect again and choose Enable Terminal Mode again."
+        case .mayBeProgramming:
+            return "The radio may still be in programming mode. If its display shows PROG MCP, "
+                + "switch it off and on. Then connect again and choose Enable Terminal Mode again."
+        }
     }
 }
 
@@ -688,11 +792,15 @@ public enum McpOrchestratorError: Error, Equatable, Sendable {
     case unsupportedModel(actual: String, accepted: String)
     /// Firmware-offset MCP access is limited to the schema-qualified identities.
     case unsupportedFirmware(actual: String, accepted: [String])
-    /// A paired Menu 985/Menu 650 update failed, with conservative write state.
+    /// `stayOut()` or `endEarly()` has ended the update.
+    case endedEarly
+    /// The update of Menus 985 and 650 failed. `possiblyWritten` holds each
+    /// menu whose page was sent, `verified` those that were read back.
     case terminalSettingsUpdateFailed(
         detail: String,
-        possiblyWrittenPages: [UInt16],
-        verifiedWrittenPages: [UInt16]
+        possiblyWritten: [TerminalModeMenu],
+        verified: [TerminalModeMenu],
+        radio: RadioAfterUpdate
     )
     /// Did not receive the whole entry reply from the radio within the timeout.
     case enterTimeout(receivedSoFar: [UInt8])
@@ -728,90 +836,90 @@ public enum McpOrchestratorError: Error, Equatable, Sendable {
 }
 
 extension McpOrchestratorError: LocalizedError {
+    /// What happened. `terminalSettingsUpdateFailed` is the one that the user
+    /// gets to see: it adds what has changed, the state of the radio, and what
+    /// to do now.
     public var errorDescription: String? {
         switch self {
         case .invalidPhase(let operation, let expected, let actual):
-            return "Cannot \(operation): MCP session is \(actual), expected \(expected)."
+            return "Cannot \(operation): programming mode is \(actual), expected \(expected)."
         case .operationInProgress(let operation):
-            return "Cannot \(operation): another MCP transport exchange is already in progress."
-        case .catResponseTimeout(let command, let received):
-            return "CAT \(command) timed out during MCP target qualification "
-                + "(\(received.count) byte(s) received)."
-        case .catTransportClosed(let command):
-            return "Radio transport closed while waiting for CAT \(command)."
-        case .catResponseTooLong(let command, let received):
-            return "CAT \(command) returned an invalid \(received.count)-byte line."
-        case .writeTimeout(let operation):
-            return "\(operation) write did not complete before its safety deadline."
+            return "Cannot \(operation): another exchange with the radio is still running."
+        case .catResponseTimeout:
+            return "The radio did not answer in time. Check that it is on, then connect again."
+        case .catTransportClosed:
+            return "The connection to the radio ended before it answered. Connect again."
+        case .catResponseTooLong(_, let received):
+            return "The radio sent \(received.count) bytes that are not an answer. Connect again."
+        case .writeTimeout:
+            return "The radio did not take the data in time."
         case .unexpectedCatResponse(let command, let actual):
-            return "CAT \(command) returned \(actual); refusing firmware-offset MCP access."
+            return "The radio gave an unexpected answer to \(command): \(actual)."
         case .unsupportedModel(let actual, let accepted):
-            return "Refusing firmware-offset MCP access to model \(actual); "
-                + "the validated target is exactly \(accepted)."
+            return "This radio is a \(actual). Lodestar can set up only the \(accepted)."
         case .unsupportedFirmware(let actual, let accepted):
-            return "Refusing firmware-offset MCP access to firmware \(actual); "
-                + "the validated firmware identities are "
-                + accepted.joined(separator: ", ") + "."
+            return "This radio has firmware \(actual). Lodestar can change its menus only with "
+                + "firmware \(accepted.joined(separator: ", ")). Set "
+                + "\(TerminalModeMenu.dvGateway.name) and "
+                + "\(TerminalModeMenu.dvGatewayMode.name) on the radio itself."
+        case .endedEarly:
+            return "Lodestar had to stop before the set-up was complete."
         case .terminalSettingsUpdateFailed(
-            let detail,
-            let possiblyWrittenPages,
-            let verifiedWrittenPages
+            let detail, let possiblyWritten, let verified, let radio
         ):
-            return "Reflector Terminal Mode update failed: \(detail) Pages whose writes may "
-                + "have reached the radio: \(Self.pageList(possiblyWrittenPages)); pages "
-                + "verified by read-back: \(Self.pageList(verifiedWrittenPages))."
-        case .enterTimeout(let received):
-            return "MCP entry timed out after receiving \(received.count) byte(s)."
+            return [
+                detail.asSentence,
+                Self.changes(possiblyWritten: possiblyWritten, verified: verified),
+                radio.advice,
+            ].compactMap { $0 }.joined(separator: " ")
+        case .enterTimeout:
+            return "The radio did not confirm programming mode in time."
         case .enterUnexpectedReply(let received):
-            return "MCP entry returned an unexpected \(received.count)-byte reply."
-        case .entryUnconfirmed(let detail):
-            return "\(detail) Entry is unconfirmed. The link closed without sending an exit byte. "
-                + "Please power-cycle the radio before retrying."
-        case .pageExchangeUnconfirmed(let detail):
-            return "\(detail) The page exchange is incomplete. The link closed without sending an exit byte. "
-                + "Please power-cycle the radio before retrying."
+            return "The radio answered the request for programming mode with "
+                + "\(received.count) unexpected bytes."
+        case .entryUnconfirmed(let detail), .pageExchangeUnconfirmed(let detail):
+            return detail
         case .readTimeout(let expected, let got):
-            return "MCP read timed out: expected \(expected) byte(s), got \(got)."
+            return "The radio stopped answering: \(got) of \(expected) bytes came."
         case .pageEchoMismatch(let requested, let actual):
-            return "MCP page response was stale: requested 0x"
-                + String(requested, radix: 16, uppercase: true)
-                + ", received 0x" + String(actual, radix: 16, uppercase: true) + "."
+            return "The radio sent page \(Self.hex(actual)) of its memory instead of page "
+                + "\(Self.hex(requested))."
         case .badPageReadAck(let page, let actual):
-            return "MCP page 0x" + String(page, radix: 16, uppercase: true)
-                + " read handshake returned 0x" + String(format: "%02X", actual)
-                + " instead of ACK."
+            return "The radio did not confirm page \(Self.hex(page)) of its memory: it sent "
+                + "\(Self.hex(actual))."
         case .pageReadAckNotProved(let page, let detail):
-            return "MCP page 0x" + String(page, radix: 16, uppercase: true)
-                + " read handshake was not completed (\(detail))."
+            return "The radio did not confirm page \(Self.hex(page)) of its memory. \(detail)"
         case .badWriteAck(let actual):
-            return "Radio rejected the MCP page write with ACK byte 0x"
-                + String(format: "%02X", actual) + "."
+            return "The radio refused the new values: it sent \(Self.hex(actual))."
         case .writeVerificationMismatch(let page, let offset, let expected, let actual):
-            return "MCP write verification failed on page 0x"
-                + String(page, radix: 16, uppercase: true)
-                + " at byte \(offset): wrote 0x" + String(format: "%02X", expected)
-                + ", read 0x" + String(format: "%02X", actual) + "."
+            return "The radio did not store what Lodestar sent: byte \(offset) of page "
+                + "\(Self.hex(page)) is \(Self.hex(actual)) instead of \(Self.hex(expected))."
         case .writeVerificationLengthMismatch(let page, let expected, let actual):
-            return "MCP write verification on page 0x"
-                + String(page, radix: 16, uppercase: true)
-                + " returned \(actual) bytes; expected \(expected)."
+            return "The radio sent \(actual) bytes of page \(Self.hex(page)) instead of \(expected)."
         case .badExitAck(let actual):
-            return "MCP exit returned 0x" + String(format: "%02X", actual)
-                + " instead of ACK. Exit is unconfirmed; close the link and power-cycle "
-                + "the radio before retrying."
+            return "The radio did not confirm the end of programming mode: it sent "
+                + "\(Self.hex(actual))."
         case .exitNotProved(let detail):
-            return "MCP exit is unconfirmed (\(detail)). The link was closed; power-cycle "
-                + "the radio before retrying."
+            return "The radio did not confirm the end of programming mode. \(detail)"
         case .operationAndCleanupFailed(let operation, let cleanup):
-            return "MCP operation failed: \(operation) Cleanup also failed: \(cleanup) "
-                + "The link was closed; power-cycle the radio before retrying."
+            return "\(operation) \(cleanup)"
         }
     }
 
-    private static func pageList(_ pages: [UInt16]) -> String {
-        guard !pages.isEmpty else { return "none" }
-        return pages
-            .map { "0x" + String($0, radix: 16, uppercase: true) }
-            .joined(separator: ", ")
+    /// Which of the two menus have a new value.
+    private static func changes(
+        possiblyWritten: [TerminalModeMenu], verified: [TerminalModeMenu]
+    ) -> String {
+        guard !possiblyWritten.isEmpty else {
+            return "The menus of the radio are unchanged."
+        }
+        return possiblyWritten
+            .map { $0.name + (verified.contains($0) ? " is changed." : " may be changed.") }
+            .joined(separator: " ")
+    }
+
+    private static func hex(_ value: some BinaryInteger) -> String {
+        let digits = String(value, radix: 16, uppercase: true)
+        return "0x" + (digits.count < 2 ? "0" + digits : digits)
     }
 }
