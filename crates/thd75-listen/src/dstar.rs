@@ -10,19 +10,22 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
-use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
 use cli_console::aeprintln;
 use dstar_gateway_core::{Callsign, DstarHeader, ENCODED_LEN};
-use kenwood_thd75::{DstarGateway, EitherTransport, Error, LinkDiagnosis, PersistentMmdvm, Radio};
+use kenwood_thd75::{DstarGateway, EitherTransport, Error, LinkDiagnosis, Radio};
+use kenwood_transport::Transport;
 use mbelib_rs::AmbeDecoder;
-use mmdvm::core::ModemMode;
 use mmdvm::dstar::{DstarEvent, DstarModemConfig};
+use mmdvm_core::ModemMode;
 
+use self::player::{LAST_FRAMES, Player};
 use self::reflector::Reflector;
+use crate::with_end;
 
 mod controls;
+mod player;
 mod reflector;
 
 #[cfg(test)]
@@ -134,14 +137,14 @@ fn open(_peer: &str) -> Result<EitherTransport, Failure> {
 ///
 /// Returns an error if the modem is not ready to receive at the start or at the
 /// end, if the link breaks, or if `send` fails.
-async fn listen(
-    gateway: &mut DstarGateway<EitherTransport, PersistentMmdvm>,
+async fn listen<T: Transport + Unpin + 'static>(
+    gateway: &mut DstarGateway<T>,
     duration: Duration,
     mut send: impl FnMut(Audio) -> Result<(), Failure>,
 ) -> Result<Receiver, Failure> {
     // The first answer can still show the mode before the start.
-    let _initial = gateway.poll_status().await?;
-    let status = gateway.poll_status().await?;
+    let _initial = gateway.poll_status().await.map_err(Error::from)?;
+    let status = gateway.poll_status().await.map_err(Error::from)?;
     if status.mode != ModemMode::Dstar || status.flags.tx() {
         return Err("Expected D-STAR mode with transmit idle.".into());
     }
@@ -152,51 +155,70 @@ async fn listen(
         let Ok(event) = tokio::time::timeout_at(end, gateway.next_event()).await else {
             break;
         };
-        if let Some(frame) = event?.as_ref().and_then(|event| receiver.consume(event)) {
+        let event = event.map_err(Error::from)?;
+        if let Some(frame) = event.as_ref().and_then(|event| receiver.consume(event)) {
             send(frame)?;
         }
     }
-    let status = gateway.poll_status().await?;
+    let status = gateway.poll_status().await.map_err(Error::from)?;
     if status.mode != ModemMode::Dstar || status.flags.tx() {
         return Err("The radio left receive mode. Check its status.".into());
     }
     Ok(receiver)
 }
 
-/// Listen to a radio in Reflector Terminal Mode, and close its connection.
-///
-/// A radio that answers the CAT command `ID` within 2 seconds is not in this
-/// mode. The connection is closed in every case, and the mode stays on.
-async fn receive(
-    transport: EitherTransport,
-    duration: Duration,
-    send: impl FnMut(Audio) -> Result<(), Failure>,
-) -> Result<Receiver, Failure> {
-    let mut radio = Radio::new(transport);
-    radio.set_timeout(Duration::from_secs(2));
-    match radio.identify().await {
-        Err(Error::Timeout(_)) => {}
-        Ok(_) => {
-            radio.disconnect().await?;
-            return Err("CAT is active. Select Reflector Terminal on Bluetooth first.".into());
-        }
-        Err(error) => return Err(error.into()),
-    }
-    if radio.probe_silent_link().await != LinkDiagnosis::MmdvmMode {
-        radio.disconnect().await?;
-        return Err("No modem reply. Check menus 650 and 985.".into());
-    }
-    let config = DstarModemConfig::new("N0CALL")?;
-    let mut gateway = DstarGateway::start_gateway_mode(radio, config)
-        .await
-        .map_err(|failure| failure.1)?;
-    let received = listen(&mut gateway, duration, send).await;
+/// Stop the modem and close the connection. The radio stays in its mode.
+async fn stop<T: Transport + Unpin + 'static>(gateway: DstarGateway<T>) -> Result<(), Failure> {
     let (radio, summary) = gateway.stop().await?.into_parts();
     radio.disconnect().await?;
     if summary.dropped_frames() != Some(0) {
         return Err("Modem shutdown could not confirm a complete drain.".into());
     }
-    received
+    Ok(())
+}
+
+/// Listen to a radio in Reflector Terminal Mode, and close its connection.
+///
+/// A radio that answers the CAT command `ID` within 2 seconds is not in this
+/// mode. The connection is closed in every case, and the mode stays on.
+///
+/// # Errors
+///
+/// Returns why there is no sound, or why it stopped. If the connection cannot
+/// be ended in order either, that comes behind it.
+async fn receive<T: Transport + Unpin + 'static>(
+    transport: T,
+    duration: Duration,
+    send: impl FnMut(Audio) -> Result<(), Failure>,
+) -> Result<Receiver, Failure> {
+    let mut radio = Radio::new(transport);
+    radio.set_timeout(Duration::from_secs(2));
+    let refusal = match radio.identify().await {
+        Err(Error::Timeout(_)) => match radio.probe_silent_link().await {
+            LinkDiagnosis::MmdvmMode => None,
+            _ => Some("No modem reply. Check menus 650 and 985."),
+        },
+        Ok(_) => Some("CAT is active. Select Reflector Terminal on Bluetooth first."),
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(refusal) = refusal {
+        let closed = radio.disconnect().await;
+        return with_end(Err(refusal.into()), closed.map_err(Failure::from));
+    }
+    let config = DstarModemConfig::new("N0CALL")?;
+    let mut gateway = DstarGateway::start(radio, config)
+        .await
+        .map_err(Error::from)?;
+    let received = listen(&mut gateway, duration, send).await;
+    let stopped = stop(gateway).await;
+    aeprintln!("{TERMINAL_ACTIVE}");
+    match received {
+        // The end fails for the same reason then.
+        Err(error) if error.downcast_ref().is_some_and(Error::is_link_lost) => {
+            Err(format!("The connection to the radio is lost: {error}. Check the radio.").into())
+        }
+        received => with_end(received, stopped),
+    }
 }
 
 /// Where the speech comes from.
@@ -338,41 +360,22 @@ fn play(source: Source, interactive: bool, history: bool) -> Result<(), Failure>
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let (tx, rx) = sync_channel::<Audio>(25);
-    let writer = std::thread::Builder::new()
-        .name("dstar-audio".into())
-        .spawn(move || {
-            let mut out = std::io::stdout().lock();
-            for audio in rx {
-                out.write_all(&audio)?;
-                out.flush()?;
-            }
-            Ok::<_, std::io::Error>(())
-        })?;
+    let mut player = Player::start(std::io::stdout())?;
     let result = runtime.block_on(async {
-        let send = |frame| {
-            tx.try_send(frame)
-                .map_err(|_| "Audio output stalled. Check the player.".into())
-        };
+        let send = |frame: Audio| player.play(&frame);
         match source {
             Source::Bluetooth { peer, duration } => {
                 #[cfg(target_os = "linux")]
                 let link = open(&peer).await?;
                 #[cfg(not(target_os = "linux"))]
                 let link = open(&peer)?;
-                let report = Box::pin(receive(link, duration, send)).await?;
-                aeprintln!("{TERMINAL_ACTIVE}");
-                Ok(report)
+                Box::pin(receive(link, duration, send)).await
             }
             Source::Reflector(server) => Box::pin(server.listen(send, interactive)).await,
             Source::Recording(_) => unreachable!("recordings bypass live reception"),
         }
     });
-    drop(tx);
-    writer
-        .join()
-        .map_err(|_| "Audio writer stopped unexpectedly.")??;
-    let report = result?;
+    let report = with_end(result, player.finish(LAST_FRAMES))?;
     if history {
         controls::history(&report);
     }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cli_console::aeprintln;
 use dstar_gateway::auth::AuthError;
-use dstar_gateway::tokio_shell::{AsyncSession, Connector, LinkTarget};
+use dstar_gateway::tokio_shell::{AsyncSession, Connector, LinkTarget, ShellError};
 use dstar_gateway_core::hosts::HostEndpoint;
 use dstar_gateway_core::{
     ClientProtocol, Event, FrameArrival, FrameOrder, FrameSequence, Module, StreamId,
@@ -15,6 +15,7 @@ use mbelib_rs::AmbeDecoder;
 use tokio::time::timeout_at;
 
 use super::{Audio, Failure, Receiver, controls::Controls};
+use crate::with_end;
 
 #[cfg(test)]
 mod tests;
@@ -76,12 +77,16 @@ impl Reflector {
         let mut client = link.session;
         aeprintln!("{}", listening(self.target.reflector_module));
         let result = self.receive(&mut client, send, &mut controls).await;
-        let unlink = client.disconnect().await;
-        match (result, unlink) {
-            (Err(error), Err(close)) => Err(format!("{error} Disconnect failed. {close}").into()),
-            (result, Ok(())) => result,
-            (Ok(_), Err(error)) => Err(error.into()),
-        }
+        let unlink = match client.disconnect().await {
+            // The error of the session has said already that the link is over.
+            Err(ShellError::DisconnectedBeforeUnlink { .. } | ShellError::SessionClosed)
+                if result.is_err() =>
+            {
+                Ok(())
+            }
+            unlink => unlink.map_err(|error| format!("Disconnect failed: {error}.").into()),
+        };
+        with_end(result, unlink)
     }
 
     /// Play until the time is over or a person enters `stop`.

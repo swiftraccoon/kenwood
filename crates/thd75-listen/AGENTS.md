@@ -36,8 +36,14 @@ echo status | cargo run -p thd75-listen 2>&1 | grep blocks   # without a termina
   repeat any of that here.
 - Tune with `retune_if_tap` only. It reads the frequency after each step before
   it sends the next one; never send several steps at once.
-- No `tokio::signal` anywhere. Ctrl-C at the prompt comes from `rustyline` as
-  `Interrupted` and ends the session like `quit`, which sets the radio back.
+- `src/tap.rs` decides what follows after an error of the radio. A `tune` that
+  fails can leave any frequency and the received sound on the USB output, so the
+  radio goes back, or the session ends. Its tests play this through with a
+  scripted radio.
+- `tap::run` takes the signals before it changes the radio, so that none of them
+  ends the program before the radio is set back. The session looks at them only
+  while it waits for a line (`src/input.rs`). So nothing else in it may wait
+  without a limit.
 - A sound callback takes no lock, does not wait and does not print. Blocks go
   through `sync_channel`s, the volume and the level through `AtomicU32`s as the
   bits of an `f32`. Overruns and underruns are counted, and only the first
@@ -47,6 +53,9 @@ echo status | cargo run -p thd75-listen 2>&1 | grep blocks   # without a termina
 
 - Stdout is for the sound alone: 8 kHz, mono, signed 16 bits, low byte first.
   Calls and messages go to stderr.
+- A player can keep its pipe open and read nothing. Then the thread that writes
+  to it never ends, so nothing may wait for this thread without a limit
+  (`src/dstar/player.rs`).
 - The decoder begins anew at each call and after each loss.
 - `--dstar-ref` only listens. It ends the link after the time and after each
   error. Which calls belong to the module is decided in `dstar-gateway-core`.
@@ -58,5 +67,7 @@ echo status | cargo run -p thd75-listen 2>&1 | grep blocks   # without a termina
 - Print through `cli-console` in `Layout::Ascii`. Each line is understood by
   itself when it is spoken. Tests check every text with
   `cli_console::accessibility`.
+- If a session fails and then its end, too, the error of the session comes first
+  (`with_end` in `src/main.rs`).
 - `tests/program.rs` runs the program only with arguments that open no radio,
   sound device or network connection.

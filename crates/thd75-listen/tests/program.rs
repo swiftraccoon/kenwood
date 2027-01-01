@@ -11,7 +11,7 @@ use dstar_gateway_core::{Callsign, DstarHeader, HeaderFlags, Suffix, VoiceFrame}
 
 use {
     checked_newtype as _, cpal as _, dstar_gateway as _, if_dsp as _, kenwood_thd75 as _,
-    kenwood_transport as _, mbelib_rs as _, mmdvm as _, rustyline as _, thd75_listen as _,
+    kenwood_transport as _, mbelib_rs as _, mmdvm as _, mmdvm_core as _, thd75_listen as _,
     tokio as _,
 };
 

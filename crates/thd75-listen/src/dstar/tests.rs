@@ -1,9 +1,10 @@
 //! A scripted radio, recordings, and the begin and end of the sound.
 
 use super::*;
+use cli_console::Layout;
 use cli_console::accessibility::check_output;
 use dstar_gateway_core::{HeaderFlags, Suffix, VoiceFrame};
-use kenwood_transport::MockTransport;
+use kenwood_transport::{MockTransport, TransportError};
 
 #[test]
 fn spoken_status_and_callsigns_are_separate_from_audio() -> Result<(), Failure> {
@@ -169,42 +170,125 @@ fn only_an_open_call_produces_audio_and_gaps_reset_prediction() -> Result<(), Fa
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn modem_stream_routes_voice_without_echoing_an_echo_request() -> Result<(), Failure> {
+/// The question for the status of the modem.
+const GET_STATUS: &[u8] = b"\xe0\x03\x01";
+
+/// Its answer in D-STAR mode, without a transmission.
+const STATUS: &[u8] = b"\xe0\x0a\x01\x01\x01\x00\x7f\x00\x00\x00";
+
+/// Return a radio in Reflector Terminal Mode, scripted up to its first status,
+/// and an answer to the next question that begins with a call of one frame.
+fn radio_with_a_call() -> (MockTransport, Vec<u8>) {
     let mut mock = MockTransport::new();
     mock.pend_when_empty();
     mock.expect(b"ID\r", &[]);
     for _ in 0..2 {
         mock.expect(b"\xe0\x03\x00", b"\xe0\x12\x00\x01TH-D75 RTM1.00");
     }
-    mock.expect(b"\xe0\x03\x01", &[]);
+    mock.expect(GET_STATUS, &[]);
     mock.expect(
         b"\xe0\x0a\x02\x00\x01\x00\x00\x80\x80\x00",
         b"\xe0\x04\x70\x02",
     );
     mock.expect(b"\xe0\x04\x03\x01", b"\xe0\x04\x70\x03");
-    let status = b"\xe0\x0a\x01\x01\x01\x00\x7f\x00\x00\x00";
-    mock.expect(b"\xe0\x03\x01", status);
+    mock.expect(GET_STATUS, STATUS);
     let mut incoming = vec![0xe0, 44, 0x10];
     incoming.extend_from_slice(&header().encode());
     incoming.extend_from_slice(&[0xe0, 15, 0x11]);
     incoming.extend_from_slice(&voice().ambe);
     incoming.extend_from_slice(&voice().slow_data);
     incoming.extend_from_slice(&[0xe0, 3, 0x13]);
-    incoming.extend_from_slice(status);
-    mock.expect(b"\xe0\x03\x01", incoming);
-    mock.expect(b"\xe0\x03\x01", status);
+    incoming.extend_from_slice(STATUS);
+    (mock, incoming)
+}
+
+#[tokio::test(start_paused = true)]
+async fn modem_stream_routes_voice_without_echoing_an_echo_request() -> Result<(), Failure> {
+    let (mut mock, incoming) = radio_with_a_call();
+    mock.expect(GET_STATUS, incoming);
+    mock.expect(GET_STATUS, STATUS);
     let mut audio = Vec::new();
-    let report = Box::pin(receive(
-        EitherTransport::Mock(mock),
-        Duration::from_millis(100),
-        |frame| {
-            audio.extend_from_slice(&frame);
-            Ok(())
-        },
-    ))
+    let report = Box::pin(receive(mock, Duration::from_millis(100), |frame| {
+        audio.extend_from_slice(&frame);
+        Ok(())
+    }))
     .await?;
     assert_eq!((report.calls, report.frames, report.losses), (1, 1, 0));
     assert_eq!(audio.len(), 320);
+    Ok(())
+}
+
+/// A connection that reports an error when it is closed.
+struct ClosesBadly(MockTransport);
+
+impl Transport for ClosesBadly {
+    async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        self.0.write(data).await
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        self.0.read(buf).await
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), TransportError>> {
+        let error = std::io::ErrorKind::NotConnected.into();
+        std::future::ready(Err(TransportError::Disconnected(error)))
+    }
+
+    async fn reopen(&mut self) -> Result<(), TransportError> {
+        self.0.reopen().await
+    }
+}
+
+/// Listen for ten seconds with a player that returns `played`, and return the
+/// errors as the program prints them.
+async fn errors_of(
+    radio: impl Transport + Unpin + 'static,
+    played: Result<(), &'static str>,
+) -> Result<Vec<String>, Failure> {
+    let send = |_frame| played.map_err(Failure::from);
+    let received = Box::pin(receive(radio, Duration::from_secs(10), send)).await;
+    let error = format!("Error: {}", received.err().ok_or("no error")?);
+    check_output(&Layout::Ascii.render(&error, None).join("\n"))?;
+    Ok(error.lines().map(str::to_owned).collect())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_of_the_end_does_not_replace_the_first_one() -> Result<(), Failure> {
+    let (mut radio, incoming) = radio_with_a_call();
+    radio.expect(GET_STATUS, incoming);
+    let errors = errors_of(ClosesBadly(radio), Err("no player")).await?;
+    let [first, _not_closed] = errors.as_slice() else {
+        return Err(format!("not two errors: {errors:?}").into());
+    };
+    assert_eq!(first, "Error: no player");
+
+    // The radio is not in Terminal mode.
+    let mut radio = MockTransport::new();
+    radio.expect(b"ID\r", b"ID TH-D75\r");
+    let errors = errors_of(ClosesBadly(radio), Ok(())).await?;
+    let [first, _not_closed] = errors.as_slice() else {
+        return Err(format!("not two errors: {errors:?}").into());
+    };
+    assert_eq!(
+        first,
+        "Error: CAT is active. Select Reflector Terminal on Bluetooth first."
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_link_is_one_error() -> Result<(), Failure> {
+    let (mut radio, incoming) = radio_with_a_call();
+    radio.expect(GET_STATUS, incoming);
+    radio.expect_eof(GET_STATUS);
+    let errors = errors_of(radio, Ok(())).await?;
+    let [error] = errors.as_slice() else {
+        return Err(format!("not one error: {errors:?}").into());
+    };
+    assert!(
+        error.starts_with("Error: The connection to the radio is lost: "),
+        "{error}"
+    );
     Ok(())
 }

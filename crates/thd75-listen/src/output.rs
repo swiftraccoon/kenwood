@@ -32,6 +32,37 @@ pub fn tuned(frequency: ListenerFrequency) -> String {
     format!("Tuned to {}.", megahertz(frequency.as_hz()))
 }
 
+/// Return the error of a `tune` that failed:
+/// `could not tune to 435.65 megahertz: the radio did not answer within 5s.`
+#[must_use]
+pub fn not_tuned(frequency: ListenerFrequency, cause: &str) -> String {
+    let frequency = megahertz(frequency.as_hz());
+    format!("could not tune to {frequency}: {}.", unit_words(cause))
+}
+
+/// Return the line after this error if the radio receives as before:
+/// `Still listening on 435.64 megahertz.`
+#[must_use]
+pub fn still_listening(frequency: ListenerFrequency) -> String {
+    format!("Still listening on {}.", megahertz(frequency.as_hz()))
+}
+
+/// Return the error that ends the session, because the radio does not receive
+/// as before either:
+/// `could not go back to 435.64 megahertz: the radio did not answer within 5s.`
+#[must_use]
+pub fn not_returned(frequency: ListenerFrequency, cause: &str) -> String {
+    let frequency = megahertz(frequency.as_hz());
+    format!("could not go back to {frequency}: {}.", unit_words(cause))
+}
+
+/// Write the units of a frequency in an error of the library as words.
+fn unit_words(cause: &str) -> String {
+    cause
+        .replace("MHz", "megahertz")
+        .replace("kHz", "kilohertz")
+}
+
 /// Return the answer to `mode`: `Mode set to USB.`
 #[must_use]
 pub fn mode_set(mode: DemodMode) -> String {
@@ -100,11 +131,42 @@ pub const fn goodbye() -> &'static str {
     "Radio restored. Goodbye."
 }
 
-/// Return the line for a setting that is not set back:
-/// `Warning: could not restore Band B frequency. Check the radio.`
+/// Return the line for a setting that is not set back.
+///
+/// `by_hand` is the sentence of the library that says how to set it at the
+/// radio: `Warning: could not restore active band: the radio did not answer
+/// within 5s. Press A/B until Band A is selected.`
 #[must_use]
-pub fn restore_warning(item: &str) -> String {
-    format!("Warning: could not restore {item}. Check the radio.")
+pub fn restore_warning(item: &str, cause: &str, by_hand: Option<&str>) -> String {
+    let cause = unit_words(cause);
+    format!(
+        "Warning: could not restore {item}: {cause}.{}",
+        instruction(by_hand)
+    )
+}
+
+/// Return the line for a setting that was left out after such a failure:
+/// `Warning: also not restored: old USB audio output. Set Menu 102 to IF.`
+#[must_use]
+pub fn restore_left_out(item: &str, by_hand: Option<&str>) -> String {
+    format!(
+        "Warning: also not restored: {item}.{}",
+        instruction(by_hand)
+    )
+}
+
+/// Write a sentence such as `Press [A/B] until Band A is selected.` with words
+/// for its units and without the brackets around the keys.
+fn instruction(by_hand: Option<&str>) -> String {
+    by_hand.map_or_else(String::new, |sentence| {
+        format!(" {}", unit_words(sentence).replace(['[', ']'], ""))
+    })
+}
+
+/// Return the error of a session after which the radio is not as before.
+#[must_use]
+pub const fn not_restored() -> &'static str {
+    "the radio is not as before. The warnings say what to set by hand."
 }
 
 /// Return the line for the first time that samples were missing.
@@ -283,8 +345,52 @@ mod tests {
         Ok(())
     }
 
+    /// Check a message that can be longer than a line, as the program prints it.
+    fn assert_message_lints(message: &str) {
+        let lines = cli_console::Layout::Ascii.render(message, None);
+        assert_lint(&lines.join("\n"));
+    }
+
     #[test]
-    fn warnings_lint() {
-        assert_lint(&restore_warning("USB audio output"));
+    fn errors_of_the_radio_have_words_for_units() -> TestResult {
+        let cause = "the radio stopped at 435.645 MHz on the way to 435.65 MHz";
+        let error = not_tuned("435.65".parse()?, cause);
+        assert_eq!(
+            error,
+            "could not tune to 435.65 megahertz: the radio stopped at 435.645 megahertz on the \
+             way to 435.65 megahertz."
+        );
+        assert_message_lints(&format!("Error: {error}"));
+        let error = not_returned("435.64".parse()?, "steps of 12.5 kHz do not fit");
+        assert_eq!(
+            error,
+            "could not go back to 435.64 megahertz: steps of 12.5 kilohertz do not fit."
+        );
+        assert_message_lints(&format!("Error: {error}"));
+        assert_lint(&still_listening("435.64".parse()?));
+        Ok(())
+    }
+
+    #[test]
+    fn warnings_say_what_to_do_at_the_radio() {
+        let warning = restore_warning(
+            "step of Band B",
+            "expected 12.5 kHz, got 5.0 kHz",
+            Some("Press [F], then [PF2], and choose 12.5 kHz."),
+        );
+        assert_eq!(
+            warning,
+            "Warning: could not restore step of Band B: expected 12.5 kilohertz, got 5.0 \
+             kilohertz. Press F, then PF2, and choose 12.5 kilohertz."
+        );
+        assert_message_lints(&warning);
+        let left_out = restore_left_out("active band", Some("Press [A/B] until Band A is on."));
+        assert_eq!(
+            left_out,
+            "Warning: also not restored: active band. Press A/B until Band A is on."
+        );
+        assert_message_lints(&left_out);
+        assert_lint(&restore_left_out("check of the saved settings", None));
+        assert_message_lints(&format!("Error: {}", not_restored()));
     }
 }

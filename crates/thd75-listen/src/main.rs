@@ -11,12 +11,14 @@
 //! plays silence for missing samples, and counts both. The volume, the level
 //! and the counters are atomics.
 //!
-//! `kenwood_thd75` saves the settings of the radio, changes them, tunes and
-//! sets them back. The module `dstar` has the D-STAR sources.
+//! The module `tap` tunes the radio and sets it back at the end. The module
+//! `dstar` has the D-STAR sources.
 
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod dstar;
+mod input;
+mod tap;
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -25,16 +27,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use checked_newtype as _;
+use cli_console::prompt::Prompt;
+use cli_console::signals::EndSignals;
 use cli_console::{Exit, Layout, Settings, aeprintln, aprintln, configure, finish};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use if_dsp::{Bandwidth, Channelizer, ChannelizerConfig, DemodMode, DspError};
 use kenwood_thd75::transport::SerialTransport;
-use kenwood_thd75::types::{Frequency, OperatingMode, StepSize, UsbAudioOutput};
-use kenwood_thd75::{IfTapConfig, IfTapRestoreReport, IfTapSavedState, Radio};
+use kenwood_thd75::types::{Frequency, OperatingMode, StepSize};
+use kenwood_thd75::{IfTapConfig, IfTapSavedState, Radio};
 #[cfg(test)]
 use tempfile as _;
 use thd75_listen::output;
 use thd75_listen::parser::{Command, FilterWidth, ListenerFrequency, SignalLevel, Volume};
+
+use crate::input::Input;
 
 /// Frequency without `--freq`, in hertz.
 const DEFAULT_FREQ_HZ: u32 = 435_640_000;
@@ -242,7 +248,7 @@ fn main() -> Exit {
     }
 }
 
-fn run(args: TapArgs) -> Result<(), String> {
+fn run(args: TapArgs) -> Result<Exit, String> {
     aprintln!("{}", output::banner(env!("CARGO_PKG_VERSION")));
     let config = IfTapConfig::new(OperatingMode::Usb)
         .map_err(|error| format!("configuring the radio for listening: {error}"))?
@@ -269,62 +275,38 @@ fn run(args: TapArgs) -> Result<(), String> {
         .block_on(radio.identify())
         .map_err(|e| format!("the radio did not identify over CAT: {e}"))?;
 
-    // This saves the settings of the radio. If it fails, it sets them back.
-    let saved: IfTapSavedState = match rt.block_on(radio.enter_if_tap(config)) {
-        Ok(session) => session.into_saved_state(),
-        Err(enter_error) => {
-            print_restore_report(&enter_error.rollback);
-            drop(rt.block_on(radio.disconnect()));
-            return Err(format!(
-                "configuring the radio for listening: {enter_error}"
-            ));
-        }
-    };
-
-    let result = run_session(
-        &rt,
-        &mut radio,
-        &saved,
-        &input_dev,
-        &output_dev,
-        args.frequency,
-    );
-    let recovery_error = if radio.cat_recovery_required() {
-        rt.block_on(radio.recover_cat()).err()
-    } else {
-        None
-    };
-
-    if recovery_error.is_none() {
-        let report = rt.block_on(radio.restore_if_tap(saved));
-        if report.is_complete() {
-            aprintln!("{}", output::goodbye());
-        } else {
-            print_restore_report(&report);
-        }
-    } else {
-        aprintln!(
-            "{}",
-            output::restore_warning("all radio settings because CAT recovery failed")
-        );
-    }
+    let result = tap::run(&rt, &mut radio, config, |radio, saved, signals| {
+        let devices = (&input_dev, &output_dev);
+        run_session(&rt, radio, saved, signals, devices, args.frequency)
+    });
     drop(rt.block_on(radio.disconnect()));
-    match (result, recovery_error) {
-        (Ok(()), None) => Ok(()),
-        (Err(error), None) => Err(error),
-        (Ok(()), Some(recovery)) => Err(format!(
-            "CAT recovery failed before radio-state restoration: {recovery}"
-        )),
-        (Err(error), Some(recovery)) => Err(format!(
-            "{error}; CAT recovery also failed before radio-state restoration: {recovery}"
-        )),
+    result
+}
+
+/// Join the result of a session and the one of its end.
+///
+/// If both are errors, the one of the session comes first, because the end can
+/// fail for the same reason.
+fn with_end<T, E>(result: Result<T, E>, end: Result<(), E>) -> Result<T, E>
+where
+    E: std::fmt::Display + From<String>,
+{
+    match (result, end) {
+        (Err(first), Err(second)) => Err(format!("{first}\nError: {second}").into()),
+        (Ok(_), Err(error)) => Err(error),
+        (result, Ok(())) => result,
     }
 }
 
-/// Tune the radio, start the sound and take commands until `quit`.
+/// Tune the radio, start the sound and take commands until `quit` or a signal.
+/// Return how the program ends then.
 ///
-/// The sound has stopped when this returns, so the caller can set the radio
-/// back.
+/// The sound has stopped when this returns, and the terminal is as before, so
+/// the caller can set the radio back. `devices` are the sound input and output.
+///
+/// # Errors
+///
+/// Returns why the session did not start, or why it ended by itself.
 #[expect(
     clippy::too_many_lines,
     reason = "one start in a fixed order and one match over the commands, which share a dozen values"
@@ -333,14 +315,14 @@ fn run_session(
     rt: &tokio::runtime::Runtime,
     radio: &mut Radio<SerialTransport>,
     saved: &IfTapSavedState,
-    input_dev: &cpal::Device,
-    output_dev: &cpal::Device,
+    signals: &mut EndSignals,
+    (input_dev, output_dev): (&cpal::Device, &cpal::Device),
     frequency: ListenerFrequency,
-) -> Result<(), String> {
+) -> Result<Exit, String> {
     let default_volume = Volume::new(DEFAULT_VOLUME_PERCENT).map_err(|error| error.to_string())?;
     let channelizer = Channelizer::new(ChannelizerConfig::default())
         .map_err(|error| format!("configuring audio processing: {error}"))?;
-    rt.block_on(retune(radio, saved, frequency.frequency()))?;
+    rt.block_on(tap::start(radio, saved, frequency))?;
 
     let shared = Arc::new(SharedAudio {
         volume_bits: AtomicU32::new(taper(default_volume).to_bits()),
@@ -447,7 +429,7 @@ fn run_session(
         )
         .map_err(|e| format!("opening the speaker stream: {e}"))?;
 
-    let mut rl = rustyline::DefaultEditor::new().map_err(|e| format!("terminal: {e}"))?;
+    let mut prompt = Prompt::new().map_err(|error| error.to_string())?;
     let mut current_filter =
         FilterWidth::new(DemodMode::Usb.default_filter_hz()).map_err(|error| error.to_string())?;
 
@@ -470,22 +452,19 @@ fn run_session(
     let mut underrun_announced = false;
     aprintln!("{}", output::ready(current_frequency, current_mode));
 
-    // A session whose output nobody reads ends like one after `quit`.
-    while cli_console::check().is_ok() {
-        let line = match rl.readline("listen> ") {
-            Ok(line) => line,
-            Err(
-                rustyline::error::ReadlineError::Interrupted | rustyline::error::ReadlineError::Eof,
-            ) => break,
-            Err(e) => {
-                aprintln!("Error: input failure: {e}");
-                break;
-            }
+    let ended = loop {
+        // A session whose output nobody reads ends like one after `quit`.
+        if cli_console::check().is_err() {
+            break Ok(Exit::Success);
+        }
+        let line = match rt.block_on(input::next(prompt.read_line("listen> "), signals)) {
+            Ok(Input::Line(line)) => line,
+            Ok(Input::End(exit)) => break Ok(exit),
+            Err(error) => break Err(error.to_string()),
         };
         if line.trim().is_empty() {
             continue;
         }
-        drop(rl.add_history_entry(&line));
         let command = match line.parse::<Command>() {
             Ok(c) => c,
             Err(msg) => {
@@ -494,13 +473,12 @@ fn run_session(
             }
         };
         match command {
-            Command::Tune(freq) => match rt.block_on(retune(radio, saved, freq.frequency())) {
-                Ok(()) => {
-                    current_frequency = freq;
-                    aprintln!("{}", output::tuned(freq));
+            Command::Tune(target) => {
+                match rt.block_on(tap::tune(radio, saved, current_frequency, target)) {
+                    Ok(frequency) => current_frequency = frequency,
+                    Err(error) => break Err(error),
                 }
-                Err(e) => aprintln!("Error: {e}"),
-            },
+            }
             Command::Mode(mode) => {
                 let width = match FilterWidth::new(mode.default_filter_hz()) {
                     Ok(width) => width,
@@ -510,8 +488,7 @@ fn run_session(
                     }
                 };
                 if tx_cmd.send(DspCmd::SetMode(mode)).is_err() {
-                    aprintln!("Error: audio engine stopped");
-                    break;
+                    break Err("audio engine stopped".to_owned());
                 }
                 current_mode = mode;
                 current_filter = width;
@@ -529,8 +506,7 @@ fn run_session(
                     }
                 };
                 if tx_cmd.send(DspCmd::SetFilter(width)).is_err() {
-                    aprintln!("Error: audio engine stopped");
-                    break;
+                    break Err("audio engine stopped".to_owned());
                 }
                 current_filter = filter;
                 aprintln!("{}", output::filter_set(filter));
@@ -568,46 +544,25 @@ fn run_session(
                 );
             }
             Command::Help => aprintln!("{}", output::help()),
-            Command::Quit => break,
+            Command::Quit => break Ok(Exit::Success),
         }
         if !underrun_announced && shared.underrun_flag.swap(false, Ordering::Relaxed) {
             underrun_announced = true;
             aprintln!("{}", output::underrun_notice());
         }
-    }
+    };
 
+    drop(prompt);
     // Without the streams the callbacks end, and with them the queue of the
     // input, which ends the thread.
     drop(input_stream);
     drop(output_stream);
     drop(tx_cmd);
-    dsp.join()
-        .map_err(|_| "audio engine stopped".to_owned())?
-        .map_err(|error| format!("audio processing: {error}"))
-}
-
-/// Tune Band B. The IF is off meanwhile, because the radio does not tune while
-/// it is on.
-async fn retune(
-    radio: &mut Radio<SerialTransport>,
-    saved: &IfTapSavedState,
-    target: Frequency,
-) -> Result<(), String> {
-    radio
-        .retune_if_tap(saved, target, UsbAudioOutput::IntermediateFrequency)
-        .await
-        .map(|_landed| ())
-        .map_err(|e| format!("retuning Band B: {e}"))
-}
-
-/// Print a warning for each setting that is not set back.
-fn print_restore_report(report: &IfTapRestoreReport) {
-    for (step, _error) in report.failures() {
-        aprintln!("{}", output::restore_warning(&step.to_string()));
-    }
-    for step in report.not_attempted() {
-        aprintln!("{}", output::restore_warning(&step.to_string()));
-    }
+    let processed = dsp
+        .join()
+        .map_err(|_| "audio processing stopped unexpectedly".to_owned())
+        .and_then(|processed| processed.map_err(|error| format!("audio processing: {error}")));
+    with_end(ended, processed)
 }
 
 /// Drop an error of a sound stream, since a callback must not wait or print.

@@ -99,10 +99,16 @@ sound. Type commands at the prompt:
 | `signal`, `status` | Show the level, or everything |
 | `help`, `quit` | List the commands, or end |
 
-`quit`, and Ctrl-C or Ctrl-D at the prompt, set the radio back. A line that
-begins with `Warning:` names a setting for which that failed. If the program
-ends in another way, the radio stays as it is: Band B alone, upper sideband,
-squelch open, steps of 5 kHz, and the IF on USB (Menu 102).
+If the radio does not reach the frequency of a `tune`, it goes back to the one
+before. If it cannot do that either, the session ends like after `quit`, but
+with exit code 1.
+
+`quit`, Ctrl-C and Ctrl-D end the session and set the radio back. So does a
+signal such as SIGTERM, with an exit code of 128 plus its number. If the radio
+cannot be set back, lines that begin with `Warning:` give the old settings and
+the keys or the menu for them, and the exit code is 1. If the program ends in
+another way, for example by SIGKILL, the radio stays as it is: Band B alone,
+upper sideband, squelch open, steps of 5 kHz, and the IF on USB (Menu 102).
 
 ## Limits
 
