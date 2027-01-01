@@ -16,8 +16,6 @@ cargo run -p thd75-repl -- status
 
 ```text
 Connected to TH-D75 firmware 1.03 on /dev/cu.usbmodem101.
-Type a command, such as status; help lists them, quit ends.
-d75> status
 Reading radio status, please wait.
 Radio model: TH-D75
 ...
@@ -30,8 +28,10 @@ Band B S-meter: S9
 Status read complete.
 ```
 
-The session goes on at the prompt. Change something, see what happens on the
-radio, or save a backup with `channel snapshot now.bin`:
+The program runs one command and ends. Without a command, as
+`cargo run -p thd75-repl`, it starts a session: it asks for commands until
+`quit`. Change something, see what happens on the radio, or save a backup with
+`channel snapshot now.bin`:
 
 ```text
 d75> tune b 446.100
@@ -39,7 +39,7 @@ Tuned band B to 446.1 megahertz.
 d75> mode b fm
 Band B mode set to FM
 d75> monitor 30
-Monitoring CAT updates. Press Ctrl-C to return to the prompt.
+Monitoring CAT updates. Press Ctrl-C to stop.
 Band B: busy
 Band B S-meter: S5
 CAT monitor stopped. Auto-information is as it was before.
@@ -87,6 +87,10 @@ A command alone shows a value; with a value it changes it. Without `a` or `b` it
 means band A, but a new value needs the band. The arrow keys bring back earlier
 lines of the session, which are not saved.
 
+These commands also work alone, as `thd75-repl tune b 446.100`. Only those that
+need another one, such as `channel apply` and what follows `aprs start`, belong
+to a session.
+
 | To | Commands, for example |
 |---|---|
 | Tune | `tune b 446.100`, `up b`, `down b`, `step b 5`, `mode b dv` |
@@ -128,7 +132,8 @@ d75> channel rollback
 ```
 
 - `snapshot` saves the memory of the radio to a new file. This takes about a
-  minute over USB and at least nine over Bluetooth.
+  minute over USB and at least nine over Bluetooth. Ctrl-C ends it early,
+  together with the program, and leaves no file.
 - `edit`, `create`, `copy`, `move`, `sort`, `bulk`, `delete` and `group` show
   what they would change. `apply` writes it to the radio and reads it back.
 - `rollback` undoes the change, `channel accept` keeps it. One of them must come
@@ -183,7 +188,7 @@ which must be on the APRS frequency. Menu 983 has to name the connection of the
 program, USB or Bluetooth. `monitor` prints what is received, and sends a
 message up to five times until it is acknowledged. `igate` passes packets
 between the radio and the servers of APRS-IS. For APRS by the radio itself take
-`tnc aprs b`.
+`tnc aprs b`, also after `aprs stop`, which leaves it off.
 
 ## After an interrupted change
 
@@ -196,6 +201,9 @@ which you then undo or accept. `help recovery` has all steps.
 ## Scripts
 
 ```sh
+# Two commands, the second only if the radio took the first:
+thd75-repl tune b 446.100 && thd75-repl mode b fm
+# All commands of a file over one connection:
 thd75-repl --script commands.txt
 ```
 
@@ -203,14 +211,19 @@ The file has one command in each line; empty lines and lines that start with `#`
 are skipped. `--script -` reads the standard input. The session goes on after a
 wrong command and after one that the radio refuses, and ends at `quit` or with
 the file. Commands that ask before they transmit need the option `--yes`,
-because nobody can answer. The error that ends a session is on standard error.
+because nobody can answer. What ends the program is on standard error.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | The session came to its end, even when some of its commands failed |
-| 1 | The connection, the input, the output or a change of the mode failed |
-| 2 | The command line is wrong; no radio was opened |
-| 129, 130, 143 | Ended by a hangup, by Ctrl-C while it wrote to the radio, or by a termination signal |
+| 0 | The command succeeded, or the session came to its end, even when some of its commands failed |
+| 1 | The command failed, or the connection, the input or the output of the session |
+| 2 | The command line is wrong; no radio and no file was opened |
+| 129, 130, 143 | Ended by a hangup, by Ctrl-C or by a termination signal |
+
+A signal ends the program only when a change in the memory of the radio is
+complete and the radio has left APRS mode. It ends a backup early. Ctrl-C at the
+prompt is like `quit`, and during `monitor`, `health watch` or `igate` it ends
+only these.
 
 ## Screen readers
 
@@ -236,9 +249,9 @@ because nobody can answer. The error that ends a session is on standard error.
 
 The state directory is `$XDG_STATE_HOME` or `~/.local/state`, on Windows
 `%LOCALAPPDATA%`. The program `thd75-tui` uses the same journals. On macOS and
-Linux only you can read the files, apart from the log. The program sends them
-nowhere, and never overwrites or removes a backup or a log. `RUST_LOG=debug` in
-the environment prints events on standard error, without a file.
+Linux only you can read the files. The program sends them nowhere, and never
+overwrites or removes a backup or a log. `RUST_LOG=debug` in the environment
+prints events on standard error, without a file.
 
 ## Limits
 

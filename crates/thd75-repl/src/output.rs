@@ -443,6 +443,20 @@ pub(crate) const fn aprs_mode_active() -> &'static str {
     "APRS mode is on. help lists its commands, aprs stop ends it."
 }
 
+/// What APRS mode has turned off, and the command that turns it on again.
+/// `program` stands before the command when the session is over.
+#[must_use]
+pub(crate) fn aprs_by_radio_is_off(data_band: TncDataBand, program: &str) -> String {
+    let band = match data_band {
+        TncDataBand::A => "a",
+        TncDataBand::B => "b",
+    };
+    format!(
+        "The radio did APRS by itself before, on {data_band}. That is off now.\n\
+         {program}tnc aprs {band} turns it on again."
+    )
+}
+
 /// The server took the connection, but did not answer to the callsign yet.
 #[must_use]
 pub(crate) const fn aprs_is_connected() -> &'static str {
@@ -498,9 +512,7 @@ pub(crate) fn local_offset_unavailable(reason: impl std::fmt::Display) -> String
 /// The answer to a word that is no command in this mode.
 #[must_use]
 pub(crate) fn unknown_command(word: &str) -> String {
-    error(format_args!(
-        "unknown command {word:?}. help lists the commands."
-    ))
+    format!("unknown command {word:?}. help lists the commands.")
 }
 
 /// `Port: {path}`.

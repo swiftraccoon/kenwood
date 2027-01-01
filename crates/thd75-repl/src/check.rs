@@ -133,6 +133,10 @@ fn gen_tnc_mode() -> Vec<String> {
             v.push(output::tnc_mode_set(mode, data_band));
         }
     }
+    for program in ["", "thd75-repl "] {
+        let text = output::aprs_by_radio_is_off(TncDataBand::B, program);
+        v.extend(Layout::Ascii.render(&text, None));
+    }
     v
 }
 
@@ -385,7 +389,7 @@ fn gen_startup() -> Vec<String> {
         output::connected_to_modem(path),
         output::start_hint(true).to_string(),
         output::start_hint(false).to_string(),
-        output::unknown_command("nosuch"),
+        output::error(output::unknown_command("nosuch")),
         output::goodbye().to_string(),
     ]
 }

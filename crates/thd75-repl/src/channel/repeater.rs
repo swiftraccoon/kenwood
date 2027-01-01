@@ -1,16 +1,10 @@
-//! Lists of repeaters from `RepeaterBook`: show one, compare it with the loaded
-//! backup, and take channels or corrections from it.
-
-use std::path::Path;
+//! Lists of repeaters from `RepeaterBook`: show one, and compare it with the
+//! loaded backup.
 
 use cli_console::aprintln;
-use kenwood_thd75::memory::repeaterbook::{CsvLine, MatchStatus, RepeaterBook};
+use kenwood_thd75::memory::repeaterbook::{MatchStatus, RepeaterBook};
 
-use super::{AppResult, ChannelPlan, MemoryImage, output};
-
-pub(super) fn load(path: &Path) -> AppResult<RepeaterBook> {
-    Ok(RepeaterBook::parse(&std::fs::read_to_string(path)?)?)
-}
+use super::{AppResult, MemoryImage, output};
 
 pub(super) fn rows(book: &RepeaterBook) {
     for row in book.rows() {
@@ -85,34 +79,4 @@ pub(super) fn compare(image: &MemoryImage, book: &RepeaterBook) -> AppResult<()>
         comparisons.len()
     );
     Ok(())
-}
-
-pub(super) fn import(
-    image: &MemoryImage,
-    book: &RepeaterBook,
-    pairs: &[&str],
-) -> AppResult<ChannelPlan> {
-    let mut selected = Vec::with_capacity(pairs.len());
-    for pair in pairs {
-        let (line, slot) = pair
-            .split_once('=')
-            .ok_or("Use line=channel for each import.")?;
-        selected.push((CsvLine::new(line.parse()?)?, slot.parse()?));
-    }
-    Ok(book.import(image, &selected)?)
-}
-
-pub(super) fn correct(
-    image: &MemoryImage,
-    book: &RepeaterBook,
-    pairs: &[&str],
-) -> AppResult<ChannelPlan> {
-    let mut selected = Vec::with_capacity(pairs.len());
-    for pair in pairs {
-        let (slot, correction) = pair
-            .split_once('=')
-            .ok_or("Use channel=input, channel=tone or channel=both.")?;
-        selected.push((slot.parse()?, correction.parse()?));
-    }
-    Ok(book.correct(image, &selected)?)
 }

@@ -12,7 +12,7 @@ use super::*;
 
 /// The station `N0CALL-7`.
 fn config() -> AppResult<StationConfig> {
-    Ok(station_of(&["N0CALL", "a", "7"])?.1)
+    Ok(station_of(StartArgs::parse(&["N0CALL", "a", "7"])?)?.1)
 }
 
 fn packet(text: &str) -> AppResult<Ax25Packet> {
@@ -286,7 +286,7 @@ fn each_command_makes_its_packet() -> AppResult<()> {
 
 #[test]
 fn the_word_digi_relays_wide1() -> AppResult<()> {
-    let (band, relays) = station_of(&["n0call", "b", "digi"])?;
+    let (band, relays) = station_of(StartArgs::parse(&["n0call", "b", "digi"])?)?;
     assert_eq!(band, TncDataBand::B, "the band");
     let mut digipeater = relays.digipeater.ok_or("no digipeater")?;
     let action = digipeater.process(&packet("W1AW-3>APZ001,WIDE1-1:>Hello")?, Instant::now());
@@ -320,10 +320,7 @@ fn damaged_unreadable_and_a_message() -> AppResult<MockTransport> {
 async fn monitor_goes_on_after_a_damaged_frame_and_an_unreadable_packet() -> AppResult<()> {
     let link = KissLink::new(damaged_unreadable_and_a_message()?);
     let mut station = AprsStation::new(link, config()?);
-    let stop = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        Ok(())
-    };
+    let stop = tokio::time::sleep(Duration::from_secs(1));
     monitor(&mut station, stop).await?;
     station.into_port().into_transport().assert_complete();
     Ok(())
@@ -406,7 +403,7 @@ async fn igate_goes_on_after_what_it_cannot_read() -> AppResult<()> {
     let mut station = AprsStation::new(modem, config);
     let (stop, stopped) = oneshot::channel::<()>();
     let mut igate = pin!(run_igate(&mut station, gateway, server, async {
-        stopped.await.map_err(io::Error::other)
+        let _stop = stopped.await;
     }));
 
     let script = async {
@@ -509,7 +506,8 @@ async fn the_end_of_the_server_ends_the_gateway() -> AppResult<()> {
             AppResult::Ok(stream)
         };
         let igate = run_igate(&mut station, gateway, server, std::future::pending());
-        let (result, stream) = tokio::join!(igate, script);
+        let both = async { tokio::join!(igate, script) };
+        let (result, stream) = tokio::time::timeout(Duration::from_secs(10), both).await?;
         let _stream = stream?;
         let error = result.err().ok_or("the gateway goes on")?;
         assert!(error.to_string().starts_with(expected), "{error}");

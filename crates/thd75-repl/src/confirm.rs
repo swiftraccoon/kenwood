@@ -23,14 +23,6 @@ pub(crate) enum Confirmation {
     ScriptRefused,
 }
 
-impl Confirmation {
-    /// Whether the transmission may start.
-    #[must_use]
-    pub(crate) const fn is_approved(self) -> bool {
-        matches!(self, Self::Approved)
-    }
-}
-
 /// Why there is no answer. Nothing may be transmitted then.
 #[derive(Debug)]
 pub(crate) enum ConfirmationError {
@@ -103,13 +95,16 @@ pub(crate) fn set_script_mode(enabled: bool) {
 
 /// Ask whether to transmit, if the program has to ask.
 ///
-/// A script gets `Confirmation::ScriptRefused`, and nothing is read. An answer
-/// with more than 64 bytes is read to the end of its line and is an error.
+/// A script gets `Confirmation::ScriptRefused`, and nothing is read or printed.
+/// An answer with more than 64 bytes is read to the end of its line and is an
+/// error.
+///
+/// When this is cancelled, such as by a signal, its thread still reads.
 ///
 /// # Errors
 ///
 /// The question could not be printed, or the answer not be read.
-pub(crate) fn tx_confirm() -> Result<Confirmation, ConfirmationError> {
+pub(crate) async fn tx_confirm() -> Result<Confirmation, ConfirmationError> {
     let (required, script) = {
         let config = configuration();
         (config.required, config.script)
@@ -118,12 +113,14 @@ pub(crate) fn tx_confirm() -> Result<Confirmation, ConfirmationError> {
         return Ok(Confirmation::Approved);
     }
     if script {
-        aprintln!("Error: transmit commands require --yes in script mode.");
         return Ok(Confirmation::ScriptRefused);
     }
     aprintln!("Confirm transmit? Type yes or y to proceed; anything else cancels.");
     cli_console::check().map_err(ConfirmationError::Output)?;
-    let result = read_answer(&mut io::stdin().lock())?;
+    let answer = tokio::task::spawn_blocking(|| read_answer(&mut io::stdin().lock()));
+    let result = answer
+        .await
+        .map_err(|error| ConfirmationError::Input(error.into()))??;
     match result {
         Confirmation::Declined => aprintln!("Transmission cancelled."),
         Confirmation::EndOfInput => aprintln!("Input ended; transmission cancelled."),

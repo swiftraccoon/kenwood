@@ -1,14 +1,20 @@
 //! Tests of `channel`: previews, writes with their journal, and undoing them.
 
 use super::*;
+use crate::command::CommandError;
 use crate::programming_script::{AE, Script, begin, exit, identify, read, write, write_command};
+use crate::signals::routed_signal;
+use crate::signals::tests::SIGNAL_TEST_LOCK;
 
+use std::time::Duration;
+
+use cli_console::Signal;
 use kenwood_thd75::protocol::programming::{ACK, PAGE_SIZE, TOTAL_SIZE, build_read_command};
 use kenwood_thd75::types::{
     ChannelDisplayName, Frequency, MemoryChannelBand, MemoryGroup, StoredChannel,
 };
-use kenwood_thd75::{McpPage, WritableMcpPage};
-use kenwood_transport::MockTransport;
+use kenwood_thd75::{McpPage, RegularChannel, WritableMcpPage};
+use kenwood_transport::{MockTransport, TransportError};
 
 fn blank() -> AppResult<MemoryImage> {
     let mut image = MemoryImage::from_raw(vec![0; TOTAL_SIZE])?;
@@ -59,11 +65,14 @@ async fn snapshot_requires_the_retained_identity_before_reading_or_creating_a_fi
     identify(&mut mock, b"AE SYN00002,K01\r");
     let (script, mut radio) = Script::radio(mock);
     let _identity = radio.get_serial_information().await?;
-    let signals = ProcessSignalRouter::disconnected_for_test();
+    let signals = SignalRouter::default();
     let mut editor = Editor::default();
     let args = ["snapshot", path.to_str().ok_or("test path is UTF-8")?];
     let result = editor.run(&mut radio, &args, &signals).await;
-    assert!(result.is_err(), "mismatched identity must stop the session");
+    assert!(
+        matches!(result, Err(CommandError::SessionEnds(_))),
+        "mismatched identity must stop the session: {result:?}"
+    );
     assert!(
         !path.try_exists()?,
         "snapshot file created before identity proof"
@@ -81,7 +90,10 @@ async fn snapshot_refuses_an_existing_file_before_contacting_the_radio() -> AppR
     let path = std::env::temp_dir().join(format!("thd75-taken-{}.bin", std::process::id()));
     std::fs::write(&path, b"an earlier backup")?;
     let (script, mut radio) = Script::radio(MockTransport::new());
-    let result = Editor::default().snapshot(&mut radio, &path).await;
+    let mut guard = SignalRouter::default().begin_critical()?;
+    let result = Editor::default()
+        .snapshot(&mut radio, &path, &mut guard)
+        .await;
     let kept = std::fs::read(&path)?;
     std::fs::remove_file(&path)?;
     let error = result.err().ok_or("an existing file was accepted")?;
@@ -98,44 +110,157 @@ async fn snapshot_refuses_an_existing_file_before_contacting_the_radio() -> AppR
     Ok(())
 }
 
+/// A path as it is typed.
+fn word(path: &Path) -> String {
+    let path = path.display().to_string();
+    path.replace('%', "%25").replace(' ', "%20")
+}
+
+#[test]
+fn names_of_files_can_have_spaces() -> AppResult<()> {
+    let directory = std::env::temp_dir().join(format!("thd75 spaces {}", std::process::id()));
+    let backup = directory.join("my old.bin");
+    std::fs::create_dir(&directory)?;
+    std::fs::write(&backup, blank()?.as_raw())?;
+    let (file, folder) = (word(&backup), word(&directory));
+    let mut editor = Editor::default();
+    let results = [
+        &["load", &file][..],
+        &["restore", &file, "42"],
+        &["history", &folder],
+        &["history", &folder, "42"],
+        &["recover", &file],
+    ]
+    .map(|words| editor.offline(words).map_err(|error| error.to_string()));
+    std::fs::remove_file(&backup)?;
+    std::fs::remove_dir(&directory)?;
+    let nothing_to_recover = Err("No change stopped halfway.".to_owned());
+    assert_eq!(
+        results,
+        [Ok(()), Ok(()), Ok(()), Ok(()), nothing_to_recover]
+    );
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_snapshot_has_the_whole_image_and_is_for_its_user_alone() -> AppResult<()> {
+async fn a_backup_has_the_whole_image_and_is_for_its_user_alone() -> AppResult<()> {
     let mut raw = vec![0; TOTAL_SIZE];
-    let mut mock = MockTransport::new();
-    identify(&mut mock, AE);
-    mock.expect(b"0M PROGRAM\r", b"0M\r");
     for (number, bytes) in (0_u16..).zip(raw.chunks_mut(PAGE_SIZE)) {
         bytes.fill(u8::try_from(number % 251)?);
-        let request = build_read_command(McpPage::new(number)?);
-        let (_command, address) = request.split_first().ok_or("an empty request")?;
-        mock.expect(&request, [b"W", address, &*bytes].concat());
-        mock.expect(&[ACK], &[ACK]);
     }
-    exit(&mut mock);
-    let directory = std::env::temp_dir().join(format!("thd75-snapshot-{}", std::process::id()));
-    std::fs::create_dir(&directory)?;
-    let path = directory.join("backup.bin");
-    let (script, mut radio) = Script::radio(mock);
-    let mut editor = Editor::default();
-    editor.snapshot(&mut radio, &path).await?;
-    script.complete().await;
+    let directory = std::env::temp_dir().join(format!("thd75 backups {}", std::process::id()));
+    let (file, folder) = (word(&directory.join("my backup.bin")), word(&directory));
+    for words in [["snapshot", &file], ["archive", &folder]] {
+        let mut mock = MockTransport::new();
+        identify(&mut mock, AE);
+        mock.expect(b"0M PROGRAM\r", b"0M\r");
+        for (number, bytes) in (0_u16..).zip(raw.chunks(PAGE_SIZE)) {
+            let request = build_read_command(McpPage::new(number)?);
+            let (_command, address) = request.split_first().ok_or("an empty request")?;
+            mock.expect(&request, [b"W", address, bytes].concat());
+            mock.expect(&[ACK], &[ACK]);
+        }
+        exit(&mut mock);
+        std::fs::create_dir(&directory)?;
+        let (script, mut radio) = Script::radio(mock);
+        let mut editor = Editor::default();
+        let signals = SignalRouter::default();
+        editor.run(&mut radio, &words, &signals).await?;
+        script.complete().await;
 
-    let saved = std::fs::read(&path)?;
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(&path)?.permissions().mode() & 0o777
-    };
-    std::fs::remove_file(&path)?;
-    // This fails when another file is in the directory.
-    std::fs::remove_dir(&directory)?;
-    #[cfg(unix)]
-    assert_eq!(mode, 0o600, "others can use the backup");
-    assert!(saved == raw, "the backup differs from the radio");
-    assert!(
-        editor.current()?.as_raw() == raw,
-        "the loaded image differs from the radio"
-    );
+        let files = std::fs::read_dir(&directory)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let [path] = files.as_slice() else {
+            return Err(format!("{words:?}: not one file, but {files:?}").into());
+        };
+        let saved = std::fs::read(path)?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(path)?.permissions().mode() & 0o777
+        };
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(&directory)?;
+        #[cfg(unix)]
+        assert_eq!(mode, 0o600, "{words:?}: others can use the backup");
+        assert!(saved == raw, "{words:?}: the backup differs from the radio");
+        assert!(
+            editor.current()?.as_raw() == raw,
+            "{words:?}: the loaded image differs from the radio"
+        );
+    }
+    Ok(())
+}
+
+/// A radio that takes time for its answers. Somebody presses Ctrl-C when it
+/// gets the command `at`.
+struct Interrupted {
+    script: Script,
+    at: Vec<u8>,
+    signals: SignalRouter,
+}
+
+impl Transport for Interrupted {
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        if bytes == self.at {
+            self.signals.route(Signal::Interrupt);
+        }
+        self.script.write(bytes).await
+    }
+
+    async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        self.script.read(buffer).await
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
+        self.script.close().await
+    }
+
+    async fn reopen(&mut self) -> Result<(), TransportError> {
+        self.script.reopen().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_signal_ends_a_backup_after_the_page() -> AppResult<()> {
+    let _test_lock = SIGNAL_TEST_LOCK.lock().await;
+    let directory = std::env::temp_dir().join(format!("thd75 ended {}", std::process::id()));
+    let (file, folder) = (word(&directory.join("ended.bin")), word(&directory));
+    let (first, second) = (WritableMcpPage::new(0)?, WritableMcpPage::new(1)?);
+    for words in [["snapshot", &file], ["archive", &folder]] {
+        *routed_signal() = None;
+        let mut mock = MockTransport::new();
+        begin(&mut mock, &blank()?, &[first, second])?;
+        exit(&mut mock);
+        let (script, _radio) = Script::radio(mock);
+        let signals = SignalRouter::default();
+        let mut radio = Radio::new(Interrupted {
+            script: script.clone(),
+            at: build_read_command(second.page()).to_vec(),
+            signals: signals.clone(),
+        });
+        std::fs::create_dir(&directory)?;
+        let mut editor = Editor::default();
+        let result = editor.run(&mut radio, &words, &signals).await;
+        let routed = routed_signal().take();
+        let left = std::fs::read_dir(&directory)?.count();
+        std::fs::remove_dir_all(&directory)?;
+
+        script.complete().await;
+        let Err(CommandError::SessionEnds(error)) = result else {
+            return Err(format!("{words:?}: the session goes on: {result:?}").into());
+        };
+        assert_eq!(error.to_string(), "interrupt signal received", "{words:?}");
+        assert_eq!(routed, Some(Signal::Interrupt), "the exit code names it");
+        assert!(editor.image.is_none(), "{words:?}: a backup is loaded");
+        assert!(
+            !radio.cat_recovery_required(),
+            "{words:?}: the radio does not take commands"
+        );
+        assert_eq!(left, 0, "{words:?}: a part of a backup is left");
+    }
     Ok(())
 }
 
@@ -155,7 +280,7 @@ async fn apply_and_rollback_require_the_same_radio_and_consume_the_preview() -> 
     write(&mut mock, &before, &reverse)?;
     exit(&mut mock);
     let (script, mut radio) = Script::radio(mock);
-    let signals = ProcessSignalRouter::disconnected_for_test();
+    let signals = SignalRouter::default();
     editor.run(&mut radio, &["preview"], &signals).await?;
     editor.run(&mut radio, &["apply"], &signals).await?;
     assert_eq!(editor.current()?.as_raw(), after.as_raw());
@@ -216,6 +341,37 @@ async fn partial_write_requires_a_consistent_snapshot_before_rollback() -> AppRe
     editor.rollback(&mut radio).await?;
     assert_eq!(editor.current()?.as_raw(), before.as_raw());
     script.complete().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_error_names_the_journal_only_if_there_is_one() -> AppResult<()> {
+    let path = std::env::temp_dir().join(format!("thd75-no-folder-{}", std::process::id()));
+    std::fs::write(&path, b"not a journal")?;
+    // One journal stands where a file is, the other is left from before.
+    let mut errors = Vec::new();
+    for journal in [path.join("channels.journal"), path.clone()] {
+        let mut mock = MockTransport::new();
+        identify(&mut mock, AE);
+        let (_script, mut radio) = Script::radio(mock);
+        let mut editor = creation()?.0;
+        editor.journal = Journal::at(journal);
+        errors.push(editor.apply(&mut radio).await.map_err(|e| e.to_string()));
+    }
+    std::fs::remove_file(&path)?;
+    let [Err(impossible), Err(pending)] = errors.as_slice() else {
+        return Err(format!("written without a journal: {errors:?}").into());
+    };
+    assert!(
+        impossible.starts_with("the journal cannot be used: "),
+        "{impossible}"
+    );
+    assert!(!impossible.contains("channel journal"), "{impossible}");
+    assert_eq!(
+        pending,
+        "the journal of an earlier change is still there; finish that change first. \
+         Use channel journal to review the pending change."
+    );
     Ok(())
 }
 
@@ -283,13 +439,18 @@ fn typed_edits_preserve_other_settings_and_require_an_unoccupied_destination() -
     assert_eq!(entry.flag().group(), Some(MemoryGroup::new(29)?));
     let record = entry.programmed().ok_or("programmed slot")?;
     assert_eq!(record.mode, ChannelMode::Dv);
-    assert_eq!(record.receive_frequency.as_hz(), 145_100_000);
+    // The words describe the channel without reverse, which then exchanges.
+    assert_eq!(record.receive_frequency.as_hz(), 144_500_000);
+    assert_eq!(record.transmit_frequency()?.as_hz(), 145_100_000);
     assert_eq!(record.transmit_offset_or_frequency.as_hz(), 600_000);
     assert_eq!(record.shift, ShiftDirection::Minus);
     assert_eq!(record.receive_step, StepSize::Hz6250);
     assert_eq!(record.transmit_step, StepSize::Hz12500);
     assert_eq!(record.fine_step, FineStep::Hz500);
-    assert!(record.fine_tuning && record.reverse, "tuning switches lost");
+    assert!(
+        record.fine_tuning && record.reverse(),
+        "tuning switches lost"
+    );
     assert_eq!(record.tone_mode, ToneMode::CrossTone);
     assert_eq!(record.cross_tone.tone_type(), CrossToneType::DcsCtcss);
     assert_eq!(record.tone_code.as_raw(), 8);
@@ -299,9 +460,16 @@ fn typed_edits_preserve_other_settings_and_require_an_unoccupied_destination() -
     assert_eq!(record.digital_squelch_code.as_raw(), 42);
     assert_eq!(record.rpt1.as_str(), "W1AW   B");
     assert_eq!(record.rpt2.as_str(), "W1AW   G");
-    let plan = preview(&image, &["edit", "999", "tx=145800000"])?.ok_or("split")?;
+    let split = ["edit", "999", "tx=145800000", "reverse=off"];
+    assert!(
+        preview(&image, &split[..3]).is_err(),
+        "a split of a channel that stays reversed"
+    );
+    let plan = preview(&image, &split)?.ok_or("split")?;
     plan.apply_to_image(&mut image)?;
     let mut expected = record.clone();
+    expected.set_reverse(false)?;
+    assert_eq!(expected.receive_frequency.as_hz(), 145_100_000);
     expected.split = true;
     expected.shift = ShiftDirection::Simplex;
     expected.transmit_offset_or_frequency = Frequency::new(145_800_000);
@@ -349,31 +517,44 @@ fn batch_import_and_selective_corrections_preserve_the_other_fields() -> AppResu
     use kenwood_thd75::memory::repeaterbook::RepeaterBook;
     use kenwood_thd75::types::{ShiftDirection, ToneMode};
 
-    let book = RepeaterBook::parse(concat!(
+    let export = concat!(
         "Output Freq,Input Freq,Offset,Uplink Tone,Downlink Tone,Call,",
         "Location,County,State,Modes,Digital Access\n",
         "145.1,144.5,-,100.0,,W1AW,Example,,,FM,\n",
         "443,448,+,88.5,CSQ,W2AW,Example,,,FM,\n"
-    ))?;
+    );
+    let path = std::env::temp_dir().join(format!("thd75-list-{}.csv", std::process::id()));
+    std::fs::write(&path, export)?;
+    let list = path.to_str().ok_or("the path of the list is no text")?;
     let mut image = blank()?;
-    let import = repeater::import(&image, &book, &["2=5", "3=7"])?;
-    assert_eq!(import.changes().len(), 2);
-    assert!(
-        repeater::import(&image, &book, &["2=5", "3=5"]).is_err(),
-        "duplicate slot"
-    );
-    import.apply_to_image(&mut image)?;
-    assert!(
-        repeater::import(&image, &book, &["2=5"]).is_err(),
-        "occupied slot"
-    );
+    apply_preview(&mut image, &["import", list, "2=5", "3=7"])?;
+    let occupied = preview(&image, &["import", list, "2=5"]);
+    let repeated = preview(&blank()?, &["import", list, "2=5", "3=5"]);
     let five = RegularChannel::new(5)?;
     let seven = RegularChannel::new(7)?;
-    ChannelFields::parse(["shift=simplex", "offset=0", "signaling=off"])?
-        .edit(&image, &[five, seven])?
-        .apply_to_image(&mut image)?;
-    let plan = repeater::correct(&image, &book, &["5=input", "7=tone"])?;
-    plan.apply_to_image(&mut image)?;
+    let simplex = [
+        "bulk",
+        "5",
+        "7",
+        "shift=simplex",
+        "offset=0",
+        "signaling=off",
+    ];
+    apply_preview(&mut image, &simplex)?;
+    apply_preview(&mut image, &["correct", list, "5=input", "7=tone"])?;
+    let twice = preview(&image, &["correct", list, "5=tone", "5=input"]);
+    let mut corrected = image.clone();
+    apply_preview(&mut corrected, &["correct", list, "5=both", "7=both"])?;
+    let mut without_backup = Editor::default();
+    let rows = without_backup.offline(&["rows", list]);
+    let compared = without_backup.offline(&["compare", list]);
+    std::fs::remove_file(&path)?;
+
+    assert!(rows.is_ok(), "a list needs no backup: {rows:?}");
+    assert!(compared.is_err(), "there is nothing to compare with");
+    assert!(occupied.is_err(), "the channel is in use");
+    assert!(repeated.is_err(), "one channel for two repeaters");
+    assert!(twice.is_err(), "two corrections of one channel");
     let first = image.channels().get(five)?;
     let second = image.channels().get(seven)?;
     let a = first.programmed().ok_or("first channel")?;
@@ -385,22 +566,17 @@ fn batch_import_and_selective_corrections_preserve_the_other_fields() -> AppResu
     assert_eq!(b.tone_mode, ToneMode::Tone);
     assert_eq!(b.tone_code.as_raw(), 8);
     assert!(
-        repeater::correct(&image, &book, &["5=all"]).is_err(),
-        "unknown fields"
-    );
-    assert!(
-        repeater::correct(&image, &book, &["5=tone", "5=input"]).is_err(),
-        "duplicate"
-    );
-    let both = repeater::correct(&image, &book, &["5=both", "7=both"])?;
-    both.apply_to_image(&mut image)?;
-    assert!(
-        book.compare(&image)?
+        RepeaterBook::parse(export)?
+            .compare(&corrected)?
             .iter()
             .all(|c| !c.input_differs() && !c.tone_differs()),
         "differences remain"
     );
     Ok(())
+}
+
+fn preview(image: &MemoryImage, args: &[&str]) -> AppResult<Option<ChannelPlan>> {
+    super::preview(&parse(args)?, image)
 }
 
 fn apply_preview(image: &mut MemoryImage, args: &[&str]) -> AppResult<()> {
@@ -446,6 +622,35 @@ fn management_commands_preview_only_the_explicit_slot_selection() -> AppResult<(
     );
     apply_preview(&mut image, &["delete", "8,11"])?;
     assert_eq!(image.channels().count()?, 0);
+    Ok(())
+}
+
+#[test]
+fn wrong_words_are_told_before_a_file_is_opened() -> AppResult<()> {
+    let missing = "nosuch-directory/nosuch-file";
+    for (words, expected) in [
+        (&["nosuch"][..], "\"nosuch\"; see help channel"),
+        (&["import", missing], "import list.csv 2=42"),
+        (&["restore", missing, "42-41"], "must ascend"),
+    ] {
+        let error = parse(words)
+            .err()
+            .ok_or_else(|| format!("{words:?} are taken"))?
+            .to_string();
+        assert!(error.contains(expected), "{words:?}: {error}");
+    }
+    for words in [
+        &["rows", missing][..],
+        &["compare", missing],
+        &["import", missing, "2=42"],
+        &["restore", missing, "42"],
+    ] {
+        let error = preview(&blank()?, words)
+            .err()
+            .ok_or_else(|| format!("{words:?}: there is no such file"))?
+            .to_string();
+        assert!(error.contains(missing), "{words:?}: {error}");
+    }
     Ok(())
 }
 

@@ -6,21 +6,28 @@
   line in the list of its mode in `src/help_text.rs` and a text in `topic`, with
   lines of at most 69 characters. Tests compare the lists with the texts and
   with the program.
-- `kenwood-thd75` parses the words of the channel editor: `ChannelFields` the
-  `key=value` settings, `RegularChannel::parse_selection` the lists of channels.
-  A new key goes there, then into `help fields`; a test compares that text with
-  `ChannelKey::ALL`.
+- `kenwood-thd75` reads the words of the channel editor, and `thd75-tui` takes
+  the same: `ChannelOperation` an operation, `ChannelFields` its `key=value`
+  settings. A new operation or key goes there, then into the help. Tests compare
+  the help with `ChannelOperation::EXAMPLES` and `ChannelKey::ALL`.
 - A band that is left out can mean band A. A wrong band, switch or number is
   refused before anything is read or written.
-- `Cli::validate` checks what the option parser cannot, before anything is
-  opened. A mistake that it finds ends the program with exit code 2.
+- `src/command.rs` reads the words of a command, those of the command line as
+  those at the prompt, without a radio. Only the commands of APRS mode have
+  their words in `src/aprs_args.rs`.
+- `Cli::validate` reads the command and checks what the option parser cannot,
+  before anything is opened. A mistake that it finds ends the program with exit
+  code 2.
+- `Command::parse_alone` refuses what works only in a session: a command that
+  prepares others, or that needs what an earlier one did.
 - `urcall` only shows the destination of each band: no CAT command sets it.
   `DC` stores own callsigns (Menu 610), never a destination or a repeater.
 - `lock` sends nothing: no command for the key lock is known, and `LC` sets the
   light of the display.
 - The package has no library. The README is the front page of the program in the
-  published documentation. Tests parse the commands in its fenced blocks and run
-  its first two sessions with the scripted radios `status` and `session`.
+  published documentation. Tests parse the commands in its fenced blocks, and
+  run its first command and its first session with the scripted radios `status`
+  and `session`.
 
 ## Output
 
@@ -50,6 +57,17 @@
 - `quit` and the end of the input do the same: they leave APRS mode and close
   the connection. When an operation and the cleanup after it both fail, report
   both. `Goodbye.` is not printed after a failed close.
+- `CommandError` says whether the next command of a session can follow. A
+  failure of the only command of a command line ends the program with 1.
+- `src/signals.rs` takes all signals. One ends the program at once, unless an
+  operation holds a `CriticalSignalGuard`. What uses programming mode, or
+  changes what the connection carries, holds one until the radio takes commands
+  again. `tests/signals` sends a signal to each of these commands. Only the
+  reading of a backup ends early, after its page and through `McpStop`. A write
+  always goes on to its end.
+- While the prompt waits for a key, the terminal has no echo. So the prompt
+  holds a guard, too, and `Prompt` puts the terminal back when a signal ends the
+  wait. `tests/terminal` compares the terminal before and after the program.
 - The first signal that a radio operation took decides the exit code, whatever
   the operation returned.
 - Ask with `confirm::tx_confirm` before a command that transmits, and before
@@ -80,8 +98,10 @@
   modem. A frame, a packet or a line of a server that cannot be read is printed,
   and never ends `monitor` or `igate`. The packets name `APK005` as the program,
   the name of the TH-D75.
-- `aprs stop` brings the commands back. Closing the connection to a D-STAR modem
-  leaves Menu 650 as it is.
+- `aprs stop` brings the commands back. It leaves the TNC off, and names the
+  command for a radio that did APRS by itself before. Never turn that on by
+  itself: the radio could transmit.
+- Closing the connection to a D-STAR modem leaves Menu 650 as it is.
 - A radio that answers as a D-STAR modem gets no CAT command on that connection.
 - `dstar start` checks a modem that is there already. It checks the callsign and
   refuses a reflector before it looks for a radio, never tries to end a packet

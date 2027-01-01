@@ -3,7 +3,7 @@
 //! A command that replaces a file, writes to the radio or ends a change holds
 //! only for what the command just before it showed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cli_console::aprintln;
 use kenwood_thd75::memory::profiles::{
@@ -14,7 +14,9 @@ use kenwood_thd75::recovery::RecoveryOutcome;
 use kenwood_thd75::{MemoryImage, Radio, WritableMcpPage};
 use kenwood_transport::Transport;
 
-use crate::{AppResult, ProcessSignalRouter, output};
+use crate::command::CommandResult;
+use crate::signals::SignalRouter;
+use crate::{AppResult, output};
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +29,31 @@ pub(super) struct Editor {
     review: Option<Review>,
     /// The directory of a scripted radio, in place of that of the user.
     isolated: Option<PathBuf>,
+}
+
+/// Whether the words after `profile` make sense as the only command of a
+/// connection. The others need what an earlier one has shown.
+///
+/// # Errors
+///
+/// A word is wrong.
+pub(super) fn works_alone(words: &[&str]) -> AppResult<bool> {
+    match words {
+        ["save", name, fields @ ..] => {
+            let _slot: ProfileSlot = name.parse()?;
+            let _fields = selection(fields)?;
+        }
+        ["preview" | "diff", name] => {
+            let _slot: ProfileSlot = name.parse()?;
+        }
+        ["replace", _, ..] | ["apply", _] | ["rollback" | "accept" | "discard"] => {
+            return Ok(false);
+        }
+        _ => {
+            let _command = Command::parse(words)?;
+        }
+    }
+    Ok(true)
 }
 
 /// What the last command showed.
@@ -57,16 +84,17 @@ impl Editor {
             .map_or_else(ProfileStore::for_user, |path| Ok(ProfileStore::new(path)))
     }
 
+    /// Run `profile` with these words after it. A signal waits for its end.
     pub(super) async fn run(
         &mut self,
         radio: &mut Radio<impl Transport>,
         args: &[&str],
-        signals: &ProcessSignalRouter,
-    ) -> AppResult<()> {
+        signals: &SignalRouter,
+    ) -> CommandResult {
         cli_console::check()?;
         let guard = signals.begin_critical()?;
         let result = self.execute(radio, args).await;
-        guard.finish_programming(radio, result)
+        guard.finish_programming(radio, result.map_err(Into::into))
     }
 
     async fn execute(&mut self, radio: &mut Radio<impl Transport>, args: &[&str]) -> AppResult<()> {
@@ -92,7 +120,9 @@ impl Editor {
                     return Err(ProfileError::SlotChanged.into());
                 }
                 let replacement = match source {
-                    ["from", file, fields @ ..] => capture(slot, file, fields)?,
+                    ["from", file, fields @ ..] => {
+                        capture(slot, Path::new(file), &selection(fields)?)?
+                    }
                     fields => {
                         OperatingProfile::capture_live(slot, radio, &selection(fields)?).await?
                     }
@@ -141,7 +171,7 @@ impl Editor {
                 aprintln!("The preview is forgotten. The saved profiles stay.");
                 None
             }
-            _ => local(&store, args)?,
+            _ => Command::parse(args)?.run(&store)?,
         };
         Ok(())
     }
@@ -161,9 +191,16 @@ async fn apply(
             format!("This is not what the preview showed. Use profile preview {slot}.").into(),
         );
     }
-    let pages = plan.apply_journaled(radio, store).await.inspect_err(|_| {
-        aprintln!("profile journal shows what was changed.");
-    })?;
+    let pages = match plan.apply_journaled(radio, store).await {
+        Ok(pages) => pages,
+        // Nothing was written, so there is no journal to look at.
+        Err(error) if matches!(store.pending(), Ok(None)) => return Err(error.into()),
+        Err(error) => {
+            return Err(
+                format!("{error}. Use profile journal to review the pending change.").into(),
+            );
+        }
+    };
     aprintln!(
         "Applied {slot}. Memory pages written and read back: {}.",
         pages.len()
@@ -172,66 +209,94 @@ async fn apply(
     Ok(())
 }
 
-/// Run a command that needs no radio.
-pub(super) fn offline(args: &[&str]) -> AppResult<()> {
-    let _review = local(&ProfileStore::for_user()?, args)?;
-    Ok(())
+/// A command that needs no radio, with its values. Its file is named, but not
+/// opened yet.
+#[derive(Debug)]
+pub(super) enum Command<'a> {
+    Fields,
+    List,
+    Journal,
+    Inspect(ProfileSlot),
+    Compare(ProfileSlot, ProfileSlot),
+    Diff(ProfileSlot, &'a Path),
+    Import(ProfileSlot, &'a Path, Vec<ProfileField>),
 }
 
-fn local(store: &ProfileStore, args: &[&str]) -> AppResult<Option<Review>> {
-    match args {
-        ["fields"] => {
-            for field in ProfileField::ALL {
-                aprintln!("{field}: {}", field.label());
+impl<'a> Command<'a> {
+    /// Read the words after `profile`.
+    pub(super) fn parse(words: &[&'a str]) -> AppResult<Self> {
+        Ok(match words {
+            ["fields"] => Self::Fields,
+            ["list"] => Self::List,
+            ["journal"] => Self::Journal,
+            ["inspect", name] => Self::Inspect(name.parse()?),
+            ["compare", left, right] => Self::Compare(left.parse()?, right.parse()?),
+            ["diff", name, file] => Self::Diff(name.parse()?, Path::new(*file)),
+            ["import", name, file, fields @ ..] => {
+                Self::Import(name.parse()?, Path::new(*file), selection(fields)?)
             }
-            aprintln!("Supported settings: {}.", ProfileField::ALL.len());
-        }
-        ["list"] => {
-            let mut count = 0;
-            for slot in ProfileSlot::ALL {
-                match store.load(slot) {
-                    Ok(profile) => {
-                        aprintln!("{slot} settings: {}.", profile.values().len());
-                        count += 1;
-                    }
-                    Err(ProfileError::Missing(_)) => aprintln!("{slot}: empty."),
-                    Err(error) => return Err(error.into()),
-                }
+            _ => {
+                return Err(
+                    "Invalid profile command. See help profile or thd75-repl profile --help."
+                        .into(),
+                );
             }
-            aprintln!("Saved profiles: {count}.");
-        }
-        ["import", name, path, fields @ ..] => {
-            let slot = name.parse()?;
-            require_empty(store, slot)?;
-            save(store, &capture(slot, path, fields)?)?;
-        }
-        ["inspect", name] => {
-            let profile = store.load(name.parse()?)?;
-            inspect(&profile);
-            return Ok(Some(Review::File(profile)));
-        }
-        ["diff", name, path] => {
-            let profile = store.load(name.parse()?)?;
-            display(&profile.plan(&MemoryImage::open(path)?)?);
-            aprintln!("{NO_CHANGE_TO_APPLY}");
-        }
-        ["compare", left, right] => {
-            compare(&store.load(left.parse()?)?, &store.load(right.parse()?)?);
-        }
-        ["journal"] => {
-            if let Some(pending) = store.pending()? {
-                journal(&pending);
-                return Ok(Some(Review::Journal(pending)));
-            }
-            aprintln!("No pending profile change.");
-        }
-        _ => {
-            return Err(
-                "Invalid profile command. See help profile or thd75-repl profile --help.".into(),
-            );
-        }
+        })
     }
-    Ok(None)
+
+    /// Run it with the profiles of the user.
+    pub(super) fn run_offline(&self) -> AppResult<()> {
+        let _review = self.run(&ProfileStore::for_user()?)?;
+        Ok(())
+    }
+
+    fn run(&self, store: &ProfileStore) -> AppResult<Option<Review>> {
+        match self {
+            Self::Fields => {
+                for field in ProfileField::ALL {
+                    aprintln!("{field}: {}", field.label());
+                }
+                aprintln!("Supported settings: {}.", ProfileField::ALL.len());
+            }
+            Self::List => {
+                let mut count = 0;
+                for slot in ProfileSlot::ALL {
+                    match store.load(slot) {
+                        Ok(profile) => {
+                            aprintln!("{slot} settings: {}.", profile.values().len());
+                            count += 1;
+                        }
+                        Err(ProfileError::Missing(_)) => aprintln!("{slot}: empty."),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                aprintln!("Saved profiles: {count}.");
+            }
+            Self::Journal => {
+                if let Some(pending) = store.pending()? {
+                    journal(&pending);
+                    return Ok(Some(Review::Journal(pending)));
+                }
+                aprintln!("No pending profile change.");
+            }
+            Self::Inspect(slot) => {
+                let profile = store.load(*slot)?;
+                inspect(&profile);
+                return Ok(Some(Review::File(profile)));
+            }
+            Self::Compare(left, right) => compare(&store.load(*left)?, &store.load(*right)?),
+            Self::Diff(slot, file) => {
+                let profile = store.load(*slot)?;
+                display(&profile.plan(&MemoryImage::open(file)?)?);
+                aprintln!("{NO_CHANGE_TO_APPLY}");
+            }
+            Self::Import(slot, file, fields) => {
+                require_empty(store, *slot)?;
+                save(store, &capture(*slot, file, fields)?)?;
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn selection(fields: &[&str]) -> AppResult<Vec<ProfileField>> {
@@ -249,13 +314,9 @@ fn selection(fields: &[&str]) -> AppResult<Vec<ProfileField>> {
     Ok(selected)
 }
 
-fn capture(slot: ProfileSlot, file: &str, fields: &[&str]) -> AppResult<OperatingProfile> {
-    let fields = selection(fields)?;
-    Ok(OperatingProfile::capture(
-        slot,
-        &MemoryImage::open(file)?,
-        &fields,
-    )?)
+fn capture(slot: ProfileSlot, file: &Path, fields: &[ProfileField]) -> AppResult<OperatingProfile> {
+    let image = MemoryImage::open(file)?;
+    Ok(OperatingProfile::capture(slot, &image, fields)?)
 }
 
 fn require_empty(store: &ProfileStore, slot: ProfileSlot) -> AppResult<()> {

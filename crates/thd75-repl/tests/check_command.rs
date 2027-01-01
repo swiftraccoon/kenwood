@@ -5,11 +5,13 @@ use std::process::{Command, Output};
 use cli_console::Exit;
 use cli_console::testing::{closed_pipe, final_error};
 
+#[cfg(unix)]
+use rustix as _;
 use {
     aprs as _, aprs_is as _, aprs_station as _, ax25_codec as _, clap as _,
     dstar_gateway_core as _, durable_file as _, kenwood_schema as _, kenwood_thd75 as _,
-    kenwood_transport as _, kiss_link as _, kiss_tnc as _, mmdvm as _, nmea_codec as _,
-    proptest as _, rustyline as _, time as _, tokio as _, tracing as _,
+    kenwood_transport as _, kiss_link as _, kiss_tnc as _, mmdvm as _, mmdvm_core as _,
+    nmea_codec as _, proptest as _, time as _, tokio as _, tracing as _,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -81,8 +83,35 @@ fn a_wrong_command_line_ends_with_2() -> TestResult {
         &["--utc-offset", "+25"],
         &["--port-interface", "usb"],
         &["--diagnose", "--set-gateway-off"],
+        &["--script", "commands.txt", "status"],
         &["--script", "commands.txt", "profile", "list"],
-        // No radio is opened at this port if one of these commands is accepted.
+        &["--diagnose", "check"],
+        &["profile", "nosuch"],
+        &["profile", "inspect", "nosuch"],
+        &["profile", "apply", "home"],
+        &["profile", "import", "home", "absent.bin", "nosuch"],
+        &["profile", "import", "home", "absent.bin", "beep", "beep"],
+        &["backup", "plan", "absent.bin", "nosuch"],
+        &["backup", "plan", "absent.bin", "apply"],
+        &["backup", "plan", "absent.bin", "edit", "1000", "group=2"],
+        &["backup", "plan", "absent.bin", "edit", "42", "nosuch=2"],
+        // The port of these does not exist, so the command is read before it.
+        &["--port", "/absent", "profile", "save", "home", "nosuch"],
+        &["--port", "/absent", "profile", "preview", "nosuch"],
+        &["--port", "/absent", "--set-gateway-off", "status"],
+        &[
+            "--port",
+            "/absent",
+            "--set-gateway-off",
+            "--script",
+            "commands.txt",
+        ],
+        &[
+            "--port",
+            "/absent",
+            "--set-gateway-off",
+            "--exit-terminal-mode",
+        ],
         &["--port", "/absent", "dstar", "start"],
         &["--port", "/absent", "dstar", "start", "N0,CALL"],
         &[
@@ -94,8 +123,110 @@ fn a_wrong_command_line_ends_with_2() -> TestResult {
             "N0CALL",
         ],
     ] {
-        let _message = final_error(&repl(arguments)?, Exit::Usage)?;
+        let _message = final_error(&repl(arguments)?, Exit::Usage)
+            .map_err(|error| format!("{arguments:?}: {error}"))?;
     }
+    Ok(())
+}
+
+/// The program cannot open this port, so a message about the command shows that
+/// it did not try to.
+#[test]
+fn a_wrong_command_is_refused_before_a_radio_is_opened() -> TestResult {
+    for (command, expected) in [
+        (
+            "nonsense",
+            r#"unknown command "nonsense". help lists the commands."#,
+        ),
+        (
+            "squelch a 99",
+            r#"invalid squelch level "99". Use a number from 0 to 6."#,
+        ),
+        ("freq c", r#"invalid band "c". Use a or b."#),
+        (
+            "tune b",
+            "this is not how tune is written.\nSyntax: tune <a or b> <megahertz>\n",
+        ),
+        ("tune b 446.100 dirct", "this is not how tune is written.\n"),
+        ("mode a xyz", "unknown mode: xyz\nValid modes: fm, nfm, "),
+        (
+            "monitor 0",
+            "this is not how monitor is written.\nSyntax: monitor [seconds]",
+        ),
+        ("health watch", "this is not how health is written.\n"),
+        ("id extra", "id takes no more words."),
+        (
+            "lock",
+            "no command can show or set the key lock. Use the radio itself.",
+        ),
+        ("aprs", "this is not how aprs is written.\n"),
+        (
+            "aprs start N0,CALL a",
+            r#"invalid station address "N0,CALL": "#,
+        ),
+        (
+            "channel nosuch",
+            r#"there is no channel operation "nosuch""#,
+        ),
+        (
+            "channel snapshot now.d75",
+            "The name of a backup must end with .bin.",
+        ),
+        ("profile save home nosuch", "a profile has no such setting"),
+        (
+            "profile preview nosuch",
+            "the profiles are called home, mobile, travel and emergency",
+        ),
+        (
+            "help nosuch",
+            r#"no help about "nosuch". help lists the commands."#,
+        ),
+    ] {
+        let output = repl(&["--port", "/absent", command])?;
+        let error =
+            final_error(&output, Exit::Usage).map_err(|error| format!("{command}: {error}"))?;
+        assert!(error.starts_with(expected), "{command}: {error}");
+    }
+    Ok(())
+}
+
+/// Such a command follows another one, or changes how the session goes on.
+#[test]
+fn a_command_that_needs_a_session_does_not_run_alone() -> TestResult {
+    for (command, name) in [
+        ("last 5", "last"),
+        ("verbose off", "verbose"),
+        ("quiet", "quiet"),
+        ("confirm off", "confirm"),
+        ("aprs start N0CALL a", "aprs start"),
+        ("tune restore", "tune restore"),
+        ("tune accept", "tune accept"),
+        ("channel apply", "channel apply"),
+        ("channel rollback", "channel rollback"),
+        ("channel load now.bin", "channel load"),
+        ("channel edit 42 name=X", "channel edit"),
+        ("profile apply home", "profile apply"),
+        ("profile rollback", "profile rollback"),
+    ] {
+        let output = repl(&["--port", "/absent", command])?;
+        let error =
+            final_error(&output, Exit::Usage).map_err(|error| format!("{command}: {error}"))?;
+        assert_eq!(
+            error,
+            format!(
+                "{name} works only in a session.\n\
+                 Start thd75-repl without a command, or with --script."
+            ),
+            "{command}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_backup_ends_with_1() -> TestResult {
+    let plan = ["backup", "plan", "absent.bin", "edit", "42", "group=2"];
+    let _message = final_error(&repl(&plan)?, Exit::Failure)?;
     Ok(())
 }
 
@@ -118,8 +249,8 @@ fn help_answers_without_a_radio() -> TestResult {
             "{words:?} lacks {expected:?}:\n{text}"
         );
     }
-    let error = final_error(&help(&["help", "nosuch"])?, Exit::Failure)?;
-    assert_eq!(error, r#"no help about "nosuch". help lists the commands."#);
+    let quit = help(&["quit"])?;
+    assert!(quit.status.success(), "there is no session: {quit:?}");
     Ok(())
 }
 

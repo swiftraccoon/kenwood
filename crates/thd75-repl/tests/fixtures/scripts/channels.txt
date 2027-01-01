@@ -1,0 +1,16 @@
+# These are refused, and nothing is sent.
+ch
+ch x
+ch 1000
+channels x
+channels 1000
+channels 5 5
+channels 5 1001
+recall b
+recall b x
+recall b 1000
+# Channel 998 is empty.
+ch 5
+channels 998 1000
+recall b 5
+quit

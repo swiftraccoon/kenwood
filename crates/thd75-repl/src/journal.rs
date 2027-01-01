@@ -25,11 +25,15 @@ impl Journal {
     pub(super) fn simulated() -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
+        Self::at(std::env::temp_dir().join(format!(
             "thd75-repl-mock-{}-{}.journal",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
+        )))
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn at(path: std::path::PathBuf) -> Self {
         Self {
             reviewed: None,
             isolated: Some(RecoveryJournal::new(path)),
@@ -76,6 +80,8 @@ impl Journal {
             RecoveryKind::DirectTune => {
                 aprintln!("tune restore undoes the change, tune accept keeps it.");
             }
+            // No command makes such a change.
+            RecoveryKind::Pages => return Err(RecoveryError::WrongKind.into()),
         }
         self.reviewed = Some(summary);
         Ok(())
@@ -96,6 +102,7 @@ impl Journal {
                 "Review the pending change with tune journal first."
             }
             (RecoveryKind::DirectTune, false) => "No direct frequency change is saved.",
+            (RecoveryKind::Pages, _) => return Err(RecoveryError::WrongKind.into()),
         }
         .into())
     }

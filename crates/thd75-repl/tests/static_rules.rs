@@ -8,11 +8,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use rustix as _;
 use {
     aprs as _, aprs_is as _, aprs_station as _, ax25_codec as _, clap as _, cli_console as _,
     dstar_gateway_core as _, durable_file as _, kenwood_schema as _, kenwood_thd75 as _,
-    kenwood_transport as _, kiss_link as _, kiss_tnc as _, mmdvm as _, nmea_codec as _,
-    proptest as _, rustyline as _, time as _, tokio as _, tracing as _,
+    kenwood_transport as _, kiss_link as _, kiss_tnc as _, mmdvm as _, mmdvm_core as _,
+    nmea_codec as _, proptest as _, time as _, tokio as _, tracing as _,
 };
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {

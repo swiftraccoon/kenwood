@@ -182,6 +182,7 @@ See also: monitor",
         others: &[],
         text: "\
 gps fix: Show the position that the GPS of the radio has.
+Syntax: gps fix
 It listens for up to 2 seconds and shows latitude and longitude in
 degrees, the kind of fix, satellites, altitude in meters, speed in
 knots and course in degrees.
@@ -417,7 +418,9 @@ channel edit 42 name=HOME lockout=on: Show what a change would do.
 channel apply: Write it to the radio and read it back.
 channel rollback: Undo it, or keep it with channel accept.
 snapshot takes about a minute over USB and at least nine over
-Bluetooth. The display shows PROG MCP meanwhile.
+Bluetooth. The display shows PROG MCP meanwhile. Ctrl-C ends it
+early, together with the program, and leaves no file.
+In names and files, write %20 for a space and %25 for a percent sign.
 -- Backups --
 channel archive backups: Like snapshot, to a new file in the existing
 directory backups. The name of the file has the date and time.
@@ -463,6 +466,8 @@ fields: The settings of a channel for channel create, edit and bulk.
 Write key=value, each key once. Capital letters do not matter in keys
 and in words such as on or vhf.
 create needs band and hz. tx takes the place of shift and offset.
+Beside reverse=on, hz, tx, shift and offset describe the channel
+without reverse.
 In cross, the first letter is what the radio sends and the second
 what opens the squelch: d is dcs, t tone, c ctcss and o nothing.",
     },
@@ -688,6 +693,8 @@ Until aprs stop, help lists other commands: monitor, stations, msg,
 position, compressed, mice, motion, object, status, beacon, igate.
 aprs stop: Go back to the other commands. When the radio does not
 come back, the session ends.
+If the radio did APRS by itself before, that is off afterwards. A
+message then names the command that turns it on again.
 See also: tnc, confirm",
     },
     Topic {
@@ -874,6 +881,13 @@ pub(crate) fn topic(word: &str) -> Option<String> {
         .map(Topic::full_text)
 }
 
+/// The lines of the text about a command that show how it is written.
+pub(crate) fn syntax(name: &str) -> Vec<&'static str> {
+    let topic = TOPICS.iter().find(|topic| topic.name == name);
+    let lines = topic.map_or("", |topic| topic.text).lines();
+    lines.filter(|line| line.starts_with("Syntax: ")).collect()
+}
+
 /// The texts about all commands.
 pub(crate) fn topics() -> impl Iterator<Item = String> {
     TOPICS.iter().map(Topic::full_text)
@@ -919,6 +933,7 @@ mod tests {
 
     use cli_console::Layout;
     use cli_console::accessibility::check_output;
+    use kenwood_thd75::memory::channel_plan::ChannelOperation;
 
     use super::*;
 
@@ -965,6 +980,25 @@ mod tests {
         }
         assert_eq!(topic("nosuchcommand"), None, "a word without a text");
         assert_eq!(topic("SQ"), topic("squelch"), "another name, in capitals");
+    }
+
+    #[test]
+    fn each_channel_operation_is_shown_as_it_is_written() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let texts = topic("channel").into_iter().chain(topic("repeaterbook"));
+        let shown = texts.collect::<Vec<_>>().join("\n");
+        for example in ChannelOperation::EXAMPLES {
+            let name = example.split(' ').next();
+            let operation = shown
+                .lines()
+                .filter_map(|line| line.strip_prefix("channel ")?.split(": ").next())
+                .find(|words| words.split(' ').next() == name)
+                .ok_or_else(|| format!("the help lacks an operation: {example}"))?;
+            let words: Vec<_> = operation.split(' ').collect();
+            let result = ChannelOperation::parse(&words);
+            assert!(result.is_ok(), "{operation}: {result:?}");
+        }
+        Ok(())
     }
 
     #[test]

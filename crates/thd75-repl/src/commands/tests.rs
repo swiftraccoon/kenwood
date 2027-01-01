@@ -1,20 +1,34 @@
-//! Argument rejection and direct tuning through the CAT command handlers.
+//! Direct tuning, GPS and the other commands with scripted radios.
 
 use std::sync::{Arc, Mutex};
 
+use cli_console::Signal;
+use kenwood_thd75::protocol::programming::TOTAL_SIZE;
+use kenwood_thd75::{MemoryImage, WritableMcpPage};
 use kenwood_transport::{MockTransport, TransportError};
 use nmea_codec::RawSentence;
 
 use super::*;
+use crate::programming_script::{Script, begin, exit, write};
+use crate::signals::routed_signal;
+use crate::signals::tests::SIGNAL_TEST_LOCK;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = AppResult<()>;
 
+/// What `tune` adds to an error while the journal of a change is there.
+const PENDING_HINT: &str = "\nUse tune journal to review the pending change.";
+
+/// A USB port on which every write fails.
 #[derive(Debug)]
 struct RecordingTransport {
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Transport for RecordingTransport {
+    fn uses_usb_serial(&self) -> bool {
+        true
+    }
+
     fn write(&mut self, bytes: &[u8]) -> impl Future<Output = Result<(), TransportError>> {
         std::future::poll_fn(move |_| {
             match self.writes.lock() {
@@ -45,88 +59,42 @@ impl Transport for RecordingTransport {
 }
 
 #[tokio::test]
-async fn invalid_supplied_bands_never_fall_back_to_a_radio_exchange() -> TestResult {
+async fn a_command_that_cannot_work_sends_nothing() -> TestResult {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let mut radio = Radio::new(RecordingTransport {
         writes: writes.clone(),
     });
-    frequency(&mut radio, &[]).await;
-    assert_eq!(
-        writes
-            .lock()
-            .map_err(|_| "write record lock poisoned")?
-            .len(),
-        1,
-        "omitted band must reach the default-band read"
-    );
-    writes
-        .lock()
-        .map_err(|_| "write record lock poisoned")?
-        .clear();
-    let mut radio = Radio::new(RecordingTransport {
-        writes: writes.clone(),
-    });
-
-    frequency(&mut radio, &["invalid"]).await;
-    set_operating_mode(&mut radio, &["invalid", "fm"]).await;
-    squelch(&mut radio, &["invalid", "3"]).await;
-    set_power(&mut radio, &["invalid", "high"]).await;
-    attenuator(&mut radio, &["invalid", "on"]).await;
-    smeter(&mut radio, &["invalid"]).await;
-    vfo(&mut radio, &["invalid"]).await;
-    step_size(&mut radio, &["invalid", "5"]).await;
-    step_up(&mut radio, &["invalid"]).await;
-    step_down(&mut radio, &["invalid"]).await;
-    tune(
-        &mut radio,
-        &["invalid", "146.520"],
-        &mut Journal::simulated(),
-    )
-    .await;
-    recall(&mut radio, &["invalid", "5"]).await;
-
-    assert!(
-        writes
-            .lock()
-            .map_err(|_| "write record lock poisoned")?
-            .is_empty(),
-        "an invalid supplied band must not cause any CAT write"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn tune_invalid_arguments_and_empty_restore_send_nothing() -> TestResult {
-    let writes = Arc::new(Mutex::new(Vec::new()));
-    let mut radio = Radio::new(RecordingTransport {
-        writes: writes.clone(),
-    });
+    let signals = SignalRouter::default();
     let mut saved = Journal::simulated();
-    for args in [
-        &[][..],
-        &["b"],
-        &["restore"],
-        &["restore", "extra"],
-        &["b", "145.245", "dirct"],
-        &["b", "145.245", "direct", "extra"],
-        &["b", "bad", "direct"],
-        &["invalid", "145.245", "direct"],
-        &["a", "145.245", "direct"],
-        &["b", "145.241", "direct"],
-        &["a", "223.040", "dv-mcp"],
-        &["b", "223.030", "dv-mcp"],
-        &["b", "223.040", "dv-mcp", "extra"],
+    for change in [
+        Tune::Restore,
+        Tune::Accept,
+        Tune::Direct(Band::A, Frequency::new(145_245_000)),
+        Tune::Direct(Band::B, Frequency::new(145_241_000)),
+        Tune::DvMcp(Frequency::new(223_030_000)),
     ] {
-        tune(&mut radio, args, &mut saved).await;
+        let result = tune(&mut radio, change, &mut saved, &signals).await;
+        let Err(CommandError::Failed(error)) = result else {
+            return Err(format!("{change:?}: {result:?}").into());
+        };
+        let text = error.to_string();
+        assert!(!text.contains(PENDING_HINT), "without a journal: {text}");
     }
     assert!(saved.reviewed.is_none(), "unexpected direct tune receipt");
-    assert!(
-        writes
-            .lock()
-            .map_err(|_| "write record lock poisoned")?
-            .is_empty(),
-        "invalid tune and empty restore must not access the radio"
-    );
+    let bluetooth = EndpointInterface::Known(PcOutputInterface::Bluetooth);
+    for result in [
+        set(&mut radio, &Setting::Bluetooth(false), bluetooth).await,
+        pairing(&mut radio, bluetooth).await,
+    ] {
+        let Err(CommandError::Failed(error)) = result else {
+            return Err(format!("it ends its own connection: {result:?}").into());
+        };
+        let text = error.to_string();
+        assert!(text.ends_with(" needs a USB connection."), "{text}");
+    }
+    let writes = writes.lock().map_err(|_| "write record lock poisoned")?;
+    assert!(writes.is_empty(), "{writes:?}");
+    drop(writes);
     Ok(())
 }
 
@@ -214,6 +182,11 @@ fn change(mock: &mut MockTransport, from: &str, to: &str) {
     snapshot(mock, to);
 }
 
+/// Go to this frequency on band B at once.
+const fn direct(hz: u32) -> Tune {
+    Tune::Direct(Band::B, Frequency::new(hz))
+}
+
 #[tokio::test]
 async fn tune_a_retains_the_selected_dv_band_through_restore() -> TestResult {
     let mut mock = MockTransport::new();
@@ -240,8 +213,10 @@ async fn tune_a_retains_the_selected_dv_band_through_restore() -> TestResult {
         }
     }
     let mut radio = Radio::new(UsbScript(mock));
+    let signals = SignalRouter::default();
     let mut saved = Journal::simulated();
-    tune(&mut radio, &["a", "146.905", "direct"], &mut saved).await;
+    let target = Tune::Direct(Band::A, Frequency::new(146_905_000));
+    tune(&mut radio, target, &mut saved, &signals).await?;
     let receipt = saved
         .reviewed
         .as_ref()
@@ -255,9 +230,10 @@ async fn tune_a_retains_the_selected_dv_band_through_restore() -> TestResult {
         ))
     );
     saved.reviewed = None;
-    tune(&mut radio, &["restore"], &mut saved).await;
-    tune(&mut radio, &["journal"], &mut saved).await;
-    tune(&mut radio, &["restore"], &mut saved).await;
+    let unseen = tune(&mut radio, Tune::Restore, &mut saved, &signals).await;
+    assert!(matches!(unseen, Err(CommandError::Failed(_))), "{unseen:?}");
+    tune(&mut radio, Tune::Journal, &mut saved, &signals).await?;
+    tune(&mut radio, Tune::Restore, &mut saved, &signals).await?;
     assert!(
         saved.reviewed.is_none(),
         "Band A restore must consume the saved change"
@@ -275,8 +251,9 @@ async fn tune_requires_resolution_of_a_pending_change_and_retains_failed_restore
     mock.expect(b"FQ 1,0145240000\r", b"N\r");
     change(&mut mock, "0145245000", "0145240000");
     let mut radio = Radio::new(UsbScript(mock));
+    let signals = SignalRouter::default();
     let mut saved = Journal::simulated();
-    tune(&mut radio, &["b", "145.245", "direct"], &mut saved).await;
+    tune(&mut radio, direct(145_245_000), &mut saved, &signals).await?;
     let first = saved
         .reviewed
         .clone()
@@ -289,19 +266,24 @@ async fn tune_requires_resolution_of_a_pending_change_and_retains_failed_restore
             Frequency::new(145_245_000)
         ))
     );
-    for args in [
-        &["b", "145.245", "direct"][..],
-        &["b", "145.250", "direct"],
-        &["restore"],
-    ] {
-        tune(&mut radio, args, &mut saved).await;
+    for change in [direct(145_245_000), direct(145_250_000), Tune::Restore] {
+        let result = tune(&mut radio, change, &mut saved, &signals).await;
+        let Err(CommandError::Failed(error)) = result else {
+            return Err(format!("{change:?}: {result:?}").into());
+        };
+        let text = error.to_string();
+        assert_eq!(
+            text.ends_with(PENDING_HINT),
+            matches!(change, Tune::Direct(..)),
+            "{change:?}: {text}"
+        );
         assert_eq!(
             saved.reviewed.as_ref(),
             Some(&first),
-            "lost saved change after {args:?}"
+            "lost saved change after {change:?}"
         );
     }
-    tune(&mut radio, &["restore"], &mut saved).await;
+    tune(&mut radio, Tune::Restore, &mut saved, &signals).await?;
     assert!(
         saved.reviewed.is_none(),
         "successful restore must consume the saved change"
@@ -324,9 +306,11 @@ async fn tune_steps_by_default_and_accepts_existing_journal_before_another_direc
     mock.expect(b"FQ 1\r", b"FQ 1,0145250000\r");
     change(&mut mock, "0145250000", "0145255000");
     let mut radio = Radio::new(UsbScript(mock));
+    let signals = SignalRouter::default();
     let mut saved = Journal::simulated();
-    tune(&mut radio, &["b", "145.245", "direct"], &mut saved).await;
-    tune(&mut radio, &["b", "145.250"], &mut saved).await;
+    tune(&mut radio, direct(145_245_000), &mut saved, &signals).await?;
+    let steps = Tune::Steps(Band::B, Frequency::new(145_250_000));
+    tune(&mut radio, steps, &mut saved, &signals).await?;
     let first = saved
         .reviewed
         .as_ref()
@@ -335,8 +319,8 @@ async fn tune_steps_by_default_and_accepts_existing_journal_before_another_direc
         first.tune.map(|tune| tune.2),
         Some(Frequency::new(145_245_000))
     );
-    tune(&mut radio, &["accept"], &mut saved).await;
-    tune(&mut radio, &["B", "145.255", "DIRECT"], &mut saved).await;
+    tune(&mut radio, Tune::Accept, &mut saved, &signals).await?;
+    tune(&mut radio, direct(145_255_000), &mut saved, &signals).await?;
     let latest = saved
         .reviewed
         .as_ref()
@@ -349,37 +333,78 @@ async fn tune_steps_by_default_and_accepts_existing_journal_before_another_direc
             Frequency::new(145_255_000)
         ))
     );
-    tune(&mut radio, &["accept"], &mut saved).await;
+    tune(&mut radio, Tune::Accept, &mut saved, &signals).await?;
     assert!(!radio.cat_recovery_required(), "unexpected CAT exchange");
     radio.disconnect().await?;
     Ok(())
 }
 
-#[tokio::test]
-async fn malformed_setters_and_bluetooth_self_disconnect_send_nothing() -> crate::AppResult<()> {
-    let writes = Arc::new(Mutex::new(Vec::new()));
-    let mut radio = Radio::new(RecordingTransport {
-        writes: writes.clone(),
-    });
-    let bluetooth_port = crate::transport::EndpointInterface::Known(
-        kenwood_thd75::types::PcOutputInterface::Bluetooth,
-    );
-    bluetooth(&mut radio, &["invalid"], bluetooth_port).await?;
-    bluetooth(&mut radio, &["off"], bluetooth_port).await?;
-    bluetooth(&mut radio, &["pairing"], bluetooth_port).await?;
-    dual_band(&mut radio, &["invalid"]).await;
-    fm_radio(&mut radio, &["invalid"]).await;
-    attenuator(&mut radio, &["a", "invalid"]).await;
-    squelch(&mut radio, &["a", "invalid"]).await;
-    vox(&mut radio, &["gain", "invalid"]).await;
-    vox(&mut radio, &["delay", "invalid"]).await;
-    step_size(&mut radio, &["a", "invalid"]).await;
-    assert!(
-        writes
-            .lock()
-            .map_err(|_| "write record lock poisoned")?
-            .is_empty(),
-        "malformed setter arguments must not cause a CAT read or write"
-    );
+/// The radio falls silent when it gets the new frequency, and a signal comes
+/// before the library gives up. Without the guard, the signal would end this
+/// test process.
+#[tokio::test(start_paused = true)]
+async fn a_signal_waits_until_a_change_at_once_has_ended() -> TestResult {
+    let _test_lock = SIGNAL_TEST_LOCK.lock().await;
+    for change_first in [false, true] {
+        *routed_signal() = None;
+        let mut mock = MockTransport::new();
+        let signals = SignalRouter::default();
+        let mut saved = Journal::simulated();
+        let next = if change_first {
+            change(&mut mock, "0145240000", "0145245000");
+            snapshot(&mut mock, "0145245000");
+            mock.expect_hang(b"FQ 1,0145240000\r");
+            Tune::Restore
+        } else {
+            snapshot(&mut mock, "0145240000");
+            mock.expect_hang(b"FQ 1,0145245000\r");
+            direct(145_245_000)
+        };
+        let mut radio = Radio::new(UsbScript(mock));
+        if change_first {
+            tune(&mut radio, direct(145_245_000), &mut saved, &signals).await?;
+        }
+        let (result, ()) = tokio::join!(tune(&mut radio, next, &mut saved, &signals), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            signals.route(Signal::Terminate);
+        });
+        let routed = routed_signal().take();
+        let Err(CommandError::SessionEnds(error)) = result else {
+            return Err(format!("{next:?}: {result:?}").into());
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("\nLook at the radio before you connect again. See help recovery."),
+            "{next:?}: {error}"
+        );
+        assert!(
+            error.ends_with("; then another error followed: termination signal received"),
+            "{next:?}: {error}"
+        );
+        assert_eq!(routed, Some(Signal::Terminate), "{next:?}");
+        let file = saved.file(RecoveryKind::DirectTune)?;
+        assert!(
+            file.path().exists(),
+            "{next:?}: the journal is needed later"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn fm_changes_the_byte_of_menu_700_and_no_other() -> TestResult {
+    let page = WritableMcpPage::new(0x0010)?;
+    let before = vec![0xA5; TOTAL_SIZE];
+    for (on, stored) in [(true, 1), (false, 0)] {
+        let mut after = before.clone();
+        *after.get_mut(0x1040).ok_or("no such address")? = stored;
+        let mut mock = MockTransport::new();
+        begin(&mut mock, &MemoryImage::from_raw(before.clone())?, &[page])?;
+        write(&mut mock, &MemoryImage::from_raw(after)?, &[page])?;
+        exit(&mut mock);
+        let (script, mut radio) = Script::radio(mock);
+        set_fm_radio(&mut radio, on, &SignalRouter::default()).await?;
+        script.complete().await;
+    }
     Ok(())
 }

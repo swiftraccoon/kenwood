@@ -3,7 +3,6 @@
 //! Only `listen`, `monitor` and `igate` receive. Between two commands, what the
 //! radio hears waits in the buffers of the connection.
 
-use std::io;
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
@@ -17,16 +16,18 @@ use aprs_station::{AprsStation, IGate, StationConfig, StationError, StationEvent
 use ax25_codec::{Ax25Address, Ax25Packet};
 use cli_console::aprintln;
 use kenwood_thd75::transport::EitherTransport;
-use kenwood_thd75::types::TncDataBand;
-use kenwood_thd75::{Error, KissSession, Radio};
+use kenwood_thd75::types::{TncDataBand, TncMode};
+use kenwood_thd75::{Error, KissModeError, KissSession, Radio};
 use kiss_link::{DataRate, KissSettings, PacketPort};
 use nmea_codec::Position;
 use time::OffsetDateTime;
 use tokio::time::timeout_at;
 
+use crate::aprs_args::StartArgs;
+use crate::command::{BoxedError, CommandError};
+use crate::signals::SignalRouter;
 use crate::{
-    AppResult, CleanupFailure, ReplState, aprs_args, commands, finish_with_cleanup, output,
-    verbosity,
+    AppResult, CleanupFailure, aprs_args, commands, finish_with_cleanup, output, verbosity,
 };
 
 /// The program that the packets name: the registered name of the TH-D75, which
@@ -45,8 +46,6 @@ const LISTED_STATIONS: usize = 20;
 /// The station of this program at the radio.
 pub(crate) type Station = AprsStation<KissSession<EitherTransport>>;
 
-type BoxedError = Box<dyn std::error::Error + Send + Sync>;
-
 /// Why APRS mode did not begin, with the radio if it takes commands.
 pub(crate) type StartFailure = Box<(Option<Radio<EitherTransport>>, BoxedError)>;
 
@@ -54,25 +53,19 @@ pub(crate) type StartFailure = Box<(Option<Radio<EitherTransport>>, BoxedError)>
 // Start and end
 // ---------------------------------------------------------------------------
 
-/// Asks, then turns the radio into a packet modem. `args` are the words after
-/// `aprs start`.
+/// Turns the radio into the packet modem of a station, which can transmit by
+/// itself. The user has agreed to that.
 ///
-/// After a wrong argument, a refusal or a failure the radio comes back, if it
-/// takes commands. If it does not, or if the question could not be asked, the
-/// connection is closed.
+/// After a failure the radio comes back, if it takes commands. If it does not,
+/// the connection is closed.
 pub(crate) async fn start(
     radio: Radio<EitherTransport>,
-    args: &[&str],
-) -> Result<ReplState, StartFailure> {
+    args: StartArgs,
+) -> Result<Station, StartFailure> {
     let (band, config) = match station_of(args) {
         Ok(parsed) => parsed,
         Err(error) => return Err(Box::new((Some(radio), error))),
     };
-    match commands::confirm_transmit() {
-        Ok(true) => {}
-        Ok(false) => return Ok(ReplState::Cat(Box::new(radio))),
-        Err(error) => return Err(Box::new((None, close(radio, error.into()).await))),
-    }
     if let Some(header) = &config.header {
         aprintln!("Entering APRS mode as {}.", header.source());
     }
@@ -81,12 +74,11 @@ pub(crate) async fn start(
     if station.config().digipeater.is_some() {
         aprintln!("Packets with the path WIDE1-1 are relayed.");
     }
-    Ok(ReplState::Aprs(Box::new(station)))
+    Ok(station)
 }
 
-/// Reads the words after `aprs start`: the band and the station.
-fn station_of(args: &[&str]) -> AppResult<(TncDataBand, StationConfig)> {
-    let args = aprs_args::StartArgs::parse(args)?;
+/// The band and the station that `aprs start` names.
+fn station_of(args: StartArgs) -> AppResult<(TncDataBand, StationConfig)> {
     let (band, relays) = (args.data_band(), args.digipeater());
     let address = args.into_address();
     let mut config = StationConfig::new(address.clone(), TOCALL.parse()?);
@@ -160,35 +152,64 @@ async fn close(radio: Radio<EitherTransport>, operation: BoxedError) -> BoxedErr
 
 /// Ends APRS mode for `aprs stop`. After a failure the connection is closed.
 pub(crate) async fn stop(station: Station) -> AppResult<Radio<EitherTransport>> {
-    let failed = match station.into_port().exit().await {
-        Ok(radio) => {
-            aprintln!("APRS mode stopped. The other commands work again.");
-            return Ok(radio);
+    match leave(
+        station,
+        "APRS mode stopped. The other commands work again.",
+        "",
+    )
+    .await
+    {
+        Ok(radio) => Ok(radio),
+        Err(failed) => {
+            let (radio, error) = failed_end(failed);
+            finish_with_cleanup(Err(error), radio.disconnect().await.map_err(Into::into))
         }
-        Err(failed) => failed,
+    }
+}
+
+/// Ends APRS mode at the end of the session, and closes the connection.
+pub(crate) async fn shut_down(station: Station) -> AppResult<()> {
+    let (radio, ended) = match leave(station, "APRS mode stopped.", "thd75-repl ").await {
+        Ok(radio) => (radio, Ok(())),
+        Err(failed) => {
+            let (radio, error) = failed_end(failed);
+            (radio, Err(error))
+        }
     };
+    finish_with_cleanup(ended, radio.disconnect().await.map_err(Into::into))
+}
+
+/// Ends KISS mode, and prints `stopped` when the radio takes commands again.
+///
+/// If the radio did APRS by itself before, that is off now. It could transmit,
+/// so the program does not turn it on again, but names the command for it, with
+/// `program` before it.
+async fn leave(
+    station: Station,
+    stopped: &str,
+    program: &str,
+) -> Result<Radio<EitherTransport>, KissModeError<EitherTransport>> {
+    let kiss = station.into_port();
+    let before = kiss.tnc_before();
+    let radio = kiss.exit().await?;
+    aprintln!("{stopped}");
+    if before.mode == TncMode::Aprs {
+        aprintln!(
+            "{}",
+            output::aprs_by_radio_is_off(before.data_band, program)
+        );
+    }
+    Ok(radio)
+}
+
+/// The radio and what went wrong at the end of APRS mode.
+fn failed_end(failed: KissModeError<EitherTransport>) -> (Radio<EitherTransport>, BoxedError) {
     let (radio, error) = failed.into_parts();
     let happened = match error {
         Error::Kiss(_) => "stopping APRS",
         _ => "the radio left APRS mode but takes no commands",
     };
-    aprintln!("{}", output::error(format_args!("{happened}: {error}")));
-    finish_with_cleanup(
-        Err(error.into()),
-        radio.disconnect().await.map_err(Into::into),
-    )
-}
-
-/// Ends APRS mode at the end of the session, and closes the connection.
-pub(crate) async fn shut_down(station: Station) -> AppResult<()> {
-    let (radio, ended) = match station.into_port().exit().await {
-        Ok(radio) => (radio, Ok(())),
-        Err(failed) => {
-            let (radio, error) = failed.into_parts();
-            (radio, Err(error.into()))
-        }
-    };
-    finish_with_cleanup(ended, radio.disconnect().await.map_err(Into::into))
+    (radio, format!("{happened}: {error}").into())
 }
 
 // ---------------------------------------------------------------------------
@@ -196,21 +217,26 @@ pub(crate) async fn shut_down(station: Station) -> AppResult<()> {
 // ---------------------------------------------------------------------------
 
 /// Runs a command of APRS mode. `words` begins with it. An error ends the
-/// session.
+/// session. Ctrl-C ends only `monitor` and `igate`.
+///
+/// It may be cancelled at any time, because nothing but the end of the mode has
+/// to be complete.
 pub(crate) async fn run<P: PacketPort>(
     station: &mut AprsStation<P>,
     command: &str,
     words: &[&str],
+    signals: &SignalRouter,
 ) -> AppResult<()> {
     let args = words.get(1..).unwrap_or(&[]);
     match command {
         "listen" | "poll" => listen(station).await?,
         "monitor" if !args.is_empty() => aprintln!("Usage: monitor"),
         "monitor" => {
+            let mut interrupts = signals.watch();
             aprintln!("Monitoring APRS. Press Ctrl-C to stop.");
-            monitor(station, tokio::signal::ctrl_c()).await?;
+            monitor(station, interrupts.recv()).await?;
         }
-        "msg" | "message" => queue_message(station, args)?,
+        "msg" | "message" => queue_message(station, args).await?,
         "beacon" => send(beacon(station.config()), station).await?,
         "status" if args.is_empty() => {
             aprintln!("Usage: status <text>");
@@ -226,10 +252,23 @@ pub(crate) async fn run<P: PacketPort>(
         }
         "motion" => motion(station, args).await?,
         "stations" | "heard" => print_stations(station),
-        "igate" => igate(station, args).await?,
-        _ => aprintln!("{}", output::unknown_command(command)),
+        "igate" => igate(station, args, signals).await?,
+        _ => aprintln!("{}", output::error(output::unknown_command(command))),
     }
     Ok(())
+}
+
+/// Asks whether to transmit, and prints why it cannot ask in a script.
+async fn may_transmit() -> AppResult<bool> {
+    match commands::confirm_transmit().await {
+        Ok(()) => Ok(true),
+        Err(CommandError::NotConfirmed) => Ok(false),
+        Err(CommandError::Failed(refusal)) => {
+            aprintln!("{}", output::error(refusal));
+            Ok(false)
+        }
+        Err(CommandError::SessionEnds(error)) => Err(error),
+    }
 }
 
 /// Prints the error of a wrong argument.
@@ -259,13 +298,12 @@ async fn listen<P: PacketPort>(station: &mut AprsStation<P>) -> AppResult<()> {
 /// Prints what the station receives until `stop`.
 async fn monitor<P: PacketPort>(
     station: &mut AprsStation<P>,
-    stop: impl Future<Output = io::Result<()>>,
+    stop: impl Future<Output = ()>,
 ) -> AppResult<()> {
     let mut stop = pin!(stop);
     loop {
         tokio::select! {
-            stopped = &mut stop => {
-                stopped?;
+            () = &mut stop => {
                 aprintln!("Monitor stopped. Type monitor to resume, or help for commands.");
                 return Ok(());
             }
@@ -277,7 +315,10 @@ async fn monitor<P: PacketPort>(
     }
 }
 
-fn queue_message<P: PacketPort>(station: &mut AprsStation<P>, args: &[&str]) -> AppResult<()> {
+async fn queue_message<P: PacketPort>(
+    station: &mut AprsStation<P>,
+    args: &[&str],
+) -> AppResult<()> {
     let Some((to, text @ [_, ..])) = args.split_first() else {
         aprintln!("Usage: msg <callsign> <message text>");
         return Ok(());
@@ -292,7 +333,7 @@ fn queue_message<P: PacketPort>(station: &mut AprsStation<P>, args: &[&str]) -> 
     let Some(text) = accepted(text) else {
         return Ok(());
     };
-    if commands::confirm_transmit()? {
+    if may_transmit().await? {
         match station.queue_message(&to, &text) {
             Ok(id) => {
                 aprintln!("Message {id} for {to} waits: {text}");
@@ -311,7 +352,7 @@ async fn motion<P: PacketPort>(station: &mut AprsStation<P>, args: &[&str]) -> A
     let Some(args) = accepted(aprs_args::MotionArgs::parse(args)) else {
         return Ok(());
     };
-    if commands::confirm_transmit()? {
+    if may_transmit().await? {
         let is_due = station.update_motion(args.speed, Some(args.heading), args.position)?;
         station.flush().await?;
         aprintln!(
@@ -366,7 +407,7 @@ async fn send<P: PacketPort>(
     let Some(report) = accepted(report) else {
         return Ok(());
     };
-    if commands::confirm_transmit()? {
+    if may_transmit().await? {
         station.queue_packet(report.packet)?;
         station.flush().await?;
         aprintln!("{}", report.sent);
@@ -537,7 +578,11 @@ fn describe(event: &StationEvent, own: Option<&Ax25Address>, verbose: bool) -> V
 // ---------------------------------------------------------------------------
 
 /// Asks, then passes packets between the radio and APRS-IS until Ctrl-C.
-async fn igate<P: PacketPort>(station: &mut AprsStation<P>, args: &[&str]) -> AppResult<()> {
+async fn igate<P: PacketPort>(
+    station: &mut AprsStation<P>,
+    args: &[&str],
+    signals: &SignalRouter,
+) -> AppResult<()> {
     let Some((filter @ [_, ..], numbers)) = args.split_last_chunk::<4>() else {
         aprintln!("Usage: igate <filter> <hops> <heard> <sender> <internet>");
         aprintln!("help igate tells more.");
@@ -555,9 +600,10 @@ async fn igate<P: PacketPort>(station: &mut AprsStation<P>, args: &[&str]) -> Ap
         return Ok(());
     };
     // From here on messages from the Internet are transmitted.
-    if commands::confirm_transmit()? {
+    if may_transmit().await? {
+        let mut interrupts = signals.watch();
         aprintln!("Connecting to APRS-IS as {address}.");
-        run_igate(station, gateway, server, tokio::signal::ctrl_c()).await?;
+        run_igate(station, gateway, server, interrupts.recv()).await?;
     }
     Ok(())
 }
@@ -576,13 +622,13 @@ async fn run_igate<P: PacketPort>(
     station: &mut AprsStation<P>,
     mut gateway: IGate,
     server: AprsIsConfig,
-    stop: impl Future<Output = io::Result<()>>,
+    stop: impl Future<Output = ()>,
 ) -> AppResult<()> {
     let mut stop = pin!(stop);
     let mut server = tokio::select! {
-        stopped = &mut stop => {
+        () = &mut stop => {
             aprintln!("IGate stopping.");
-            return stopped.map_err(Into::into);
+            return Ok(());
         }
         connected = AprsIsClient::connect(server) => connected?,
     };
@@ -591,9 +637,9 @@ async fn run_igate<P: PacketPort>(
     let mut keepalive = tokio::time::interval(KEEPALIVE_CHECK);
     let operation = loop {
         let handled: AppResult<()> = tokio::select! {
-            stopped = &mut stop => {
+            () = &mut stop => {
                 aprintln!("IGate stopping.");
-                break stopped.map_err(Into::into);
+                break Ok(());
             }
             line = server.next_event() => take_line(line, &server, &mut gateway, station),
             event = station.next_event() => match event {

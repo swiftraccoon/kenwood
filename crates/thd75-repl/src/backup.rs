@@ -9,7 +9,7 @@ use kenwood_thd75::memory::{ChannelEntry, MenuField, menu_field};
 use kenwood_thd75::types::{ChannelDisplayName, ChannelMode, Frequency, MemoryGroup};
 use kenwood_thd75::{MemoryImage, RegularChannel};
 
-use crate::{AppResult, output};
+use crate::{AppResult, channel, output, words};
 
 mod history;
 pub(super) use history::{archive_path, history};
@@ -91,8 +91,8 @@ impl Command {
         match self {
             Self::History { directory, channel } => history(directory, *channel),
             Self::Plan { image, operation } => {
-                let args = operation.iter().map(String::as_str).collect::<Vec<_>>();
-                let _preview = crate::channel::preview(&MemoryImage::open(image)?, &args)?;
+                let operation = channel::parse(&words(operation))?;
+                let _plan = channel::preview(&operation, &MemoryImage::open(image)?)?;
                 Ok(())
             }
             Self::Diff { before, after } => {

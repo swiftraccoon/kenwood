@@ -1,6 +1,5 @@
 //! The commands `monitor` and `health`.
 
-use std::num::NonZeroU32;
 use std::time::Duration;
 
 use cli_console::aprintln;
@@ -10,11 +9,13 @@ use kenwood_thd75::{CatMonitor, MonitorEvent, Radio};
 use kenwood_transport::Transport;
 use tokio::time::Instant;
 
+use crate::command::{CommandError, CommandResult};
+use crate::signals::SignalRouter;
 use crate::verbosity::is_verbose;
-use crate::{AppResult, ProcessSignalRouter, SignalError, finish_with_cleanup, output};
+use crate::{AppResult, finish_with_cleanup, output};
 
 /// Print the counts of this session. Sends nothing to the radio.
-fn health(radio: &Radio<impl Transport>) {
+pub(super) fn health(radio: &Radio<impl Transport>) {
     let observed = *radio.link_state().borrow();
     let state = match observed {
         LinkState::Unverified => "not known yet",
@@ -50,78 +51,58 @@ enum Watch {
     Battery(Duration),
 }
 
-fn seconds(value: &str) -> Option<Duration> {
-    let seconds = value.parse::<NonZeroU32>().ok()?;
-    Some(Duration::from_secs(u64::from(seconds.get())))
-}
-
-/// Run `health`.
-pub(super) async fn diagnostics(
+/// Run `monitor`, for this time or until Ctrl-C.
+pub(super) async fn watch_changes(
     radio: &mut Radio<impl Transport>,
-    args: &[&str],
-    signals: &ProcessSignalRouter,
-) -> AppResult<()> {
-    match args {
-        [] => health(radio),
-        ["watch", interval] if let Some(period) = seconds(interval) => {
-            watch(radio, signals, Watch::Battery(period), None).await?;
-        }
-        ["watch", interval, limit]
-            if let (Some(period), Some(duration)) = (seconds(interval), seconds(limit)) =>
-        {
-            watch(radio, signals, Watch::Battery(period), Some(duration)).await?;
-        }
-        _ => aprintln!("Usage: health [watch <interval seconds> [duration seconds]]"),
-    }
-    Ok(())
-}
-
-/// Run `monitor`.
-pub(super) async fn run(
-    radio: &mut Radio<impl Transport>,
-    args: &[&str],
-    signals: &ProcessSignalRouter,
-) -> AppResult<()> {
-    let duration = match args {
-        [] => None,
-        [limit] if let Some(duration) = seconds(limit) => Some(duration),
-        _ => {
-            aprintln!("Usage: monitor [positive whole seconds]");
-            return Ok(());
-        }
-    };
+    duration: Option<Duration>,
+    signals: &SignalRouter,
+) -> CommandResult {
     watch(radio, signals, Watch::Events, duration).await?;
     aprintln!("CAT monitor stopped. Auto-information is as it was before.");
     Ok(())
 }
 
+/// Run `health watch`, for this time or until Ctrl-C.
+pub(super) async fn watch_battery(
+    radio: &mut Radio<impl Transport>,
+    period: Duration,
+    duration: Option<Duration>,
+    signals: &SignalRouter,
+) -> CommandResult {
+    watch(radio, signals, Watch::Battery(period), duration).await
+}
+
+/// Ctrl-C ends only the watching. After another signal the settings of the
+/// radio are put back, and the session ends.
 async fn watch(
     radio: &mut Radio<impl Transport>,
-    signals: &ProcessSignalRouter,
+    signals: &SignalRouter,
     kind: Watch,
     duration: Option<Duration>,
-) -> AppResult<()> {
-    let (stop, mut interrupts) = tokio::sync::mpsc::channel(1);
-    let mut guard = signals.begin_operation(Some(stop))?;
+) -> CommandResult {
+    let mut guard = signals.begin_critical()?;
+    let mut interrupts = signals.watch();
     let stopped = async {
         tokio::select! {
             biased;
-            signal = guard.recv() => Err(SignalError::Received(signal?).into()),
-            stopped = interrupts.recv() => Ok(stopped.ok_or(SignalError::RouterStopped)?),
+            error = guard.interrupted() => Err(error.into()),
+            () = interrupts.recv() => Ok(()),
         }
     };
     let operation = match kind {
         Watch::Events => {
             // The listening duration starts after auto-information setup.
             let limit = async { stop_at(stopped, duration.map(|d| Instant::now() + d)).await };
-            monitor(radio, limit).await
+            monitor(radio, limit)
+                .await
+                .map_err(CommandError::SessionEnds)
         }
         Watch::Battery(period) => {
             let start = Instant::now();
             battery_watch(radio, period, start, duration, stopped).await
         }
     };
-    finish_with_cleanup(operation, guard.finish().map_err(Into::into))
+    guard.finish_command(operation)
 }
 
 async fn battery_watch(
@@ -130,7 +111,7 @@ async fn battery_watch(
     start: Instant,
     duration: Option<Duration>,
     stop: impl Future<Output = AppResult<()>> + Send,
-) -> AppResult<()> {
+) -> CommandResult {
     let deadline = duration.map(|d| start + d);
     let mut timer = tokio::time::interval_at(start, period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -145,7 +126,7 @@ async fn battery_watch(
     let result = loop {
         let tick = tokio::select! {
             biased;
-            result = &mut stop => break result,
+            result = &mut stop => break result.map_err(CommandError::SessionEnds),
             tick = timer.tick() => tick,
         };
         // After a late wake a tick can be older than the end.
@@ -162,15 +143,13 @@ async fn battery_watch(
         let level = match sample {
             Ok(level) => level,
             Err(error) => {
-                aprintln!(
-                    "{}",
-                    output::error(format_args!("Battery read failed: {error}"))
-                );
+                let error = format!("Battery read failed: {error}").into();
                 // End the session here, or the command loop would connect again.
-                if radio.cat_recovery_required() {
-                    break Err(error.into());
-                }
-                break Ok(());
+                break Err(if radio.cat_recovery_required() {
+                    CommandError::SessionEnds(error)
+                } else {
+                    CommandError::Failed(error)
+                });
             }
         };
         if can_reconnect && radio.link_health().reconnects > reconnects {
@@ -212,7 +191,7 @@ async fn monitor(
     stop: impl Future<Output = AppResult<()>> + Send,
 ) -> AppResult<()> {
     let enabled = radio.get_auto_info().await?;
-    aprintln!("Monitoring CAT updates. Press Ctrl-C to return to the prompt.");
+    aprintln!("Monitoring CAT updates. Press Ctrl-C to stop.");
     cli_console::check()?;
     let operation = listen(radio.monitor(), enabled, stop).await;
     if enabled {
@@ -444,6 +423,7 @@ mod tests {
     async fn setup_and_restoration_errors_survive_together() -> AppResult<()> {
         let mut mock = MockTransport::new();
         mock.expect(b"AI\r", b"AI 0\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
         mock.expect(b"AI 1\r", b"?\r");
         mock.expect(b"AI 0\r", b"?\r");
         mock.expect(b"FQ 0\r", b"FQ 0,0145000000\r");

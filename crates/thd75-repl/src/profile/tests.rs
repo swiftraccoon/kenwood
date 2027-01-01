@@ -1,9 +1,10 @@
 //! Tests of `profile`: previews, writes with their journal, and undoing them.
 
 use super::*;
-use crate::programming_script::{AE, Script, begin, exit, identify, write};
+use crate::command::CommandError;
+use crate::programming_script::{AE, Script, begin, exit, identify, read, write, write_command};
 use kenwood_thd75::MemoryImage;
-use kenwood_thd75::protocol::programming::TOTAL_SIZE;
+use kenwood_thd75::protocol::programming::{ACK, TOTAL_SIZE};
 use kenwood_transport::MockTransport;
 
 struct Directory(PathBuf);
@@ -107,7 +108,7 @@ async fn preview_apply_and_restart_rollback_require_separate_reviews() -> AppRes
     session(&mut mock, &after, None)?;
     session(&mut mock, &after, Some(&before))?;
     let (script, mut radio) = Script::radio(mock);
-    let signals = ProcessSignalRouter::disconnected_for_test();
+    let signals = SignalRouter::default();
     editor
         .run(&mut radio, &["preview", "home"], &signals)
         .await?;
@@ -148,16 +149,50 @@ async fn unrelated_page_drift_blocks_the_write_and_consumes_the_preview() -> App
     let (script, mut radio) = Script::radio(mock);
     editor.execute(&mut radio, &["preview", "home"]).await?;
     let result = editor.execute(&mut radio, &["apply", "home"]).await;
-    assert!(result.is_err(), "unrelated settings changed since preview");
+    let error = result
+        .err()
+        .ok_or("unrelated settings changed since preview")?;
     assert!(editor.review.is_none(), "stale preview retained");
     assert!(
         store.pending()?.is_none(),
         "unconfirmed write left a journal"
     );
     assert!(
+        !error.to_string().contains("profile journal"),
+        "there is no journal to look at: {error}"
+    );
+    assert!(
         !radio.cat_recovery_required(),
         "missing clean exit on comparison failure"
     );
+    script.complete().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_write_that_failed_the_error_names_the_journal() -> AppResult<()> {
+    let directory = Directory::new()?;
+    let mut editor = directory.editor();
+    let store = editor.store()?;
+    store.save(&home(1)?)?;
+    let (before, after) = (image(0)?, image(1)?);
+    let page = WritableMcpPage::new(0x10)?;
+    let mut mock = MockTransport::new();
+    session(&mut mock, &before, None)?;
+    begin(&mut mock, &before, &[page])?;
+    mock.expect(write_command(&after, page)?, &[ACK]);
+    // The page still has the old bytes.
+    read(&mut mock, &before, page)?;
+    exit(&mut mock);
+    let (script, mut radio) = Script::radio(mock);
+    editor.execute(&mut radio, &["preview", "home"]).await?;
+    let result = editor.execute(&mut radio, &["apply", "home"]).await;
+    let error = result.err().ok_or("the write failed")?.to_string();
+    assert!(
+        error.ends_with(". Use profile journal to review the pending change."),
+        "{error}"
+    );
+    assert!(store.pending()?.is_some(), "the way back is lost");
     script.complete().await;
     Ok(())
 }
@@ -317,9 +352,12 @@ async fn capture_aborts_the_session_if_the_radio_identity_changes() -> AppResult
     identify(&mut mock, b"AE SYN00002,K01\r");
     let (script, mut radio) = Script::radio(mock);
     let _identity = radio.get_serial_information().await?;
-    let signals = ProcessSignalRouter::disconnected_for_test();
+    let signals = SignalRouter::default();
     let result = editor.run(&mut radio, &["save", "mobile"], &signals).await;
-    assert!(result.is_err(), "changed identity allowed command dispatch");
+    assert!(
+        matches!(result, Err(CommandError::SessionEnds(_))),
+        "changed identity allowed command dispatch: {result:?}"
+    );
     assert!(radio.cat_recovery_required(), "connection remained usable");
     assert!(
         !editor.store()?.path(ProfileSlot::Mobile).try_exists()?,

@@ -1,13 +1,10 @@
-//! Tests of the command loop and of `--exit-terminal-mode`.
+//! Tests of `--exit-terminal-mode` and of the README.
 
 use std::sync::{Arc, Mutex};
 
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
-use super::{
-    AppResult, CleanupFailure, Cli, EitherTransport, ProcessSignalRouter, Radio, dispatch_cat,
-    editors, finish_terminal_exit, help_text, read_guidance_response, transport::EndpointInterface,
-};
+use super::{AppResult, CleanupFailure, Cli, Radio, finish_terminal_exit, read_guidance_response};
 
 #[derive(Debug)]
 struct RecordingTransport {
@@ -199,46 +196,6 @@ fn terminal_guidance_response_is_bounded_and_preserves_input_errors() -> AppResu
         .ok_or("oversized response accepted")?;
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     read_guidance_response(&mut &b"\n"[..])?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn every_listed_command_exists() -> AppResult<()> {
-    let signals = ProcessSignalRouter::disconnected_for_test();
-    let elsewhere = [
-        "help", "last", "verbose", "confirm", "dstar", "check", "quit",
-    ];
-    let mut words = vec!["nosuch"];
-    for line in help_text::CAT_COMMANDS.lines() {
-        let command = line.split_once(": ").map(|(command, _)| command);
-        // A heading can have a colon, too.
-        if let Some(command) = command.filter(|_| !line.starts_with("--")) {
-            words.extend(command.split(' ').next());
-        }
-    }
-    let mut unknown = Vec::new();
-    for word in words {
-        if elsewhere.contains(&word) {
-            continue;
-        }
-        // This radio refuses everything that is sent.
-        let transport = EitherTransport::Mock(MockTransport::new());
-        let mut editors = editors(&transport);
-        let mut radio = Radio::new(transport);
-        let known = dispatch_cat(
-            &mut radio,
-            word,
-            &[word],
-            EndpointInterface::UnspecifiedExplicitPort,
-            &signals,
-            &mut editors,
-        )
-        .await;
-        if matches!(known, Ok(false)) {
-            unknown.push(word);
-        }
-    }
-    assert_eq!(unknown, ["nosuch"], "listed, but no command");
     Ok(())
 }
 

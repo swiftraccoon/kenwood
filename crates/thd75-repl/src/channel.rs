@@ -8,19 +8,26 @@ use cli_console::aprintln;
 use durable_file::{Access, Writer};
 use kenwood_thd75::memory::ChannelEntry;
 use kenwood_thd75::memory::channel_plan::{
-    ChannelFields, ChannelPlan, ChannelProgramError, ChannelWriteFailure,
+    ChannelOperation, ChannelPlan, ChannelProgramError, ChannelWriteFailure, unescape_word,
 };
-use kenwood_thd75::memory::repeaterbook::AccessTone;
+use kenwood_thd75::memory::repeaterbook::{AccessTone, RepeaterBook};
+use kenwood_thd75::radio::programming::McpStop;
 use kenwood_thd75::recovery::{RecoveryError, RecoveryKind};
-use kenwood_thd75::types::{CrossToneType, DigitalSquelchType, MemoryChannelBand, ShiftDirection};
-use kenwood_thd75::{MemoryImage, Radio, RegularChannel};
+use kenwood_thd75::types::{
+    CrossToneType, DigitalSquelchType, MemoryChannelBand, RegularChannel, ShiftDirection,
+};
+use kenwood_thd75::{Error, MemoryImage, Radio};
 use kenwood_transport::Transport;
 
+use crate::command::CommandResult;
 use crate::journal::Journal;
-use crate::{AppResult, ProcessSignalRouter, backup, output};
+use crate::signals::{CriticalSignalGuard, SignalRouter};
+use crate::{AppResult, backup, output};
 
-mod management;
+mod operation;
 mod repeater;
+
+pub(super) use operation::{parse, preview};
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +42,37 @@ pub(super) struct Editor {
     pending: Option<ChannelPlan>,
     undo: Option<Undo>,
     journal: Journal,
+}
+
+/// Whether the words after `channel` make sense as the only command of a
+/// connection. The others need the backup or the change of an earlier one.
+///
+/// # Errors
+///
+/// A word is wrong.
+pub(super) fn works_alone(words: &[&str]) -> AppResult<bool> {
+    Ok(match words {
+        ["snapshot", path] => {
+            check_backup_name(unescape_word(path).as_ref())?;
+            true
+        }
+        ["archive" | "history", _] | ["journal"] => true,
+        ["history", _, channel] => {
+            let _channel: RegularChannel = channel.parse()?;
+            true
+        }
+        ["apply" | "rollback" | "preview" | "discard" | "accept"] | ["load" | "recover", _] => {
+            false
+        }
+        _ => matches!(parse(words)?, ChannelOperation::Rows(_)),
+    })
+}
+
+fn check_backup_name(path: &Path) -> Result<(), &'static str> {
+    match path.extension() {
+        Some(extension) if extension.eq_ignore_ascii_case("bin") => Ok(()),
+        _ => Err("The name of a backup must end with .bin."),
+    }
 }
 
 /// The last change that was written.
@@ -54,15 +92,17 @@ impl Editor {
         }
     }
 
+    /// Run `channel` with these words after it. A signal waits for the end of a
+    /// change, and ends the reading of a backup early.
     pub(super) async fn run(
         &mut self,
         radio: &mut Radio<impl Transport>,
         args: &[&str],
-        signals: &ProcessSignalRouter,
-    ) -> AppResult<()> {
+        signals: &SignalRouter,
+    ) -> CommandResult {
         // Write nothing whose preview could not be printed.
         cli_console::check()?;
-        let guard = signals.begin_critical()?;
+        let mut guard = signals.begin_critical()?;
         let result = match args {
             ["apply"] => self.apply(radio).await,
             ["rollback"] => {
@@ -71,15 +111,17 @@ impl Editor {
             }
             ["snapshot", path] => {
                 self.pending = None;
-                self.snapshot(radio, Path::new(path)).await
+                self.snapshot(radio, unescape_word(path).as_ref(), &mut guard)
+                    .await
             }
             ["archive", directory] => {
                 self.pending = None;
-                self.archive(radio, Path::new(directory)).await
+                self.archive(radio, unescape_word(directory).as_ref(), &mut guard)
+                    .await
             }
             _ => self.offline(args),
         };
-        guard.finish_programming(radio, result)
+        guard.finish_programming(radio, result.map_err(Into::into))
     }
 
     fn offline(&mut self, args: &[&str]) -> AppResult<()> {
@@ -103,22 +145,25 @@ impl Editor {
             }
             ["load", path] => {
                 self.image = None;
-                self.image = Some(MemoryImage::open(path)?);
+                self.image = Some(MemoryImage::open(unescape_word(path))?);
                 aprintln!("Backup loaded. The program cannot tell whether it is from this radio.");
             }
-            ["recover", path] => self.recover(MemoryImage::open(path)?)?,
+            ["recover", path] => self.recover(MemoryImage::open(unescape_word(path))?)?,
             ["discard"] => aprintln!("The change is forgotten."),
-            ["history", directory] => backup::history(Path::new(directory), None)?,
+            ["history", directory] => backup::history(unescape_word(directory).as_ref(), None)?,
             ["history", directory, slot] => {
-                backup::history(Path::new(directory), Some(slot.parse()?))?;
+                backup::history(unescape_word(directory).as_ref(), Some(slot.parse()?))?;
             }
-            ["rows", path] => repeater::rows(&repeater::load(Path::new(path))?),
-            _ => {
-                self.pending = preview(self.current()?, args)?;
-                if self.pending.is_some() {
-                    aprintln!("channel apply writes this, channel discard forgets it.");
+            _ => match parse(args)? {
+                // This needs no backup.
+                ChannelOperation::Rows(list) => repeater::rows(&RepeaterBook::open(list)?),
+                operation => {
+                    self.pending = preview(&operation, self.current()?)?;
+                    if self.pending.is_some() {
+                        aprintln!("channel apply writes this, channel discard forgets it.");
+                    }
                 }
-            }
+            },
         }
         Ok(())
     }
@@ -133,26 +178,39 @@ impl Editor {
         &mut self,
         radio: &mut Radio<impl Transport>,
         directory: &Path,
+        signals: &mut CriticalSignalGuard,
     ) -> AppResult<()> {
         let path = backup::archive_path(directory)?;
-        self.snapshot(radio, &path).await?;
-        aprintln!("Backup: {}", path.display());
+        self.snapshot(radio, &path, signals).await?;
+        if self.image.is_some() {
+            aprintln!("Backup: {}", path.display());
+        }
         Ok(())
     }
 
-    async fn snapshot(&mut self, radio: &mut Radio<impl Transport>, path: &Path) -> AppResult<()> {
+    /// Save the memory of the radio to a new file and load it. After a signal
+    /// there is neither.
+    async fn snapshot(
+        &mut self,
+        radio: &mut Radio<impl Transport>,
+        path: &Path,
+        signals: &mut CriticalSignalGuard,
+    ) -> AppResult<()> {
         self.image = None;
-        if path
-            .extension()
-            .is_none_or(|extension| !extension.eq_ignore_ascii_case("bin"))
-        {
-            return Err("The name of a backup must end with .bin.".into());
-        }
+        check_backup_name(path)?;
         let mut file = Writer::create_new(path, Access::Private)?;
         radio.verify_mcp_schema_target().await?;
         let _identity = radio.get_serial_information().await?;
         aprintln!("Reading the memory of the radio, please wait.");
-        let image = radio.read_configuration().await?;
+        let stop = McpStop::default();
+        radio.set_mcp_stop(stop.clone());
+        let image = match signals.stop_early(&stop, radio.read_memory_image()).await {
+            Err(Error::McpEndedEarly) => {
+                aprintln!("The backup was ended early. No file is left.");
+                return Ok(());
+            }
+            result => result?,
+        };
         file.write_all(image.as_raw())?;
         file.finish()?;
         self.image = Some(image);
@@ -170,10 +228,12 @@ impl Editor {
         let receipt = match plan.apply_journaled(radio, &file).await {
             Ok(receipt) => receipt,
             Err(RecoveryError::Channels(error)) => return Err(self.failure(error, original)),
-            Err(error) => {
-                aprintln!("channel journal shows a change that is not accepted yet.");
-                return Err(error.into());
+            Err(error) if file.path().exists() => {
+                return Err(
+                    format!("{error}. Use channel journal to review the pending change.").into(),
+                );
             }
+            Err(error) => return Err(error.into()),
         };
         aprintln!(
             "Memory pages written and read back: {}.",
@@ -257,52 +317,6 @@ impl Editor {
     }
 }
 
-/// Print what a command shows or would change in `image`, and return the
-/// change.
-pub(super) fn preview(image: &MemoryImage, args: &[&str]) -> AppResult<Option<ChannelPlan>> {
-    let plan = match args {
-        ["show", slot] => {
-            show(&image.channels().get(slot.parse()?)?, "current");
-            return Ok(None);
-        }
-        ["copy", source, destination] => {
-            ChannelPlan::copy(image, source.parse()?, destination.parse()?)?
-        }
-        ["create", slot, values @ ..] => {
-            ChannelFields::parse(values)?.create(image, slot.parse()?)?
-        }
-        ["edit", slot, values @ ..] => {
-            ChannelFields::parse(values)?.edit(image, &[slot.parse()?])?
-        }
-        ["rows", path] => {
-            repeater::rows(&repeater::load(Path::new(path))?);
-            return Ok(None);
-        }
-        ["compare", path] => {
-            repeater::compare(image, &repeater::load(Path::new(path))?)?;
-            return Ok(None);
-        }
-        ["import", path, pairs @ ..] if !pairs.is_empty() => {
-            repeater::import(image, &repeater::load(Path::new(path))?, pairs)?
-        }
-        ["correct", path, pairs @ ..] if !pairs.is_empty() => {
-            repeater::correct(image, &repeater::load(Path::new(path))?, pairs)?
-        }
-        ["restore", path, slots @ ..] => {
-            let selected = RegularChannel::parse_selection(slots)?;
-            ChannelPlan::restore(image, &MemoryImage::open(path)?, &selected)?
-        }
-        _ => {
-            let Some(plan) = management::plan(image, args)? else {
-                return Ok(None);
-            };
-            plan
-        }
-    };
-    display(&plan);
-    Ok((!plan.is_empty()).then_some(plan))
-}
-
 fn display(plan: &ChannelPlan) {
     for change in plan.changes() {
         show(change.before(), "before");
@@ -357,7 +371,7 @@ fn show(entry: &ChannelEntry, label: &str) {
         "RX {} hertz. {transmit} {} hertz. Shift {shift}. Reverse {}.",
         record.receive_frequency.as_hz(),
         record.transmit_offset_or_frequency.as_hz(),
-        output::on_off(record.reverse)
+        output::on_off(record.reverse())
     );
     aprintln!(
         "Steps in hertz. RX {}, TX {}. Fine tuning {} ({}).",

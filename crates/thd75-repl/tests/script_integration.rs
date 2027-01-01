@@ -1,5 +1,6 @@
 //! Runs of the program with a scripted radio (`--mock-radio`, which needs the
-//! feature `testing`) and a script of commands, whose output is checked.
+//! feature `testing`) and a script of commands or a single one, whose output is
+//! checked.
 
 #![cfg(feature = "testing")]
 
@@ -10,10 +11,12 @@ use std::process::{Command, Stdio};
 use cli_console::accessibility::check_output;
 use cli_console::testing::closed_pipe;
 
+#[cfg(unix)]
+use rustix as _;
 use {
     aprs as _, aprs_is as _, aprs_station as _, ax25_codec as _, clap as _,
     dstar_gateway_core as _, durable_file as _, kenwood_schema as _, kenwood_transport as _,
-    kiss_link as _, kiss_tnc as _, mmdvm as _, nmea_codec as _, proptest as _, rustyline as _,
+    kiss_link as _, kiss_tnc as _, mmdvm as _, mmdvm_core as _, nmea_codec as _, proptest as _,
     time as _, tokio as _, tracing as _,
 };
 
@@ -55,13 +58,166 @@ fn run_with_script_args(
     Ok((output.status.success(), stdout, stderr))
 }
 
+/// Run one command, as `thd75-repl COMMAND` does. Return the exit code, and
+/// what was printed on stdout and on stderr.
+fn run_command(
+    scenario: &str,
+    command: &str,
+) -> Result<(Option<i32>, String, String), Box<dyn std::error::Error>> {
+    let output = Command::new(env!("CARGO_BIN_EXE_thd75-repl"))
+        .args(["--mock-radio", scenario])
+        .args(command.split(' '))
+        .stdin(Stdio::null())
+        .output()?;
+    Ok((
+        output.status.code(),
+        String::from_utf8(output.stdout)?,
+        String::from_utf8(output.stderr)?,
+    ))
+}
+
+/// Run a session with these commands on the standard input, one in each line.
+/// Return the exit code and what was printed on stdout.
+fn run_session(
+    scenario: &str,
+    options: &[&str],
+    commands: &str,
+) -> Result<(Option<i32>, String), Box<dyn std::error::Error>> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thd75-repl"))
+        .args(["--mock-radio", scenario, "--script", "-"])
+        .args(options)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("piped input was not attached")?;
+    input.write_all(commands.as_bytes())?;
+    drop(input);
+    let output = child.wait_with_output()?;
+    Ok((output.status.code(), String::from_utf8(output.stdout)?))
+}
+
+/// The messages without the breaks after 80 characters, so that a test does not
+/// depend on where they are.
+fn unwrapped(output: &str) -> String {
+    output.replace("\nContinued:", "")
+}
+
+#[test]
+fn a_command_of_the_command_line_runs_alone_and_ends_with_0() -> TestResult {
+    let start = "Connected to TH-D75 firmware 1.03 on mock:";
+    for (scenario, command, report) in [
+        ("simple", "band", "Operation band: A\n"),
+        (
+            "monitor",
+            "monitor 1",
+            "Monitoring CAT updates. Press Ctrl-C to stop.\n\
+             Band B: busy\n\
+             Band B S-meter: S5\n\
+             CAT monitor stopped. Auto-information is as it was before.\n",
+        ),
+    ] {
+        let (code, printed, errors) = run_command(scenario, command)?;
+        assert_eq!(code, Some(0), "{command}: {printed}\n{errors}");
+        assert_eq!(printed, format!("{start}{scenario}.\n{report}"));
+        assert_eq!(errors, "", "{command}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_single_command_that_fails_ends_with_1_and_says_why() -> TestResult {
+    for (scenario, command, message) in [
+        (
+            "refusal",
+            "freq b",
+            "Error: the radio refuses the command FQ in its present mode",
+        ),
+        // Nobody can answer whether it may transmit.
+        (
+            "startup",
+            "beaconmode auto",
+            "Error: transmit commands require --yes in script mode.\n",
+        ),
+        (
+            "mmdvm",
+            "status",
+            "Error: status does not work in DV Gateway mode.\n\
+             Set Menu 650 to Off at the radio, then start the program again.\n",
+        ),
+        (
+            "startup",
+            "dstar start N0CALL",
+            "Error: dstar start needs a radio that is in DV Gateway mode",
+        ),
+        // `status` goes on without an answer, but not all is well then.
+        (
+            "silent",
+            "status",
+            "Error: the radio did not finish an answer. Enter the command again.\n",
+        ),
+    ] {
+        let (code, printed, errors) = run_command(scenario, command)?;
+        assert_eq!(code, Some(1), "{command}: {printed}\n{errors}");
+        assert!(errors.starts_with(message), "{command}: {errors}");
+        assert!(!printed.contains("Error: "), "{command}: {printed}");
+    }
+    Ok(())
+}
+
+/// In a session, the next command follows after a failure.
+#[test]
+fn a_session_goes_on_after_a_refusal_and_ends_with_0() -> TestResult {
+    let (code, printed) = run_session("refusal", &[], "freq b\nfreq c\nband\n")?;
+    assert_eq!(code, Some(0), "{printed}");
+    let mut lines = printed.lines();
+    for expected in [
+        "Error: the radio refuses the command FQ in its present mode",
+        "Error: invalid band \"c\". Use a or b.",
+        "Operation band: A",
+        "Goodbye.",
+    ] {
+        assert!(
+            lines.any(|line| line.starts_with(expected)),
+            "missing {expected:?}, or in another order:\n{printed}"
+        );
+    }
+    Ok(())
+}
+
+/// APRS mode turns off what the radio did by itself, and the user has to know.
+#[test]
+fn the_end_of_aprs_mode_tells_how_the_radio_does_aprs_again() -> TestResult {
+    let off = "The radio did APRS by itself before, on Band B. That is off now.\n";
+    let options = &["--yes"];
+
+    let commands = "aprs start N0CALL a\naprs stop\ntnc aprs b\n";
+    let (code, printed) = run_session("aprs_by_radio", options, commands)?;
+    assert_eq!(code, Some(0), "{printed}");
+    let end = format!(
+        "{off}tnc aprs b turns it on again.\n\
+         d75> tnc aprs b\nTNC mode set to APRS on Band B\nGoodbye.\n"
+    );
+    assert!(printed.ends_with(&end), "{printed}");
+
+    let (code, printed) = run_session("aprs_by_radio", options, "aprs start N0CALL a\n")?;
+    assert_eq!(code, Some(0), "{printed}");
+    let end = format!("{off}thd75-repl tnc aprs b turns it on again.\nGoodbye.\n");
+    assert!(printed.ends_with(&end), "{printed}");
+
+    // This radio did nothing before.
+    let (code, printed) = run_session("aprs", options, "aprs start N0CALL a\naprs stop\n")?;
+    assert_eq!(code, Some(0), "{printed}");
+    assert!(!printed.contains("by itself before"), "{printed}");
+    Ok(())
+}
+
 #[test]
 fn cat_monitor_restores_streaming_and_reports_health() -> TestResult {
     let (ok, report, errors) = run_with_script("monitor.txt", "monitor")?;
     assert!(ok, "{report}\n{errors}");
     assert!(check_output(&report).is_ok(), "{report}");
     for expected in [
-        "Usage: monitor [positive whole seconds]",
+        "Syntax: monitor [seconds]",
         "Band B: busy",
         "Band B S-meter: S5",
         "CAT monitor stopped.",
@@ -81,7 +237,8 @@ fn watch_battery_finishes_a_bounded_run_and_stops_on_read_error() -> TestResult 
     let (ok, report, errors) = run_with_script("battery.txt", "battery")?;
     assert!(ok, "{report}\n{errors}");
     assert!(check_output(&report).is_ok(), "{report}");
-    assert_eq!(report.matches("Usage: health").count(), 4, "{report}");
+    let form = "Syntax: health watch <seconds> [seconds in all]\n";
+    assert_eq!(report.matches(form).count(), 4, "{report}");
     let (bounded, unbounded) = report
         .split_once("d75> quiet")
         .ok_or("missing quiet command")?;
@@ -222,18 +379,34 @@ fn offline_profiles_compare_selected_fields_without_discovery_or_overwrite() -> 
         assert!(report.contains(expected), "missing {expected} in {report}");
     }
     for args in [
-        &["import", "travel", "current.bin", "beep"][..],
-        &["import", "emergency", "current.bin", "unknown"],
-        &["preview", "home"],
+        &["import", "emergency", "current.bin", "unknown"][..],
         &["apply", "home"],
         &["rollback"],
         &["accept"],
     ] {
+        assert_eq!(run(args)?.status.code(), Some(2), "{args:?}");
+    }
+    // These read the radio, and this scenario has none.
+    for args in [
+        &["save", "emergency", "beep"][..],
+        &["preview", "home"],
+        &["diff", "home"],
+    ] {
+        let result = run(args)?;
+        let message = String::from_utf8(result.stderr)?;
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {message}");
         assert!(
-            !run(args)?.status.success(),
-            "offline action passed: {args:?}"
+            message.starts_with("Error: Unknown mock scenario: no-discovery."),
+            "{args:?}: {message}"
         );
     }
+    let taken = run(&["import", "travel", "current.bin", "beep"])?;
+    assert_eq!(taken.status.code(), Some(1), "{:?}", taken.stdout);
+    let message = String::from_utf8(taken.stderr)?;
+    assert!(
+        message.starts_with("Error: travel is saved already. Use profile inspect travel"),
+        "{message}"
+    );
     assert!(
         String::from_utf8(run(&["inspect", "travel"])?.stdout)?.contains("Beep (beep): On."),
         "profile replaced"
@@ -411,7 +584,7 @@ fn offline_backup_queries_compare_and_preview_without_writes() -> TestResult {
 }
 
 #[test]
-fn channel_plans_preview_offline_and_an_invalid_edit_disarms_apply() -> TestResult {
+fn channel_plans_of_files_are_shown_and_change_no_file() -> TestResult {
     let (current, saved) = backup_images()?;
     let path = std::env::temp_dir().join(format!("thd75-plan-test-{}", std::process::id()));
     std::fs::create_dir(&path)?;
@@ -425,9 +598,15 @@ fn channel_plans_preview_offline_and_an_invalid_edit_disarms_apply() -> TestResu
         "145,144.4,-,100.0,,Park,Example,,,FM,\n",
         "443,448,+,88.5,CSQ,W2AW,Example,,,FM,\n"
     );
+    let mut named = current.clone();
+    named.channels_mut().set_group_name(
+        kenwood_thd75::types::MemoryGroup::new(2)?,
+        &kenwood_thd75::types::ChannelDisplayName::new("Local")?,
+    )?;
     std::fs::write(&raw, current.as_raw())?;
     std::fs::write(&config, &saved)?;
     std::fs::write(&csv, export)?;
+    std::fs::write(scratch.0.join("named.bin"), named.as_raw())?;
     for (args, expected) in [
         (
             &["plan", "current.bin", "rows", "local.csv"][..],
@@ -454,6 +633,10 @@ fn channel_plans_preview_offline_and_an_invalid_edit_disarms_apply() -> TestResu
             "Park",
         ),
         (&["plan", "saved.d75", "delete", "9"], "after: empty"),
+        (
+            &["plan", "current.bin", "group-restore", "named.bin", "2"],
+            "Group 2 name changes from \"\" to \"Local\".",
+        ),
     ] {
         let result = scratch.run(args)?;
         let report = String::from_utf8(result.stdout)?;
@@ -465,9 +648,22 @@ fn channel_plans_preview_offline_and_an_invalid_edit_disarms_apply() -> TestResu
         assert!(check_output(&report).is_ok(), "{report}");
         assert!(report.contains(expected), "missing {expected} in {report}");
     }
-    let script = scratch.0.join("edit.txt");
+    assert_eq!(std::fs::read(raw)?, current.as_raw());
+    assert_eq!(std::fs::read(config)?, saved);
+    assert_eq!(std::fs::read_to_string(csv)?, export);
+    Ok(())
+}
+
+#[test]
+fn a_channel_plan_is_forgotten_after_an_invalid_edit() -> TestResult {
+    let (current, _saved) = backup_images()?;
+    let path = std::env::temp_dir().join(format!("thd75-edit-test-{}", std::process::id()));
+    std::fs::create_dir(&path)?;
+    let scratch = BackupDirectory(path);
+    let raw = scratch.0.join("current.bin");
+    std::fs::write(&raw, current.as_raw())?;
     std::fs::write(
-        &script,
+        scratch.0.join("edit.txt"),
         concat!(
             "channel load current.bin\n",
             "channel create 5 band=vhf hz=145100000 name=LOCAL\n",
@@ -503,8 +699,6 @@ fn channel_plans_preview_offline_and_an_invalid_edit_disarms_apply() -> TestResu
         "{report}"
     );
     assert_eq!(std::fs::read(raw)?, current.as_raw());
-    assert_eq!(std::fs::read(config)?, saved);
-    assert_eq!(std::fs::read_to_string(csv)?, export);
     Ok(())
 }
 
@@ -526,13 +720,13 @@ fn diagnosis_closes_without_recovery_or_serial_disclosure() -> TestResult {
         .output()?;
     let error = String::from_utf8(failed.stderr)?;
     assert!(
-        !failed.status.success() && error.contains("ID model check failed"),
+        !failed.status.success() && error.contains("the model cannot be read (ID)"),
         "{error}"
     );
     Ok(())
 }
 
-/// The two sessions of the README, with a scripted radio for each.
+/// The command and the session of the README, with a scripted radio for each.
 #[test]
 fn the_readme_shows_what_the_program_prints() -> TestResult {
     let readme = include_str!("../README.md").replace("\r\n", "\n");
@@ -544,11 +738,9 @@ fn the_readme_shows_what_the_program_prints() -> TestResult {
         return Err("the README has no sessions".into());
     };
 
-    let output = Command::new(env!("CARGO_BIN_EXE_thd75-repl"))
-        .args(["--mock-radio", "status", "status"])
-        .stdin(Stdio::null())
-        .output()?;
-    let printed = String::from_utf8(output.stdout)?.replace("mock:status", "/dev/cu.usbmodem101");
+    let (code, printed, errors) = run_command("status", "status")?;
+    assert_eq!(code, Some(0), "{errors}");
+    let printed = printed.replace("mock:status", "/dev/cu.usbmodem101");
     let mut rest = printed.as_str();
     for part in status.split("...\n") {
         let (between, after) = rest
@@ -561,7 +753,7 @@ fn the_readme_shows_what_the_program_prints() -> TestResult {
         );
         rest = after;
     }
-    assert_eq!(rest, "Goodbye.\n", "the README ends before the end");
+    assert_eq!(rest, "", "the README ends before the end");
 
     // The test listens for one second only.
     let session = session.replace("monitor 30", "monitor 1");
@@ -639,11 +831,49 @@ fn own_callsigns_can_be_changed_and_a_destination_only_shown() -> TestResult {
         "Selected callsign slot set to MY2",
         "Error: slot takes no argument or one slot 1 through 6",
         "Error: urcall only shows the destination. See help urcall.",
-        "Error: Band A: FO command not available in current radio mode",
+        "Error: Band A: the radio refuses the command FO in its present mode",
         "Band B destination: REF030CL",
         "Goodbye.",
     ] {
         assert!(report.contains(expected), "missing {expected:?}:\n{report}");
+    }
+    Ok(())
+}
+
+#[test]
+fn channels_are_shown_and_recalled_and_wrong_numbers_send_nothing() -> TestResult {
+    let (ok, report, errors) = run_with_script("channels.txt", "channels")?;
+    assert!(ok, "{report}\n{errors}");
+    assert!(check_output(&report).is_ok(), "{report}");
+    let mut answers = report
+        .lines()
+        .skip(1)
+        .filter(|line| !line.starts_with("d75> "));
+    let no_number = "Error: regular channel value \"x\" is invalid";
+    let too_high = "Error: channel 1000 out of range (max 999)";
+    let expected = [
+        "Syntax: ch <0 through 999>",
+        no_number,
+        too_high,
+        no_number,
+        too_high,
+        "Error: the end must be a number from 6 to 1000, not 5",
+        "Error: the end must be a number from 6 to 1000, not 1001",
+        "Syntax: recall <a or b> <0 through 999>",
+        no_number,
+        too_high,
+        "Channel 5: 446.0 megahertz",
+        "Reading channels 998 through 999, please wait.",
+        "Channel 999: 145.5 megahertz",
+        "1 programmed channel found.",
+        "Band B recalled channel 5",
+        "Goodbye.",
+    ];
+    for expected in expected {
+        assert!(
+            answers.any(|line| line.starts_with(expected)),
+            "missing {expected:?}, or in another order:\n{report}"
+        );
     }
     Ok(())
 }
@@ -654,7 +884,8 @@ fn the_tnc_is_changed_for_the_radio_and_for_another_program() -> TestResult {
     let (ok, report, errors) = run_with_script("tnc.txt", "tnc")?;
     assert!(ok, "{report}\n{errors}");
     assert!(check_output(&report).is_ok(), "{report}");
-    let answers: Vec<_> = report
+    let messages = unwrapped(&report);
+    let answers: Vec<_> = messages
         .lines()
         .skip(1)
         .filter(|line| !line.starts_with("d75> "))
@@ -665,9 +896,9 @@ fn the_tnc_is_changed_for_the_radio_and_for_another_program() -> TestResult {
         "TNC mode set to KISS on Band B",
         "The program on the interface of Menu 983 has the packets now.",
         "TNC mode set to off on Band A",
-        "Error: KISS mode uses the interface that Menu 983 names, and that is the one of",
-        "Continued: this connection; set the menu to the one of the program that sends",
-        "Continued: and receives the packets",
+        "Error: KISS mode uses the interface that Menu 983 names, and that is the one of \
+         this connection; set the menu to the one of the program that sends and receives \
+         the packets",
         "Error: unknown TNC mode: mmdvm",
         "Valid modes: off, aprs, kiss. For APRS by this program use aprs start.",
         "Goodbye.",
@@ -677,28 +908,32 @@ fn the_tnc_is_changed_for_the_radio_and_for_another_program() -> TestResult {
 }
 
 #[test]
-fn a_session_without_a_reader_ends_before_its_next_command() -> TestResult {
-    let output = Command::new(env!("CARGO_BIN_EXE_thd75-repl"))
-        .args(["--mock-radio", "simple", "--script"])
-        .arg(fixtures_dir().join("cat_basics.txt"))
-        .env("RUST_LOG", "kenwood_thd75::radio=debug")
-        .stdout(closed_pipe()?)
-        .output()?;
-    let messages = String::from_utf8(output.stderr)?;
-    assert_eq!(output.status.code(), Some(1), "{messages}");
-    assert!(
-        messages.contains("cmd=AE") && !messages.contains("cmd=BC"),
-        "only the startup may reach the radio: {messages}"
-    );
-    assert_eq!(
-        messages.matches("Error: ").count(),
-        1,
-        "the failure is reported once: {messages}"
-    );
-    assert!(
-        messages.contains("\nError: stdout output failed: "),
-        "{messages}"
-    );
+fn without_a_reader_no_command_runs() -> TestResult {
+    let script = fixtures_dir().join("cat_basics.txt");
+    let script = script.to_str().ok_or("fixture path is utf8")?;
+    for arguments in [&["--script", script][..], &["band", "b"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_thd75-repl"))
+            .args(["--mock-radio", "simple"])
+            .args(arguments)
+            .env("RUST_LOG", "kenwood_thd75::radio=debug")
+            .stdout(closed_pipe()?)
+            .output()?;
+        let messages = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(1), "{messages}");
+        assert!(
+            messages.contains("cmd=AE") && !messages.contains("cmd=BC"),
+            "only the startup may reach the radio: {messages}"
+        );
+        assert_eq!(
+            messages.matches("Error: ").count(),
+            1,
+            "the failure is reported once: {messages}"
+        );
+        assert!(
+            messages.contains("\nError: stdout output failed: "),
+            "{messages}"
+        );
+    }
     Ok(())
 }
 
@@ -734,21 +969,19 @@ fn a_requested_log_is_announced_and_holds_the_session() -> TestResult {
 
 #[test]
 fn piped_transmit_refusal_preserves_the_next_command() -> TestResult {
-    let commands: [&[&str]; 3] = [
-        &["beaconmode", "auto"],
-        &["aprs", "start", "N0CALL", "a", "7"],
-        &["aprs", "start", "N0CALL", "a", "7", "digi"],
-    ];
-    for command in commands {
+    for command in [
+        "beaconmode auto",
+        "aprs start N0CALL a 7",
+        "aprs start N0CALL a 7 digi",
+    ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_thd75-repl"))
             .args(["--mock-radio", "simple"])
-            .args(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
         let mut input = child.stdin.take().ok_or("piped input was not attached")?;
-        input.write_all(b"band\nifout\nid\nquit\n")?;
+        write!(input, "{command}\nband\nifout\nid\nquit\n")?;
         drop(input);
         let result = child.wait_with_output()?;
         let stdout = String::from_utf8(result.stdout)?;
@@ -828,6 +1061,23 @@ fn terminal_mode_takeover_after_cat_proof_is_detected() -> TestResult {
 }
 
 #[test]
+fn another_model_is_named_and_nothing_else_is_asked() -> TestResult {
+    let (ok, stdout, stderr) = run_with_script("terminal_mode.txt", "other_model")?;
+    assert!(!ok, "a session with another model began: {stdout}");
+    let (dstar_ok, dstar, dstar_error) =
+        run_with_script("terminal_mode_dstar_start.txt", "other_model")?;
+    assert!(!dstar_ok, "a modem of another model was used: {dstar}");
+    for error in [stderr, dstar_error] {
+        assert_eq!(
+            unwrapped(&error),
+            "Error: mock:other_model: the radio is a TM-D750, not a TH-D75. \
+             Choose another port with --port.\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn dstar_checks_the_terminal_modem_then_preserves_the_cat_guard() -> TestResult {
     let (ok, stdout, stderr) = run_with_script("terminal_mode_dstar_start.txt", "dstar")?;
     assert!(ok, "{stdout}\n{stderr}");
@@ -867,7 +1117,10 @@ fn dstar_refuses_cat_foreign_modems_and_unconfirmed_mode_changes() -> TestResult
     ] {
         let (ok, stdout, stderr) = run_with_script("terminal_mode_dstar_start.txt", scenario)?;
         assert!(!ok, "{scenario} yielded a false successful check: {stdout}");
-        assert!(stderr.contains(expected), "{scenario}: {stderr}");
+        assert!(
+            unwrapped(&stderr).contains(expected),
+            "{scenario}: {stderr}"
+        );
         assert!(!stdout.contains("The D-STAR modem works"), "{stdout}");
     }
     Ok(())
@@ -875,12 +1128,8 @@ fn dstar_refuses_cat_foreign_modems_and_unconfirmed_mode_changes() -> TestResult
 
 #[test]
 fn dstar_reflector_request_stops_before_mock_construction_or_radio_writes() -> TestResult {
-    let (ok, stdout, stderr) = run_with_script_args(
-        "terminal_mode_dstar_start.txt",
-        "unknown-scenario",
-        &["dstar", "start", "N0CALL", "REF030C"],
-    )?;
-    assert!(!ok, "reflector startup must fail");
+    let (code, stdout, stderr) = run_command("unknown-scenario", "dstar start N0CALL REF030C")?;
+    assert_eq!(code, Some(2), "reflector startup must fail: {stderr}");
     assert!(
         stderr.contains("dstar start cannot link a reflector"),
         "{stderr}"
