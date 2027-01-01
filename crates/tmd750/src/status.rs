@@ -2,9 +2,10 @@
 //!
 //! [`Status`] holds what an operator sees on the panel: the frequency, mode,
 //! channel and signal of both bands, their power, squelch and volume, and the
-//! state of the TNC, VOX, DV Gateway, GPS and Bluetooth. [`TmD750::watch`]
-//! reads it and then reports each [`StatusEvent`], whether the change was made
-//! at the radio, over another connection or by this program:
+//! state of the TNC, VOX, DV Gateway, GPS, Bluetooth and microSD card.
+//! [`TmD750::watch`] reads it and then reports each [`StatusEvent`], whether
+//! the change was made at the radio, over another connection or by this
+//! program:
 //!
 //! ```no_run
 //! use kenwood_tmd750::{StatusEvent, TmD750};
@@ -37,8 +38,20 @@
 //! every round, and for the other values in turn. What changes and changes back
 //! between two readings is not seen.
 //!
-//! No command tells whether the radio is transmitting, or whose D-STAR call it
-//! receives.
+//! No reading tells
+//!
+//! - whether the radio is transmitting. [`Radio::transmitting_band`] finds that
+//!   out in another way
+//! - whose D-STAR call it receives, or what a repeater has answered
+//! - whether it scans, or records sound or a track log
+//! - whether WLAN or Bluetooth has a connection, or a GPS receiver is connected
+//! - whether an APRS message or a weather alert has come, or a packet waits to
+//!   be sent. [`PcOutput`] can have the packet of a message
+//! - whether Break Call, EMR or the Repeater Monitor is on, or the radio
+//!   transmits with less power because it is hot.
+//!
+//! Only programming mode tells the profile in use, the key lock, Mute, and
+//! whether the automatic beacons are on. [`TmD750::read_settings`] reads them.
 //!
 //! # What to look out for
 //!
@@ -55,10 +68,13 @@
 //! - What other stations send as data in D-STAR calls comes in at the port that
 //!   Menu 985 names ([`Setting::DvInterface`]), and a line of it can look like
 //!   a reply. Let that menu name a port that no program uses for commands.
+//! - The [PTT band](Status::ptt_band) is the one of the last transmission,
+//!   which can be a beacon on the other band.
 //!
-//! The first two were tried with firmware 1.02 and 1.03 running in an emulator,
-//! not on a radio. The third was not tried.
+//! This was tried with firmware 1.02 and 1.03 running in an emulator, not on a
+//! radio.
 //!
+//! [`PcOutput`]: crate::PcOutput
 //! [`Setting::DvInterface`]: crate::Setting::DvInterface
 //! [`TmD750::back_up`]: crate::TmD750::back_up
 //! [`TmD750::read_settings`]: crate::TmD750::read_settings
@@ -105,6 +121,7 @@ pub struct Status {
     gateway: DvGatewayMode,
     gps: GpsSettings,
     bluetooth: bool,
+    memory_card: bool,
 }
 
 impl Status {
@@ -130,7 +147,9 @@ impl Status {
         self.roles.control
     }
 
-    /// The band that transmits when the PTT is pressed.
+    /// The band that transmits when the PTT is pressed. After a beacon or another
+    /// packet on the other band, the radio names the other band here, until it
+    /// transmits on the PTT band or starts again.
     #[must_use]
     pub const fn ptt_band(&self) -> Band {
         self.roles.ptt
@@ -177,6 +196,13 @@ impl Status {
     pub const fn bluetooth(&self) -> bool {
         self.bluetooth
     }
+
+    /// Whether the microSD card can be used. [`Radio::get_memory_card_ready`] says
+    /// which card that is, and when it cannot.
+    #[must_use]
+    pub const fn memory_card_ready(&self) -> bool {
+        self.memory_card
+    }
 }
 
 impl fmt::Display for Status {
@@ -199,7 +225,12 @@ impl fmt::Display for Status {
         writeln!(formatter, "VOX: {}", self.vox)?;
         writeln!(formatter, "DV Gateway: {}", self.gateway)?;
         writeln!(formatter, "GPS: {}", gps_text(self.gps))?;
-        write!(formatter, "Bluetooth: {}", on_off(self.bluetooth))
+        writeln!(formatter, "Bluetooth: {}", on_off(self.bluetooth))?;
+        write!(
+            formatter,
+            "microSD card: {}",
+            ready_or_not(self.memory_card)
+        )
     }
 }
 
@@ -315,6 +346,10 @@ const fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
+const fn ready_or_not(ready: bool) -> &'static str {
+    if ready { "ready" } else { "not ready" }
+}
+
 fn gps_text(gps: GpsSettings) -> String {
     let (receiver, output) = (on_off(gps.gps_enabled), on_off(gps.pc_output));
     format!("{receiver}, PC output {output}")
@@ -342,6 +377,7 @@ impl<T: Transport> Radio<T> {
             gateway: self.get_dv_gateway_mode().await?,
             gps: self.get_gps_settings().await?,
             bluetooth: self.get_bluetooth().await?,
+            memory_card: self.get_memory_card_ready().await?,
         })
     }
 
@@ -382,6 +418,7 @@ enum Item {
     Gateway,
     Gps,
     Bluetooth,
+    MemoryCard,
 }
 
 impl Item {
@@ -398,7 +435,7 @@ impl Item {
     ];
 
     /// Everything else.
-    const IN_TURN: [Self; 16] = [
+    const IN_TURN: [Self; 17] = [
         Self::Volume(Band::A),
         Self::Volume(Band::B),
         Self::Squelch(Band::A),
@@ -415,6 +452,7 @@ impl Item {
         Self::Gateway,
         Self::Gps,
         Self::Bluetooth,
+        Self::MemoryCard,
     ];
 
     /// Whether its command can end or disturb the transfer of another program that
@@ -461,6 +499,7 @@ impl Item {
             Self::Gateway => status.gateway = radio.get_dv_gateway_mode().await?,
             Self::Gps => status.gps = radio.get_gps_settings().await?,
             Self::Bluetooth => status.bluetooth = radio.get_bluetooth().await?,
+            Self::MemoryCard => status.memory_card = radio.get_memory_card_ready().await?,
         }
         Ok(())
     }

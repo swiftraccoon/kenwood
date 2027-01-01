@@ -52,6 +52,7 @@ pub use stored::{
     ChannelRepeater, FLAG_RECORD_SIZE, PHYSICAL_CHANNEL_COUNT, PhysicalChannel, RepeaterRoute,
     StoredCallsign, StoredChannel, StoredChannelEntry, StoredChannelFlag, StoredMode, StoredTone,
 };
+pub(crate) use tune::Duplex;
 pub use tune::{ChannelTone, ChannelTransmit, Tuning};
 pub use tuning::{
     BandControl, ChannelSelector, CurrentMemorySelector, MemoryChannelAddress, ProgramScanIndex,

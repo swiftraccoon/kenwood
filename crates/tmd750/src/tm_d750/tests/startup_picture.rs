@@ -152,8 +152,9 @@ async fn half_a_picture_is_not_shown() -> TestResult {
     let error = failed(radio.change_startup_picture(&file, &red).await)?;
     assert_eq!(error.written(), Written::Partly);
     assert_eq!(error.backup_file(), Some(file.as_path()));
-    let turned_off = Setting::CustomStartupScreen.to("Off")?;
-    assert_eq!(error.undo(), [turned_off.in_profile(Profile::PmOff)]);
+    let undo = error.undo();
+    let undo: Vec<String> = undo.iter().map(ToString::to_string).collect();
+    assert_eq!(undo, ["Custom Start-up Screen in PM Off: Off"]);
     let old = StartupPicture::from_bmp(&std::fs::read(&file)?)?;
     assert_eq!(old, plain([0, 0, 0])?);
     let machine = radio.host().machine();
@@ -165,7 +166,7 @@ async fn half_a_picture_is_not_shown() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn without_a_known_profile_no_picture_is_read() -> TestResult {
     let mut radio = black()?;
     if let Some(profile) = radio.host().machine().memory.get_mut(0x4_F009) {
@@ -182,7 +183,7 @@ async fn without_a_known_profile_no_picture_is_read() -> TestResult {
     assert!(!error.needs_power_cycle(), "the radio is left in order");
     let heard = heard(&radio);
     let reads = heard.iter().filter(|line| line.starts_with('R')).count();
-    assert_eq!(reads, Settings::pages().len());
+    assert_eq!(reads, WLAN_PAGES + Settings::pages().len());
     Ok(())
 }
 

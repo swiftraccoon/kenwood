@@ -1,12 +1,27 @@
 //! Tests of which page changes are taken, and of what stops a batch of them.
 
+use std::future::pending;
+
 use crate::Radio;
+use crate::protocol::mcp::Header;
 use crate::types::Address;
 use kenwood_transport::MockTransport;
 
 use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// A radio that identifies itself and enters programming mode.
+fn entering() -> MockTransport {
+    let mut mock = MockTransport::new();
+    mock.expect(b"ID\r", b"ID TM-D750\r");
+    mock.expect(b"FV\r", b"FV 1.02\r");
+    mock.expect(b"TY\r", b"TY K,2,1\r");
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
+    mock.expect(b"0M PROGRAM\r", b"0M\r");
+    mock
+}
 
 #[test]
 fn complete_canonical_fragments_and_pages_are_owned_without_normalization() -> TestResult {
@@ -183,11 +198,7 @@ async fn every_batch_element_is_revalidated_before_any_page_traffic() -> TestRes
             1 => invalid.page = Page::new(Address::new(546_816)?, 256)?,
             _ => invalid.page = Page::new(Address::new(512)?, 128)?,
         }
-        let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TM-D750\r");
-        mock.expect(b"FV\r", b"FV 1.02\r");
-        mock.expect(b"TY\r", b"TY K,2,1\r");
-        mock.expect(b"0M PROGRAM\r", b"0M\r");
+        let mut mock = entering();
         mock.expect(b"E", &[ACK]);
         let mut radio = Radio::new(mock);
         let mut session = radio.enter_mcp().await?;
@@ -224,5 +235,100 @@ async fn every_batch_element_is_revalidated_before_any_page_traffic() -> TestRes
         session.exit().await?;
         radio.into_transport().assert_complete();
     }
+    Ok(())
+}
+
+/// A program has little time then to end the session at another port. The page
+/// is not written before its old bytes are saved.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_fails_waits_for_no_callback() -> TestResult {
+    let page = Page::new(Address::new(512)?, 256)?;
+    let change = PageReplacement::new(page, &[0; 256], &[1; 256])?;
+    for is_saving in [true, false] {
+        let mut mock = entering();
+        let read = |mock: &mut MockTransport, value| {
+            let mut reply = Header::write_request(page).to_vec();
+            reply.extend([value; 256]);
+            mock.expect(&Header::read_request(page), &reply);
+            mock.expect(&[ACK], &[ACK]);
+        };
+        read(&mut mock, 0);
+        if !is_saving {
+            for request in change.requests() {
+                mock.expect(request, &[ACK]);
+            }
+            read(&mut mock, 1);
+        }
+        mock.expect_eof(&Header::read_request(regions::SMALLEST_PAGE));
+        let mut radio = Radio::new(mock);
+        let mut session = radio.enter_mcp().await?;
+        let result = session
+            .compare_exchange_pages(
+                std::slice::from_ref(&change),
+                |_page| async move { if is_saving { pending().await } else { Ok(()) } },
+                |_progress| pending(),
+            )
+            .await;
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Mcp(McpError::Interrupted { source, .. }))
+                    if matches!(**source, Error::Transport(_))
+            ),
+            "{result:?}"
+        );
+        let written = if is_saving { &[][..] } else { &[page] };
+        assert_eq!(session.journal().possibly_written, written);
+        assert_eq!(session.journal().verified, written);
+        radio.into_transport().assert_complete();
+    }
+    Ok(())
+}
+
+/// What changes while the session waits for the clock of the panel is not
+/// overwritten.
+#[tokio::test(start_paused = true)]
+async fn the_pages_are_compared_after_the_wait_for_the_clock() -> TestResult {
+    let page = |address: u32| Page::new(Address::new(address)?, 256);
+    // NTP Auto Correction of PM Off, On until now.
+    let on: Vec<u8> = (0..=u8::MAX).map(|place| u8::from(place == 7)).collect();
+    let change = PageReplacement::new(page(0x5_1800)?, &on, &[0; 256])?;
+    let mut mock = entering();
+    let mut read = |page: Page, held: &[u8]| {
+        let mut reply = Header::write_request(page).to_vec();
+        reply.extend_from_slice(held);
+        mock.expect(&Header::read_request(page), &reply);
+        mock.expect(&[ACK], &[ACK]);
+    };
+    // The page with the profile in use, and those with the clock of each profile.
+    let clocks = (0..6).flat_map(|profile| [0x5_0500, 0x5_1800].map(|it| it + 0x2000 * profile));
+    for address in std::iter::once(0x4_F000).chain(clocks) {
+        let is_changed = address == 0x5_1800;
+        read(page(address)?, if is_changed { &on } else { &[0; 256] });
+    }
+    // Those that keep the session alive for 25 seconds.
+    for _ in 0..83 {
+        read(regions::SMALLEST_PAGE, &[0; 32]);
+    }
+    read(change.page(), &[1; 256]);
+    mock.expect(b"E", &[ACK]);
+    let mut radio = Radio::new(mock);
+    let mut session = radio.enter_mcp().await?;
+    let result = session
+        .compare_exchange_pages(&[change], |_| async { Ok(()) }, |_| async {})
+        .await;
+    let Err(Error::Mcp(McpError::Interrupted { source, .. })) = result else {
+        return Err(format!("{result:?}").into());
+    };
+    let is_found = matches!(
+        *source,
+        Error::Mcp(McpError::CompareMismatch {
+            address: 0x5_1800,
+            offset: 0
+        })
+    );
+    assert!(is_found, "{source:?}");
+    session.exit().await?;
+    radio.into_transport().assert_complete();
     Ok(())
 }

@@ -6,7 +6,9 @@ use tokio::time::{Instant, timeout};
 use super::exchange::{PATIENCE, TUNING_LOOKS, TUNING_TIME};
 use super::*;
 use crate::protocol::line::CatLine;
-use crate::types::{BandControl, SquelchLevel, StepCount, StepDirection, TuningMode, VolumeLevel};
+use crate::types::{
+    BandControl, ResetKind, SquelchLevel, StepCount, StepDirection, TuningMode, VolumeLevel,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -464,26 +466,28 @@ async fn a_change_with_the_echo_of_an_earlier_value_is_sent_again() -> TestResul
     Ok(())
 }
 
-/// The radio never answers `TN 1` when someone tunes it at that moment. So it
-/// is sent when the control band has kept its frequency for a while.
+/// The radio never answers an `RA` that switches the attenuator when someone
+/// tunes it at that moment. So it is sent when the control band has kept its
+/// frequency for a while, and is still the same one.
 #[tokio::test(start_paused = true)]
-async fn aprs_mode_waits_until_nobody_tunes_the_radio() -> TestResult {
-    let roles = ("BC", "BC 1,0\r");
-    let aprs = ("TN 1,0", "TN 1,0\r");
-    let rests = ("FQ 1", "FQ 1,0145000000\r");
-    let [up, down] = ["FQ 1,0145005000\r", "FQ 1,0144995000\r"].map(|reply| ("FQ 1", reply));
+async fn the_attenuator_waits_until_nobody_tunes_the_radio() -> TestResult {
+    let attenuate = ("RA 0,1", "RA 0,1\r");
+    let on_b = |frequency| [("BC", "BC 1,0\r"), ("FQ 1", frequency)];
+    let rests = on_b("FQ 1,0145000000\r");
+    let [up, down] = ["FQ 1,0145005000\r", "FQ 1,0144995000\r"].map(on_b);
+    let on_a = [("BC", "BC 0,0\r"), ("FQ 0", "FQ 0,0145000000\r")];
     for (looks, waits) in [
         (&[rests, rests][..], 1),
         (&[up, rests, rests], 2),
         (&[rests, up, down, rests, rests], 4),
+        (&[on_a, rests, rests], 2),
     ] {
         // The second time the band has been at rest since then.
-        let again = [roles, rests, aprs];
-        let script = [&[roles][..], looks, &[aprs], &again].concat();
+        let script = [&looks.concat()[..], &[attenuate], &rests, &[attenuate]].concat();
         let mut radio = identified(&script).await?;
         let started = Instant::now();
         for _ in 0..2 {
-            let _reply = radio.send_cat_line(&CatLine::new("TN 1,0")?).await?;
+            let _reply = radio.send_cat_line(&CatLine::new("RA 0,1")?).await?;
             assert_eq!(started.elapsed(), waits * TUNING_TIME, "{looks:?}");
         }
         assert_all_sent(radio);
@@ -496,12 +500,14 @@ async fn a_band_that_never_rests_does_not_hold_up_a_command_for_long() -> TestRe
     let tuned: Vec<_> = (0..TUNING_LOOKS)
         .map(|look| format!("FQ 0,{:010}\r", 145_000_000 + 5_000 * look))
         .collect();
-    let mut script = vec![("BC", "BC 0,0\r")];
-    script.extend(tuned.iter().map(|reply| ("FQ 0", reply.as_str())));
-    script.push(("TN 1,1", "TN 1,1\r"));
+    let mut script: Vec<_> = tuned
+        .iter()
+        .flat_map(|reply| [("BC", "BC 0,0\r"), ("FQ 0", reply.as_str())])
+        .collect();
+    script.push(("RA 0,1", "RA 0,1\r"));
     let mut radio = identified(&script).await?;
     let started = Instant::now();
-    let _reply = radio.send_cat_line(&CatLine::new("TN 1,1")?).await?;
+    let _reply = radio.send_cat_line(&CatLine::new("RA 0,1")?).await?;
     assert_eq!(started.elapsed(), TUNING_LOOKS * TUNING_TIME);
     assert_all_sent(radio);
     Ok(())
@@ -804,5 +810,9 @@ async fn a_line_of_the_caller_has_the_time_of_its_command() -> TestResult {
         assert_eq!(radio.reply_timeout(&Command::Raw { line }), expected);
     }
     assert_eq!(radio.reply_timeout(&Command::Receive), RELEASE_TIMEOUT);
+    let reset = Command::Reset {
+        kind: ResetKind::Vfo,
+    };
+    assert_eq!(radio.reply_timeout(&reset), RESET_TIMEOUT);
     Ok(())
 }

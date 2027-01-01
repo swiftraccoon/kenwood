@@ -66,6 +66,15 @@ impl CallBand {
             Self::Uhf => 2,
         }
     }
+
+    /// The first byte of the flags of a channel in the band.
+    pub(super) const fn code(self) -> u8 {
+        match self {
+            Self::Vhf => 1,
+            Self::Band220 => 2,
+            Self::Uhf => 3,
+        }
+    }
 }
 
 impl fmt::Display for CallBand {
@@ -276,6 +285,7 @@ impl Channels {
     /// the [`CallBand`], [`ChannelsError::CallMode`] for another mode than that
     /// of the channel, and [`ChannelsError::CallChannelEmpty`] for an empty
     /// channel.
+    #[doc(alias = "C.IN")]
     pub fn set_call_channel(
         &mut self,
         channel: CallChannel,

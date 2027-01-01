@@ -28,19 +28,23 @@ const INTERFACES: [Setting; 5] = [
     Setting::DvGatewayInterface,
 ];
 
-/// The mode that takes the port which `interface` names, for a menu that names
-/// the port of such a mode, and its value then.
-fn mode_and_value_at(interface: Setting) -> Option<(Setting, &'static str)> {
-    MODES
-        .into_iter()
-        .find(|(.., named_by)| *named_by == interface)
-        .map(|(mode, value, _)| (mode, value))
-}
-
-/// The mode that takes the port which `interface` names, for a menu that names
-/// the port of such a mode.
-pub(super) fn mode_at(interface: Setting) -> Option<Setting> {
-    mode_and_value_at(interface).map(|(mode, _)| mode)
+/// The settings that decide together with `setting` whether a port takes
+/// commands, itself among them: a mode, the menu that names its port, and for
+/// Terminal Mode the control band, which can hide band A.
+pub(super) fn deciding_with(setting: Setting) -> &'static [Setting] {
+    const TOGETHER: [&[Setting]; 3] = [
+        &[
+            Setting::DvGatewayMode,
+            Setting::DvGatewayInterface,
+            Setting::ControlBand,
+        ],
+        &[Setting::DvDataMode, Setting::DvInterface],
+        &[Setting::TncMode, Setting::KissInterface],
+    ];
+    let mut together = TOGETHER.into_iter();
+    together
+        .find(|settings| settings.contains(&setting))
+        .unwrap_or_default()
 }
 
 /// What naming another port in `interface` does that a change has to allow: the
@@ -51,7 +55,9 @@ pub(super) fn effect_of_moving(
     before: (&Settings, Profile),
     after: (&Settings, Profile),
 ) -> Option<Effect> {
-    let (mode, value) = mode_and_value_at(interface)?;
+    let (mode, value, _) = MODES
+        .into_iter()
+        .find(|(.., named_by)| *named_by == interface)?;
     let [before, after] = [before, after].map(|(settings, profile)| {
         let is_on = settings.get_in(mode, profile) == value;
         settings.effect_of(mode, profile).filter(|_| is_on)
@@ -83,7 +89,7 @@ impl Settings {
     /// |---|---|
     /// | [`Setting::UsbFunction`] is `Mass Storage` | at both USB ports: the radio is a drive |
     /// | [`Setting::Bluetooth`] is `Off` | over Bluetooth |
-    /// | [`Setting::DvGatewayMode`] is `Terminal Mode` | where [`Setting::DvGatewayInterface`] says: it is a modem there |
+    /// | [`Setting::DvGatewayMode`] is `Terminal Mode` | where [`Setting::DvGatewayInterface`] says: it is a modem there, unless it starts with band B alone on the display |
     /// | [`Setting::DvDataMode`] is on | where [`Setting::DvInterface`] says, while a band is in DV or DR mode: the radio transmits what a computer writes there |
     /// | [`Setting::TncMode`] is `KISS` | where [`Setting::KissInterface`] says: a program has the packets of the radio there |
     ///
@@ -109,8 +115,10 @@ impl Settings {
         if self.get(switch) == no_commands {
             return Some(switch);
         }
+        let can_be_a_modem = self.shows_band_a(self.active_profile());
         MODES
             .into_iter()
+            .filter(|(mode, ..)| can_be_a_modem || *mode != Setting::DvGatewayMode)
             .find(|(mode, value, named_by)| {
                 self.get(*mode) == *value && self.get(*named_by) == interface.menu_value()
             })
@@ -153,7 +161,7 @@ impl Settings {
         after: &Self,
     ) -> Result<Vec<Difference>, PlanError> {
         let differences = self.check_changed(after)?;
-        if !allow_disconnect(after.configuration().permitted()) {
+        if !allow_disconnect(&after.configuration().permitted()) {
             self.check_port(interface, after)?;
         }
         Ok(differences)
@@ -184,7 +192,8 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::memory::restore::{OperatingModes, RestorePlan};
-    use crate::settings::fixture::{factory, stored};
+    use crate::settings::RestoreReport;
+    use crate::settings::fixture::{factory, stored, with_every_bit, with_one_band};
 
     type TestError = Box<dyn std::error::Error>;
     type TestResult = Result<(), TestError>;
@@ -276,6 +285,36 @@ mod tests {
             taken(&recalled)?,
             [None, Some(Setting::DvGatewayMode), Some(Setting::Bluetooth)]
         );
+        Ok(())
+    }
+
+    /// A radio that starts with band B alone on the display does not become a
+    /// modem, until something shows band A.
+    #[test]
+    fn terminal_mode_takes_no_port_while_band_a_is_hidden() -> TestResult {
+        let terminal = Setting::DvGatewayMode.to("Terminal Mode")?;
+        let on_band_b = Setting::ControlBand.to("B Band")?;
+        let both_shown = set_to(&[terminal, on_band_b])?;
+        let (port, by_gateway) = (Interface::PanelUsb, Some(Setting::DvGatewayMode));
+        assert_eq!(both_shown.port_taken_by(port), by_gateway);
+        let hidden = with_one_band(&both_shown)?;
+        assert_eq!(hidden.port_taken_by(port), None);
+
+        let on_band_a = Setting::ControlBand.to("A Band")?;
+        let refused = hidden.plan_at(Some(port), vec![on_band_a.clone()]);
+        assert!(
+            matches!(
+                &refused,
+                Err(PlanError::NotAllowed {
+                    setting: Setting::DvGatewayMode,
+                    effect: Effect::Disconnects,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        let plan = hidden.plan_at(Some(port), vec![on_band_a.allow_disconnect()])?;
+        assert_eq!(plan.after().port_taken_by(port), by_gateway);
         Ok(())
     }
 
@@ -402,6 +441,50 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// The radio is a modem only when it starts with band A on the display. So a
+    /// restore neither shows nor hides that band while Terminal Mode stays on, as
+    /// it always does when the file has no value for the mode.
+    #[test]
+    fn a_restore_leaves_the_bands_of_terminal_mode() -> TestResult {
+        let terminal = Setting::DvGatewayMode.to("Terminal Mode")?;
+        let on_band_b = [
+            Setting::ControlBand.to("B Band")?,
+            Setting::PttBand.to("B Band")?,
+        ];
+        let modem = set_to(std::slice::from_ref(&terminal))?;
+        let no_modem = [&on_band_b[..], &[terminal]].concat();
+        let no_modem = with_one_band(&set_to(&no_modem)?)?;
+        for (radio, file) in [(&modem, &no_modem), (&no_modem, &modem)] {
+            let damaged = with_every_bit(file, &[Setting::DvGatewayMode])?;
+            for (file, modes) in [
+                (file, OperatingModes::Keep),
+                (&damaged, OperatingModes::Keep),
+                (&damaged, OperatingModes::Restore),
+            ] {
+                let plan = RestorePlan::new(radio, file, &[], modes)?;
+                assert_eq!(plan.replacements(), [], "the bands stay with the mode");
+                let mut kept = plan.kept().iter().map(Difference::setting);
+                assert_eq!(kept.next(), Some(Setting::ControlBand));
+                assert_eq!(kept.next(), Some(Setting::PttBand));
+                assert_eq!(plan.kept_displays(), [Profile::PmOff]);
+            }
+            let asked = RestorePlan::new(radio, file, &[], OperatingModes::Restore)?;
+            assert_eq!(radio.with_pages(asked.replacements()), *file);
+        }
+        let plan = RestorePlan::new(&modem, &with_one_band(&modem)?, &[], OperatingModes::Keep)?;
+        assert_eq!(
+            RestoreReport::new(&modem, &plan).to_string(),
+            "Nothing to restore: the radio holds this already.\n\
+             Kept the number of bands on the display in PM Off (the file has another)"
+        );
+        let off = set_to(&[])?;
+        let plan = RestorePlan::new(&off, &no_modem, &[], OperatingModes::Keep)?;
+        let after = off.with_pages(plan.replacements());
+        assert_eq!(after.get(Setting::ControlBand), "B Band");
+        assert!(!after.shows_band_a(Profile::PmOff));
         Ok(())
     }
 

@@ -352,15 +352,24 @@ fn with_different_profiles() -> Result<Configuration, Box<dyn std::error::Error>
     Ok(memory)
 }
 
-/// A profile has 8,192 bytes. The first one is the key lock, and the third one
-/// says whether the profile shows its start-up picture.
+/// A profile has 8,192 bytes, 16 of them from 0x570 on for its Power-on
+/// Message. PM Off has no Auto PM Store, which is at 0x1418. The first byte is
+/// the key lock, for which only 0 and 1 are written.
 #[test]
-fn a_profile_is_copied_without_its_picture_and_its_key_lock() -> TestResult {
-    let before = with_different_profiles()?;
-    for (from, to) in [
-        (Profile::PmOff, Profile::Pm3),
-        (Profile::Pm5, Profile::PmOff),
-        (Profile::Pm2, Profile::Pm2),
+fn a_profile_is_copied_without_its_message() -> TestResult {
+    let mut before = with_different_profiles()?;
+    for (profile, lock) in Profile::ALL.into_iter().zip([0, 1].repeat(3)) {
+        before.put(0x5_0000 + profile.offset(), &[lock])?;
+    }
+    let kept: Vec<_> = (0x570..0x580).chain([0x1418]).collect();
+    let with_pm_off = kept.as_slice();
+    let (_store, always) = kept.split_last().ok_or("nothing is kept")?;
+    for (from, to, own) in [
+        (Profile::Pm1, Profile::Pm4, always),
+        (Profile::PmOff, Profile::Pm3, with_pm_off),
+        (Profile::Pm4, Profile::Pm5, always),
+        (Profile::Pm5, Profile::PmOff, with_pm_off),
+        (Profile::Pm2, Profile::Pm2, always),
     ] {
         let mut after = before.clone();
         after.copy_profile(from, to)?;
@@ -369,7 +378,7 @@ fn a_profile_is_copied_without_its_picture_and_its_key_lock() -> TestResult {
             let source = region.offset_by(from.offset())?;
             expected.put(region.start() + to.offset(), before.bytes(source)?)?;
         }
-        for own in [0x5_0000, 0x5_0002].map(|own| own + to.offset()) {
+        for own in own.iter().map(|own| 0x5_0000 + own + to.offset()) {
             expected.put(own, before.stored(own, 1)?)?;
         }
         assert!(after == expected, "{from} to {to}: the bytes");
@@ -453,6 +462,14 @@ fn a_reset_changes_one_profile_and_nothing_else() -> TestResult {
             expected.put(region.start(), after.bytes(region)?)?;
         }
         assert!(after == expected, "{profile}: only its settings");
+        let auto_store = 0x5_1418 + profile.offset();
+        let default = [1].as_slice();
+        let wanted = match profile {
+            // It has no such setting.
+            Profile::PmOff => before.stored(auto_store, 1)?,
+            _ => default,
+        };
+        assert_eq!(after.stored(auto_store, 1)?, wanted, "{profile}");
 
         let vfo = VfoMemory::read(&after, profile)?;
         for (band, megahertz) in [(Band::A, 144), (Band::B, 440)] {
@@ -526,7 +543,7 @@ fn the_pages_to_write_are_those_with_a_changed_byte() -> TestResult {
         56,
         0x4_9300,
         0x4_93FF,
-        327_680,
+        327_681,
         327_935,
         1_929_215 - 102_400,
     ];
@@ -600,6 +617,61 @@ fn what_no_program_writes_is_not_written() -> TestResult {
             Err(ConfigurationError::NotWritable { address }),
             "{address} is in no page that can be written"
         );
+    }
+    Ok(())
+}
+
+/// With another byte in these places the radio starts as a repeater, reports
+/// another type or resets its profiles.
+#[test]
+fn a_byte_that_would_stop_the_radio_is_not_written() -> TestResult {
+    let locks = [0x5_0000, 0x5_2000, 0x5_4000, 0x5_6000, 0x5_8000, 0x5_A000];
+    for held in [0, 1] {
+        let before = whole(held)?;
+        for address in [0x4_F002, 0x4_F0F0].into_iter().chain(locks) {
+            for value in [0, 1, 2, 0xFF] {
+                let mut after = before.clone();
+                after.put(address, &[value])?;
+                let written = before.replacements(&after);
+                if value == held {
+                    assert_eq!(written?, [], "{address:#x} stays {held}");
+                } else if value < 2 && locks.contains(&address) {
+                    assert_eq!(written?.len(), 1, "{address:#x}: a key lock of {value}");
+                } else {
+                    let refused = Err(ConfigurationError::NotWritable { address });
+                    assert_eq!(written, refused, "{address:#x} from {held} to {value}");
+                }
+            }
+        }
+    }
+    let unknown = whole(0xFF)?;
+    let mut mended = unknown.clone();
+    for address in locks {
+        mended.put(address, &[0])?;
+    }
+    let pages = unknown.replacements(&mended)?;
+    assert_eq!(pages.len(), locks.len(), "an unknown lock can be mended");
+    Ok(())
+}
+
+/// The radio makes a partial reset for one number in the place of the item of
+/// the menu that was selected last.
+#[test]
+fn a_number_that_resets_the_radio_is_not_written() -> TestResult {
+    let sound = whole(0)?;
+    for address in [0x5_018C, 0x5_218C, 0x5_418C, 0x5_618C, 0x5_818C, 0x5_A18C] {
+        for bytes in [[0xB8, 0], [0xFF, 0], [0, 0xFF]] {
+            let mut after = sound.clone();
+            after.put(address, &bytes)?;
+            let pages = sound.replacements(&after)?;
+            assert_eq!(pages.len(), 1, "{address:#x}: {bytes:x?}");
+        }
+        let mut resets = sound.clone();
+        resets.put(address, &[0xFF; 2])?;
+        let refused = Err(ConfigurationError::NotWritable { address });
+        assert_eq!(sound.replacements(&resets), refused, "{address:#x}");
+        let mended = resets.replacements(&sound)?;
+        assert_eq!(mended.len(), 1, "{address:#x} can be mended");
     }
     Ok(())
 }

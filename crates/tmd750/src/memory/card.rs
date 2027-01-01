@@ -49,8 +49,14 @@
 //!   hotspot.
 //! - A row with another wrong cell is skipped.
 //!
-//! The radio does more than the functions here:
+//! The radio does not do the same in every case:
 //!
+//! - It refuses a file without a row, also its own of an empty list. The
+//!   functions here empty the list then.
+//! - It refuses a file in UTF-8 with a byte-order mark, one in UTF-16 with the
+//!   high byte first, and lines that end with `LF` alone. The functions take
+//!   what `kenwood-card` can read. The functions into a file give the form that
+//!   the radio takes.
 //! - It empties the histories of [received](super::rx_history) and
 //!   [sent](super::tx_history) calls with every import.
 //! - For a character that it does not have, such as a Japanese one, it stores
@@ -115,7 +121,8 @@ impl Configuration {
     /// gives them. Rows for other radios than those of the
     /// [part of the world](Market) for which this radio was made are left out. That
     /// is the Americas for a [`RadioType`] that begins with `K`, Europe for `E`,
-    /// and the rest for every other one.
+    /// and the rest for every other one. The radio asks for one of the three. A
+    /// `K,2,1` proposes the Americas.
     ///
     /// ```no_run
     /// use kenwood_card::repeater_list::RepeaterList;

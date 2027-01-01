@@ -384,6 +384,7 @@ impl fmt::Debug for StoredPosition {
 /// A number has a position, has none, or has one that cannot be read. The
 /// default has no position and no target point.
 #[derive(Clone, PartialEq, Eq, Hash)]
+#[doc(alias = "Mark Function")]
 pub struct PositionMemory {
     /// The slot of each number.
     order: [u8; POSITION_MEMORY_ENTRIES],

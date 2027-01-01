@@ -3,6 +3,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_gateway_core as _;
 use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
@@ -71,6 +72,8 @@ fn entering(firmware: &str) -> MockTransport {
     mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"FV\r", format!("FV {firmware}\r").as_bytes());
     mock.expect(b"TY\r", b"TY K,2,1\r");
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
     mock.expect(b"0M PROGRAM\r", b"0M\r");
     mock
 }
@@ -220,6 +223,8 @@ async fn all_pages_are_compared_before_the_first_one_is_saved_and_written() -> T
         &b"ID\r"[..],
         b"FV\r",
         b"TY\r",
+        b"SQ 0\r",
+        b"SQ 0,7\r",
         b"0M PROGRAM\r",
         b"R\0\x03\0\0",
         &[ACK],

@@ -42,12 +42,12 @@ async fn it_connects_anew_without_looking_for_a_port() -> TestResult {
 }
 
 /// The radio holds back its first reply until 30 seconds after the end of the
-/// session at the latest, here with 25 of them left. The next connection gets
+/// session at the latest, here with 15 of them left. The next connection gets
 /// 10 seconds in any case.
 #[tokio::test(start_paused = true)]
 async fn the_first_reply_may_come_late() -> TestResult {
     let second = Duration::from_secs(1);
-    for (delay, is_in_time) in [(second * 24, true), (second * 26, false)] {
+    for (delay, is_in_time) in [(second * 14, true), (second * 16, false)] {
         let mut host = FakeHost::new([slow_script(delay), ready_script()]);
         let report = wait_for_radio(&mut host, &AtomicBool::new(false)).await?;
         assert!(report.succeeded(), "{report:?}");
@@ -100,30 +100,51 @@ fn a_program_without_bluetooth_does_not_try_again() {
     }
 }
 
-/// Connecting can take 20 seconds, and so can the first reply. Neither holds up
-/// a stop.
+/// What goes on when a stop comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoingOn {
+    FirstWait,
+    Connecting,
+    FirstReply,
+    /// The wait before the next connection.
+    Retry,
+}
+
+/// Each of these can take many seconds. None holds up a stop.
 #[tokio::test(start_paused = true)]
-async fn a_stop_ends_the_connecting_and_the_first_reply() -> TestResult {
-    for never_opens in [true, false] {
+async fn a_stop_ends_whatever_goes_on() -> TestResult {
+    let second = Duration::from_secs(1);
+    for step in [
+        GoingOn::FirstWait,
+        GoingOn::Connecting,
+        GoingOn::FirstReply,
+        GoingOn::Retry,
+    ] {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut host = FakeHost::new([slow_script(Duration::from_secs(20))]);
-        host.never_opens = never_opens;
+        let mut host = FakeHost::new([slow_script(second * 20)]);
+        let mut expected: &[&[&[u8]]] = &[];
+        match step {
+            GoingOn::FirstWait => host.endless_wait = Some(1),
+            GoingOn::Connecting => host.never_opens = true,
+            GoingOn::FirstReply => expected = &[&[b"ID\r"]],
+            GoingOn::Retry => {
+                host.open_errors.push_back(io::ErrorKind::TimedOut);
+                host.endless_wait = Some(2);
+            }
+        }
         let stop = Arc::clone(&cancelled);
         let stopping = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(second).await;
             stop.store(true, Ordering::Relaxed);
         });
         let started = tokio::time::Instant::now();
-        let report = wait_for_radio(&mut host, &cancelled).await?;
+        let waiting = wait_for_radio(&mut host, &cancelled);
+        let report = tokio::time::timeout(second * 60, waiting).await??;
         stopping.await?;
-        assert_eq!(report.ending, ReadinessEnding::Cancelled);
-        assert!(
-            started.elapsed() <= Duration::from_secs(1) + STOP_INTERVAL,
-            "{:?}",
-            started.elapsed()
-        );
+        assert_eq!(report.ending, ReadinessEnding::Cancelled, "{step:?}");
+        let took = started.elapsed();
+        assert!(took <= second + STOP_INTERVAL, "{step:?}: {took:?}");
         assert!(report.released(), "{report:?}");
-        let expected: &[&[&[u8]]] = if never_opens { &[] } else { &[&[b"ID\r"]] };
         host.assert_wire(expected)?;
     }
     Ok(())

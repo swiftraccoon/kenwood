@@ -233,6 +233,7 @@ impl RepeaterRecord {
 
     /// Whether the DR scan passes over the repeater.
     #[must_use]
+    #[doc(alias = "Repeater Lockout")]
     pub fn is_locked_out(&self) -> bool {
         self.byte(STATE) & LOCKED_OUT != 0
     }

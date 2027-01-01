@@ -89,34 +89,75 @@ fn registered_bitmap_round_trips_offline_in_the_last_profile() -> TestResult {
 }
 
 #[test]
-fn every_planner_entry_retains_registered_blob_rejection() -> TestResult {
+fn a_picture_is_no_value_of_a_plan() -> TestResult {
     let field = menu_field("radio.PoweronBitmap").ok_or("registered bitmap")?;
-    let weakened = crate::memory::MenuField {
-        is_blob: false,
-        ..*field
-    };
     let bytes = vec![0xA5; field.descriptor.codec.encoded_len()];
-    let profile = Some(Profile::Pm5);
-    for metadata in [None, Some(field), Some(&weakened)] {
-        let mut planner = PatchPlanner::new();
-        let result = if let Some(selected) = metadata {
-            planner.set_menu(selected, profile, FieldValue::Bytes(&bytes))
-        } else {
-            planner.set(&field.descriptor, profile, FieldValue::Bytes(&bytes))
+    let mut planner = PatchPlanner::new();
+    let refused = planner
+        .set(
+            &field.descriptor,
+            Some(Profile::Pm5),
+            FieldValue::Bytes(&bytes),
+        )
+        .map(|_planner| ());
+    assert_eq!(
+        refused,
+        Err(SchemaError::BlobNotPatchable {
+            field: "radio.PoweronBitmap"
+        })
+    );
+    assert!(planner.finish()?.is_empty(), "no byte of it is planned");
+    Ok(())
+}
+
+/// A choice has to be in the menu, and a number in the range of its field.
+#[test]
+fn a_registered_field_takes_only_its_own_values() -> TestResult {
+    let encode = |name: &str, value: FieldValue<'_>| {
+        let field = menu_field(name).ok_or("no such field")?;
+        Ok::<_, &str>(field.descriptor.encode(value))
+    };
+    for mode in 0..=2 {
+        let _bytes = encode("radio.RepeaterMode", FieldValue::Unsigned(mode))??;
+    }
+    let refused = encode("radio.RepeaterMode", FieldValue::Unsigned(3))?;
+    let is_choice = matches!(refused, Err(SchemaError::Choice { .. }));
+    assert!(is_choice, "{refused:?}");
+
+    let degrees = "gps.MyPositionList[0].LatitudeDegree";
+    let altitude = "gps.MyPositionList[0].Altitude";
+    for (name, value, is_inside) in [
+        (degrees, FieldValue::Unsigned(89), true),
+        (degrees, FieldValue::Unsigned(90), false),
+        (altitude, FieldValue::Signed(-501), false),
+        (altitude, FieldValue::Signed(-500), true),
+        (altitude, FieldValue::Signed(15_000), true),
+        (altitude, FieldValue::Signed(15_001), false),
+    ] {
+        let encoded = encode(name, value)?;
+        let is_as_expected = match &encoded {
+            Ok(_) => is_inside,
+            Err(error) => !is_inside && matches!(error, SchemaError::Codec { .. }),
         };
-        assert!(
-            matches!(
-                result,
-                Err(SchemaError::BlobNotPatchable {
-                    field: "radio.PoweronBitmap"
-                })
-            ),
-            "a picture is no value of a menu field"
-        );
-        assert!(
-            planner.finish()?.is_empty(),
-            "rejected bitmap must not leave any byte claims"
-        );
+        assert!(is_as_expected, "{name}, {value:?}: {encoded:?}");
+    }
+    Ok(())
+}
+
+/// It can be a password.
+#[test]
+fn an_error_never_repeats_a_refused_text() -> TestResult {
+    let secret = "PrivateCredential!";
+    for name in ["pm.PmName1", "radio.Beep", "radio.MeterType", APRS_CALLSIGN] {
+        let field = &menu_field(name).ok_or("no such field")?.descriptor;
+        for text in [secret, &format!("{secret}\n")] {
+            let refused = field.encode(FieldValue::Text(text));
+            let error = refused.err().ok_or_else(|| format!("{name} took it"))?;
+            assert!(error.to_string().contains(name), "{error}");
+            for shown in [error.to_string(), format!("{error:?}")] {
+                assert!(!shown.contains(secret), "{name}");
+            }
+        }
     }
     Ok(())
 }
@@ -266,21 +307,6 @@ fn direct_descriptor_planning_cannot_bypass_registered_domains() -> TestResult {
     assert!(
         standard(0)?.field(&altered, profile).is_err(),
         "a registered name cannot decode using altered descriptor metadata"
-    );
-    let weakened = crate::memory::MenuField {
-        allowed_values: &[],
-        ..*field
-    };
-    let mut planner = PatchPlanner::new();
-    assert!(
-        planner
-            .set_menu(&weakened, profile, FieldValue::Unsigned(58))
-            .is_err(),
-        "mutable menu metadata must not weaken the compiled descriptor domain"
-    );
-    assert!(
-        planner.finish()?.is_empty(),
-        "weakened metadata must not leave accepted claims"
     );
     Ok(())
 }

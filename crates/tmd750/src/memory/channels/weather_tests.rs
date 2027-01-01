@@ -184,8 +184,8 @@ fn a_weather_channel_is_changed_only_when_it_is_stored_and_to_vhf() -> TestResul
     let first = WeatherChannel::new(1)?;
     let frequency = Frequency::new(446_000_000)?;
     let refused = channels.set_weather_channel(first, frequency, StepSize::Hz5000);
-    let expected = ChannelsError::VhfFrequency {
-        channel: CurrentMemorySelector::Weather(first),
+    let expected = ChannelsError::WeatherFrequency {
+        channel: first,
         frequency,
     };
     assert_eq!(

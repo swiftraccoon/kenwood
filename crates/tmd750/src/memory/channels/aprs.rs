@@ -1,7 +1,7 @@
 //! The APRS channel.
 
-use super::{Channels, ChannelsError, is_empty, of};
-use crate::types::{CurrentMemorySelector, Frequency, PhysicalChannel, StepSize};
+use super::{CallBand, Channels, ChannelsError, is_empty, of, of_mut};
+use crate::types::{Frequency, PhysicalChannel, StepSize};
 
 #[cfg(test)]
 #[path = "aprs_tests.rs"]
@@ -30,8 +30,9 @@ impl Channels {
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelsError::VhfFrequency`] for a frequency outside 136 to 174
-    /// MHz, and [`ChannelsError::Empty`] when the radio has no APRS channel.
+    /// Returns [`ChannelsError::AprsFrequency`] for a frequency outside the ranges
+    /// of [`CallBand`], and [`ChannelsError::Empty`] when the radio has no APRS
+    /// channel. APRS can be on either band, and both receive these ranges.
     pub fn set_aprs_channel(
         &mut self,
         frequency: Frequency,
@@ -42,6 +43,13 @@ impl Channels {
         if is_empty(*of(&self.flags, slot)) {
             return Err(ChannelsError::Empty { channel });
         }
-        self.retune(CurrentMemorySelector::Aprs, slot, frequency, step)
+        let mut bands = CallBand::ALL.into_iter();
+        let band = bands
+            .find(|band| band.contains(frequency))
+            .ok_or(ChannelsError::AprsFrequency { frequency })?;
+        self.retune(slot, frequency, step);
+        let [code, ..] = of_mut(&mut self.flags, slot);
+        *code = band.code();
+        Ok(())
     }
 }

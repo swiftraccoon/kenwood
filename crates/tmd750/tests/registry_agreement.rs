@@ -4,6 +4,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_gateway_core as _;
 use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
@@ -26,7 +27,6 @@ use kenwood_tmd750::memory::{
     MCP_D750_MENU_FIELDS, MCP_D750_PROGRAM_VERSION, MCP_D750_SCHEMA_VERSION,
     MCP_D750_SOURCE_SHA256, MenuField, MenuFieldId,
 };
-use kenwood_tmd750::radio::menu::MenuAssignment;
 use kenwood_tmd750::types::{IMAGE_LENGTH, PROFILE_STRIDE, Profile};
 use mcp_d75_extract::{
     Address, Codec, Domain, EnumOption, FieldCategory, Manifest, Menu, RecordEntry, Role,
@@ -429,7 +429,7 @@ fn every_manifest_field_matches_its_registry_entry() -> TestResult {
 }
 
 #[test]
-fn every_field_id_names_its_own_registry_entry_in_order() -> TestResult {
+fn every_field_id_names_its_own_registry_entry_in_order() {
     assert_eq!(MenuFieldId::ALL.len(), MCP_D750_MENU_FIELDS.len());
     for (id, field) in MenuFieldId::ALL.into_iter().zip(MCP_D750_MENU_FIELDS) {
         assert!(
@@ -443,13 +443,6 @@ fn every_field_id_names_its_own_registry_entry_in_order() -> TestResult {
     assert_eq!(
         MenuFieldId::from_name("radio.beep"),
         None,
-        "keys match exactly"
+        "names match exactly"
     );
-    let assignment =
-        MenuAssignment::for_field(MenuFieldId::RADIO_BEEP, Some(Profile::PmOff), "off")?;
-    assert_eq!(
-        assignment,
-        MenuAssignment::new("radio.Beep", Some(Profile::PmOff), "off")?
-    );
-    Ok(())
 }

@@ -17,7 +17,7 @@ use crate::radio::Radio;
 
 /// Every reading with its reply. Band A is on a VFO and has the PTT; band B is
 /// on a memory channel in DV and has the controls.
-pub(crate) const READINGS: [(&str, &str); 29] = [
+pub(crate) const READINGS: [(&str, &str); 30] = [
     ("ID", "ID TM-D750"),
     ("FV", "FV 1.02"),
     ("TY", "TY K,2,1"),
@@ -53,6 +53,7 @@ pub(crate) const READINGS: [(&str, &str); 29] = [
     ("GW", "GW 0"),
     ("GP", "GP 1,0"),
     ("BT", "BT 1"),
+    ("SD 0", "SD 0,1"),
 ];
 
 /// The simulated radio, which outlives every connection to it.

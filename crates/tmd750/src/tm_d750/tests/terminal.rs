@@ -3,9 +3,12 @@
 use kenwood_transport::Transport;
 use mmdvm::probe::{ProbeError, probe_version};
 
+use super::dstar_data::{NO_OTHER_PORT, commands, set_to_dv};
+use super::ports::two_radios_with_one_cable_each;
 use super::*;
 use crate::radio::readiness::{READINESS_BUDGET, SETTLE_QUIET};
 use crate::settings::ChangeReport;
+use crate::settings::fixture::with_one_band;
 use crate::tm_d750::simulator::MAIN_UNIT_IS_BACK;
 use crate::types::DvGatewayMode;
 
@@ -117,17 +120,17 @@ async fn terminal_mode_needs_the_other_port_of_this_radio() -> TestResult {
     let folder = Folder::new()?;
     let backup = folder.file("before.d750");
     let only_one = Computer::with(&factory()?);
-    let of_another = both()?;
-    of_another.machine().panel_serial = "B7654321";
     let mut of_which = both()?;
     of_which.ports.push(port("COM5", true));
-    for computer in [only_one, of_another, of_which] {
+    for computer in [only_one, of_which] {
         let mut radio = found(computer)?;
         let error = failed(radio.start_terminal(&backup).await)?;
         assert_eq!(
             error.to_string(),
-            "no other USB port of the radio was found: Terminal Mode makes one a modem, which \
-             takes no commands; nothing was changed; connect another USB port of the radio"
+            format!(
+                "{NO_OTHER_PORT}; nothing was changed; connect another USB port of the radio, and \
+                 try again"
+            )
         );
         assert!(matches!(error.failure(), Failure::OtherPortMissing));
         assert!(!was_programmed(&radio), "it is refused before that");
@@ -138,28 +141,79 @@ async fn terminal_mode_needs_the_other_port_of_this_radio() -> TestResult {
     Ok(())
 }
 
-/// The other port is there, but nothing says that it belongs to this radio.
+/// Two radios with one cable each look like one radio with two. Whose the other
+/// port is shows when this radio has started again, and nothing is sent there.
 #[tokio::test(start_paused = true)]
-async fn terminal_mode_needs_the_serial_number_at_both_ports() -> TestResult {
+async fn no_other_radio_becomes_the_modem() -> TestResult {
     let folder = Folder::new()?;
-    let backup = folder.file("before.d750");
-    for (main, panel, opens) in [
-        ("AE \u{7f},\u{7f}", "A1234567", 1),
-        ("AE A1234567,K01", "\u{7f}", 2),
-    ] {
-        let mut radio = found(both()?)?;
-        radio.host().machine().panel_serial = panel;
-        let _before = radio.host().machine().readings.insert("AE", main);
-        let error = failed(radio.start_terminal(&backup).await)?;
-        assert_eq!(
-            error.to_string(),
-            "AE reply field serial_information could not be parsed: serial information field \
-             \"\\u{7f}\" has the wrong length or a non-graphic byte; nothing was changed"
-        );
-        assert!(!was_programmed(&radio), "it is refused before that");
-        assert!(!backup.exists(), "nothing to save");
-        assert_eq!(opens_and_closes(&radio), (opens, opens), "all closed");
+    for (number, (name, own)) in [
+        (MAIN_UNIT, Interface::MainUnitUsb),
+        (PANEL, Interface::PanelUsb),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = |name: &str| folder.file(&format!("{number}{name}.d750"));
+        let (computer, other) = two_radios_with_one_cable_each(own)?;
+        let mut radio = TmD750::at_with(computer, name)?;
+        let original = memory(&radio);
+        // The first time it takes a start of the radio to find out.
+        for written in [Written::Everything, Written::Nothing] {
+            let start = radio.start_terminal(file(&format!("start {written:?}")));
+            let error = failed(start.await)?;
+            assert!(
+                matches!(error.failure(), Failure::OtherPortMissing),
+                "{name}: {error}"
+            );
+            assert_eq!(error.written(), written, "{name}: {error}");
+            let undo = error.undo();
+            assert_eq!(undo.is_empty(), written == Written::Nothing, "{name}");
+            let undone = radio.change_settings(file(&format!("undo {written:?}")), undo);
+            let _report = undone.await?;
+            assert!(memory(&radio) == original, "{name}: every byte is back");
+        }
+        assert_eq!(commands(&other), Vec::<String>::new(), "{name}");
+
+        let (computer, other) = two_radios_with_one_cable_each(own)?;
+        let mut radio = TmD750::at_with(computer, name)?;
+        let run = radio.run_terminal(file("run"), async |_terminal| {
+            Err("the program has run".into())
+        });
+        let error = error_of(run.await)?;
+        assert!(matches!(error, RunError::NotStarted(_)), "{name}: {error}");
+        assert!(memory(&radio) == original, "{name}: every byte is back");
+        assert_eq!(commands(&other), Vec::<String>::new(), "{name}");
     }
+    Ok(())
+}
+
+/// D-STAR data mode can be on at the port that becomes the modem. The radio
+/// would transmit every byte that comes there before.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_transmitted_as_data() -> TestResult {
+    let folder = Folder::new()?;
+    let left_on = [
+        Setting::DvInterface.to("USB (Panel)")?,
+        Setting::DvDataMode.to("On")?.allow_transmit(),
+    ];
+    let settings = stored(factory()?.configuration(), &left_on)?;
+    let mut computer = Computer::with(&Settings::new(settings)?);
+    computer.ports.push(port(PANEL, true));
+    let mut radio = TmD750::at_with(computer, MAIN_UNIT)?;
+    set_to_dv(&radio);
+    let original = memory(&radio);
+    let mut seen = Vec::new();
+    let run = radio.run_terminal(folder.file("before.d750"), async |mut terminal| {
+        seen = changed(&terminal.report);
+        let version = version(&mut terminal.modem).await?;
+        assert_eq!(version, "TM-D750 RTM1.00");
+        Ok(())
+    });
+    run.await?;
+    let off = (Setting::DvDataMode, "Off".to_owned());
+    assert!(seen.contains(&off), "{seen:?}");
+    assert_eq!(radio.host().machine().data_sent, b"");
+    assert!(memory(&radio) == original, "every byte is back");
     Ok(())
 }
 
@@ -190,6 +244,94 @@ async fn a_mode_that_is_on_is_used_as_it_is() -> TestResult {
         matches!(error.failure(), Failure::OtherPortMissing),
         "{error}"
     );
+    Ok(())
+}
+
+/// The mode uses band A. A radio that starts with band B alone on the display
+/// is no modem, and with PTT on band B it would transmit over the air.
+#[tokio::test(start_paused = true)]
+async fn the_bands_are_band_a_meanwhile() -> TestResult {
+    let folder = Folder::new()?;
+    let on_a = |setting| (setting, "A Band".to_owned());
+    let control = || on_a(Setting::ControlBand);
+    let ptt = || on_a(Setting::PttBand);
+    let mode = || (Setting::DvGatewayMode, "Terminal Mode".to_owned());
+    for (number, before, is_alone, control_band, changes) in [
+        (0, "Off", true, "B Band", vec![mode(), control(), ptt()]),
+        (1, "Off", false, "B Band", vec![mode(), control(), ptt()]),
+        (2, "Off", false, "A Band", vec![mode(), ptt()]),
+        // The radio holds these modes, but is no modem yet.
+        (3, "Terminal Mode", true, "B Band", vec![control(), ptt()]),
+        (
+            4,
+            "Direct Mode",
+            true,
+            "B Band",
+            vec![mode(), control(), ptt()],
+        ),
+    ] {
+        let before = [
+            Setting::DvGatewayMode.to(before)?,
+            Setting::ControlBand.to(control_band)?,
+            Setting::PttBand.to("B Band")?,
+        ];
+        let mut settings = Settings::new(stored(factory()?.configuration(), &before)?)?;
+        if is_alone {
+            settings = with_one_band(&settings)?;
+        }
+        let mut computer = Computer::with(&settings);
+        computer.ports.push(port(PANEL, true));
+        let mut radio = found(computer)?;
+        let original = memory(&radio);
+
+        let backup = folder.file(&format!("{number}.d750"));
+        let run = radio.run_terminal(backup, async |mut terminal| {
+            assert_eq!(changed(&terminal.report), changes, "{number}");
+            let version = version(&mut terminal.modem).await?;
+            assert_eq!(version, "TM-D750 RTM1.00", "{number}");
+            Ok(())
+        });
+        run.await?;
+        assert!(memory(&radio) == original, "{number}: every byte is back");
+    }
+    Ok(())
+}
+
+/// The display hid the PTT band before, or somebody has switched it to one band
+/// meanwhile. The mode is off afterwards all the same, and the old control band
+/// is the PTT band as well.
+#[tokio::test(start_paused = true)]
+async fn a_hidden_ptt_band_does_not_keep_the_mode_on() -> TestResult {
+    let folder = Folder::new()?;
+    for (number, control, ptt, was_alone) in [
+        (0, "B Band", "A Band", true),
+        (1, "A Band", "B Band", true),
+        (2, "B Band", "A Band", false),
+        (3, "A Band", "B Band", false),
+    ] {
+        let before = [Setting::ControlBand.to(control)?, Setting::PttBand.to(ptt)?];
+        let mut settings = Settings::new(stored(factory()?.configuration(), &before)?)?;
+        if was_alone {
+            settings = with_one_band(&settings)?;
+        }
+        let mut computer = Computer::with(&settings);
+        computer.ports.push(port(PANEL, true));
+        let mut radio = found(computer)?;
+        let backup = folder.file(&format!("{number}.d750"));
+        let run = radio.run_terminal(backup, async |terminal| {
+            terminal.radio.host().machine().show_one_band();
+            Ok(())
+        });
+        run.await?;
+        let now = radio.read_settings().await?;
+        for (setting, value) in [
+            (Setting::DvGatewayMode, "Off"),
+            (Setting::ControlBand, control),
+            (Setting::PttBand, control),
+        ] {
+            assert_eq!(now.get(setting), value, "{number}: {setting}");
+        }
+    }
     Ok(())
 }
 

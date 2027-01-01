@@ -14,8 +14,8 @@ debug_is_message!(FindError);
 pub enum FindError {
     /// No USB port of a TM-D750 is there.
     #[error(
-        "no TM-D750 was found on USB: connect the main unit or the panel and turn the radio on; \
-         with Mass Storage in Menu 980 it has no port for commands"
+        "no TM-D750 was found on USB: connect the main unit or the panel without a hub, and turn \
+         the radio on; with Mass Storage in Menu 980 it has no port for commands"
     )]
     NoRadio,
     /// More than one TM-D750 is connected.

@@ -4,6 +4,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_gateway_core as _;
 use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
@@ -58,16 +59,19 @@ impl Transport for BlockedWrite {
     }
 }
 
-fn identified() -> MockTransport {
+/// A radio that does not transmit, and is asked to enter programming mode next.
+fn receiving() -> MockTransport {
     let mut mock = MockTransport::new();
     mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"FV\r", b"FV 1.02\r");
     mock.expect(b"TY\r", b"TY K,2,1\r");
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
     mock
 }
 
 fn entering() -> MockTransport {
-    let mut mock = identified();
+    let mut mock = receiving();
     mock.expect(ENTER, b"0M\r");
     mock
 }
@@ -143,7 +147,7 @@ async fn a_session_can_be_taken_up_again_until_it_ends() -> TestResult {
 /// It gets the exit at last, because it may be in programming mode.
 #[tokio::test(start_paused = true)]
 async fn an_entry_without_any_answer_leaves_the_connection_unusable() -> TestResult {
-    let mut mock = identified();
+    let mut mock = receiving();
     mock.expect_hang(ENTER);
     mock.expect_hang(&[EXIT]);
     mock.expect_any_write();
@@ -217,7 +221,7 @@ async fn a_request_that_was_dropped_while_it_was_sent_blocks_the_connection() ->
 
 #[tokio::test]
 async fn an_entry_or_exit_that_was_dropped_unanswered_blocks_the_connection() -> TestResult {
-    let mut mock = identified();
+    let mut mock = receiving();
     mock.expect_partial_then_hang(ENTER, b"0");
     let mut radio = Radio::new(mock);
     drop_pending(radio.enter_mcp()).await;
@@ -253,6 +257,11 @@ async fn a_read_that_was_dropped_at_any_place_blocks_the_connection() -> TestRes
         let mut session = radio.enter_mcp().await?;
         drop_pending(session.read_page(page)).await;
         assert!(!session.is_ready(), "{place}");
+        let nothing = session.read_regions(&[], |_| async {}).await;
+        assert!(
+            matches!(nothing, Err(Error::Mcp(McpError::RecoveryRequired))),
+            "{nothing:?}"
+        );
         let exit = session.exit().await;
         assert!(
             matches!(exit, Err(Error::Mcp(McpError::RecoveryRequired))),

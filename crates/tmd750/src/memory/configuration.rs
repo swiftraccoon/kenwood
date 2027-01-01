@@ -21,7 +21,7 @@ use crate::protocol::mcp::regions::{
 use crate::radio::Identity;
 use crate::radio::backup::McpBackupReport;
 use crate::radio::programming::PageReplacement;
-use crate::settings::Change;
+use crate::settings::{Change, Effect, Setting};
 use crate::types::{Address, PROFILE_STRIDE, Page, Profile, RadioType, Region};
 
 pub use diff::{ChangedByte, ChangedPage, ConfigurationDiff};
@@ -36,8 +36,45 @@ mod tests;
 
 /// Where PM Off has the key lock.
 const KEY_LOCK: u32 = 0x5_0000;
-/// Where PM Off says whether it shows its start-up picture.
-const CUSTOM_STARTUP_SCREEN: u32 = 0x5_0002;
+/// Where PM Off has its Power-on Message (Menu 902).
+const POWER_ON_MESSAGE: u32 = 0x5_0570;
+/// The place in PM Off of what is Auto PM Store (Menu 240) in PM 1 to PM 5. The
+/// byte means nothing in PM Off.
+const AUTO_PM_STORE: u32 = 0x5_1418;
+
+/// The bytes that are never changed. After a change of the first one the radio
+/// starts as a cross-band repeater or for wireless remote control, and does not
+/// enter programming mode. The second one is a part of its answer to `TY`, by
+/// which this crate knows whether it may write.
+pub(super) const FIXED_BYTES: [Region; 2] = [
+    Region::const_new(0x4_F002, 0x4_F003),
+    Region::const_new(0x4_F0F0, 0x4_F0F1),
+];
+
+/// The bytes of `profile` for the `length` ones that PM Off has at `address`.
+const fn bytes_of(address: u32, length: u32, profile: Profile) -> Region {
+    let start = address + profile.offset();
+    Region::const_new(start, start + length)
+}
+
+/// Where `profile` has the item of the menu that was selected last: its place
+/// in the menu, counted from 0. With `0xFFFF` there in the profile in use, a
+/// radio makes a partial reset when it starts (firmware 1.02 and 1.03, in an
+/// emulator).
+pub(super) const fn last_menu_item(profile: Profile) -> Region {
+    bytes_of(0x5_018C, 2, profile)
+}
+
+/// The defaults of `profile` that a change alone needs a permission for, but do
+/// nothing together with the others. That of TX Inhibit is none of them.
+fn harmless_defaults(profile: Profile) -> impl Iterator<Item = Change> {
+    Setting::ALL
+        .iter()
+        .filter(|setting| setting.is_per_profile() && **setting != Setting::TxInhibit)
+        .filter_map(move |setting| setting.to(setting.factory_default_in(profile)?).ok())
+        .filter(|default| default.effect() == Some(Effect::Transmits))
+        .map(move |default| default.in_profile(profile).allow_transmit())
+}
 
 /// What was read of a TM-D750's memory, and the radio it belongs to.
 ///
@@ -57,6 +94,9 @@ pub struct Configuration {
     parts: Vec<Part>,
     /// The changes of [`Self::change_settings`] with a permission.
     permitted: Vec<Change>,
+    /// The profiles that hold what [`Self::reset_profile`] gave them, also in a
+    /// copy. Their [`harmless_defaults`] have a permission.
+    reset: Vec<Profile>,
 }
 
 /// Two are equal when they hold the same bytes of the same radio. The
@@ -69,6 +109,7 @@ impl PartialEq for Configuration {
             pages,
             parts,
             permitted: _,
+            reset: _,
         } = self;
         *identity == other.identity
             && *from_file == other.from_file
@@ -142,6 +183,7 @@ impl Configuration {
             pages: read,
             parts,
             permitted: Vec::new(),
+            reset: Vec::new(),
         })
     }
 
@@ -180,9 +222,9 @@ impl Configuration {
     /// like that, too. Of [`MemoryPart::ReceivedLists`], the APRS stations, the
     /// APRS messages and the D-STAR histories count separately then.
     ///
-    /// The official program does not read the key lock. A file that has another
-    /// value than 0 or 1 there counts as one without the lock
-    /// ([`Setting::KeyLock`](crate::Setting::KeyLock)).
+    /// The official program does not read the key lock ([`Setting::KeyLock`]). A
+    /// file that has another value than 0 or 1 there counts as one without the
+    /// lock.
     ///
     /// # Errors
     ///
@@ -231,15 +273,20 @@ impl Configuration {
         });
         let mut read = Self::from_pages(identity.map_err(ConfigurationError::FileHeader)?, pages)?;
         read.from_file = true;
-        for profile in Profile::ALL {
-            let start = KEY_LOCK + profile.offset();
-            if let Ok([lock]) = read.bytes_mut(Region::const_new(start, start + 1))
-                && *lock > 1
-            {
-                *lock = 0;
-            }
+        for lock in read.unknown_key_locks() {
+            read.bytes_mut(lock)?.fill(0);
         }
         Ok(read)
+    }
+
+    /// The key locks that are neither off nor on. A radio that finds such a byte
+    /// in PM Off when it starts resets PM 1 to PM 5.
+    fn unknown_key_locks(&self) -> Vec<Region> {
+        Profile::ALL
+            .into_iter()
+            .map(|profile| bytes_of(KEY_LOCK, 1, profile))
+            .filter(|lock| matches!(self.bytes(*lock), Ok([2..=u8::MAX])))
+            .collect()
     }
 
     /// Put these bytes into a `.d750` file, as far as it reaches. What was not
@@ -422,15 +469,32 @@ impl Configuration {
         Ok(())
     }
 
-    /// The changes of [`Self::change_settings`] with a permission, in their order.
-    /// Each setting of a profile names that.
-    pub(crate) fn permitted(&self) -> &[Change] {
-        &self.permitted
+    /// The changes that have a permission. Each setting of a profile names that.
+    pub(crate) fn permitted(&self) -> Vec<Change> {
+        let defaults = self.reset.iter().copied().flat_map(harmless_defaults);
+        self.permitted.iter().cloned().chain(defaults).collect()
     }
 
     /// Keep the permissions of `changes`, each of which names its profile.
     pub(crate) fn permit(&mut self, changes: impl IntoIterator<Item = Change>) {
         self.permitted.extend(changes);
+    }
+
+    /// Run `change`, and then put back the bytes that were at `kept` before it.
+    fn change_all_but(
+        &mut self,
+        kept: impl IntoIterator<Item = Region>,
+        change: impl FnOnce(&mut Self) -> Result<(), NotRead>,
+    ) -> Result<(), NotRead> {
+        let kept = kept
+            .into_iter()
+            .map(|place| Ok((place, self.bytes(place)?.to_vec())))
+            .collect::<Result<Vec<_>, NotRead>>()?;
+        change(self)?;
+        for (place, bytes) in kept {
+            self.bytes_mut(place)?.copy_from_slice(&bytes);
+        }
+        Ok(())
     }
 
     /// Copy the profile `from` to `to`:
@@ -453,29 +517,34 @@ impl Configuration {
     /// ```
     ///
     /// If `from` is in use ([`Self::active_profile`]), this is what `PM.IN` does at
-    /// the radio: it stores the present settings as one of PM 1 to PM 5.
+    /// the radio: it stores the present settings as one of PM 1 to PM 5. In an
+    /// emulator, firmware 1.02 and 1.03 stored the same bytes with it.
     ///
     /// The copy has all settings of which each profile has its own, the function
     /// keys, and what the bands use ([`VfoMemory`](super::vfo::VfoMemory),
     /// [`DrSelection`](super::dr::DrSelection)). It does not have
     ///
-    /// - the name of the profile, such as
-    ///   [`Setting::Profile3Name`](crate::Setting::Profile3Name),
+    /// - the name of the profile, such as [`Setting::Profile3Name`],
+    /// - [`Setting::PowerOnMessage`],
     /// - the start-up picture, which [`StartupPicture`](crate::StartupPicture)
-    ///   copies, and
-    ///   [`Setting::CustomStartupScreen`](crate::Setting::CustomStartupScreen),
-    /// - the key lock ([`Setting::KeyLock`](crate::Setting::KeyLock)).
+    ///   copies. [`Setting::CustomStartupScreen`] is copied, so with On there `to`
+    ///   shows the picture that it has itself,
+    /// - [`Setting::PmAutoStore`], if `from` or `to` is PM Off, which has no such
+    ///   choice.
     ///
     /// These stay as they are in `to`. The channels and the lists belong to all
-    /// profiles.
+    /// profiles. The User Manual says the same of the microphone sensitivity (Menu
+    /// 112) and of [`Setting::SqlcOutputLogic`], but the memory has both for each
+    /// profile, so they are copied. In an emulator with firmware 1.02 and 1.03,
+    /// Menu 112 changed the sensitivity of the profile in use alone. Profiles that
+    /// differ in the SQLC logic were not tried on a radio.
     ///
     /// [`TmD750::change_memory`](crate::TmD750::change_memory) checks a copied
     /// setting like one that is changed alone. It refuses the copy when `from` has
     /// a value that
     /// [needs a permission](crate::settings#values-that-need-a-permission) and `to`
     /// another one: VOX on for example, or the TNC in APRS or KISS mode
-    /// ([`Setting::TncMode`](crate::Setting::TncMode)). Allow the value in `to` in
-    /// the same call:
+    /// ([`Setting::TncMode`]). Allow the value in `to` in the same call:
     ///
     /// ```no_run
     /// use kenwood_tmd750::{Profile, Setting, TmD750};
@@ -502,21 +571,20 @@ impl Configuration {
         let (source, target) = (profile_menu(from), profile_menu(to));
         self.require(&source)?;
         self.require(&target)?;
-        let own = [KEY_LOCK, CUSTOM_STARTUP_SCREEN].map(|first| {
-            let start = first + to.offset();
-            Region::const_new(start, start + 1)
-        });
-        let mut kept = Vec::new();
-        for place in own {
-            kept.push((place, self.bytes(place)?.to_vec()));
+        let mut own = vec![bytes_of(POWER_ON_MESSAGE, 16, to)];
+        if [from, to].contains(&Profile::PmOff) {
+            own.push(bytes_of(AUTO_PM_STORE, 1, to));
         }
-        for (source, target) in source.into_iter().zip(target) {
-            let bytes = self.bytes(source)?.to_vec();
-            self.bytes_mut(target)?.copy_from_slice(&bytes);
-        }
-        for (place, bytes) in kept {
-            self.bytes_mut(place)?.copy_from_slice(&bytes);
-        }
+        self.change_all_but(own, |memory| {
+            for (source, target) in source.into_iter().zip(target) {
+                let bytes = memory.bytes(source)?.to_vec();
+                memory.bytes_mut(target)?.copy_from_slice(&bytes);
+            }
+            Ok(())
+        })?;
+        let was_reset = self.reset.contains(&from);
+        self.reset.retain(|profile| *profile != to);
+        self.reset.extend(was_reset.then_some(to));
         Ok(())
     }
 
@@ -550,20 +618,28 @@ impl Configuration {
     /// what all profiles share: the channels, the lists, and which profile is in
     /// use.
     ///
-    /// [`TmD750::change_memory`](crate::TmD750::change_memory) refuses this while
-    /// the profile has TX Inhibit on ([`Setting::TxInhibit`]), because the default
-    /// is Off, which
-    /// [needs a permission](crate::settings#values-that-need-a-permission). Give it
-    /// to a change of that setting in the same call, as [`Self::copy_profile`]
-    /// shows.
+    /// [`TmD750::change_memory`](crate::TmD750::change_memory) refuses this while a
+    /// default of the profile
+    /// [needs a permission](crate::settings#values-that-need-a-permission):
+    ///
+    /// - [`Setting::TxInhibit`] is On, and the default is Off.
+    /// - [`Setting::DvDataMode`] is On, and [`Setting::DvInterface`] names another
+    ///   port than the default, that of the main unit.
+    ///
+    /// Give the permission to a change of that setting to its default in the same
+    /// call, as [`Self::copy_profile`] shows. The other defaults need none here:
+    /// with them the radio transmits nothing by itself until somebody turns on
+    /// APRS mode, or starts it as a repeater or for remote control.
+    ///
+    /// The default of [`Setting::Bluetooth`] is Off, so over Bluetooth a reset of
+    /// the profile in use is refused as well. Turn it on again in the same call,
+    /// with `memory.change_settings([Setting::Bluetooth.to("On")?])?`.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigurationError::UnknownDefaults`] unless the radio is of type
     /// `K,2,1`, and [`ConfigurationError::NotRead`] unless the profile was read
     /// whole, as a standard backup does. Nothing is changed then.
-    ///
-    /// [`Setting::TxInhibit`]: crate::Setting::TxInhibit
     pub fn reset_profile(&mut self, profile: Profile) -> Result<(), ConfigurationError> {
         if self.identity.radio_type.as_str() != new_profile::RADIO_TYPE {
             return Err(ConfigurationError::UnknownDefaults {
@@ -577,11 +653,16 @@ impl Configuration {
             region: Region::const_new(start, start + PROFILE_STRIDE),
             bytes: new_profile::bytes(profile),
         };
-        for region in regions {
-            let bytes = new.place(region).and_then(|place| new.bytes.get(place));
-            let bytes = bytes.unwrap_or_else(|| unreachable!("the profile has the region"));
-            self.bytes_mut(region)?.copy_from_slice(bytes);
-        }
+        let own = (profile == Profile::PmOff).then(|| bytes_of(AUTO_PM_STORE, 1, profile));
+        self.change_all_but(own, |memory| {
+            for region in regions {
+                let bytes = new.place(region).and_then(|place| new.bytes.get(place));
+                let bytes = bytes.unwrap_or_else(|| unreachable!("the profile has the region"));
+                memory.bytes_mut(region)?.copy_from_slice(bytes);
+            }
+            Ok(())
+        })?;
+        self.reset.push(profile);
         Ok(())
     }
 
@@ -624,13 +705,14 @@ impl Configuration {
     /// Returns [`ConfigurationError::IdentityMismatch`] as [`Self::diff`] does,
     /// [`ConfigurationError::NotRead`] when one of the two holds bytes that the
     /// other does not hold, or not the whole page of a byte that differs, and
-    /// [`ConfigurationError::NotWritable`] for a byte that differs and that no
-    /// program writes.
+    /// [`ConfigurationError::NotWritable`] for a byte that differs and is never
+    /// written.
     pub fn replacements(&self, changed: &Self) -> Result<Vec<PageReplacement>, ConfigurationError> {
         self.check_same(changed)?;
         for region in changed.regions() {
             let _read = self.bytes(region)?;
         }
+        self.check_protected_bytes(changed)?;
         let mut replacements = Vec::new();
         for part in &self.parts {
             let changed_bytes = changed.bytes(part.region)?;
@@ -649,6 +731,28 @@ impl Configuration {
         }
         order::sort(&mut replacements, changed);
         Ok(replacements)
+    }
+
+    /// Refuse a change of one of the [`FIXED_BYTES`], one of a key lock to a value
+    /// that is neither off nor on, and one after which the radio resets itself.
+    fn check_protected_bytes(&self, changed: &Self) -> Result<(), ConfigurationError> {
+        let resets = Profile::ALL
+            .into_iter()
+            .map(last_menu_item)
+            .filter(|item| matches!(changed.bytes(*item), Ok([0xFF, 0xFF])));
+        let mut protected = FIXED_BYTES
+            .into_iter()
+            .chain(changed.unknown_key_locks())
+            .chain(resets);
+        let differs = protected.find(|place| {
+            let (held, wanted) = (self.bytes(*place), changed.bytes(*place));
+            held.is_ok() && wanted.is_ok() && held != wanted
+        });
+        differs.map_or(Ok(()), |place| {
+            Err(ConfigurationError::NotWritable {
+                address: place.start(),
+            })
+        })
     }
 
     /// [`Self::replacements`] and the pages that a change relies on, each page
@@ -694,6 +798,18 @@ impl Configuration {
             PageReplacement::new(page, self.bytes(region)?, changed.bytes(region)?)
                 .unwrap_or_else(|_| unreachable!("a whole page that can be written")),
         )
+    }
+
+    /// The memory after `replacements` were written. It leaves out pages that
+    /// were not read.
+    pub(crate) fn with_pages(&self, replacements: &[PageReplacement]) -> Self {
+        let mut after = self.clone();
+        for written in replacements {
+            if let Ok(page) = after.bytes_mut(written.page().region()) {
+                page.copy_from_slice(written.replacement());
+            }
+        }
+        after
     }
 
     /// Refuse a configuration of another radio. The firmware has to be the
@@ -788,8 +904,11 @@ pub enum ConfigurationError {
     /// Bytes that are needed were not read.
     #[error(transparent)]
     NotRead(#[from] NotRead),
-    /// A byte was changed that no program writes.
-    #[error("byte {address} lies outside the regions that can be written")]
+    /// A byte got a value that is never written. It lies outside the regions that
+    /// can be written, or the radio would reset profiles or not work any more: a
+    /// key lock that is neither off nor on, `0xFFFF` for the menu item that was
+    /// selected last, another way to start, or another type of radio.
+    #[error("byte {address} cannot be written")]
     NotWritable {
         /// Its address.
         address: u32,

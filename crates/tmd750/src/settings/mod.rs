@@ -26,6 +26,7 @@
 //! | compare two radios or files | [`Settings::differences`] |
 //! | see whether a port takes commands, and what else it is used for | [`Settings::port_taken_by`], [`Settings::port_use`] |
 //! | find a setting by a part of its name | [`Setting::matching`] |
+//! | see whether a restored backup changes a setting | [`Setting::is_kept_by_restore`] |
 //! | list every setting | [`Setting::ALL`] |
 //! | look up a menu number | [`Menu::new`] and [`Menu::settings`] |
 //!
@@ -67,6 +68,14 @@
 //! a condition counts when one of its settings is changed; a radio that breaks
 //! it already can be changed elsewhere.
 //!
+//! One condition is about the display. While it shows one band, this one has to
+//! be the control band and the PTT band, because the radio stops answering when
+//! it is to transmit on the other one. So change [`Setting::ControlBand`] and
+//! [`Setting::PttBand`] together then. A profile that breaks this is not
+//! recalled either. Only the changes that put old values back ([`Plan::undo`],
+//! [`ChangeReport::undo`]) are not refused for this: the PTT band follows the
+//! control band back when the display hides its old value.
+//!
 //! # Values that need a permission
 //!
 //! These are refused, before anything is written, unless the change allows
@@ -88,6 +97,12 @@
 //!   of [`Setting::ActiveProfile`].
 //! - [`TmD750::restore`](crate::TmD750::restore) takes none. The radio keeps
 //!   its own value, and [`RestoreReport::kept`] lists the setting.
+//!
+//! [`Change::allow_transmit`] is for settings with which the radio transmits by
+//! itself later. A call that is named after the act is its own permission:
+//! [`Radio::transmit`](crate::Radio::transmit),
+//! [`DataSession::send`](crate::radio::dstar_data::DataSession::send) and
+//! [`AprsMessages::send`](crate::memory::aprs_messages::AprsMessages::send).
 //!
 //! [`Settings::port_taken_by`] tells whether a port takes commands with these
 //! settings.
@@ -155,3 +170,4 @@ pub use setting::UnknownSetting;
 pub use text::Text;
 pub use value::{Accepts, Value};
 pub use view::{Difference, Settings, SettingsError};
+pub(crate) use view::{check_layout, pages_of};

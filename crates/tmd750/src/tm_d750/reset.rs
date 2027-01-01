@@ -49,12 +49,12 @@ impl<H: ControlHost> TmD750<H> {
     ///
     /// [`RestoreReport::kept`]: crate::settings::RestoreReport::kept
     ///
-    /// Only [`ResetKind::Vfo`] was tried on a radio. The other two were tried with
-    /// the firmware running in an emulator. There both also erase the Wi-Fi
-    /// networks, the paired devices and the lists of D-STAR calls and linked
-    /// reflectors, and a full reset the stored positions and the received APRS
-    /// stations and messages. They leave the start-up pictures alone, but whether
-    /// the panel of a radio does so too is not known.
+    /// Only [`ResetKind::Vfo`] was tried on a radio, over USB and over Bluetooth.
+    /// The other two were tried with the firmware running in an emulator. There
+    /// both also erase the Wi-Fi networks, the paired devices and the lists of
+    /// D-STAR calls and linked reflectors, and a full reset the stored positions
+    /// and the received APRS stations and messages. They leave the start-up
+    /// pictures alone, but whether the panel of a radio does so too is not known.
     ///
     /// Over Bluetooth only a VFO reset is possible. After the others this computer
     /// would not be paired with the radio any more.
@@ -62,9 +62,9 @@ impl<H: ControlHost> TmD750<H> {
     /// # Errors
     ///
     /// Returns [`TmD750Error`]. [`TmD750Error::written`] tells whether the radio
-    /// was reset. It is [`Written::Partly`] when the radio did not answer the
-    /// command and its port stayed. [`Failure::Unpairs`] refuses a reset over
-    /// Bluetooth before anything is sent.
+    /// was reset. It is [`Written::Partly`] when the radio answers nothing after
+    /// the command and its port has stayed. [`Failure::Unpairs`] refuses a reset
+    /// over Bluetooth before anything is sent.
     pub async fn reset(
         &mut self,
         backup: impl AsRef<Path>,
@@ -79,6 +79,8 @@ impl<H: ControlHost> TmD750<H> {
             ResetKind::Vfo => &[],
             ResetKind::Partial | ResetKind::Full => &MemoryPart::ALL,
         };
+        // Only the radio whose memory was saved is reset.
+        let _call = self.begin_call();
         // A radio that may not be reset is refused before it is read.
         let held = self
             .read(Access::Write, pages_with(parts), Some(file.clone()))
@@ -99,6 +101,7 @@ impl<H: ControlHost> TmD750<H> {
         if let Err(error) = reset {
             let written = match error {
                 Error::UnsupportedWriteTarget { .. }
+                | Error::ResetIgnored
                 | Error::Protocol(
                     ProtocolError::Rejected { .. } | ProtocolError::NotAvailable { .. },
                 ) => Written::Nothing,
@@ -106,7 +109,7 @@ impl<H: ControlHost> TmD750<H> {
             };
             return Err(TmD750Error::new(Failure::Radio(error), written));
         }
-        self.condition = Condition::Restarts;
+        self.condition = Condition::Restarts(self.host.now());
         let returned = self.await_restart(identity, None).await;
         closed
             .and(returned)

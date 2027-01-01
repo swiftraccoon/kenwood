@@ -1,11 +1,16 @@
 use std::panic::resume_unwind;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use kenwood_transport::MockTransport;
+use tokio::time::{Instant, timeout};
 
 use super::*;
-use crate::protocol::mcp::{ACK, Header, NAK};
+use crate::error::{CommandName, McpError, TimeoutOperation};
+use crate::protocol::mcp::{ACK, Header, NAK, regions};
+use crate::radio::programming::CLOCK_SETUP_TIME;
 use crate::types::Address;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -15,11 +20,18 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 enum Refusal {
     Planned,
     File(durable_file::Error),
+    UnknownLayout,
 }
 
 impl From<durable_file::Error> for Refusal {
     fn from(error: durable_file::Error) -> Self {
         Self::File(error)
+    }
+}
+
+impl From<SettingsError> for Refusal {
+    fn from(_error: SettingsError) -> Self {
+        Self::UnknownLayout
     }
 }
 
@@ -30,7 +42,8 @@ type Prepared = Result<(Writes, usize), Refusal>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
     Never,
-    Before,
+    /// When it has looked for a stop this often.
+    AtLook(usize),
     At(SessionStep),
 }
 
@@ -73,8 +86,12 @@ async fn run(
     let mut radio = Radio::new(mock);
     let identity = radio.identify().await?;
 
-    let stopped = AtomicBool::new(stop == Stop::Before);
-    let is_stopped = || stopped.load(Ordering::Relaxed);
+    let stopped = AtomicBool::new(false);
+    let looks = AtomicUsize::new(0);
+    let is_stopped = || {
+        let look = looks.fetch_add(1, Ordering::Relaxed) + 1;
+        stop == Stop::AtLook(look) || stopped.load(Ordering::Relaxed)
+    };
     let mut steps = Vec::new();
     let mut progress = |step| -> Shown {
         steps.push(step);
@@ -83,11 +100,14 @@ async fn run(
         }
         Box::pin(ready(()))
     };
-    let attendant = Attendant {
-        stopped: &is_stopped,
-        progress: &mut progress,
+    let attendant = Attendant::new(&is_stopped, &mut progress);
+    let work = Work {
+        request,
+        prepare: Box::new(prepare),
+        is_exposed: false,
     };
-    let finished = read_then_write(&mut radio, identity, request, prepare, attendant).await;
+    let pause = WlanPause::default();
+    let finished = read_then_write(&mut radio, identity, work, &pause, attendant).await;
     radio.into_transport().assert_complete();
     Ok((finished, steps))
 }
@@ -109,7 +129,24 @@ fn reading(pages: &[PageReplacement]) -> Request {
 /// Script the commands before programming mode, and its beginning.
 fn enter(mock: &mut MockTransport) {
     mock.expect(b"GW\r", b"GW 0\r");
+    receives(mock);
     mock.expect(b"0M PROGRAM\r", b"0M\r");
+}
+
+/// Script that the radio takes the squelch level that it has, so it does not
+/// transmit.
+fn receives(mock: &mut MockTransport) {
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
+}
+
+/// Script that it refuses `change` after this answer to `reading`.
+fn refuses(mock: &mut MockTransport, reading: &[u8], change: &[u8]) {
+    mock.expect(reading, change);
+    for _ in 0..2 {
+        mock.expect(change, b"N\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+    }
 }
 
 fn read(mock: &mut MockTransport, page: Page, data: &[u8]) {
@@ -254,6 +291,13 @@ async fn a_radio_is_written_in_every_gateway_mode() -> TestResult {
     ] {
         let script = |mock: &mut MockTransport| {
             mock.expect(b"GW\r", reply);
+            if mode == DvGatewayMode::Off {
+                receives(mock);
+            } else {
+                refuses(mock, b"SQ 0\r", b"SQ 0,7\r");
+                mock.expect(b"VD\r", b"VD 3\r");
+                mock.expect(b"VD 3\r", b"VD 3\r");
+            }
             mock.expect(b"0M PROGRAM\r", b"0M\r");
             read_all_of(mock, &pages);
             read_all_of(mock, &pages);
@@ -277,11 +321,22 @@ async fn a_session_stops_before_it_writes() -> TestResult {
     let ask = |mock: &mut MockTransport| {
         mock.expect(b"GW\r", b"GW 0\r");
     };
-    let request = reading(&pages);
-    let (finished, steps) = run("1.02", ask, request, write_them(&pages), Stop::Before).await?;
-    assert!(finished.stopped, "{finished:?}");
-    assert_eq!(finished.report.exit, SessionExit::NotEntered);
-    assert_eq!(steps, []);
+    let ask_while_it_transmits = |mock: &mut MockTransport| {
+        ask(mock);
+        refuses(mock, b"SQ 0\r", b"SQ 0,7\r");
+        refuses(mock, b"VD\r", b"VD 3\r");
+        refuses(mock, b"GP\r", b"GP 1,0\r");
+    };
+    let scripts: [&dyn Fn(&mut MockTransport); 2] = [&ask, &ask_while_it_transmits];
+    for (script, look) in scripts.into_iter().zip(1..) {
+        let request = reading(&pages);
+        let stop = Stop::AtLook(look);
+        let (finished, steps) = run("1.02", script, request, write_them(&pages), stop).await?;
+        assert!(finished.stopped, "{finished:?}");
+        assert!(finished.report.error.is_none(), "{finished:?}");
+        assert_eq!(finished.report.exit, SessionExit::NotEntered);
+        assert_eq!(steps, []);
+    }
 
     for read in [1, 2] {
         let script = |mock: &mut MockTransport| {
@@ -300,6 +355,25 @@ async fn a_session_stops_before_it_writes() -> TestResult {
         assert_eq!(steps.len(), read);
     }
 
+    // The radio listens, but gives no page. The stop comes when this has asked for
+    // the first one twice: the looks before that are one before the entry, one
+    // right before it, and one for each request.
+    let gives_no_page = |mock: &mut MockTransport| {
+        enter(mock);
+        for _ in 0..2 {
+            mock.expect_hang(&Header::read_request(pages[0].page()));
+            mock.expect(&[ACK], &[NAK]);
+        }
+        leave(mock);
+    };
+    let request = reading(&pages);
+    let stop = Stop::AtLook(5);
+    let (finished, steps) = run("1.02", gives_no_page, request, write_them(&pages), stop).await?;
+    assert!(finished.stopped, "{finished:?}");
+    assert!(finished.report.error.is_none(), "{finished:?}");
+    assert_eq!(finished.report.exit, SessionExit::Acknowledged);
+    assert_eq!(steps, []);
+
     let script = |mock: &mut MockTransport| {
         enter(mock);
         read_all_of(mock, &pages);
@@ -313,6 +387,75 @@ async fn a_session_stops_before_it_writes() -> TestResult {
     let (finished, _steps) = run("1.02", script, reading(&pages), write_them(&pages), stop).await?;
     assert!(!finished.stopped, "the rest is written too: {finished:?}");
     assert_eq!(finished.report.journal.verified.len(), 2);
+    Ok(())
+}
+
+/// The panel could still undo what it writes. The radio stays in programming
+/// mode meanwhile, and a stop is heeded.
+#[tokio::test(start_paused = true)]
+async fn the_clock_of_the_panel_is_waited_for_before_anything_is_saved() -> TestResult {
+    let page = |address: u32| Page::new(Address::new(address)?, 256);
+    // NTP Auto Correction of PM Off, On until now.
+    let changed = page(0x5_1800)?;
+    let on: Vec<u8> = (0..=u8::MAX).map(|place| u8::from(place == 7)).collect();
+    let change = [PageReplacement::new(changed, &on, &[0; 256])?];
+    // The page with the profile in use, and those with the clock of each profile.
+    let clocks = (0..6).flat_map(|profile| [0x5_0500, 0x5_1800].map(|it| it + 0x2000 * profile));
+    let looked_at = std::iter::once(0x4_F000)
+        .chain(clocks)
+        .map(page)
+        .collect::<Result<Vec<_>, _>>()?;
+    // Each has the pages that are read to keep the session alive. The looks before
+    // the wait are two for the entry, one for the page and one after it.
+    for (stop, kept_alive) in [
+        (Stop::Never, 83),
+        (Stop::At(SessionStep::AwaitingClock), 0),
+        (Stop::AtLook(7), 1),
+    ] {
+        let is_stopped = stop != Stop::Never;
+        let file = NewFile::new();
+        let backup = BackupFile {
+            path: file.path().to_owned(),
+            contents: b"what it held".to_vec(),
+        };
+        let replacements = change.to_vec();
+        let prepare = move |_, _| {
+            let writes = Writes {
+                backup: Some(backup),
+                replacements,
+            };
+            Ok((writes, 0))
+        };
+        let script = |mock: &mut MockTransport| {
+            enter(mock);
+            read_all_of(mock, &change);
+            for page in &looked_at {
+                let held = if *page == changed { &on } else { &vec![0; 256] };
+                read(mock, *page, held);
+            }
+            let small = regions::SMALLEST_PAGE;
+            for _ in 0..kept_alive {
+                read(mock, small, &vec![0; small.len()]);
+            }
+            if !is_stopped {
+                read_all_of(mock, &change);
+                for page in &change {
+                    write(mock, page);
+                }
+            }
+            leave(mock);
+        };
+        let begun = Instant::now();
+        let (finished, steps) = run("1.02", script, reading(&change), prepare, stop).await?;
+        assert_eq!(steps.get(1), Some(&SessionStep::AwaitingClock), "{stop:?}");
+        assert_eq!(steps.len(), if is_stopped { 2 } else { 4 }, "{steps:?}");
+        assert_eq!(finished.stopped, is_stopped, "{finished:?}");
+        let has_waited = begun.elapsed() >= CLOCK_SETUP_TIME;
+        assert_eq!(has_waited, !is_stopped, "{stop:?}");
+        assert_eq!(file.path().exists(), !is_stopped, "{stop:?}");
+        assert!(finished.report.error.is_none(), "{finished:?}");
+        assert_eq!(finished.report.exit, SessionExit::Acknowledged);
+    }
     Ok(())
 }
 
@@ -362,6 +505,45 @@ async fn a_session_that_writes_nothing_ends_in_order() -> TestResult {
     assert_eq!(finished.report.exit, SessionExit::Acknowledged);
     assert_eq!(steps.last(), Some(&SessionStep::SavingBackup));
     assert_eq!(std::fs::read_to_string(taken.path())?, "mine");
+    Ok(())
+}
+
+/// The connection fails while a thread of the call goes on.
+#[tokio::test]
+async fn a_thread_that_outlives_the_connection_still_has_an_outcome() -> TestResult {
+    let pages = two_pages()?;
+    let (go_on, may_go_on) = channel::<()>();
+    let prepare = move |_identity, read: Vec<(Page, Vec<u8>)>| {
+        let _told = may_go_on.recv();
+        Ok((Writes::default(), read.len()))
+    };
+    let script = |mock: &mut MockTransport| {
+        enter(mock);
+        read_all_of(mock, &pages);
+        mock.expect_eof(&Header::read_request(regions::SMALLEST_PAGE));
+    };
+    let (mut finished, _steps) = run("1.02", script, reading(&pages), prepare, Stop::Never).await?;
+    assert!(
+        matches!(finished.report.error, Some(Error::Transport(_))),
+        "{finished:?}"
+    );
+    assert_eq!(finished.prepared, None, "it returns before the thread");
+    go_on.send(())?;
+    finished.finish_work().await;
+    assert_eq!(finished.prepared, Some(2));
+
+    let (go_on, may_go_on) = channel::<()>();
+    let path = NewFile::new().path().to_owned();
+    let saved = path.clone();
+    finished.saving = Some(spawn_blocking(move || {
+        let _told = may_go_on.recv();
+        Ok(saved)
+    }));
+    let dropped = timeout(Duration::from_millis(20), finished.finish_saving()).await;
+    assert!(dropped.is_err(), "{dropped:?}");
+    go_on.send(())?;
+    finished.finish_work().await;
+    assert_eq!(finished.backup, Some(path));
     Ok(())
 }
 
@@ -422,6 +604,7 @@ async fn a_radio_that_ignores_the_entry_has_not_entered_programming_mode() -> Te
     let pages = two_pages()?;
     let script = |mock: &mut MockTransport| {
         mock.expect(b"GW\r", b"GW 0\r");
+        receives(mock);
         mock.expect_hang(b"0M PROGRAM\r");
         mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.pend_when_empty();
@@ -440,6 +623,74 @@ async fn a_radio_that_ignores_the_entry_has_not_entered_programming_mode() -> Te
     Ok(())
 }
 
+/// Nothing shows whether the request has arrived.
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_may_have_entered_programming_mode_has_to_be_turned_off() -> TestResult {
+    let pages = two_pages()?;
+    let script = |mock: &mut MockTransport| {
+        mock.expect(b"GW\r", b"GW 0\r");
+        receives(mock);
+        mock.expect_eof(b"0M PROGRAM\r");
+    };
+    let request = reading(&pages);
+    let (finished, _steps) = run("1.02", script, request, write_them(&pages), Stop::Never).await?;
+    assert!(
+        matches!(finished.report.error, Some(Error::Transport(_))),
+        "{finished:?}"
+    );
+    assert_eq!(finished.report.exit, SessionExit::RecoveryRequired);
+    assert!(finished.report.exit.needs_power_cycle(), "{finished:?}");
+    Ok(())
+}
+
+/// The commands that the entry sends first do not put it into programming mode.
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_does_not_answer_before_the_entry_has_not_entered() -> TestResult {
+    let pages = two_pages()?;
+    let is_silent = |mock: &mut MockTransport| {
+        mock.expect(b"GW\r", b"GW 0\r");
+        mock.expect_hang(b"SQ 0\r");
+        for _ in 0..3 {
+            mock.expect_hang(b"ID\r");
+        }
+        mock.pend_when_empty();
+    };
+    let request = reading(&pages);
+    let (finished, _steps) =
+        run("1.02", is_silent, request, write_them(&pages), Stop::Never).await?;
+    assert!(
+        matches!(
+            finished.report.error,
+            Some(Error::Timeout {
+                operation: TimeoutOperation::Command(CommandName::Sq),
+                ..
+            })
+        ),
+        "{finished:?}"
+    );
+    assert_eq!(finished.report.exit, SessionExit::NotEntered);
+
+    let is_unplugged = |mock: &mut MockTransport| {
+        mock.expect(b"GW\r", b"GW 0\r");
+        mock.expect_eof(b"SQ 0\r");
+    };
+    let request = reading(&pages);
+    let (finished, _steps) = run(
+        "1.02",
+        is_unplugged,
+        request,
+        write_them(&pages),
+        Stop::Never,
+    )
+    .await?;
+    assert!(
+        matches!(finished.report.error, Some(Error::Transport(_))),
+        "{finished:?}"
+    );
+    assert_eq!(finished.report.exit, SessionExit::NotEntered);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_first_pages_can_name_the_others() -> TestResult {
     let pages = two_pages()?;
@@ -453,6 +704,7 @@ async fn the_first_pages_can_name_the_others() -> TestResult {
     let other = last.page();
     let further = Further {
         count: 1,
+        within: other.region(),
         pages: Box::new(move |read| {
             let is_named = read.iter().all(|(_, bytes)| bytes.first() == Some(&1));
             is_named.then_some(other).into_iter().collect()

@@ -18,12 +18,13 @@ pub enum Radio {
     TmD750,
 }
 
-/// Make an enum of the texts that a column can have.
+/// Make an enum of the texts that a column can have. A value is written with
+/// its first text, and read with any of them.
 macro_rules! spellings {
     (
         $(#[$doc:meta])*
         pub enum $name:ident: $expected:literal {
-            $($(#[$variant_doc:meta])* $variant:ident = $text:literal,)+
+            $($(#[$variant_doc:meta])* $variant:ident = $text:literal $(| $other:literal)*,)+
         }
     ) => {
         $(#[$doc])*
@@ -36,7 +37,7 @@ macro_rules! spellings {
             /// Every value.
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
 
-            /// The text in the file.
+            /// The text that a new cell gets.
             #[must_use]
             pub const fn as_str(self) -> &'static str {
                 match self {
@@ -56,7 +57,7 @@ macro_rules! spellings {
 
             fn from_str(text: &str) -> Result<Self, Self::Err> {
                 match text {
-                    $($text => Ok(Self::$variant),)+
+                    $($text $(| $other)* => Ok(Self::$variant),)+
                     _ => Err($crate::value::error::<Self>()),
                 }
             }

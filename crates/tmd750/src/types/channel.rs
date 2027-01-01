@@ -2,10 +2,11 @@
 
 use std::fmt;
 
+use crate::error::ValidationError;
 use crate::types::{
     ChannelTone, ChannelTransmit, CrossTone, CrossToneField, DcsCode, DigitalCode, DigitalSquelch,
-    Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode, ShiftDirection, StepSize,
-    ToneCode, ToneMode, TransmitSetting, Tuning, UrCallsign,
+    Duplex, Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode, ShiftDirection,
+    StepSize, ToneCode, ToneMode, TransmitSetting, Tuning, UrCallsign,
 };
 
 /// How many fields a [`CatChannelRecord`] has in a command.
@@ -30,15 +31,14 @@ pub const CHANNEL_FIELD_COUNT: usize = 18;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CatChannelRecord {
-    /// Where it receives.
-    pub receive_frequency: Frequency,
-    /// Where it transmits: at an offset, or on a frequency of its own (split).
+    /// Where it receives at the moment, with reverse too.
     ///
-    /// Only a memory channel can have a frequency of its own. A band in VFO mode
-    /// always has an offset, which counts when `shift` is
-    /// [`ShiftDirection::Plus`] or [`ShiftDirection::Minus`].
-    /// [`Self::set_transmit`] sets both.
-    pub transmit: TransmitSetting,
+    /// With another frequency here everything else stays, as with the tuning knob:
+    /// it then transmits at the same distance from it as before, or still on a
+    /// frequency of its own.
+    pub receive_frequency: Frequency,
+    /// Where it transmits.
+    pub(crate) duplex: Duplex,
     /// The step for tuning.
     pub receive_step: StepSize,
     /// The step for a transmit frequency of its own.
@@ -49,11 +49,6 @@ pub struct CatChannelRecord {
     /// Which of the tones and codes below are in use. [`Self::set_tone`] sets it
     /// together with them.
     pub tone_mode: ToneMode,
-    /// Whether reverse is on. The band then receives where it would transmit, and
-    /// the other way round. The frequencies in the record stay as they are.
-    pub reverse: bool,
-    /// On which side the offset is.
-    pub shift: ShiftDirection,
     /// The tone that is sent with [`ToneMode::Tone`], and with a cross tone that
     /// begins with one.
     pub tone_code: ToneCode,
@@ -74,29 +69,79 @@ pub struct CatChannelRecord {
 }
 
 impl CatChannelRecord {
-    /// Set where it transmits.
+    /// Where it transmits, with the offset, the shift and reverse.
+    ///
+    /// ```
+    /// use kenwood_tmd750::types::{
+    ///     CatChannelRecord, ChannelTransmit, Frequency, SelectableMode, Tuning,
+    /// };
+    ///
+    /// let output = Frequency::from_mhz_str("146.940")?;
+    /// let input = Frequency::from_mhz_str("146.340")?;
+    /// let repeater = Tuning::new(output, SelectableMode::Fm)
+    ///     .transmit(ChannelTransmit::standard_for(output));
+    ///
+    /// let mut record = CatChannelRecord::from(repeater);
+    /// assert_eq!(record.transmit_frequency()?, input);
+    /// record.set_reverse(true)?;
+    /// assert_eq!(record.receive_frequency, input);
+    /// assert_eq!(record.transmit_frequency()?, output);
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`Frequency::new`] when an offset leads out of the
+    /// range of that type.
+    pub const fn transmit_frequency(&self) -> Result<Frequency, ValidationError> {
+        self.duplex.transmit_frequency(self.receive_frequency)
+    }
+
+    /// The offset, or a transmit frequency of its own (split).
+    ///
+    /// Only a memory channel can have a frequency of its own. A band in VFO mode
+    /// always has an offset, which counts when [`Self::shift`] is
+    /// [`ShiftDirection::Plus`] or [`ShiftDirection::Minus`].
+    #[must_use]
+    pub const fn transmit(&self) -> TransmitSetting {
+        self.duplex.transmit()
+    }
+
+    /// On which side of `receive_frequency` it transmits while reverse is off. With
+    /// reverse on, it transmits on the other side.
+    #[must_use]
+    pub const fn shift(&self) -> ShiftDirection {
+        self.duplex.shift()
+    }
+
+    /// Whether reverse is on: it receives where it transmits without reverse, and
+    /// the other way round.
+    #[must_use]
+    pub const fn reverse(&self) -> bool {
+        self.duplex.reverse()
+    }
+
+    /// Set where it transmits, and switch reverse off, so that it does. It goes on
+    /// receiving where it does now.
     ///
     /// [`ChannelTransmit::Simplex`] keeps an offset in the record, so that it is
     /// there when the operator turns the shift on.
     pub const fn set_transmit(&mut self, transmit: ChannelTransmit) {
-        (self.shift, self.transmit) = match transmit {
-            ChannelTransmit::Simplex => (
-                ShiftDirection::Simplex,
-                match self.transmit {
-                    TransmitSetting::Offset(offset) => TransmitSetting::Offset(offset),
-                    TransmitSetting::Split(_) => TransmitSetting::Offset(OffsetFrequency::ZERO),
-                },
-            ),
-            ChannelTransmit::Plus(offset) => {
-                (ShiftDirection::Plus, TransmitSetting::Offset(offset))
-            }
-            ChannelTransmit::Minus(offset) => {
-                (ShiftDirection::Minus, TransmitSetting::Offset(offset))
-            }
-            ChannelTransmit::Split(frequency) => {
-                (ShiftDirection::Simplex, TransmitSetting::Split(frequency))
-            }
-        };
+        self.duplex.set_transmit(transmit);
+    }
+
+    /// Switch reverse on or off, and exchange the two frequencies, as the key
+    /// `[REV]` does. Nothing changes when reverse is so already.
+    ///
+    /// The radio stores no reverse for a channel with a transmit frequency of its
+    /// own ([`CatMemoryChannelRecord::kept`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`Self::transmit_frequency`]. Nothing has changed then.
+    pub fn set_reverse(&mut self, reverse: bool) -> Result<(), ValidationError> {
+        self.duplex
+            .set_reverse(&mut self.receive_frequency, reverse)
     }
 
     /// Set what it sends beside the voice, and what opens the squelch.
@@ -155,7 +200,7 @@ impl CatChannelRecord {
         let [tone, ctcss, dcs, cross] = self.tone_mode.to_flags();
         [
             self.receive_frequency.to_wire_string(),
-            self.transmit.to_wire_string(),
+            self.transmit().to_wire_string(),
             self.receive_step.wire_char().to_string(),
             self.transmit_step.wire_char().to_string(),
             u8::from(self.mode).to_string(),
@@ -163,8 +208,8 @@ impl CatChannelRecord {
             u8::from(ctcss).to_string(),
             u8::from(dcs).to_string(),
             u8::from(cross).to_string(),
-            u8::from(self.reverse).to_string(),
-            self.shift.as_raw().to_string(),
+            u8::from(self.reverse()).to_string(),
+            self.shift().as_raw().to_string(),
             format!("{:02}", self.tone_code.as_raw()),
             format!("{:02}", self.ctcss_code.as_raw()),
             format!("{:03}", self.dcs_code.as_raw()),
@@ -190,13 +235,15 @@ impl From<Tuning> for CatChannelRecord {
             .unwrap_or(StepSize::Hz1000);
         let mut record = Self {
             receive_frequency: tuning.frequency,
-            transmit: TransmitSetting::Offset(OffsetFrequency::ZERO),
+            duplex: Duplex::new(
+                TransmitSetting::Offset(OffsetFrequency::ZERO),
+                ShiftDirection::Simplex,
+                false,
+            ),
             receive_step: step,
             transmit_step: step,
             mode: tuning.mode.into(),
             tone_mode: ToneMode::Off,
-            reverse: false,
-            shift: ShiftDirection::Simplex,
             tone_code: ToneCode::default(),
             ctcss_code: ToneCode::default(),
             dcs_code: DcsCode::default(),
@@ -219,7 +266,7 @@ impl From<Tuning> for CatChannelRecord {
 impl fmt::Display for CatChannelRecord {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} {}", self.receive_frequency, self.mode)?;
-        match (self.transmit, self.shift) {
+        match (self.transmit(), self.shift()) {
             (TransmitSetting::Split(frequency), _) => {
                 write!(formatter, ", split, transmits on {frequency}")?;
             }
@@ -241,8 +288,18 @@ impl fmt::Display for CatChannelRecord {
             ToneMode::Dcs => write!(formatter, ", DCS {}", self.dcs_code)?,
             ToneMode::CrossTone => self.write_cross_tone(formatter)?,
         }
-        if self.reverse {
+        if self.reverse() {
             formatter.write_str(", reverse")?;
+            // The sign of the offset is that without reverse. A split already has
+            // its transmit frequency in the text.
+            match (self.transmit(), self.transmit_frequency()) {
+                (TransmitSetting::Offset(_), Ok(frequency))
+                    if frequency != self.receive_frequency =>
+                {
+                    write!(formatter, ", transmits on {frequency}")?;
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -297,7 +354,7 @@ impl CatMemoryChannelRecord {
     /// Whether the channel transmits on a frequency of its own.
     #[must_use]
     pub const fn split(&self) -> bool {
-        matches!(self.channel.transmit, TransmitSetting::Split(_))
+        self.channel.duplex.split()
     }
 
     /// The channel as the radio keeps it when it is stored at `address`.
@@ -310,7 +367,7 @@ impl CatMemoryChannelRecord {
     #[must_use]
     pub fn kept(mut self, address: MemoryChannelAddress) -> Self {
         self.channel.ur_call = self.channel.ur_call.kept();
-        self.channel.reverse &= !self.split();
+        self.channel.duplex.keep();
         self.scan_lockout &= matches!(address, MemoryChannelAddress::Regular(_));
         self
     }
@@ -353,13 +410,15 @@ mod tests {
     fn repeater() -> Result<CatChannelRecord, Box<dyn std::error::Error>> {
         Ok(CatChannelRecord {
             receive_frequency: Frequency::new(145_190_000)?,
-            transmit: TransmitSetting::Offset(OffsetFrequency::new(600_000)?),
+            duplex: Duplex::new(
+                TransmitSetting::Offset(OffsetFrequency::new(600_000)?),
+                ShiftDirection::Minus,
+                false,
+            ),
             receive_step: StepSize::Hz5000,
             transmit_step: StepSize::Hz5000,
             mode: OperatingMode::Fm,
             tone_mode: ToneMode::Off,
-            reverse: false,
-            shift: ShiftDirection::Minus,
             tone_code: ToneCode::new(8)?,
             ctcss_code: ToneCode::new(8)?,
             dcs_code: DcsCode::new(0)?,
@@ -377,12 +436,50 @@ mod tests {
             "0145190000,0000600000,2,2,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00"
         );
         let mut channel = repeater()?;
-        channel.transmit = TransmitSetting::Split(Frequency::new(447_000_000)?);
+        channel.set_transmit(ChannelTransmit::Split(Frequency::new(447_000_000)?));
         let memory = CatMemoryChannelRecord::from_channel(channel, true);
         assert_eq!(
             memory.to_wire_fields(),
-            "0145190000,0447000000,2,2,0,0,0,0,0,0,1,2,08,08,000,0,CQCQCQ,0,00,1"
+            "0145190000,0447000000,2,2,0,0,0,0,0,0,1,0,08,08,000,0,CQCQCQ,0,00,1"
         );
+        Ok(())
+    }
+
+    /// `FO` reports these frequencies and shifts before and after the key `[REV]`,
+    /// with firmware 1.02 and 1.03 in the emulator. The last ones are of a memory
+    /// channel with a transmit frequency of its own.
+    #[test]
+    fn reverse_changes_the_record_as_the_key_does() -> TestResult {
+        for (receive, transmit, shift, reversed, transmit_then) in [
+            ("0145000000", "0000600000", 1, "0145600000", "0000600000"),
+            ("0145000000", "0000600000", 2, "0144400000", "0000600000"),
+            ("0145000000", "0000600000", 0, "0145000000", "0000600000"),
+            ("0145000000", "0145300000", 0, "0145300000", "0145000000"),
+        ] {
+            let mut record = repeater()?;
+            record.receive_frequency = Frequency::from_wire_str(receive)?;
+            record.duplex = Duplex::new(
+                TransmitSetting::from_wire_str(transmit)?,
+                ShiftDirection::try_from(shift)?,
+                false,
+            );
+            let off = format!("{receive},{transmit},2,2,0,0,0,0,0,0,{shift}");
+            let on = format!("{reversed},{transmit_then},2,2,0,0,0,0,0,1,{shift}");
+            let transmits_on = record.transmit_frequency()?;
+            let receives_on = record.receive_frequency;
+            for (reverse, fields) in [(false, &off), (true, &on), (true, &on), (false, &off)] {
+                record.set_reverse(reverse)?;
+                let wire = record.to_wire_fields();
+                assert_eq!(wire, format!("{fields},08,08,000,0,CQCQCQ,0,00"));
+                let expected = if reverse {
+                    (transmits_on, receives_on)
+                } else {
+                    (receives_on, transmits_on)
+                };
+                let actual = (record.receive_frequency, record.transmit_frequency()?);
+                assert_eq!(actual, expected, "{wire}");
+            }
+        }
         Ok(())
     }
 
@@ -491,8 +588,7 @@ mod tests {
         assert!(!offset.split(), "an offset channel is not split");
         assert!(!offset.scan_lockout);
         let mut split_channel = repeater()?;
-        split_channel.shift = ShiftDirection::Simplex;
-        split_channel.transmit = TransmitSetting::Split(Frequency::new(446_000_000)?);
+        split_channel.set_transmit(ChannelTransmit::Split(Frequency::new(446_000_000)?));
         let split = CatMemoryChannelRecord::from_channel(split_channel.clone(), true);
         assert!(
             split.split(),
@@ -506,11 +602,11 @@ mod tests {
     #[test]
     fn the_radio_drops_what_a_place_or_a_split_channel_cannot_have() -> TestResult {
         let mut channel = repeater()?;
-        channel.reverse = true;
+        channel.set_reverse(true)?;
         channel.ur_call = UrCallsign::new("")?;
         let regular = MemoryChannelAddress::regular(21)?;
         let offset = CatMemoryChannelRecord::from_channel(channel.clone(), true).kept(regular);
-        assert!(offset.channel.reverse, "an offset channel keeps reverse");
+        assert!(offset.channel.reverse(), "an offset channel keeps reverse");
         assert!(offset.scan_lockout, "a regular channel keeps its lockout");
         assert_eq!(offset.channel.ur_call.as_str(), "CQCQCQ");
         for place in [
@@ -521,9 +617,16 @@ mod tests {
             let limit = CatMemoryChannelRecord::from_channel(channel.clone(), true).kept(place);
             assert!(!limit.scan_lockout, "{place} has no lockout");
         }
-        channel.transmit = TransmitSetting::Split(Frequency::new(446_000_000)?);
-        let split = CatMemoryChannelRecord::from_channel(channel, true).kept(regular);
-        assert!(!split.channel.reverse, "a split channel has no reverse");
+        channel.set_transmit(ChannelTransmit::Split(Frequency::new(446_000_000)?));
+        channel.set_reverse(true)?;
+        let split = CatMemoryChannelRecord::from_channel(channel.clone(), true).kept(regular);
+        assert!(!split.channel.reverse(), "a split channel has no reverse");
+        assert_eq!(split.channel.receive_frequency.as_hz(), 446_000_000);
+        assert_eq!(
+            split.channel.transmit_frequency()?,
+            channel.transmit_frequency()?,
+            "the frequencies stay exchanged"
+        );
         Ok(())
     }
 
@@ -535,24 +638,36 @@ mod tests {
             "145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz"
         );
         let mut european = record.clone();
-        european.shift = ShiftDirection::Minus7Point6MHz;
+        european.duplex = Duplex::new(european.transmit(), ShiftDirection::Minus7Point6MHz, false);
         assert_eq!(
             european.to_string(),
             "145.190000 MHz FM, offset -7.600000 MHz, step 5 kHz"
         );
         record.tone_mode = ToneMode::Ctcss;
-        record.reverse = true;
+        record.set_reverse(true)?;
         assert_eq!(
             record.to_string(),
-            "145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz, CTCSS 88.5 Hz, reverse"
+            "144.590000 MHz FM, offset -0.600000 MHz, step 5 kHz, CTCSS 88.5 Hz, reverse, \
+             transmits on 145.190000 MHz"
         );
-        record.shift = ShiftDirection::Simplex;
-        record.transmit = TransmitSetting::Split(Frequency::new(446_000_000)?);
+        record.set_reverse(false)?;
         record.tone_mode = ToneMode::Off;
-        record.reverse = false;
+        let mut simplex = record.clone();
+        simplex.set_transmit(ChannelTransmit::Simplex);
+        simplex.set_reverse(true)?;
+        assert_eq!(
+            simplex.to_string(),
+            "145.190000 MHz FM, simplex, step 5 kHz, reverse"
+        );
+        record.set_transmit(ChannelTransmit::Split(Frequency::new(446_000_000)?));
         assert_eq!(
             record.to_string(),
             "145.190000 MHz FM, split, transmits on 446.000000 MHz, step 5 kHz"
+        );
+        record.set_reverse(true)?;
+        assert_eq!(
+            record.to_string(),
+            "446.000000 MHz FM, split, transmits on 145.190000 MHz, step 5 kHz, reverse"
         );
         Ok(())
     }

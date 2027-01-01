@@ -26,13 +26,16 @@
 //! | see everything at once, or follow it | [`Radio::read_status`], [`Radio::watch`] |
 //! | use memory channels | [`Radio::recall_channel`], [`Radio::get_memory_channel`], [`Radio::write_memory_channel`], [`Radio::program_memory_channels`] |
 //! | transmit | [`Radio::transmit_for`], [`Radio::transmit_until`] |
+//! | find out whether the radio transmits, and on which band | [`Radio::transmitting_band`] |
 //! | send one APRS beacon, or turn the automatic ones on or off | [`Radio::send_aprs_beacon`], [`Radio::toggle_aprs_beacons`] |
+//! | send an APRS message, repeated until it is acknowledged | [`AprsMessages::send`](crate::memory::aprs_messages::AprsMessages::send) |
 //! | get the position, packets, waypoints and D-STAR data | [`Radio::read_position`], [`Radio::next_output`] |
 //! | send a command that has no method | [`Radio::send_cat_line`] |
 //! | read and write the memory | [`programming`] |
 //! | save the settings, channels and lists | [`backup`] |
 //! | know when the radio answers again after programming mode | [`readiness`] |
 //! | use the radio as a D-STAR modem for a reflector | [`TmD750::run_terminal`](crate::TmD750::run_terminal) |
+//! | exchange data with other stations over D-STAR | [`dstar_data`] |
 //! | use the radio as a packet modem, for APRS and others | [`kiss`] |
 //! | hear the radio at the computer | [its sound device](#sound) |
 //! | see what needs the keys of the radio | [this list](#what-only-the-radio-can-do) |
@@ -72,22 +75,35 @@
 //! - press a key. [`Setting::Pf1Key`] and its like choose what a key does, and
 //!   [`Setting::KeyLock`] locks the keys
 //! - scan for signals or tones, and the visual scan
+//! - change the tone, the shift or Reverse of a recalled channel for the
+//!   moment. [Copy the channel to the VFO](Radio::set_channel_record) for that
+//! - open the squelch for a moment with MONITOR. [`Radio::set_squelch`] with
+//!   [`SquelchLevel::OPEN`] opens it, too
 //! - record and play what is received (Menus 300 and 301)
 //! - record, play, send or erase a voice message (Menu 310)
 //! - send DTMF tones or the 1750 Hz tone
-//! - send a message from its list of APRS messages. A program sends one as a
-//!   packet ([`kiss`])
 //! - turn on Break Call (Menu 619), EMR or the Repeater Monitor
+//! - start as a repeater, or for the wireless remote control
 //! - look for Wi-Fi networks and Bluetooth devices, pair one, or connect at
-//!   once (Menus 711 and 931 to 934)
-//! - save the screen or the packet monitor to a microSD card, and unmount or
-//!   format a card (Menus 820 to 831)
+//!   once (Menus 711 and 931 to 934), and show the MAC address (Menu 706)
+//! - ask a time server at once (Menu 953). [`Radio::set_real_time_clock`] sets
+//!   the clock
+//! - save the settings to a microSD card or read them from it together with the
+//!   voice messages (Menus 801 and 811)
+//! - save the screen or the packet monitor to a card, unmount or format it
+//!   (Menus 820 to 831), show its free space (Menus 840 and 841), and delete
+//!   files such as a track log (Menu 411). [`Setting::UsbFunction`] can make
+//!   the card a drive of the computer
+//! - read out the state with VOICE, turn the display off, and show the screens
+//!   for satellites, the position and a target
 //! - switch off. [`Setting::AutoPowerOff`] (Menu 991) does so after a time
 //!   without use
 //! - update the firmware
 //!
 //! [`Menu::access`](crate::settings::Menu::access) says for every menu number
-//! how this crate reaches it.
+//! how this crate reaches it, and
+//! [`status`](crate::status#what-it-can-and-cannot-show) what no command tells
+//! about the radio.
 //!
 //! [`Setting::AutoPowerOff`]: crate::Setting::AutoPowerOff
 //! [`Setting::ExternalDataBand`]: crate::Setting::ExternalDataBand
@@ -96,6 +112,7 @@
 //! [`Setting::UsbAudioInOut`]: crate::Setting::UsbAudioInOut
 //! [`Setting::UsbAudioOutputLevel`]: crate::Setting::UsbAudioOutputLevel
 //! [`Setting::UsbFunction`]: crate::Setting::UsbFunction
+//! [`SquelchLevel::OPEN`]: crate::types::SquelchLevel::OPEN
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -109,26 +126,37 @@ use crate::transport::RadioPort;
 use crate::types::{
     Band, DvGatewayMode, FirmwareIdentity, OperatingMode, RadioModel, RadioType, SelectableMode,
 };
-use kenwood_transport::Transport;
+use kenwood_transport::{Transport, TransportError};
 
 pub use channel_batch::{ChannelBatchError, ChannelWrite, ProgrammedChannels};
 pub use position::POSITION_TIMEOUT;
 pub use transmit::VOX_SETTLE;
 
+pub(crate) use roles::ToPutBack;
+pub(crate) use transmit::is_refusal;
+
+use beacon::Beacon;
+use programming::TRANSMISSION_LIMIT;
+use roles::BeaconByPtt;
+
 pub mod backup;
+mod beacon;
 mod cat;
 mod channel_batch;
+pub mod dstar_data;
 mod exchange;
 #[cfg(test)]
 mod exchange_tests;
 #[cfg(test)]
+mod fixture;
+#[cfg(test)]
 mod identity_tests;
 #[cfg(test)]
 mod io_tests;
+#[doc(alias = "IGate")]
 pub mod kiss;
 #[cfg(test)]
 mod kiss_tests;
-pub mod menu;
 #[cfg(test)]
 mod output_tests;
 mod position;
@@ -137,7 +165,11 @@ pub mod programming;
 pub mod readiness;
 mod receive;
 mod reset;
+mod roles;
+#[cfg(test)]
+mod roles_tests;
 pub(crate) mod session;
+mod tnc;
 mod transmit;
 #[cfg(test)]
 mod transmit_tests;
@@ -173,6 +205,12 @@ pub const BLUETOOTH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// running in an emulator.
 pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// How long [`Radio::reset`] waits at least for the end of the connection
+/// before it asks whether the radio is still there.
+///
+/// The USB ports go away 1 to 1.5 seconds after a VFO reset.
+pub const RESET_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How long the first reply on a new Bluetooth connection may take.
 ///
 /// The radio holds it back until about five seconds after the previous
@@ -183,7 +221,7 @@ pub const BLUETOOTH_FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long after the end of programming mode the first reply on a new
 /// Bluetooth connection may take.
 ///
-/// It comes 20 to 22 seconds after the end, however early the command was sent.
+/// It comes 20 to 24 seconds after the end, however early the command was sent.
 pub const BLUETOOTH_EXIT_REPLY_BOUND: Duration = Duration::from_secs(30);
 
 /// How long to wait for the first reply on a Bluetooth connection that was
@@ -226,6 +264,21 @@ enum ProtocolState {
     McpReady,
     RecoveryRequired,
     Retired,
+}
+
+/// What became of the last transmission that a [`Radio`] has begun.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transmission {
+    /// The radio has confirmed its end, or there was none.
+    Ended,
+    /// Whoever called [`Radio::transmit`] ends it.
+    Begun,
+    /// An `RX` has to be sent first, because the radio may transmit and nobody
+    /// waits for the end.
+    EndOwed,
+    /// The radio got D-STAR data. It ends that call by itself, and no `RX` may be
+    /// sent before [`Radio::await_data`] has said what became of it.
+    Data(dstar_data::GivenData),
 }
 
 /// The firmware and the type of a radio that this crate changes.
@@ -275,7 +328,8 @@ impl fmt::Display for WriteTarget {
 ///
 /// Everything that does so checks the radio first and returns
 /// [`Error::UnsupportedWriteTarget`] for any other, before the command is sent.
-/// What only reads is sent to every TM-D750.
+/// What only reads is sent to every TM-D750. So is [`Radio::enter_mcp`], which
+/// sends a setting back as it is to find out whether the radio transmits.
 pub const WRITE_TARGETS: &[WriteTarget] = &[
     WriteTarget {
         firmware: "1.02",
@@ -418,9 +472,12 @@ impl fmt::Display for Identity {
 /// A future may be dropped, as `tokio::select!` does. The radio carries out a
 /// command that it has got all the same, so a setting can be changed or not
 /// after this. The next method first waits for the reply to the dropped
-/// command, and discards it. After a dropped [`Self::transmit_until`] it first
-/// ends the transmission. After a dropped [`Self::start_kiss_on_other_port`] or
-/// [`Self::end_kiss`], call [`Self::end_kiss`] before any other method.
+/// command, and discards it. When the dropped method was to begin or to end a
+/// transmission, it first ends that, and puts the control band back that
+/// [`Self::transmit`] has changed. [`Self::finish`] and [`Self::close`] do this
+/// when no other method follows. After a dropped
+/// [`Self::start_kiss_on_other_port`] or [`Self::end_kiss`], call
+/// [`Self::end_kiss`] before any other method.
 ///
 /// [`Self::next_output`] and [`LiveStatus::next`](crate::LiveStatus::next) lose
 /// nothing when they are dropped. In [programming mode](programming), await
@@ -445,18 +502,39 @@ impl fmt::Display for Identity {
 /// The radio stops answering at every port, until it is switched off, when it
 /// gets one of four commands while someone tunes it: `TX`, `TN 1`, an `RA` that
 /// switches the attenuator, and an `ME` that erases a channel. So a method that
-/// sends one of them first waits until the control band has kept its frequency
-/// for 80 ms, for one second at most. It can still happen when someone turns
-/// the tuning dial, or another program tunes the radio, within some
-/// milliseconds of the command. This was seen with firmware 1.02 and 1.03 in an
-/// emulator.
+/// sends one of them first waits until the control band has stayed the same and
+/// has kept its frequency for 80 ms, for one second at most. It can still
+/// happen when someone turns the tuning dial, or another program tunes the
+/// radio, within some milliseconds of the command. This was seen with firmware
+/// 1.02 and 1.03 in an emulator.
 ///
 /// With [`Setting::WxAlert`] (Menu 107) or [`Setting::PriorityScan`] (Menu 134)
-/// on, the radio tunes itself again and again, with the same effect while band
-/// B is the control band. That wait does not see it, and no command says that
-/// one of them is on. So make band A the control band then
-/// ([`Self::set_band_control`]). An `RA` for band B can silence the radio with
-/// either control band.
+/// on, the radio tunes band B again and again, with the same effect while that
+/// is the control band. That wait does not see it, and no command says that one
+/// of them is on. [`Self::transmit`] makes band A the control band meanwhile,
+/// with one exception that it names. Do so with [`Self::set_band_control`]
+/// before the other three. An `RA` for band B can silence the radio with either
+/// control band.
+///
+/// # As a transmission begins
+///
+/// The radio can also stop answering when a new frequency, tuning mode or
+/// display comes in the last 0.14 seconds before it sends a packet or an APRS
+/// beacon. That is so for [`Self::set_frequency`] and [`Self::set_tuning_mode`]
+/// of the band on which the TNC sends, and for [`Self::set_band_display`].
+/// Other methods that tune that band or change the display may do the same.
+/// Every port is silent then. After a new frequency it helped to press `[VFO]`
+/// at the radio, and otherwise only to switch it off and on. This was seen with
+/// firmware 1.02 and 1.03 in an emulator, and not on a radio.
+///
+/// Nothing shows this moment before. A beacon of [`Self::send_aprs_beacon`] is
+/// over before the next change goes out. The display does not change in KISS
+/// mode, and in APRS mode it waits until an answer to a received packet has had
+/// its time. But the radio also sends beacons by itself, and the packets of a
+/// program in KISS mode, for which it takes a random time. So do not tune the
+/// band of such a program after a packet until that is out, and turn off
+/// automatic beacons ([`Self::toggle_aprs_beacons`]) in a program that often
+/// tunes the radio or changes the display.
 ///
 /// # What else arrives
 ///
@@ -487,14 +565,26 @@ pub struct Radio<T: Transport = RadioPort> {
     unanswered: Option<Box<exchange::Unanswered>>,
     /// What follows a command whose reply is uncertain or late.
     question: exchange::Question,
-    /// Whether an `RX` has to be sent first, because the radio may transmit and
-    /// nobody waits for the end.
-    release_owed: bool,
+    transmission: Transmission,
+    /// Whether a packet can have ended the last transmission, so that the radio may
+    /// still prepare that packet.
+    may_prepare_a_packet: bool,
+    beacon: Beacon,
+    beacon_by_ptt: BeaconByPtt,
+    /// The control band and the display from before the last transmission, as far
+    /// as the radio does not have them again.
+    to_put_back: ToPutBack,
+    /// Whether the connection has failed.
+    has_failed: bool,
+    /// What the radio has answered when it entered programming mode, until it
+    /// confirms the end of that.
     mcp_entry_reply: Option<Vec<u8>>,
+    /// When the radio entered programming mode.
+    mcp_entry: Option<tokio::time::Instant>,
     last_step: Option<tokio::time::Instant>,
-    /// The frequency of the control band when it was last looked at, and the
-    /// earliest look that has shown the same one.
-    tuned_since: Option<(Response, tokio::time::Instant)>,
+    /// The bands when they were last looked at, and when the first look that has
+    /// shown the same was over.
+    tuned_since: Option<(exchange::Look, tokio::time::Instant)>,
     /// When the last exchange in programming mode was complete.
     last_mcp_exchange: Option<tokio::time::Instant>,
     /// How long nothing was sent before the exchange in programming mode that is
@@ -528,8 +618,14 @@ impl<T: Transport> Radio<T> {
             is_silent: true,
             unanswered: None,
             question: exchange::Question::Model,
-            release_owed: false,
+            transmission: Transmission::Ended,
+            may_prepare_a_packet: false,
+            beacon: Beacon::Over,
+            beacon_by_ptt: BeaconByPtt::NotSeen,
+            to_put_back: ToPutBack::NOTHING,
+            has_failed: false,
             mcp_entry_reply: None,
+            mcp_entry: None,
             last_step: None,
             tuned_since: None,
             last_mcp_exchange: None,
@@ -543,8 +639,9 @@ impl<T: Transport> Radio<T> {
     /// reply that has begun to arrive by then is still read to its end. The first
     /// reply over Bluetooth gets at least [`BLUETOOTH_FIRST_REPLY_TIMEOUT`], the
     /// one to [`Self::set_bluetooth`] at least [`BLUETOOTH_WRITE_TIMEOUT`], and the
-    /// one to [`Self::receive`] at least [`RELEASE_TIMEOUT`]. The answers in
-    /// [programming mode](programming) have times of their own.
+    /// one to [`Self::receive`] at least [`RELEASE_TIMEOUT`]. [`Self::reset`] waits
+    /// at least [`RESET_TIMEOUT`]. The answers in [programming mode](programming)
+    /// have times of their own.
     pub const fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = Some(timeout);
     }
@@ -575,28 +672,68 @@ impl<T: Transport> Radio<T> {
         self.identity.as_ref()
     }
 
-    /// Close the connection. This does not leave programming mode.
+    /// [Finish](Self::finish) what earlier methods have left, and close the
+    /// connection. This does not leave programming mode, and it does not end a
+    /// transmission that [`Self::transmit`] has begun.
     ///
-    /// After a dropped [`Self::transmit_until`], this ends the transmission first.
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::finish`], and [`Error::Transport`] when
+    /// closing fails. The connection is gone after each of them.
+    pub async fn close(mut self) -> Result<(), Error> {
+        let left = self.finish().await;
+        let closed = self.transport.close().await.map_err(Error::Transport);
+        left.and(closed)
+    }
+
+    /// Do what earlier methods have left to the next one, when there is none.
+    ///
+    /// - This ends a transmission that a [dropped future](Self#dropped-futures) or
+    ///   an error has left without its end. One that [`Self::transmit`] has begun
+    ///   goes on.
+    /// - It waits for the end of a call with
+    ///   [D-STAR data](dstar_data::DataSession::send) and of an
+    ///   [APRS beacon](Self::send_aprs_beacon) that the radio still has to send.
+    /// - It puts back the control band and the display that a transmission has
+    ///   changed, if [`Self::receive`] could not. The radio refuses that while it
+    ///   transmits something else, so this can take up to 10 seconds.
+    ///
+    /// When nothing is left, this sends nothing. [`Self::close`] calls it. Call it
+    /// before [`Self::into_transport`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::ReleaseUnconfirmed`] when the radio does not confirm the
-    /// end of that transmission, and [`Error::Transport`] when closing fails. The
-    /// connection is gone after either.
-    pub async fn close(mut self) -> Result<(), Error> {
-        let released = if self.release_owed {
-            self.release(None).await
-        } else {
-            Ok(())
+    /// end of the transmission, [`Error::DataBlocked`] or [`Error::BeaconWaits`]
+    /// when the data or the beacon does not go out, [`ProtocolError::NotAvailable`]
+    /// when the radio still does not take the control band or the display, and the
+    /// [errors of every command](Self#errors).
+    pub async fn finish(&mut self) -> Result<(), Error> {
+        let is_over = match self.transmission {
+            Transmission::Ended => self.to_put_back == ToPutBack::NOTHING,
+            Transmission::Begun => true,
+            Transmission::EndOwed | Transmission::Data(_) => false,
         };
-        let closed = self.transport.close().await.map_err(Error::Transport);
-        released.and(closed)
+        if is_over && self.beacon == Beacon::Over {
+            return Ok(());
+        }
+        if self.protocol_state == ProtocolState::CatUncertain && self.unanswered.is_none() {
+            // The radio may answer again after a command that it has not answered.
+            let _model = self.read_model().await?;
+        }
+        let _outcome = self.await_data().await?;
+        let _is_out = self.await_beacon().await?;
+        if is_over {
+            return Ok(());
+        }
+        self.ready_but_lent().await?;
+        self.put_back_within(TRANSMISSION_LIMIT).await
     }
 
     /// Take the connection back, to use it for something else.
     ///
-    /// This sends nothing, and it does not leave programming mode.
+    /// This sends nothing, and it does not leave programming mode. What
+    /// [`Self::finish`] would do is forgotten.
     #[must_use]
     pub fn into_transport(self) -> T {
         self.transport
@@ -671,8 +808,8 @@ impl<T: Transport> Radio<T> {
     ///
     /// The radio refuses it ([`ProtocolError::NotAvailable`]) while the band is not
     /// in VFO mode, while it transmits, and for the band that single band display
-    /// hides ([`Self::set_band_display`]). DR is a tuning mode:
-    /// [`Self::set_tuning_mode`] with
+    /// hides ([`Self::set_band_display`]). [`Self::write_memory_channel`] changes a
+    /// stored channel. DR is a tuning mode: [`Self::set_tuning_mode`] with
     /// [`TuningMode::DStarRepeater`](crate::types::TuningMode::DStarRepeater).
     ///
     /// If `band` is the data band of the TNC, DV and AM turn APRS and KISS mode
@@ -794,20 +931,28 @@ impl<T: Transport> Radio<T> {
 
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let timeout = self.timeout();
-        tokio::time::timeout(timeout, self.transport.write(bytes))
+        let written = tokio::time::timeout(timeout, self.transport.write(bytes))
             .await
             .map_err(|_| Error::Timeout {
                 operation: TimeoutOperation::SerialWrite,
                 timeout,
-            })?
-            .map_err(Error::Transport)
+            })?;
+        written.map_err(|error| self.failed(error))
+    }
+
+    /// Note that the connection has failed with this `error`.
+    const fn failed(&mut self, error: TransportError) -> Error {
+        self.has_failed = true;
+        Error::Transport(error)
     }
 
     /// Check that the radio takes commands: that it has answered the last one, does
     /// not transmit for a dropped future, and is in normal operation.
     pub(crate) fn require_cat(&self) -> Result<(), Error> {
         self.require_normal_operation()?;
-        if self.protocol_state == ProtocolState::CatUncertain || self.release_owed {
+        if self.protocol_state == ProtocolState::CatUncertain
+            || self.transmission == Transmission::EndOwed
+        {
             return Err(McpError::RecoveryRequired.into());
         }
         Ok(())
@@ -853,6 +998,13 @@ impl<T: Transport> Radio<T> {
         self.protocol_state = ProtocolState::RecoveryRequired;
     }
 
+    /// Note that the radio has confirmed the end of programming mode. The
+    /// connection can fail from then on, and no session is
+    /// [lost](Self::has_lost_a_session).
+    pub(crate) fn mark_mcp_ended(&mut self) {
+        self.mcp_entry_reply = None;
+    }
+
     /// When the last exchange in programming mode was complete; now, when there
     /// was none.
     pub(crate) fn last_mcp_exchange(&self) -> tokio::time::Instant {
@@ -860,18 +1012,29 @@ impl<T: Transport> Radio<T> {
             .unwrap_or_else(tokio::time::Instant::now)
     }
 
-    /// Note that the radio has left programming mode or was reset, which ends this
-    /// connection.
+    /// Note that the radio has left programming mode or was reset. It starts again,
+    /// which ends this connection, and a transmission, too.
     pub(crate) const fn mark_retired(&mut self) {
         self.protocol_state = ProtocolState::Retired;
+        self.transmission = Transmission::Ended;
+        self.beacon = Beacon::Over;
+        self.to_put_back = ToPutBack::NOTHING;
     }
 
     pub(crate) const fn mcp_ready(&self) -> bool {
         matches!(self.protocol_state, ProtocolState::McpReady)
     }
 
+    /// Note that the radio has just entered programming mode, with this `reply`.
     pub(crate) fn record_mcp_entry_reply(&mut self, reply: Vec<u8>) {
         self.mcp_entry_reply = Some(reply);
+        self.mcp_entry = Some(tokio::time::Instant::now());
+    }
+
+    /// How long ago the radio entered programming mode.
+    pub(crate) fn time_in_mcp(&self) -> Duration {
+        self.mcp_entry
+            .map_or(Duration::ZERO, |entry| entry.elapsed())
     }
 
     pub(crate) fn mcp_entry_reply(&self) -> Option<&[u8]> {

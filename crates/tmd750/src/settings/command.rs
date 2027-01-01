@@ -5,17 +5,17 @@ use kenwood_transport::Transport;
 
 use super::Setting;
 use super::change::{Change, Effect};
-use super::plan::{PlanError, check};
+use super::plan::{PlanError, check, follow_display};
 use super::report::ChangeReport;
-use super::rules::NO_GPS_SENTENCE;
+use super::rules::{BAND_ROLES, HIDDEN_PTT_BAND, NO_GPS_SENTENCE};
 use super::value::Value;
 use super::view::Difference;
 use crate::error::{Error, ProtocolError, debug_is_message};
-use crate::radio::Radio;
+use crate::radio::{Radio, ToPutBack};
 use crate::types::{
-    AmHighCut, AprsCallsign, Band, BeaconMethod, DstarCallsignEntry, DstarCallsignText, DstarSlot,
-    GpsSettings, MyPositionSelection, NmeaSentences, PacketDataRate, SelectableVoxMode, VoxDelay,
-    VoxGain,
+    AmHighCut, AprsCallsign, Band, BandControl, BandDisplay, BeaconMethod, DstarCallsignEntry,
+    DstarCallsignText, DstarSlot, DvGatewayMode, GpsSettings, MyPositionSelection, NmeaSentences,
+    PacketDataRate, SelectableVoxMode, VoxDelay, VoxGain,
 };
 
 #[cfg(test)]
@@ -24,6 +24,7 @@ mod tests;
 /// A command that carries one setting or a few.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
+    BandControl,
     AmHighCut,
     Vox,
     VoxGain,
@@ -43,7 +44,8 @@ enum Command {
 }
 
 impl Command {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
+        Self::BandControl,
         Self::AmHighCut,
         Self::Vox,
         Self::VoxGain,
@@ -69,6 +71,7 @@ impl Command {
     /// The settings it carries, in the order of its values.
     const fn settings(self) -> &'static [Setting] {
         match self {
+            Self::BandControl => &[Setting::ControlBand, Setting::PttBand],
             Self::AmHighCut => &[Setting::AmHighCut],
             Self::Vox => &[Setting::Vox],
             Self::VoxGain => &[Setting::VoxGain],
@@ -152,11 +155,11 @@ pub enum CommandError {
         /// The setting.
         setting: Setting,
     },
-    /// The changes are refused. Nothing was sent.
+    /// The changes are refused. Nothing was changed.
     #[error(transparent)]
     Plan(#[from] PlanError),
-    /// The radio could not be read, or this library does not write to it.
-    /// Nothing was changed.
+    /// The radio could not be read, it refused the first change, or this library
+    /// does not write to it. Nothing was changed.
     #[error(transparent)]
     Radio(#[from] Error),
     /// A command failed after changes had begun.
@@ -223,26 +226,34 @@ impl<T: Transport> Radio<T> {
     /// [`CommandError::Interrupted`]. [`Transport::uses_bluetooth`] says whether a
     /// connection is one over Bluetooth.
     ///
+    /// While the display shows one band, that band has to keep both roles. So
+    /// change [`Setting::ControlBand`] and [`Setting::PttBand`] together, and
+    /// neither of them in Direct Mode and Terminal Mode: see
+    /// [`Self::set_band_control`].
+    ///
+    /// The radio can name another PTT band than it has: see
+    /// [`Self::get_band_control`]. So [`Setting::PttBand`] goes out also when it
+    /// names that band already, and the report then shows no change. A change of
+    /// [`Setting::ControlBand`] alone makes the band that it names the PTT band.
+    ///
     /// # Errors
     ///
     /// Returns [`CommandError::NoCommand`], [`CommandError::NamedProfile`] or
-    /// [`CommandError::Plan`] before anything is sent, [`CommandError::Radio`]
-    /// when the old values cannot be read or the radio is none of
-    /// [`WRITE_TARGETS`](crate::radio::WRITE_TARGETS), and
-    /// [`CommandError::Interrupted`] when a change fails; the changes before it
-    /// stay made.
+    /// [`CommandError::Plan`] before anything is changed, and
+    /// [`CommandError::Radio`] when the old values cannot be read, the radio
+    /// refuses the first change or is none of
+    /// [`WRITE_TARGETS`](crate::radio::WRITE_TARGETS). It returns
+    /// [`CommandError::Interrupted`] when a change fails in another way or later;
+    /// the changes before it stay made.
     pub async fn set_settings(
         &mut self,
         changes: impl IntoIterator<Item = Change>,
     ) -> Result<ChangeReport, CommandError> {
-        let changes: Vec<Change> = changes.into_iter().collect();
+        let mut changes: Vec<Change> = changes.into_iter().collect();
         check(&changes)?;
         if self.is_over_bluetooth() {
             check_bluetooth(&changes)?;
         }
-        let mut exchanges: Vec<Exchange> = Vec::new();
-        let mut differences = Vec::new();
-        let mut undo = Vec::new();
         for change in &changes {
             let setting = change.setting();
             if change.profile().is_some() {
@@ -250,6 +261,18 @@ impl<T: Transport> Radio<T> {
             }
             let _command = Command::of(setting).ok_or(CommandError::NoCommand { setting })?;
         }
+        let takes_a_role_back =
+            |change: &Change| change.is_undo() && BAND_ROLES.contains(&change.setting());
+        if changes.iter().any(takes_a_role_back)
+            && self.get_band_display().await? == BandDisplay::Single
+        {
+            let held = self.get_band_control().await?;
+            let held = [held.control, held.ptt].map(|band| vec![stored_band(band)]);
+            follow_display(&mut changes, held, |_change| true);
+        }
+        let mut exchanges: Vec<Exchange> = Vec::new();
+        let mut differences = Vec::new();
+        let mut undo = Vec::new();
         for change in &changes {
             let setting = change.setting();
             let Some((command, place)) = Command::of(setting) else {
@@ -280,32 +303,36 @@ impl<T: Transport> Radio<T> {
                 );
             }
         }
-        for exchange in &exchanges {
-            if exchange.command == Command::GpsSentences
-                && !exchange.after.contains(&DecodedFieldValue::Bool(true))
-            {
-                return Err(PlanError::Rule {
-                    setting: Setting::GpsSentenceGga,
-                    profile: None,
-                    condition: NO_GPS_SENTENCE,
-                }
-                .into());
-            }
-        }
-        exchanges.retain(|exchange| exchange.after != exchange.before);
+        let sets_ptt_band = changes
+            .iter()
+            .any(|change| change.setting() == Setting::PttBand);
+        exchanges.retain(|exchange| {
+            exchange.after != exchange.before
+                || (sets_ptt_band && exchange.command == Command::BandControl)
+        });
+        self.check_rules(&changes, &exchanges).await?;
         // Turning Bluetooth off can end the connection that carries the others.
         exchanges.sort_by_key(|exchange| exchange.command == Command::Bluetooth);
         if !exchanges.is_empty() {
             self.require_write_target().await?;
         }
-        for exchange in exchanges {
+        for (made, exchange) in exchanges.into_iter().enumerate() {
             if let Err(source) = self.write_command(exchange.command, &exchange.after).await {
-                let is_refusal = matches!(
-                    source,
-                    Error::Protocol(
-                        ProtocolError::Rejected { .. } | ProtocolError::NotAvailable { .. }
-                    )
-                );
+                // A new PTT band can take several changes, and the radio can refuse the
+                // later ones.
+                let has_begun = exchange.command == Command::BandControl
+                    && self.left_over() != ToPutBack::NOTHING;
+                let is_refusal = !has_begun
+                    && matches!(
+                        source,
+                        Error::BandHidden { .. }
+                            | Error::Protocol(
+                                ProtocolError::Rejected { .. } | ProtocolError::NotAvailable { .. }
+                            )
+                    );
+                if is_refusal && made == 0 {
+                    return Err(source.into());
+                }
                 let settings = exchange.command.settings();
                 differences.retain(|change| !is_refusal && settings.contains(&change.setting()));
                 return Err(CommandError::Interrupted {
@@ -318,10 +345,65 @@ impl<T: Transport> Radio<T> {
         Ok(ChangeReport::new(differences, undo, None))
     }
 
+    /// Refuse `exchanges` when their settings do not fit together afterwards.
+    async fn check_rules(
+        &mut self,
+        changes: &[Change],
+        exchanges: &[Exchange],
+    ) -> Result<(), CommandError> {
+        for exchange in exchanges {
+            let condition = match (exchange.command, exchange.after.as_slice()) {
+                (Command::GpsSentences, sentences)
+                    if !sentences.contains(&DecodedFieldValue::Bool(true)) =>
+                {
+                    NO_GPS_SENTENCE
+                }
+                (Command::BandControl, [control, ptt])
+                    if control != ptt && self.get_band_display().await? == BandDisplay::Single =>
+                {
+                    HIDDEN_PTT_BAND
+                }
+                _ => continue,
+            };
+            let carried = exchange.command.settings();
+            let mut settings = changes.iter().map(Change::setting);
+            if let Some(setting) = settings.find(|setting| carried.contains(setting)) {
+                return Err(PlanError::Rule {
+                    setting,
+                    profile: None,
+                    condition,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `changes` show the other band in place of the only one, while Direct
+    /// Mode or Terminal Mode is on. The radio may refuse the command that takes
+    /// this back, and becomes a modem or none at its next start.
+    pub(crate) async fn show_the_other_band_of_the_gateway(
+        &mut self,
+        changes: &[Change],
+    ) -> Result<bool, Error> {
+        let is_control_band = |change: &&Change| change.setting() == Setting::ControlBand;
+        let Some(change) = changes.iter().find(is_control_band) else {
+            return Ok(false);
+        };
+        let wanted = Band::try_from(number(&change.stored))?;
+        Ok(self.get_band_control().await?.control != wanted
+            && self.get_band_display().await? == BandDisplay::Single
+            && self.get_dv_gateway_mode().await? != DvGatewayMode::Off)
+    }
+
     /// The stored form of the values that `command` reads.
     async fn read_command(&mut self, command: Command) -> Result<Vec<DecodedFieldValue>, Error> {
         let code = |code: u8| vec![DecodedFieldValue::Unsigned(u64::from(code))];
         Ok(match command {
+            Command::BandControl => {
+                let roles = self.get_band_control().await?;
+                [roles.control, roles.ptt].map(stored_band).to_vec()
+            }
             Command::AmHighCut => code(self.get_am_high_cut().await?.as_raw()),
             Command::Vox => code(self.get_vox().await?.into()),
             Command::VoxGain => code(self.get_vox_gain().await?.as_raw()),
@@ -371,6 +453,14 @@ impl<T: Transport> Radio<T> {
         values: &[DecodedFieldValue],
     ) -> Result<(), Error> {
         match command {
+            Command::BandControl => {
+                let [control, ptt] = numbers(values);
+                let roles = BandControl {
+                    control: Band::try_from(control)?,
+                    ptt: Band::try_from(ptt)?,
+                };
+                self.set_band_control(roles).await
+            }
             Command::AmHighCut => {
                 let cut = AmHighCut::try_from(number(values))?;
                 self.set_am_high_cut(cut).await
@@ -474,13 +564,26 @@ fn shown(setting: Setting, values: &[DecodedFieldValue], place: usize) -> Value 
     setting.spec().kind.show(stored, None)
 }
 
+/// The stored form of a control band or PTT band.
+fn stored_band(band: Band) -> DecodedFieldValue {
+    DecodedFieldValue::Unsigned(u64::from(u8::from(band)))
+}
+
 /// The code of a command that carries one.
 fn number(values: &[DecodedFieldValue]) -> u8 {
-    match values {
-        [DecodedFieldValue::Unsigned(code)] => u8::try_from(*code).ok(),
-        _ => None,
-    }
-    .unwrap_or_else(|| unreachable!("the command carries one code"))
+    let [code] = numbers(values);
+    code
+}
+
+/// The codes of a command that carries `COUNT` of them.
+fn numbers<const COUNT: usize>(values: &[DecodedFieldValue]) -> [u8; COUNT] {
+    std::array::from_fn(|place| {
+        match values.get(place) {
+            Some(DecodedFieldValue::Unsigned(code)) => u8::try_from(*code).ok(),
+            _ => None,
+        }
+        .unwrap_or_else(|| unreachable!("the command carries a code"))
+    })
 }
 
 /// The flags of a command that carries `COUNT` of them.

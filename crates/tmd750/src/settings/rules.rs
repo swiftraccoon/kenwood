@@ -6,6 +6,12 @@ use crate::types::Profile;
 
 pub(super) const NO_GPS_SENTENCE: &str = "at least one sentence of Menu 405 has to be on";
 
+pub(super) const HIDDEN_PTT_BAND: &str =
+    "the PTT band has to be the control band while the display shows one band";
+
+/// The settings that say which band has which role.
+pub(super) const BAND_ROLES: [Setting; 2] = [Setting::ControlBand, Setting::PttBand];
+
 /// The sentences of Menu 405.
 const GPS_SENTENCES: [Setting; 6] = [
     Setting::GpsSentenceGga,
@@ -107,6 +113,12 @@ pub(super) const RULES: &[Rule] = &[
         depends_on: &[],
         condition: "at least one frequency range of band B has to be on",
         holds: |settings, profile| count_on(settings, &BAND_B, profile) >= 1,
+    },
+    Rule {
+        settings: &BAND_ROLES,
+        depends_on: &[],
+        condition: HIDDEN_PTT_BAND,
+        holds: |settings, profile| !settings.hides_ptt_band(profile),
     },
     Rule {
         settings: &[Setting::WxAlert, Setting::PriorityScan],

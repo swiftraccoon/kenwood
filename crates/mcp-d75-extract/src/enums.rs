@@ -68,8 +68,8 @@ pub(crate) fn parse_enum_definitions(
     Ok(definitions)
 }
 
-/// Enums of a menu, by declaring class and name, each with the settings that use
-/// it. An enum that only lists use has none.
+/// Enums of a menu, by declaring class and name, each with the settings that
+/// use it. An enum that only lists use has none.
 fn used_enum_types(menu: &Menu) -> Result<BTreeMap<(String, String), Vec<String>>> {
     let mut used: BTreeMap<_, Vec<String>> = BTreeMap::new();
     let mut note = |qualified: &str, setting: Option<String>| -> Result<()> {
@@ -125,8 +125,8 @@ fn label_choices(options: &mut [EnumOption], setting: &str, labels: &[&str]) -> 
 /// Attach each menu's enum catalogs.
 ///
 /// Enum-valued codecs already carry their qualified `enum_type`; this pass
-/// reads the definitions from the declaring classes and joins the labels, those of
-/// the combo boxes or [`ModelSpec::choice_labels`].
+/// reads the definitions from the declaring classes and joins the labels, those
+/// of the combo boxes or [`ModelSpec::choice_labels`].
 pub(crate) fn attach_enum_catalogs(
     patterns: &Patterns,
     index: &ClassIndex,

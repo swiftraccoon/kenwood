@@ -165,6 +165,9 @@ impl fmt::Debug for PairedDevice {
 /// connect to a device again is in another place, which this list does not
 /// change.
 ///
+/// Change the list while no device can connect. When one does, the operation
+/// panel may store the list as it was once more. Nobody tried that on a radio.
+///
 /// # Stored format
 ///
 /// Ten slots of 36 bytes from `0x51200` on:
@@ -185,6 +188,8 @@ impl fmt::Debug for PairedDevice {
 /// With firmware 1.02, the ten bytes after the address of a paired computer
 /// were `00 00 30 01 0e 00 00 00 00 00`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[doc(alias = "PIN Code")]
+#[doc(alias = "Passkey")]
 pub struct PairedDeviceList {
     devices: Vec<PairedDevice>,
 }

@@ -36,14 +36,15 @@
 //! state that it has in the radio, and becomes
 //! [`MessageState::NotAcknowledged`] when the list there does not have it.
 //!
-//! The settings of the operating modes ([`MenuWritePolicy::OperatingMode`])
-//! keep the value that the radio has, unless [`OperatingModes::Restore`] asks
-//! for them. They decide which profile is in use, what the radio transmits by
-//! itself, how it connects to other devices and when it turns itself off. Any
-//! other setting keeps its value as well when the saved one
-//! [needs a permission](crate::settings#values-that-need-a-permission). So a
-//! backup that was made in APRS mode turns on neither this mode nor the
-//! beacons, and a file from somebody else cannot hide commands for the
+//! Some settings keep the value that the radio has, unless
+//! [`OperatingModes::Restore`] asks for them: those that decide which profile
+//! is in use, what the radio transmits by itself, how it connects to other
+//! devices and when it turns itself off. [`Setting::is_kept_by_restore`] tells
+//! which they are. Any other setting keeps its value as well when the saved one
+//! [needs a permission](crate::settings#values-that-need-a-permission), or is
+//! an unknown text of a setting that has texts which need one. So a backup that
+//! was made in APRS mode does not turn this mode on, one from before does not
+//! turn it off, and a file from somebody else cannot hide commands for the
 //! operation panel in an address.
 //!
 //! These always stay as they are in the radio:
@@ -54,23 +55,38 @@
 //!   In it the radio transmits what a computer writes to the port of Menu 985.
 //! - Whether the radio starts as a cross-band repeater or for wireless remote
 //!   control. It does not enter programming mode then.
+//! - The type of the radio. This crate writes only to those that it knows.
+//! - A setting for which the backup or the file has a number that is no value
+//!   of it. A file has no checksum, so a damaged one can hold one, and a
+//!   command that reads it fails.
+//! - The control band, the PTT band and whether the display shows one band or
+//!   both, in a profile for which one of the three is damaged in this way, or
+//!   for which the display would hide the PTT band. The radio stops answering
+//!   when it is to transmit there. They also stay while Direct Mode or Terminal
+//!   Mode (Menu 650) does, which needs band A. The display is no setting, so
+//!   [`RestorePlan::kept_displays`] tells where it stays.
+//! - A key lock that is neither on nor off in a backup. A radio that finds such
+//!   a byte when it starts resets PM 1 to PM 5. In a file it counts as off,
+//!   because Kenwood's program does not store the key lock.
+//! - Which item of the menu was selected last in each profile. For one of the
+//!   numbers there, the radio makes a partial reset when it starts.
 //!
 //! The target points of the navigation stay, too, unless the positions are
 //! restored with them ([`MemoryPart::PositionMemory`]): a target point is the
 //! place of a position in that memory.
 //!
+//! [`Configuration`]: super::Configuration
 //! [`McpSession::compare_exchange_pages`]: crate::radio::programming::McpSession::compare_exchange_pages
 //! [`MessageState::NotAcknowledged`]: super::aprs_messages::MessageState::NotAcknowledged
 //! [`MessageState::Sending`]: super::aprs_messages::MessageState::Sending
+//! [`Setting::is_kept_by_restore`]: crate::Setting::is_kept_by_restore
 //! [`TmD750::restore`]: crate::TmD750::restore
 //! [`TmD750::restore_with`]: crate::TmD750::restore_with
 
 use super::aprs_messages::AprsMessages;
+use super::configuration::{FIXED_BYTES, last_menu_item};
 use super::position::PositionMemory;
-use super::{
-    AccessPointError, AccessPointList, Configuration, ConfigurationError, MemoryPart, MenuFieldId,
-    MenuWritePolicy, NotRead,
-};
+use super::{AccessPointError, AccessPointList, ConfigurationError, MemoryPart, NotRead};
 use crate::protocol::mcp::regions::menu_regions;
 use crate::radio::programming::PageReplacement;
 use crate::settings::{Difference, Settings};
@@ -80,17 +96,18 @@ use crate::types::{Profile, Region};
 #[path = "restore_tests.rs"]
 mod tests;
 
-/// What always stays as it is in the radio: the D-STAR data mode, the list of
-/// the voice messages, and the byte for a special way to start. The other such
-/// byte, 6, is in no region that is restored.
-const OWN_BYTES: [Region; 3] = [
+/// What always stays as it is in the radio besides the [`FIXED_BYTES`] and the
+/// [`last_menu_item`]: the D-STAR data mode and the list of the voice messages.
+/// Another byte for a special way to start, 6, is in no region that is
+/// restored.
+const OWN_BYTES: [Region; 2] = [
     Region::const_new(0x1A22, 0x1A23),
     Region::const_new(0x4_CE00, 0x4_CE80),
-    Region::const_new(0x4_F002, 0x4_F003),
 ];
 
-/// What a restore does with the settings of the operating modes, and with the
-/// others whose saved value needs a permission.
+/// What a restore does with the settings that it
+/// [keeps](crate::Setting::is_kept_by_restore), and with the others whose saved
+/// value needs a permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OperatingModes {
     /// They keep the value that the radio has.
@@ -107,6 +124,7 @@ pub enum OperatingModes {
 pub struct RestorePlan {
     replacements: Vec<PageReplacement>,
     kept: Vec<Difference>,
+    kept_displays: Vec<Profile>,
 }
 
 impl RestorePlan {
@@ -133,10 +151,7 @@ impl RestorePlan {
     ) -> Result<Self, RestoreError> {
         let radio = current.configuration();
         radio.check_same(saved.configuration())?;
-        let wanted = match modes {
-            OperatingModes::Keep => &current.hold_back(saved),
-            OperatingModes::Restore => saved.configuration(),
-        };
+        let wanted = current.hold_back(saved, modes);
         let mut regions = menu_regions();
         wanted.require(&regions).map_err(RestoreError::Incomplete)?;
         for part in parts.iter().copied() {
@@ -153,7 +168,8 @@ impl RestorePlan {
                 .map_err(RestoreError::RadioNotRead)?;
             place.copy_from_slice(wanted.bytes(region).map_err(RestoreError::Incomplete)?);
         }
-        let mut kept_regions = OWN_BYTES.to_vec();
+        let mut kept_regions = [OWN_BYTES, FIXED_BYTES].concat();
+        kept_regions.extend(Profile::ALL.map(last_menu_item));
         if !parts.contains(&MemoryPart::PositionMemory) {
             kept_regions.extend(PositionMemory::target_regions());
         }
@@ -167,16 +183,18 @@ impl RestorePlan {
         if parts.contains(&MemoryPart::ReceivedLists) {
             AprsMessages::stop_sending(&mut restored, radio).map_err(RestoreError::RadioNotRead)?;
         }
-        if modes == OperatingModes::Keep {
-            keep_operating_modes(radio, &mut restored).map_err(RestoreError::RadioNotRead)?;
-        }
         AccessPointList::check_new_passwords(radio, &restored)?;
         let replacements = radio.replacements(&restored)?;
-        let kept = current.with_pages(&replacements).differences(saved);
-        Ok(Self { replacements, kept })
+        let after = current.with_pages(&replacements);
+        Ok(Self {
+            replacements,
+            kept: after.differences(saved),
+            kept_displays: after.other_displays(saved),
+        })
     }
 
-    /// The pages to write, in the order of [`Configuration::replacements`].
+    /// The pages to write, in the order of
+    /// [`Configuration::replacements`](super::Configuration::replacements).
     #[must_use]
     pub fn replacements(&self) -> &[PageReplacement] {
         &self.replacements
@@ -189,36 +207,13 @@ impl RestorePlan {
     pub fn kept(&self) -> &[Difference] {
         &self.kept
     }
-}
 
-/// Give the settings of the operating modes in `restored` the values that they
-/// have in `current`.
-fn keep_operating_modes(
-    current: &Configuration,
-    restored: &mut Configuration,
-) -> Result<(), NotRead> {
-    for field in MenuFieldId::ALL {
-        if field.field().write_policy() != MenuWritePolicy::OperatingMode {
-            continue;
-        }
-        let descriptor = &field.field().descriptor;
-        let mask = descriptor.mask();
-        let profiles: &[Option<Profile>] = if descriptor.is_per_profile() {
-            &Profile::ALL.map(Some)
-        } else {
-            &[None]
-        };
-        for profile in profiles.iter().copied() {
-            let place = descriptor
-                .region(profile)
-                .unwrap_or_else(|_| unreachable!("a field has a place in each of its profiles"));
-            let bytes = restored.bytes_mut(place)?.iter_mut();
-            for (byte, held) in bytes.zip(current.bytes(place)?) {
-                *byte = (*byte & !mask) | (held & mask);
-            }
-        }
+    /// The profiles whose display goes on showing both bands, or one, although it
+    /// is not so in the saved configuration.
+    #[must_use]
+    pub fn kept_displays(&self) -> &[Profile] {
+        &self.kept_displays
     }
-    Ok(())
 }
 
 /// Why a configuration cannot be restored.

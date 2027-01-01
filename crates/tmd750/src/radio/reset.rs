@@ -10,6 +10,9 @@ use super::{Radio, value_in};
 #[cfg(test)]
 mod tests;
 
+/// How often a reset is sent to a radio that answers and ignores it.
+const TRIES: usize = 3;
+
 impl<T: Transport> Radio<T> {
     /// Put the radio back to its defaults (`SR`). It starts again.
     ///
@@ -18,49 +21,63 @@ impl<T: Transport> Radio<T> {
     /// [`TmD750::reset`](crate::TmD750::reset) does so, and waits for the radio
     /// afterwards.
     ///
-    /// The radio gives no reply. Both USB ports disappear at once and are back
-    /// within seconds, and `Ok` means that this connection has ended that way. A
-    /// computer can take many seconds to notice that a radio has left a Bluetooth
-    /// connection, so this sends an `ID` there when nothing has come. `Ok` then
-    /// means that the radio did not answer that either.
+    /// The radio gives no reply. Both USB ports go away within two seconds and come
+    /// back while the radio starts, and `Ok` means that this connection has ended
+    /// that way.
+    ///
+    /// When it has not, this sends an `ID`. A radio that answers it has ignored the
+    /// reset, and gets it again. At the USB port of its main unit it ignores one in
+    /// the first half second after a start. A computer can take many seconds to
+    /// notice that a radio has left a Bluetooth connection, so there no answer to
+    /// the `ID` means that it has.
     ///
     /// Close the connection, open a new one when the radio is back, and call
     /// [`Self::identify`] to see that it has started. A partial and a full reset
     /// make the radio forget the devices that are paired with it.
     ///
-    /// Only [`ResetKind::Vfo`] was tried on a radio, over USB.
+    /// Only [`ResetKind::Vfo`] was tried on a radio, over USB and over Bluetooth.
     ///
     /// # Errors
     ///
-    /// After [`ProtocolError::Rejected`] or [`ProtocolError::NotAvailable`] nothing
-    /// was reset. After an [`Error::Timeout`], the connection stayed open without a
-    /// reply, and the radio may have been reset. See also the [errors of every
-    /// command](Self#errors).
+    /// After [`ProtocolError::Rejected`], [`ProtocolError::NotAvailable`] or
+    /// [`Error::ResetIgnored`] nothing was reset. After an [`Error::Timeout`] the
+    /// radio answers nothing on a connection that is still open, and it may have
+    /// been reset. See also the [errors of every command](Self#errors).
     ///
     /// [`ProtocolError::Rejected`]: crate::error::ProtocolError::Rejected
     /// [`ProtocolError::NotAvailable`]: crate::error::ProtocolError::NotAvailable
     pub async fn reset(&mut self, kind: ResetKind) -> Result<(), Error> {
         self.require_write_target().await?;
         self.ready().await?;
-        let reply = self.exchange(&Command::Reset { kind }).await;
-        let has_left = match &reply {
-            Err(Error::Transport(TransportError::Read(_) | TransportError::Disconnected(_))) => {
-                true
+        for _ in 0..TRIES {
+            if self.send_reset(kind).await? {
+                self.mark_retired();
+                return Ok(());
             }
-            Err(Error::Timeout {
+            tracing::debug!("the radio has ignored the reset");
+        }
+        Err(Error::ResetIgnored)
+    }
+
+    /// Send the reset once. Returns whether the radio has left the connection.
+    async fn send_reset(&mut self, kind: ResetKind) -> Result<bool, Error> {
+        let error = match self.exchange(&Command::Reset { kind }).await {
+            // The only replies are the two refusals.
+            Ok(reply) => return value_in(&reply, CommandName::Sr, |_| None),
+            Err(error) => error,
+        };
+        match error {
+            Error::Transport(TransportError::Read(_) | TransportError::Disconnected(_)) => Ok(true),
+            Error::Timeout {
                 operation: TimeoutOperation::Command(_),
                 ..
-            }) if self.is_over_bluetooth() => matches!(
-                self.read_model().await,
-                Err(Error::Timeout { .. } | Error::Transport(_))
-            ),
-            _ => false,
-        };
-        if has_left {
-            self.mark_retired();
-            return Ok(());
+            } => match self.read_model().await {
+                Ok(_model) => Ok(false),
+                Err(Error::Transport(_)) => Ok(true),
+                Err(Error::Timeout { .. }) if self.is_over_bluetooth() => Ok(true),
+                Err(_) => Err(error),
+            },
+            _ => Err(error),
         }
-        // The only replies are the two refusals.
-        value_in(&reply?, CommandName::Sr, |_| None)
     }
 }

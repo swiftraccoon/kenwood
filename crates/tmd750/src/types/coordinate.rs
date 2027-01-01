@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use nmea_codec::Position;
+use nmea_codec::{GridLocator, Position};
 
 use crate::error::{SettingName, ValidationError};
 
@@ -406,6 +406,22 @@ impl Place {
             longitude: Longitude::from_degrees(longitude)?,
         })
     }
+
+    /// The grid square that the place is in, by the Maidenhead locator system,
+    /// which the radio calls `Maidenhead Grid` in Menu 974.
+    ///
+    /// ```
+    /// use kenwood_tmd750::types::Place;
+    ///
+    /// let place = Place::from_degrees(41.7147, -72.7272)?;
+    /// assert_eq!(place.grid_locator().as_str(), "FN31PR");
+    /// assert_eq!(place.grid_locator().square(), "FN31");
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
+    /// ```
+    #[must_use]
+    pub fn grid_locator(self) -> GridLocator {
+        Position::from(self).grid_locator()
+    }
 }
 
 impl fmt::Display for Place {
@@ -481,6 +497,51 @@ mod tests {
             longitude: Longitude::new(LongitudeHemisphere::West, Coordinate::new(179, 59, 9999)?)?,
         };
         assert_eq!(Position::from(edge).to_string(), "-89.999998, -179.999998");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_place_on_a_border_is_in_the_grid_square_north_or_east_of_it() -> TestResult {
+        let place = |latitude, longitude| -> Result<Place, ValidationError> {
+            let (north, east) = (LatitudeHemisphere::North, LongitudeHemisphere::East);
+            Ok(Place {
+                latitude: Latitude::new(north, latitude)?,
+                longitude: Longitude::new(east, longitude)?,
+            })
+        };
+        let letters = ('A'..='X').zip(0..24_u16);
+        for (letter, part) in letters {
+            // A subsquare is 2.5 minutes high and 5 minutes wide.
+            let (north, east) = (25_000 * u32::from(part), 50_000 * u32::from(part));
+            let angle = |units: u32| -> Result<Coordinate, Box<dyn std::error::Error>> {
+                Ok(Coordinate::new(
+                    50 + u8::try_from(units / 600_000)?,
+                    u8::try_from(units / 10_000 % 60)?,
+                    u16::try_from(units % 10_000)?,
+                )?)
+            };
+            let border = place(angle(north)?, angle(east)?)?;
+            let locator = border.grid_locator().to_string();
+            assert_eq!(locator, format!("LO50{letter}{letter}"), "{border}");
+            let last = place(angle(north + 24_999)?, angle(east + 49_999)?)?;
+            assert_eq!(last.grid_locator().as_str(), locator, "{last}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_poles_and_the_180th_meridian_have_a_grid_square() -> TestResult {
+        for (latitude, longitude, locator) in [
+            (90.0, 0.0, "JR09AX"),
+            (-90.0, 0.0, "JA00AA"),
+            (0.0, 180.0, "AJ00AA"),
+            (0.0, -180.0, "AJ00AA"),
+            (0.0, -179.999_998, "AJ00AA"),
+            (0.0, 179.999_998, "RJ90XA"),
+        ] {
+            let place = Place::from_degrees(latitude, longitude)?;
+            assert_eq!(place.grid_locator().as_str(), locator, "{place}");
+        }
         Ok(())
     }
 

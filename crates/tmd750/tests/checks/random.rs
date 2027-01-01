@@ -4,6 +4,7 @@
 use std::fmt::Debug;
 
 use kenwood_tmd750::error::ProtocolError;
+use kenwood_tmd750::memory::vfo::VfoBand;
 use kenwood_tmd750::status::BandStatus;
 use kenwood_tmd750::types::{
     Band, BandControl, BandDisplay, ChannelTone, ChannelTransmit, CurrentMemorySelector, DcsCode,
@@ -215,8 +216,7 @@ impl Call {
     /// Whether the documentation says that this call can be refused in this
     /// state.
     fn may_be_refused(self, before: &Status) -> bool {
-        let is_hidden =
-            |band| before.display() == BandDisplay::Single && before.control_band() != band;
+        let is_hidden = |band| is_hidden(before, band);
         let is_on_a_vfo = |band| !is_hidden(band) && before.band(band).tuning() == TuningMode::Vfo;
         match self {
             Self::Frequency(band, frequency) | Self::Tune(band, Tuning { frequency, .. }) => {
@@ -256,16 +256,50 @@ impl Call {
                 let mode = before.band(band).mode();
                 is_hidden(band) || !matches!(mode, OperatingMode::Fm | OperatingMode::Nfm)
             }
-            Self::Roles(_)
-            | Self::Display(_)
-            | Self::Power(..)
-            | Self::Squelch(..)
-            | Self::Volume(..) => false,
+            Self::Roles(roles) => {
+                before.display() == BandDisplay::Single && roles.ptt != roles.control
+            }
+            Self::Display(_) | Self::Power(..) | Self::Squelch(..) | Self::Volume(..) => false,
+        }
+    }
+
+    /// Whether the documentation gives this error for a refusal in this state.
+    /// The error of refused roles or of a refused TNC mode names the reason.
+    fn can_end_with(self, error: &Error, before: &Status) -> bool {
+        match (self, error) {
+            (Self::Roles(roles), Error::BandHidden { band: named }) => {
+                *named == roles.ptt && self.may_be_refused(before)
+            }
+            (Self::Tnc(band, _), Error::BandHidden { band: named }) => {
+                *named == band && is_hidden(before, band)
+            }
+            (Self::Tnc(band, _), Error::TncNeedsFm { band: named }) => {
+                *named == band && !is_hidden(before, band) && self.may_be_refused(before)
+            }
+            (Self::Roles(_) | Self::Tnc(..), _) => false,
+            (
+                Self::Transmit(band, _) | Self::Tone(band, _) | Self::Reverse(band, _),
+                Error::NotInVfoMode { band: named, mode },
+            ) => {
+                let is_in = before.band(band).tuning();
+                *named == band && *mode == is_in && is_in != TuningMode::Vfo
+            }
+            (Self::Reverse(band, _), error) if keeps_from_reverse(error, before.band(band)) => true,
+            (
+                _,
+                Error::Protocol(ProtocolError::NotAvailable { .. })
+                | Error::NotReceived { .. }
+                | Error::ChannelEmpty { .. }
+                | Error::ChannelInUse { .. }
+                | Error::NotControlBand { .. },
+            ) => self.may_be_refused(before),
+            _ => false,
         }
     }
 
     /// Whether the radio is as this call leaves it.
-    fn is_done(self, after: &Status) -> bool {
+    fn is_done(self, before: &Status, after: &Status) -> bool {
+        let details_before = |band| before.band(band).details().clone();
         let details = |band| after.band(band).details().clone();
         match self {
             Self::Frequency(band, frequency) => {
@@ -276,7 +310,6 @@ impl Call {
                 let mut wanted = details(band);
                 wanted.receive_frequency = tuning.frequency;
                 wanted.mode = tuning.mode.into();
-                wanted.reverse = false;
                 wanted.set_transmit(tuning.transmit);
                 wanted.set_tone(tuning.tone);
                 wanted == details(band) && after.band(band).tuning() == TuningMode::Vfo
@@ -288,16 +321,19 @@ impl Call {
                 after.band(band).channel() == Some(CurrentMemorySelector::Address(channel))
             }
             Self::Transmit(band, transmit) => {
-                let mut wanted = details(band);
+                let mut wanted = details_before(band);
                 wanted.set_transmit(transmit);
                 wanted == details(band)
             }
             Self::Tone(band, tone) => {
-                let mut wanted = details(band);
+                let mut wanted = details_before(band);
                 wanted.set_tone(tone);
                 wanted == details(band)
             }
-            Self::Reverse(band, is_on) => details(band).reverse == is_on,
+            Self::Reverse(band, is_on) => {
+                let mut wanted = details_before(band);
+                wanted.set_reverse(is_on).is_ok() && wanted == details(band)
+            }
             Self::Roles(roles) => {
                 after.control_band() == roles.control && after.ptt_band() == roles.ptt
             }
@@ -342,7 +378,7 @@ impl Call {
             return Some("nothing explains the volume");
         }
         let is_refused = match outcome {
-            Ok(()) if self.is_done(after) => false,
+            Ok(()) if self.is_done(before, after) => false,
             Ok(()) => return Some("it is not done"),
             Err(Error::FrequencyAdjusted {
                 band,
@@ -362,13 +398,7 @@ impl Call {
             {
                 false
             }
-            Err(
-                Error::Protocol(ProtocolError::NotAvailable { .. })
-                | Error::NotReceived { .. }
-                | Error::ChannelEmpty { .. }
-                | Error::ChannelInUse { .. }
-                | Error::NotControlBand { .. },
-            ) if self.may_be_refused(before) => true,
+            Err(error) if self.can_end_with(error, before) => true,
             Err(_) => return Some("nothing explains the error"),
         };
         if is_refused && settled(before) != settled(after) {
@@ -381,6 +411,33 @@ impl Call {
         };
         (is_for_a_band && BANDS.into_iter().any(has_changed))
             .then_some("it has changed another band")
+    }
+}
+
+/// Whether single band display hides this band.
+fn is_hidden(status: &Status, band: Band) -> bool {
+    status.display() == BandDisplay::Single && status.control_band() != band
+}
+
+/// Whether the documentation gives this error for a band that cannot receive
+/// where it transmits.
+fn keeps_from_reverse(error: &Error, before: &BandStatus) -> bool {
+    let record = before.details();
+    let Ok(there) = record.transmit_frequency() else {
+        return matches!(error, Error::Validation(_));
+    };
+    let range_there = |band| VfoBand::for_frequency(band, there);
+    let is_in_reach =
+        |band| range_there(band) == VfoBand::for_frequency(band, record.receive_frequency);
+    match *error {
+        Error::NotReceived { band, frequency } => frequency == there && range_there(band).is_none(),
+        Error::ReverseLeavesRange { band, frequency } => {
+            frequency == there && range_there(band).is_some() && !is_in_reach(band)
+        }
+        Error::StepDoesNotFit { frequency, step } => {
+            frequency == there && step == record.receive_step && !there.is_aligned_to(step)
+        }
+        _ => false,
     }
 }
 
@@ -406,6 +463,7 @@ pub(crate) fn settled(status: &Status) -> impl PartialEq + Debug + use<> {
         (status.control_band(), status.ptt_band(), status.display()),
         (status.tnc(), status.beacon(), status.vox()),
         (status.gateway(), status.gps(), status.bluetooth()),
+        status.memory_card_ready(),
     )
 }
 

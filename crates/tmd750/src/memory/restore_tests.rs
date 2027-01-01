@@ -1,14 +1,17 @@
 use std::collections::HashSet;
 
+use kenwood_schema::CodecSpec;
+
 use super::*;
 use crate::Setting;
 use crate::error::ValidationError;
 use crate::file::{D750File, D750Header, D750Layout};
 use crate::memory::configuration::fixture::filled;
+use crate::memory::{Configuration, MenuFieldId};
 use crate::radio::Identity;
 use crate::settings::Accepts;
-use crate::settings::fixture::{factory, stored};
-use crate::types::{FirmwareIdentity, Page, RadioModel, RadioType};
+use crate::settings::fixture::{factory, other_values, stored, with_every_bit};
+use crate::types::{FirmwareIdentity, Page, Profile, RadioModel, RadioType};
 
 type TestError = Box<dyn std::error::Error>;
 type TestResult = Result<(), TestError>;
@@ -116,26 +119,37 @@ fn a_restore_writes_every_page_whose_bytes_differ() -> TestResult {
 
 #[test]
 fn the_radio_keeps_its_own_bytes() -> TestResult {
-    let own = [0x1A22, 0x4_CE00, 0x4_CE7F, 0x4_F002];
-    let beside = [0x1A21, 0x1A23, 0x4_CDFF, 0x4_CE80, 0x4_F001, 0x4_F003];
+    let own = [
+        [0x1A22, 0x4_CE00, 0x4_CE7F, 0x4_F002, 0x4_F0F0],
+        [0x5_018C, 0x5_018D, 0x5_218C, 0x5_A18C, 0x5_A18D],
+    ]
+    .concat();
+    let of_the_modes = [0x4_F001, 0x4_F003];
+    let beside = [
+        [0x1A21, 0x1A23, 0x4_CDFF, 0x4_CE80],
+        [0x4_F001, 0x4_F003, 0x4_F0EF, 0x4_F0F1],
+        [0x5_018B, 0x5_018E, 0x5_A18B, 0x5_A18E],
+    ]
+    .concat();
     let all = |value: u8| {
-        let addresses = own.into_iter().chain(beside);
+        let addresses = own.iter().chain(&beside);
         standard(
             &addresses
-                .map(|address| (address, value))
+                .map(|address| (*address, value))
                 .collect::<Vec<_>>(),
         )
     };
-    let (current, saved) = (all(1)?, all(2)?);
-    // The last two hold settings of the operating modes.
-    let [settings @ .., _, _] = beside;
-    for (modes, restored) in [
-        (OperatingModes::Keep, settings.as_slice()),
-        (OperatingModes::Restore, &beside),
-    ] {
+    let (current, saved) = (all(0)?, all(1)?);
+    for modes in [OperatingModes::Keep, OperatingModes::Restore] {
         let plan = RestorePlan::new(&current, &saved, &[], modes)?;
-        let expected = restored.iter().map(|address| (*address, 1, 2));
-        assert!(changes(&plan).into_iter().eq(expected), "{modes:?}");
+        let is_kept =
+            |address: &u32| modes == OperatingModes::Keep && of_the_modes.contains(address);
+        let restored: Vec<_> = beside
+            .iter()
+            .filter(|address| !is_kept(address))
+            .map(|address| (*address, 0, 1))
+            .collect();
+        assert_eq!(changes(&plan), restored, "{modes:?}");
     }
     let before_the_settings = Region::new(0, 8)?;
     assert!(
@@ -191,39 +205,55 @@ fn a_shared_byte_keeps_only_the_bits_of_the_operating_modes() -> TestResult {
     Ok(())
 }
 
+/// The radio and the file differ in every setting, in every profile. Each gets
+/// the value of the file, or keeps its own and is named.
 #[test]
-fn every_setting_of_the_operating_modes_is_kept_in_every_profile() -> TestResult {
-    let current = standard(&[])?;
-    for id in MenuFieldId::ALL {
-        let field = id.field();
-        if field.write_policy() != MenuWritePolicy::OperatingMode {
-            continue;
-        }
-        let profiles: &[Profile] = if field.descriptor.is_per_profile() {
-            &Profile::ALL
-        } else {
-            &[Profile::PmOff]
+fn every_setting_is_restored_or_named() -> TestResult {
+    let new = factory()?;
+    let other = Settings::new(stored(new.configuration(), &other_values(&new)?)?)?;
+    for (radio, saved) in [(&new, &other), (&other, &new)] {
+        let differences = radio.differences(saved);
+        let differing: HashSet<Setting> = differences.iter().map(Difference::setting).collect();
+        assert_eq!(differing.len(), Setting::ALL.len(), "all of them differ");
+        let needs_permission = |difference: &Difference| {
+            let change = difference.to_change();
+            change.is_some_and(|change| change.effect().is_some())
         };
-        for profile in profiles.iter().copied() {
-            let place = field.descriptor.region(Some(profile))?;
-            // PM5, or every bit of another field.
-            let value = if id.name() == "pm.PmSelect" {
-                5
-            } else {
-                field.descriptor.mask()
-            };
-            let bytes: Vec<_> = (place.start()..place.end())
-                .map(|address| (address, value))
-                .collect();
-            let plan = plan(&current, &with(&current, &bytes)?)?;
-            assert_eq!(plan.replacements(), [], "{} in {profile}", id.name());
-            let [kept] = plan.kept() else {
-                return Err(format!("{} in {profile}: {:?}", id.name(), plan.kept()).into());
-            };
-            let other = (profile != Profile::PmOff).then_some(profile);
-            assert_eq!(kept.profile(), other, "{kept}");
-        }
+        let is_of_a_gateway = |difference: &Difference| {
+            let profile = difference.profile().unwrap_or(Profile::PmOff);
+            [Setting::ControlBand, Setting::PttBand].contains(&difference.setting())
+                && !radio.get_in(Setting::DvGatewayMode, profile).is_off()
+        };
+        let stays = |difference: &&Difference| {
+            difference.setting().is_kept_by_restore()
+                || needs_permission(difference)
+                || is_of_a_gateway(difference)
+        };
+        let expected: Vec<&Difference> = differences.iter().filter(stays).collect();
+        let kept = plan(radio, saved)?;
+        assert_eq!(kept.kept().iter().collect::<Vec<_>>(), expected);
+
+        let asked = RestorePlan::new(radio, saved, &[], OperatingModes::Restore)?;
+        let kept: Vec<Setting> = asked.kept().iter().map(Difference::setting).collect();
+        assert_eq!(kept, [Setting::DvDataMode], "it is never restored");
     }
+    Ok(())
+}
+
+/// The keys APRS, BCON and OBJ store what they turn on. A file that was made
+/// before does not turn it off again.
+#[test]
+fn a_radio_in_aprs_mode_stays_in_it() -> TestResult {
+    let saved = factory()?;
+    let radio = with(&saved, &[(0x5_0198, 1), (0xC, 1), (0x21, 1)])?;
+    let plan = plan(&radio, &saved)?;
+    assert_eq!(plan.replacements(), [], "the radio stays as it is");
+    let expected = [
+        "TNC Mode: APRS -> Off",
+        "APRS Beacon TX: On -> Off",
+        "APRS Object TX: On -> Off",
+    ];
+    assert_eq!(kept(&plan), expected);
     Ok(())
 }
 
@@ -298,6 +328,158 @@ fn a_time_server_for_a_shell_is_not_restored() -> TestResult {
     Ok(())
 }
 
+/// The radio stores texts that this crate does not know. One of a time server
+/// could hide a command.
+#[test]
+fn an_unknown_text_is_restored_unless_others_need_permission() -> TestResult {
+    let radio = factory()?;
+    for (name, setting, is_kept) in [
+        ("radio.PowerOnMessage", Setting::PowerOnMessage, false),
+        ("radio.NtpServerAddress", Setting::NtpServer, true),
+    ] {
+        let text: Vec<(u32, u8)> = (address_of(name)?..).zip(*b"A\x81B\0").collect();
+        let saved = with(&radio, &text)?;
+        assert!(!saved.get(setting).is_recognized(), "{setting}");
+        let plan = plan(&radio, &saved)?;
+        assert_eq!(plan.kept().is_empty(), !is_kept, "{setting}");
+        assert_eq!(plan.replacements().is_empty(), is_kept, "{setting}");
+        let asked = RestorePlan::new(&radio, &saved, &[], OperatingModes::Restore)?;
+        assert_eq!(asked.kept(), [], "{setting}: restored when asked for");
+    }
+    Ok(())
+}
+
+/// A damaged file can hold any byte. A command that reads a number which is no
+/// value fails, and nobody knows whether the radio would transmit with one.
+#[test]
+fn a_number_that_is_no_value_is_not_restored() -> TestResult {
+    let radio = factory()?;
+    let mut numbers = Setting::ALL.to_vec();
+    numbers.retain(|setting| !matches!(setting.accepts(), Accepts::Text(_)));
+    // Settings with an unknown profile in use are refused.
+    numbers.retain(|setting| *setting != Setting::ActiveProfile);
+    let damaged = with_every_bit(&radio, &numbers)?;
+    for modes in [OperatingModes::Keep, OperatingModes::Restore] {
+        let plan = RestorePlan::new(&radio, &damaged, &[], modes)?;
+        let after = radio.with_pages(plan.replacements());
+        let mut held_back = HashSet::new();
+        for setting in numbers.iter().copied() {
+            for profile in Profile::ALL {
+                let value = damaged.get_in(setting, profile);
+                if !value.is_recognized() {
+                    let own = radio.get_in(setting, profile);
+                    assert_eq!(after.get_in(setting, profile), own, "{setting}: {value}");
+                    let _is_new = held_back.insert(setting);
+                }
+            }
+        }
+        for expected in [
+            Setting::ControlBand,
+            Setting::PttBand,
+            Setting::TncMode,
+            Setting::AprsPositionComment,
+            Setting::Vox,
+            Setting::VoxDelay,
+            Setting::DvGatewayMode,
+            Setting::UsbFunction,
+            Setting::BeepVolume,
+            Setting::TimeZone,
+            Setting::IpSubnetMask,
+        ] {
+            assert!(held_back.contains(&expected), "{expected}: {held_back:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The settings show every byte above 0 of a switch as On, but the radio stores
+/// 1 there.
+#[test]
+fn a_switch_is_not_restored_from_another_byte_than_0_or_1() -> TestResult {
+    let radio = factory()?;
+    let switches = MenuFieldId::ALL
+        .iter()
+        .map(|id| &id.field().descriptor)
+        .filter(|field| matches!(field.codec.spec(), CodecSpec::Bool))
+        .map(|field| field.region(field.is_per_profile().then_some(Profile::Pm2)))
+        .map(|place| Ok((place?.start(), 2)))
+        .collect::<Result<Vec<_>, TestError>>()?;
+    assert!(switches.len() > 50, "{switches:?}");
+    let saved = with(&radio, &switches)?;
+    for modes in [OperatingModes::Keep, OperatingModes::Restore] {
+        let plan = RestorePlan::new(&radio, &saved, &[], modes)?;
+        assert_eq!(changes(&plan), [], "{modes:?}");
+    }
+    Ok(())
+}
+
+/// Whether the display shows one band or both is no setting, but a file can be
+/// damaged there, too.
+#[test]
+fn a_display_is_not_restored_from_another_byte_than_0_or_1() -> TestResult {
+    const DISPLAYS: [u32; 6] = [0x5_0196, 0x5_2196, 0x5_4196, 0x5_6196, 0x5_8196, 0x5_A196];
+    let displays = |value: u8| standard(&DISPLAYS.map(|address| (address, value)));
+    let (both, one) = (displays(0)?, displays(1)?);
+    for modes in [OperatingModes::Keep, OperatingModes::Restore] {
+        for value in [2, 0xFF] {
+            for radio in [&both, &one] {
+                let plan = RestorePlan::new(radio, &displays(value)?, &[], modes)?;
+                assert_eq!(changes(&plan), [], "{value}, {modes:?}");
+                assert_eq!(plan.kept_displays(), Profile::ALL, "{value}, {modes:?}");
+            }
+        }
+        for (radio, saved, before, after) in [(&both, &one, 0, 1), (&one, &both, 1, 0)] {
+            let plan = RestorePlan::new(radio, saved, &[], modes)?;
+            let expected = DISPLAYS.map(|address| (address, before, after));
+            assert_eq!(changes(&plan), expected, "{modes:?}");
+            assert_eq!(plan.kept_displays(), [], "{modes:?}");
+        }
+    }
+    Ok(())
+}
+
+/// One of them alone could leave PTT on a band that the display hides.
+#[test]
+fn the_display_and_the_roles_of_the_bands_are_restored_together() -> TestResult {
+    /// The control band, the display and the PTT band in PM2.
+    const PLACES: [u32; 3] = [0x5_4195, 0x5_4196, 0x5_540A];
+    let radio = standard(&[])?;
+    let sound = PLACES.map(|address| (address, 1));
+    for modes in [OperatingModes::Keep, OperatingModes::Restore] {
+        let plan = RestorePlan::new(&radio, &standard(&sound)?, &[], modes)?;
+        let expected = PLACES.map(|address| (address, 0, 1));
+        assert_eq!(changes(&plan), expected, "{modes:?}");
+        for damaged in PLACES {
+            let saved = with(&standard(&sound)?, &[(damaged, 2)])?;
+            let plan = RestorePlan::new(&radio, &saved, &[], modes)?;
+            assert_eq!(changes(&plan), [], "{damaged:#x}, {modes:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The radio stops answering when it is to transmit on a band that the display
+/// hides. It can come into that state by itself, and so into a backup.
+#[test]
+fn a_hidden_ptt_band_is_not_restored() -> TestResult {
+    let [control, display, ptt] = [0x5_4195, 0x5_4196, 0x5_540A];
+    let sound = standard(&[])?;
+    for modes in [OperatingModes::Keep, OperatingModes::Restore] {
+        for hidden in [[(display, 1), (ptt, 1)], [(display, 1), (control, 1)]] {
+            let hidden = standard(&hidden)?;
+            let plan = RestorePlan::new(&sound, &hidden, &[], modes)?;
+            assert_eq!(changes(&plan), [], "{modes:?}");
+            assert_eq!(plan.kept().len(), 1, "{modes:?}: {:?}", plan.kept());
+            assert_eq!(plan.kept_displays(), [Profile::Pm2], "{modes:?}");
+
+            // A sound file puts it right.
+            let plan = RestorePlan::new(&hidden, &sound, &[], modes)?;
+            assert_eq!(hidden.with_pages(plan.replacements()), sound, "{modes:?}");
+        }
+    }
+    Ok(())
+}
+
 /// What a file for the radio type `radio_type` holds, all of it zero but
 /// `patches`.
 fn d750(
@@ -339,12 +521,25 @@ fn a_file_restores_what_a_standard_backup_reads() -> TestResult {
     Ok(())
 }
 
-/// A radio that finds the fill of a file in place of the key lock resets its
-/// profiles.
+/// A radio that finds the fill of a file, or another damaged byte, in place of
+/// the key lock resets its profiles.
 #[test]
-fn a_restore_takes_a_key_lock_but_no_fill() -> TestResult {
+fn a_restore_takes_a_key_lock_but_no_other_byte() -> TestResult {
     let locks = |value: u8| [(0x5_0000, value), (0x5_4000, value)];
     let (open, locked) = (standard(&[])?, standard(&locks(1))?);
+    for (value, modes) in [
+        (2, OperatingModes::Keep),
+        (0x80, OperatingModes::Restore),
+        (0xFF, OperatingModes::Keep),
+    ] {
+        let damaged = standard(&locks(value))?;
+        for current in [&open, &locked] {
+            let plan = RestorePlan::new(current, &damaged, &[], modes)?;
+            assert_eq!(plan.replacements(), [], "{value} is not written");
+            assert_eq!(plan.kept().len(), 2, "and named: {:?}", plan.kept());
+        }
+    }
+
     let file = d750(D750Layout::Program, "K,2,1", &locks(0xFF))?;
     let shown = |settings: &Settings| {
         [Profile::PmOff, Profile::Pm1, Profile::Pm2]

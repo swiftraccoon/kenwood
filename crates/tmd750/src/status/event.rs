@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::{Status, gps_text, on_off};
+use super::{Status, gps_text, on_off, ready_or_not};
 use crate::pc_output::PcOutput;
 use crate::types::{
     Band, BandDisplay, BeaconMethod, CatChannelRecord, CurrentMemorySelector, DvGatewayMode,
@@ -190,7 +190,8 @@ status_events! {
     radio {
         /// The controls of the panel act on the other band.
         ControlBand(Band) = control_band, "Control band";
-        /// The PTT transmits on the other band.
+        /// The radio names the other band as the one of the PTT. It also does so
+        /// after a packet on that band, as [`Status::ptt_band`] says.
         PttBand(Band) = ptt_band, "PTT band";
         /// The display changed between both bands and one.
         Display(BandDisplay) = display, "Display";
@@ -206,6 +207,9 @@ status_events! {
         Gps(GpsSettings) = gps, "GPS" as gps_text;
         /// Bluetooth was turned on (`true`) or off (`false`).
         Bluetooth(bool) = bluetooth, "Bluetooth" as on_off;
+        /// The microSD card became ready (`true`), or cannot be used any more
+        /// (`false`).
+        MemoryCard(bool) = memory_card_ready, "microSD card" as ready_or_not;
     }
 }
 
@@ -229,11 +233,9 @@ const fn shift_name(shift: ShiftDirection) -> &'static str {
 
 /// Whether two records differ in more than the frequency and the mode.
 fn details_differ(from: &CatChannelRecord, to: &CatChannelRecord) -> bool {
-    let otherwise_equal = CatChannelRecord {
-        receive_frequency: from.receive_frequency,
-        mode: from.mode,
-        ..to.clone()
-    };
+    let mut otherwise_equal = to.clone();
+    otherwise_equal.receive_frequency = from.receive_frequency;
+    otherwise_equal.mode = from.mode;
     *from != otherwise_equal
 }
 
@@ -256,9 +258,9 @@ fn details(record: &CatChannelRecord) -> [(&'static str, String); 13] {
     [
         ("step", record.receive_step.to_string()),
         ("transmit step", record.transmit_step.to_string()),
-        ("shift", shift_name(record.shift).to_owned()),
-        ("transmit", record.transmit.to_string()),
-        ("reverse", on_off(record.reverse).to_owned()),
+        ("shift", shift_name(record.shift()).to_owned()),
+        ("transmit", record.transmit().to_string()),
+        ("reverse", on_off(record.reverse()).to_owned()),
         ("tone signaling", record.tone_mode.to_string()),
         ("tone", record.tone_code.to_string()),
         ("CTCSS", record.ctcss_code.to_string()),

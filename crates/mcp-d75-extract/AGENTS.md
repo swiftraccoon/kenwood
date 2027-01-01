@@ -26,7 +26,8 @@ cargo run -q -p mcp-d75-extract -- extract --model tmd750 \
   crate. The tests cannot replace them: they read the fixtures and the two
   committed manifests, but never a real program.
 - Never edit a manifest or a registry by hand. The same inputs and templates
-  give the same files, byte for byte.
+  give the same files, byte for byte. The digest of the source also depends on
+  the version of `ilspycmd`, which is 10.1.0.8386 for the committed files.
 - A change of the Rust templates in `src/rustgen.rs` regenerates both
   registries, and the commit says what they do now and why. Raise
   `SCHEMA_VERSION` in `src/manifest.rs` when the JSON changes, not for a change
@@ -70,8 +71,8 @@ cargo run -q -p mcp-d75-extract -- extract --model tmd750 \
   `<declaring class>.<enum>`. The labels have the same key, so
   `attach_enum_catalogs` needs no other table for them.
 - The program has some labels in its code and not in the language file, such as
-  USB and Bluetooth. `ModelSpec::choice_labels` holds these, if the manual of the
-  radio and a test with the radio or its library say which number is which.
+  USB and Bluetooth. `ModelSpec::choice_labels` holds these, if the manual of
+  the radio and a test with the radio or its library say which number is which.
 
 ## A new version of the software
 

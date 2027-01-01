@@ -2,11 +2,11 @@
 
 use std::fmt;
 
-use super::{Channels, ChannelsError, is_empty, of, of_mut};
+use super::{CallBand, Channels, ChannelsError, is_empty, of, of_mut};
 use crate::error::ValidationError;
 use crate::types::{
-    CHANNEL_NAME_SIZE, CHANNEL_RECORD_SIZE, ChannelName, CurrentMemorySelector, FLAG_RECORD_SIZE,
-    Frequency, StepSize, StoredChannel, StoredChannelFlag, WeatherChannel,
+    CHANNEL_NAME_SIZE, CHANNEL_RECORD_SIZE, ChannelName, FLAG_RECORD_SIZE, Frequency, StepSize,
+    StoredChannel, StoredChannelFlag, WeatherChannel,
 };
 
 #[cfg(test)]
@@ -136,9 +136,9 @@ impl Channels {
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelsError::VhfFrequency`] for a frequency outside 136 to 174
-    /// MHz, and [`ChannelsError::WeatherChannelEmpty`] for an empty channel, as a
-    /// radio without weather channels has them.
+    /// Returns [`ChannelsError::WeatherFrequency`] for a frequency outside 136 to
+    /// 174 MHz, and [`ChannelsError::WeatherChannelEmpty`] for an empty channel, as
+    /// a radio without weather channels has them.
     pub fn set_weather_channel(
         &mut self,
         channel: WeatherChannel,
@@ -146,12 +146,11 @@ impl Channels {
         step: StepSize,
     ) -> Result<(), ChannelsError> {
         let slot = self.stored_weather_slot(channel)?;
-        self.retune(
-            CurrentMemorySelector::Weather(channel),
-            slot,
-            frequency,
-            step,
-        )
+        if !CallBand::Vhf.contains(frequency) {
+            return Err(ChannelsError::WeatherFrequency { channel, frequency });
+        }
+        self.retune(slot, frequency, step);
+        Ok(())
     }
 
     /// Name a weather channel, or remove its name with [`ChannelName::EMPTY`].

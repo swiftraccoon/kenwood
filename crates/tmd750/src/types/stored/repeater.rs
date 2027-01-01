@@ -94,6 +94,7 @@ impl fmt::Display for RepeaterRoute {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelRepeater {
     /// No repeater. RPT1 and RPT2 are [`StoredCallsign::DIRECT`].
+    #[doc(alias = "Simplex Call")]
     Direct,
     /// This repeater, which sends out itself what it receives. It is RPT1 and
     /// RPT2.

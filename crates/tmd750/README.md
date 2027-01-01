@@ -9,10 +9,11 @@ To use the radio from a terminal without writing a program, take
 
 ## Start
 
-Connect the main unit or the operation panel to the computer by USB, and turn
-the radio on. Turn its WLAN off (Menu 710), for the reason under
-[Limits](#limits). With Rust 1.99 or later, try the examples. These find the
-radio and change nothing:
+Connect the main unit or the operation panel to a USB port of the computer, and
+turn the radio on. The user manual wants no hub in between, and on Windows
+[Kenwood's driver](https://www.kenwood.com/jp/cs/com/vup/) before you connect
+the radio for the first time. With Rust 1.99 or later, try the examples. These
+find the radio and change nothing:
 
 ```sh
 git clone https://github.com/swiftraccoon/kenwood
@@ -86,6 +87,8 @@ again:
 | tune, recall a channel, transmit | `connect`, then a method of `Radio` | goes on receiving |
 | send and receive packets | `enter_kiss` | is a packet modem |
 | talk to D-STAR reflectors | `run_terminal`, `start_terminal` | is a D-STAR modem |
+| exchange data with D-STAR stations | `run_dstar_data` | is a data modem |
+| turn [WLAN](#limits) off before several of the calls below, and on again | `turn_wlan_off`, `turn_wlan_on` | stops, and starts again |
 | read or change settings | `read_settings`, `change_settings` | stops, and starts again |
 | read or change channels and lists | `read_memory`, `change_memory` | stops, and starts again |
 | save all of this, and put it back | `back_up`, `restore` | stops, and starts again |
@@ -179,9 +182,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Radio::recall_channel` goes to a memory channel or a weather channel, and
 `Radio::set_frequency` changes the frequency alone. `Radio` has a method for
-each command of the radio: bands, squelch, volume, power, channels, D-STAR
-callsigns, TNC, beacon, VOX, GPS and clock. Each setter reads the value back.
-`Radio::transmit_for` transmits.
+each command that does something in normal operation: bands, squelch, volume,
+power, channels, D-STAR callsigns, TNC, beacon, VOX, GPS and clock. Each setter
+reads the value back. `Radio::transmit_for` transmits.
 
 With the key lock on (hold F, or `Setting::KeyLock`), `Radio::step` returns an
 error as long as the Frequency Lock of Menu 960 is on, as in a new radio. In DR
@@ -199,8 +202,8 @@ which needs no feature.
 cargo run -p kenwood-tmd750 --features bluetooth --example over_bluetooth
 ```
 
-The calls of `TmD750` were tried over Bluetooth only with the firmware in an
-emulator.
+After programming mode the radio answers there after 20 to 24 seconds, and over
+USB after 10 to 16. Each call waits for that.
 
 ## Send and receive packets
 
@@ -225,7 +228,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 In your `Cargo.toml` it needs `kiss-link` from the same repository, too. Menu
 984 has to name a port to which the computer is connected. The module
 `radio::kiss` says how to set it, and how to do this over Bluetooth. When the
-program is stopped, KISS mode stays on, and the next call ends it.
+program is stopped, KISS mode stays on. The next call at that port ends it, and
+at another port `Radio::set_tnc_mode` does.
 [`aprs-station`](https://github.com/swiftraccoon/kenwood/tree/main/crates/aprs-station)
 makes an APRS station of the session, with messages, a digipeater and a gateway.
 
@@ -247,8 +251,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`Radio::send_aprs_beacon` returns when the beacon is over, and with an error
+when the radio sends none, for example because it has no position.
+
 With every beacon method but Manual, `Radio::toggle_aprs_beacons` turns the
-beacons that the radio sends by itself on or off.
+beacons that the radio sends by itself on or off. `AprsMessages::send`, in the
+module `memory::aprs_messages`, adds a message to the list of the radio, which
+transmits it until the other station acknowledges it.
 
 ## Talk to D-STAR reflectors
 
@@ -297,8 +306,10 @@ repository, too, and the feature `signal` of `tokio`.
   follows them.
 - To leave the mode on after your program, take `start_terminal`.
 
-An earlier version passed the calls of a reflector on to a radio with firmware
-1.02. A call from the radio was tried only with its firmware in an emulator.
+This was tried with a radio with firmware 1.03 and a reflector on the same
+computer: a call that PTT began arrived there, and one from there was passed on
+to the radio. With a reflector on the internet, an earlier version passed calls
+on to a radio with firmware 1.02.
 
 ## Change channels and lists
 
@@ -373,6 +384,11 @@ positions, the start-up pictures and what the radio received. `back_up_with`,
 besides, each a `MemoryPart`. The file says which parts it holds. One with the
 Wi-Fi networks holds their passwords as plain text.
 
+The radio can also import a `.d750` file from its memory card (Menu 810). That
+erases what the file lacks, so make it with `back_up_for_card`. Every import
+empties the lists of D-STAR calls. The documentation of `D750File` says how to
+keep them, and how to import a file.
+
 ## Use a file in place of the radio
 
 `TmD750::back_up`, the radio (Menu 800) and the program MCP-D750 write `.d750`
@@ -394,35 +410,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## What protects the radio
 
 - Before the first write in programming mode, the old settings, channels and
-  lists are saved in a new file. No file is ever overwritten.
+  lists are saved in a new file. No file is ever overwritten. Only
+  [WLAN](#limits) goes off and on again without a backup.
 - A value that the radio does not accept is refused before anything is written.
 - Only pages that change are written. Each is read again just before, and read
   back afterwards.
 - A value with which the radio transmits by itself, loses the computer or runs a
   text as a command needs a permission, such as `Change::allow_transmit`.
+- Programming mode does not begin while the radio transmits. The call waits up
+  to ten seconds for the end of that.
 - Writing needs firmware 1.02 or 1.03 and the type `K,2,1`.
 
-A call that fails is neither repeated nor taken back by itself. Its error says
+A call that fails is neither repeated nor taken back by itself; only
+`run_terminal` and `run_dstar_data` put their settings back. Its error says
 whether anything was written, which settings are in doubt, where the backup is
-and what to do next. While a call has stopped the radio, no other program may
-use it, not even over Bluetooth: what it sends can end the transfer. When both
-USB ports of the radio are connected, the call keeps the other one open
-meanwhile, and does not begin if another program has it.
+and what to do next, also if WLAN is still off. While a call has stopped the
+radio, no other program may use it, not even over Bluetooth: what it sends can
+end the transfer. When both USB ports of the radio are connected, the call keeps
+the other one open meanwhile, and does not begin if another program has it. If
+the cable in use is pulled, it lets the radio go on through the other one.
 
 ## Limits
 
 - Tested from a Mac with one TM-D750 of type `K,2,1`, on firmware 1.02 and 1.03,
-  mostly at the USB port of its operation panel. [`HARDWARE.md`] lists what was
-  tried on it, and what never was.
-- Turn WLAN off at the radio (Menu 710) before a program reads or changes its
-  settings, channels or lists. With WLAN on, 2 of 27 such calls ended because
-  the radio answered nothing more while it was read, and three minutes later it
-  switched itself off. With WLAN off, none of about 175 did. The cause is not
-  proven.
-- A program that is killed while a call has stopped the radio leaves it silent.
-  Turn the radio off and on. The firmware, running in an emulator, also started
-  again by itself after 15 minutes. `TmD750::stop_when` lets Ctrl-C end a call
-  in order.
+  mostly at its USB ports. [`HARDWARE.md`] lists what was tried on it, and what
+  never was.
+- With WLAN on (Menu 710), the program of the operation panel can crash three to
+  six seconds after a call has stopped the radio. The radio then answers
+  nothing more, and switches itself off three minutes later: 3 of 37 such calls
+  at the panel's USB port ended so with firmware 1.03, and none of more than
+  1,200 with WLAN off. So a call that takes longer turns WLAN off first, and on
+  again when the radio is back. That takes about 20 seconds more. To save them,
+  turn WLAN off yourself before several calls, with `TmD750::turn_wlan_off` or
+  at the radio. Do that also before `Radio::backup_mcp_until_exit` and a longer
+  session of `Radio::enter_mcp`, which leave WLAN as it is.
+- A program that is killed, or a computer that goes to sleep, while a call has
+  stopped the radio leaves it silent. Turn the radio off and on. WLAN can be off
+  then, as after a call that failed or was dropped: look at Menu 710. The
+  firmware, running in an emulator, also started again by itself after 15
+  minutes. `TmD750::stop_when` lets Ctrl-C end a call in order.
+- On macOS, save backups on a disk of the computer. A network share may be
+  unable to confirm that a file is stored, and the call then fails before it
+  changes anything.
 - You are responsible for what you transmit.
 - A scan, a recording, DTMF tones, pairing a Bluetooth device and some other
   things need the keys of the radio.
@@ -433,13 +462,20 @@ meanwhile, and does not begin if another program has it.
   turns on APRS mode, switches the attenuator or erases a channel. The firmware,
   running in an emulator, then answered nothing until it was started again. The
   library waits until nobody tunes the radio, but cannot see what comes next.
+- Do not press PTT in the moment when programming mode begins. The firmware,
+  running in an emulator, kept the transmitter on in programming mode, until it
+  was started again.
 - With WX Alert or Priority Scan on (Menus 107 and 134), the radio itself leaves
   the frequency of band B again and again. The same can happen then, so make
-  band A the control band with `Radio::set_band_control`. Band B can still be
-  the PTT band. Do not switch the attenuator of band B.
+  band A the control band with `Radio::set_band_control`, and do not switch the
+  attenuator of band B. `Radio::transmit` makes band A the control band itself,
+  except with beacons by PTT (Menu 510) when band A is the data band of the TNC.
 - In D-STAR data mode (the keys F, then FROM), with a band in DV or DR mode, the
   radio transmits what a program sends to the port of Menu 985, commands too.
-  Let that menu name a port that no program uses for commands.
+  Let that menu name a port that no program uses for commands, and turn the mode
+  off before `enter_kiss` and `read_position`, which can try the other USB port.
+  `run_dstar_data`, which uses this mode, was tried only with the firmware in an
+  emulator.
 - On Linux, `ModemManager` opens the USB port of the operation panel each time
   the radio starts, to see whether it is a modem. For some 20 seconds a call can
   then fail because the port is in use. The line

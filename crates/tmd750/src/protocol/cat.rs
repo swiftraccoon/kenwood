@@ -29,15 +29,16 @@
 //!
 //! # Commands without a method
 //!
-//! The radio knows some more commands, which do nothing in normal operation or
-//! which a program should not send:
+//! These are all other commands of the radio. They do nothing in normal
+//! operation, or a program should not send them:
 //!
 //! | Command | What the radio does |
 //! |---|---|
-//! | `AI`, `BL`, `FS`, `FT`, `FR`, `GM` | It answers `?`, whatever values follow |
+//! | `AI`, `BL`, `BS`, `FS`, `FT`, `FR`, `GM` | It answers `?`, whatever values follow |
 //! | `PS 0` | It answers `?`. No command switches it off |
 //! | `SD 1` | It answers `SD 1,0`. What the `0` says is not known |
-//! | `0E` | It answers `N`. The command ends a test mode, which `0G` begins |
+//! | `8C`, `8D`, `8F`, `8G`, `8L`, `8S`, `8V`, `8W` | It answers `?`. They are for a test mode, which `0G` begins |
+//! | `0E` | It answers `N`. The command ends the test mode |
 //! | `GE` | It does not answer |
 //! | `0G`, `US` | [`CatLine`] refuses them and says why |
 
@@ -535,34 +536,51 @@ impl Command {
     ///   caller for a change of a memory channel, because the scan can have ended
     ///   on that channel.
     /// - Another value than the one to set can be the late answer to an earlier
-    ///   reading. [`Self::EnterKiss`] is not sent again, because the port may take
-    ///   no commands any more.
+    ///   reading.
     ///
     /// [`Self::Receive`] is sent again after `?` and `N`, because the radio goes on
-    /// transmitting when it has not taken it.
+    /// transmitting when it has not taken it. A command that
+    /// [turns the TNC on](Self::turns_the_tnc_on) is not sent again.
     pub(crate) fn is_sent_again_after(&self, reply: &Response) -> bool {
         let ends_a_transmission = matches!(self, Self::Receive);
         let changes_a_channel = matches!(
             self,
             Self::WriteMemoryChannel { .. } | Self::ClearMemoryChannel { .. }
         );
-        let sets_a_value = self.sets_a_value() && !changes_a_channel;
+        let is_set_again = self.sets_a_value() && !changes_a_channel && !self.turns_the_tnc_on();
         match reply {
             Response::Rejected => !self.is_write() || ends_a_transmission,
-            Response::NotAvailable => sets_a_value || ends_a_transmission,
-            other => sets_a_value && !self.can_silence_the_port() && !self.is_confirmed_by(other),
+            Response::NotAvailable => is_set_again || ends_a_transmission,
+            other => is_set_again && !self.is_confirmed_by(other),
         }
     }
 
     /// Whether the command does no more when the radio gets it twice, so that it
     /// can be sent again when its answer was lost.
     pub(crate) const fn may_be_repeated(&self) -> bool {
-        !self.is_write() || self.sets_a_value() || matches!(self, Self::Receive)
+        let is_set_again = self.sets_a_value() && !self.turns_the_tnc_on();
+        !self.is_write() || is_set_again || matches!(self, Self::Receive)
+    }
+
+    /// Whether the command turns on APRS or KISS mode.
+    ///
+    /// Right after a transmission this makes the radio send packets on a wrong
+    /// frequency. So each one has to follow a pause with the TNC off, for which its
+    /// sender sees to.
+    const fn turns_the_tnc_on(&self) -> bool {
+        matches!(
+            self,
+            Self::SetTncMode {
+                mode: SelectableTncMode::Aprs,
+                ..
+            } | Self::EnterKiss { .. }
+        )
     }
 
     /// Whether the radio answers neither this command nor any after it, when it
-    /// gets it while someone tunes a band: `TX`, `TN 1`, an `RA` that switches the
-    /// attenuator and an `ME` that erases a channel, also as [`Self::Raw`].
+    /// gets it while someone tunes a band: `TX`, `TN 1`, and an `RA` that switches
+    /// the attenuator or an `ME` that erases a channel, these also as
+    /// [`Self::Raw`].
     pub(crate) fn needs_a_band_at_rest(&self) -> bool {
         let line = self.encode();
         let switches_the_attenuator = line.starts_with(b"RA ") && line.contains(&b',');
@@ -571,6 +589,23 @@ impl Command {
             || line.starts_with(b"TN 1")
             || switches_the_attenuator
             || erases_a_channel
+    }
+
+    /// Whether the command waits until a beacon is out that the radio was told to
+    /// send. Just before that, some changes stop the TNC or end all answers.
+    ///
+    /// Every change waits, but not the volume, the end of a transmission, the next
+    /// beacon, which waits by itself, and what is sent to see the beacon.
+    pub(crate) const fn waits_for_a_beacon(&self) -> bool {
+        self.is_write()
+            && !matches!(
+                self,
+                Self::SetVolume { .. }
+                    | Self::SetSquelch { .. }
+                    | Self::SetVoxDelay { .. }
+                    | Self::PressBeaconKey
+                    | Self::Receive
+            )
     }
 
     /// Whether the port can stop answering because the radio has carried out the
@@ -2060,12 +2095,12 @@ mod tests {
                     entry: DstarCallsignEntry::new(
                         DstarSlot::new(6)?,
                         DstarCallsignText {
-                            callsign: "KQ4NIT".into(),
+                            callsign: "AB1CDE".into(),
                             memo: "RIG".into(),
                         },
                     )?,
                 },
-                b"DC 6,KQ4NIT,RIG\r",
+                b"DC 6,AB1CDE,RIG\r",
             ),
             (
                 Command::SetDstarCallsign {
@@ -2095,14 +2130,14 @@ mod tests {
             (Command::GetAprsCallsign, b"CS\r"),
             (
                 Command::SetAprsCallsign {
-                    callsign: AprsCallsign::new("KQ4NIT-9")?,
+                    callsign: AprsCallsign::new("AB1CDE-9")?,
                 },
-                b"CS KQ4NIT-9\r",
+                b"CS AB1CDE-9\r",
             ),
         ]);
         assert!(
             Command::SetAprsCallsign {
-                callsign: AprsCallsign::new("KQ4NIT")?,
+                callsign: AprsCallsign::new("AB1CDE")?,
             }
             .is_write()
         );
@@ -2115,9 +2150,9 @@ mod tests {
         assert!(get.correlates(&Response::AprsCallsign(AprsCallsign::new("NOCALL")?)));
         assert!(!get.correlates(&Response::Bluetooth { enabled: true }));
         let set = Command::SetAprsCallsign {
-            callsign: AprsCallsign::new("KQ4NIT-9")?,
+            callsign: AprsCallsign::new("AB1CDE-9")?,
         };
-        assert!(set.correlates(&Response::AprsCallsign(AprsCallsign::new("KQ4NIT-9")?)));
+        assert!(set.correlates(&Response::AprsCallsign(AprsCallsign::new("AB1CDE-9")?)));
         assert!(!set.correlates(&Response::Bluetooth { enabled: true }));
         Ok(())
     }
@@ -2742,7 +2777,7 @@ mod tests {
             entry: DstarCallsignEntry::new(
                 DstarSlot::new(6)?,
                 DstarCallsignText {
-                    callsign: "KQ4NIT".into(),
+                    callsign: "AB1CDE".into(),
                     memo: "RIG".into(),
                 },
             )?,
@@ -2751,7 +2786,7 @@ mod tests {
             write.correlates(&Response::DstarCallsign(DstarCallsignEntry::new(
                 DstarSlot::new(6)?,
                 DstarCallsignText {
-                    callsign: "KQ4NIT".into(),
+                    callsign: "AB1CDE".into(),
                     memo: "RIG".into()
                 },
             )?))
@@ -2760,7 +2795,7 @@ mod tests {
             !write.correlates(&Response::DstarCallsign(DstarCallsignEntry::new(
                 DstarSlot::new(1)?,
                 DstarCallsignText {
-                    callsign: "KQ4NIT".into(),
+                    callsign: "AB1CDE".into(),
                     memo: "RIG".into()
                 },
             )?))
@@ -2943,14 +2978,24 @@ mod tests {
         let raw = Command::Raw {
             line: CatLine::new("FQ 0,0145190000")?,
         };
-        let enter_kiss = Command::EnterKiss { data_band: band };
+        let set_tnc_mode = |mode| Command::SetTncMode {
+            mode,
+            data_band: band,
+        };
         // After no answer, `?`, `N`, and an answer that names another value.
         for (command, expected) in [
+            // Right after a transmission, the radio would send packets on a wrong
+            // frequency.
+            (Command::EnterKiss { data_band: band }, [false; 4]),
+            (set_tnc_mode(SelectableTncMode::Aprs), [false; 4]),
+            (
+                set_tnc_mode(SelectableTncMode::Off),
+                [true, false, true, true],
+            ),
             (Command::GetFrequency { band }, [true, true, false, false]),
             (set, [true, false, true, true]),
             (recall, [true, false, true, true]),
             (clear, [true, false, false, false]),
-            (enter_kiss, [true, false, true, false]),
             (Command::Receive, [true, true, true, false]),
             (step(StepDirection::Up), [false; 4]),
             (step(StepDirection::Down), [false; 4]),
@@ -3002,8 +3047,6 @@ mod tests {
             assert_eq!(command.needs_a_band_at_rest(), needs_it, "{command:?}");
         }
         for (line, needs_it) in [
-            ("TN 1,0", true),
-            ("TN 1,1", true),
             ("RA 1,1", true),
             ("ME 021,", true),
             ("RA 1", false),
@@ -3020,6 +3063,40 @@ mod tests {
                 line: CatLine::new(line)?,
             };
             assert_eq!(command.needs_a_band_at_rest(), needs_it, "{line}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changes_wait_for_a_beacon() -> TestResult {
+        let band = Band::A;
+        let set_tnc_mode = |mode| Command::SetTncMode {
+            mode,
+            data_band: band,
+        };
+        let raw = Command::Raw {
+            line: CatLine::new("FQ 0,0145190000")?,
+        };
+        let level = SquelchLevel::new(3)?;
+        for (command, waits) in [
+            (set_tnc_mode(SelectableTncMode::Off), true),
+            (set_tnc_mode(SelectableTncMode::Aprs), true),
+            (Command::EnterKiss { data_band: band }, true),
+            (
+                Command::SetBandDisplay {
+                    display: BandDisplay::Single,
+                },
+                true,
+            ),
+            (Command::Transmit, true),
+            (raw, true),
+            (Command::GetTncMode, false),
+            (Command::GetFrequency { band }, false),
+            (Command::SetSquelch { band, level }, false),
+            (Command::Receive, false),
+            (Command::PressBeaconKey, false),
+        ] {
+            assert_eq!(command.waits_for_a_beacon(), waits, "{command:?}");
         }
         Ok(())
     }

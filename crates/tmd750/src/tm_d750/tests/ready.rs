@@ -1,8 +1,11 @@
 //! Waiting for a radio that was just turned on.
 
+use super::terminal::version;
 use super::*;
-use crate::radio::readiness::SETTLE_QUIET;
-use crate::tm_d750::simulator::{KISS, MAIN_UNIT_IS_BACK, PANEL_ECHOES, PANEL_IS_AWAY};
+use crate::radio::readiness::{PANEL_START, SETTLE_POLL_INTERVAL, SETTLE_QUIET};
+use crate::tm_d750::simulator::{
+    KISS, MAIN_UNIT_IS_BACK, PANEL_ECHOES, PANEL_IS_AWAY, PANEL_IS_BACK,
+};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -55,6 +58,23 @@ async fn the_panel_is_ready_when_its_port_stays() -> TestResult {
     Ok(())
 }
 
+/// While the panel starts, its port is there and nobody reads it.
+#[tokio::test(start_paused = true)]
+async fn the_panel_is_left_alone_while_it_starts() -> TestResult {
+    let mut radio = at_the_panel()?;
+    radio.host().machine().restart();
+    let _identity = radio.wait_until_ready(MINUTE).await?;
+    let (opens, _closes) = opens_and_closes(&radio);
+    assert_eq!(opens, 2, "once it answers, and when its port has stayed");
+
+    let begun = radio.host().now();
+    radio.host().machine().restart();
+    let timeout = PANEL_IS_BACK + PANEL_START / 2;
+    let _error = failed(radio.wait_until_ready(timeout).await)?;
+    assert_eq!(radio.host().now(), begun + timeout, "no longer than that");
+    Ok(())
+}
+
 /// Before the radio answers, the port of its panel sends back what it gets.
 #[tokio::test(start_paused = true)]
 async fn an_echo_comes_from_a_radio_that_starts() -> TestResult {
@@ -72,6 +92,8 @@ async fn an_echo_comes_from_a_radio_that_starts() -> TestResult {
     }
     assert_eq!(radio.host().now(), PANEL_ECHOES.start, "each asks once");
     let _identity = radio.wait_until_ready(MINUTE).await?;
+    let steady = PANEL_IS_AWAY.end + SETTLE_QUIET;
+    assert_eq!(radio.host().now(), steady, "it soon asks again");
 
     // On a connection of its own, the program can have made the radio start.
     drop(radio.connect().await?);
@@ -173,10 +195,117 @@ async fn a_radio_left_in_programming_mode_is_waited_for() -> TestResult {
 async fn a_stop_ends_the_wait() -> TestResult {
     let mut radio = at_the_panel()?;
     radio.host().machine().restart();
-    radio.stop_when(tokio::time::sleep(Duration::from_secs(3)));
+    let computer = radio.host().clone();
+    radio.stop_when(async move {
+        while computer.now() < PANEL_IS_BACK {
+            tokio::task::yield_now().await;
+        }
+    });
     let error = failed(radio.wait_until_ready(MINUTE).await)?;
     assert!(matches!(error.failure(), Failure::Stopped), "{error}");
-    assert!(radio.host().now() < PANEL_IS_AWAY.start, "it was silent");
+    let (opens, _closes) = opens_and_closes(&radio);
+    assert_eq!(opens, 0, "the panel was still starting");
     let _identity = radio.wait_until_ready(MINUTE).await?;
+    Ok(())
+}
+
+/// The call that is stopped has not seen the port go away and come back, so the
+/// next one still has to.
+#[tokio::test(start_paused = true)]
+async fn a_stop_after_the_first_answer_leaves_the_rest_of_the_wait() -> TestResult {
+    let mut radio = at_the_panel()?;
+    radio.host().machine().restart();
+    let stop = radio.stop_handle();
+    radio.on_progress(move |step| {
+        if step == SessionStep::Settling {
+            stop.stop();
+        }
+    });
+    let error = failed(radio.wait_until_ready(MINUTE).await)?;
+    assert!(matches!(error.failure(), Failure::Stopped), "{error}");
+    assert!(radio.host().now() < PANEL_IS_AWAY.start, "it is there yet");
+    radio.on_progress(|_step| {});
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+    assert!(radio.host().now() >= PANEL_IS_AWAY.end + SETTLE_QUIET);
+    Ok(())
+}
+
+/// The radio answers at the port of its main unit before the port of the panel
+/// goes away once more. A call that needs both waits until that is over.
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_was_just_turned_on_becomes_a_modem() -> TestResult {
+    let folder = Folder::new()?;
+    let times = 0..PANEL_IS_AWAY.end.as_secs() + 4;
+    for (late, gateway) in times.flat_map(|late| [(late, 0), (late, 2)]) {
+        let mut radio = found(both()?)?;
+        radio.host().machine().set_gateway(gateway);
+        radio.host().machine().restart();
+        radio.host().machine().pass(Duration::from_secs(late));
+        let _identity = radio.wait_until_ready(MINUTE).await?;
+        assert!(
+            radio.host().now() <= PANEL_IS_AWAY.end + Duration::from_secs(3),
+            "{late}: the port in use needs no such wait"
+        );
+        let file = folder.file(&format!("{late}-{gateway}.d750"));
+        let (mut modem, _report) = radio.start_terminal(file).await?;
+        assert_eq!(version(&mut modem).await?, "TM-D750 RTM1.00", "{late}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_position_is_read_while_the_port_with_it_is_away() -> TestResult {
+    let mut radio = found(both()?)?;
+    radio.host().machine().gps_port = Interface::PanelUsb;
+    radio.host().machine().restart();
+    radio.host().machine().pass(PANEL_IS_AWAY.start);
+    let _identity = radio.wait_until_ready(MINUTE).await?;
+    let fix = radio.read_position().await?.ok_or("a fix")?;
+    assert_eq!(fix.position().to_string(), "48.117300, 11.516667");
+    assert_eq!(radio.host().now(), PANEL_IS_AWAY.end + SETTLE_QUIET);
+    Ok(())
+}
+
+/// A port that is not connected does not come back.
+#[tokio::test(start_paused = true)]
+async fn a_port_that_is_not_there_is_waited_for_once() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = fresh()?;
+    radio.host().machine().restart();
+    let _identity = radio.wait_until_ready(MINUTE).await?;
+    for file in ["first.d750", "second.d750"] {
+        let error = failed(radio.start_terminal(folder.file(file)).await)?;
+        assert!(
+            matches!(error.failure(), Failure::OtherPortMissing),
+            "{error}"
+        );
+        assert_eq!(radio.host().now(), MAIN_UNIT_IS_BACK + SETTLE_QUIET);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_the_wait_for_the_other_port() -> TestResult {
+    let folder = Folder::new()?;
+    for gateway in [0, 2] {
+        let mut radio = fresh()?;
+        radio.host().machine().set_gateway(gateway);
+        radio.host().machine().restart();
+        let _identity = radio.wait_until_ready(MINUTE).await?;
+        let (computer, stop) = (radio.host().clone(), radio.stop_handle());
+        let stopper = tokio::spawn(async move {
+            while computer.now() < MAIN_UNIT_IS_BACK + 2 * SETTLE_POLL_INTERVAL {
+                tokio::task::yield_now().await;
+            }
+            stop.stop();
+        });
+        let error = failed(radio.start_terminal(folder.file("before.d750")).await)?;
+        assert!(matches!(error.failure(), Failure::Stopped), "{error}");
+        assert!(radio.host().now() < MAIN_UNIT_IS_BACK + SETTLE_QUIET);
+        stopper.await?;
+        let (opens, closes) = opens_and_closes(&radio);
+        assert_eq!(opens, closes, "nothing stays open");
+        let _status = radio.read_status().await?;
+    }
     Ok(())
 }

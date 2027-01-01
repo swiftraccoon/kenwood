@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::change::Change;
 use super::view::{Difference, Settings};
 use crate::memory::restore::RestorePlan;
+use crate::types::Profile;
 
 /// What a call changed, and the way back.
 ///
@@ -55,7 +56,10 @@ impl ChangeReport {
     /// An old value that
     /// [needs a permission](super#values-that-need-a-permission) needs it here too.
     /// An old value that is [not recognized](super::Value::is_recognized) is left
-    /// out: only a backup holds it.
+    /// out: only a backup holds it. An old PTT band that the display hides by then
+    /// [is not used](super#settings-that-exclude-one-another). When commands made
+    /// the changes, the old PTT band is the one that the radio has named, and that
+    /// [can be wrong](crate::Radio::get_band_control).
     #[must_use]
     pub fn undo(&self) -> Vec<Change> {
         self.undo.clone()
@@ -90,10 +94,15 @@ impl fmt::Display for ChangeReport {
 ///
 /// Its `Display` writes a line for each setting that got another value, one for
 /// each that kept its own, and where the backup is.
+///
+/// [`memory::restore`](crate::memory::restore#what-is-restored) lists what no
+/// restore changes and this does not name, such as the list of the recorded
+/// voice messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreReport {
     changed: Vec<Difference>,
     kept: Vec<Difference>,
+    kept_displays: Vec<Profile>,
     memory: bool,
     backup: Option<PathBuf>,
 }
@@ -105,6 +114,7 @@ impl RestoreReport {
         Self {
             changed: before.differences(&after),
             kept: plan.kept().to_vec(),
+            kept_displays: plan.kept_displays().to_vec(),
             memory: before.differs_beyond_settings(&after),
             backup: None,
         }
@@ -125,14 +135,24 @@ impl RestoreReport {
     /// [`Difference::before`] is the radio's and [`Difference::after`] the
     /// file's.
     ///
-    /// [`memory::restore`](crate::memory::restore#what-is-restored) tells which
-    /// these are. [`Difference::to_change`] makes a change of each for
-    /// [`TmD750::change_settings`](crate::TmD750::change_settings); a value that
-    /// [needs a permission](super#values-that-need-a-permission) needs it there
-    /// too.
+    /// [`memory::restore`](crate::memory::restore#what-is-restored) tells why a
+    /// setting keeps its value. [`Difference::to_change`] makes a change of each
+    /// for [`TmD750::change_settings`](crate::TmD750::change_settings); a value
+    /// that [needs a permission](super#values-that-need-a-permission) needs it
+    /// there too.
     #[must_use]
     pub fn kept(&self) -> &[Difference] {
         &self.kept
+    }
+
+    /// The profiles whose display goes on showing both bands, or one, although it
+    /// is not so in the file.
+    ///
+    /// [`Radio::set_band_display`](crate::Radio::set_band_display) changes it in
+    /// the profile in use.
+    #[must_use]
+    pub fn kept_displays(&self) -> &[Profile] {
+        &self.kept_displays
     }
 
     /// Whether anything besides settings changed: memory channels, lists or the
@@ -175,6 +195,12 @@ impl fmt::Display for RestoreReport {
                 kept.place(),
                 kept.before().quoted(),
                 kept.after().quoted()
+            )?;
+        }
+        for profile in &self.kept_displays {
+            write!(
+                formatter,
+                "\nKept the number of bands on the display in {profile} (the file has another)"
             )?;
         }
         write_backup(formatter, self.backup.as_deref())

@@ -24,7 +24,10 @@ const CHANNELS: usize = 282;
 const RECORD: &str = "040,0223500000,0001600000,8,8,1,0,0,1,0,0,0,2,20,20,050,0,W1AW/XYZ,2,07,0";
 
 /// Store a channel at `address` in the memory, without a name.
-fn store_channel(memory: &mut Configuration, address: MemoryChannelAddress) -> ChangeResult<()> {
+pub(super) fn store_channel(
+    memory: &mut Configuration,
+    address: MemoryChannelAddress,
+) -> ChangeResult<()> {
     let (_address, record) = parse_memory_channel(RECORD)?;
     let mut channels = Channels::read(memory)?;
     channels.set(address, record)?;
@@ -33,7 +36,7 @@ fn store_channel(memory: &mut Configuration, address: MemoryChannelAddress) -> C
 }
 
 /// Store `changes` in the memory without any check.
-fn store_settings(memory: &mut Configuration, changes: &[Change]) -> ChangeResult<()> {
+pub(super) fn store_settings(memory: &mut Configuration, changes: &[Change]) -> ChangeResult<()> {
     *memory = stored(memory, changes).map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -321,7 +324,6 @@ async fn a_profile_is_copied_with_the_texts_that_the_radio_stored() -> TestResul
             "Menu 562 APRS Auto Reply To in PM1: \"*\" -> \"\"",
             "Menu 610 DV My Callsign 1 in PM1: \"\" -> \"N0CALL \"",
             "Menu 610 DV My Callsign 1 Memo in PM1: \"\" -> \"a,\u{e9}\"",
-            "Menu 902 Power-on Message in PM1: \"PM 1\" -> \"HELLO !!\"",
         ]
     );
     let _report = radio.restore(folder.file("between.d750"), &backup).await?;
@@ -329,14 +331,58 @@ async fn a_profile_is_copied_with_the_texts_that_the_radio_stored() -> TestResul
     Ok(())
 }
 
-/// The default of TX Inhibit is Off, and the radio can transmit then.
+/// PM Off has no Auto PM Store (Menu 240). The menu of the other profiles shows
+/// it.
+#[tokio::test]
+async fn a_copy_from_or_to_pm_off_leaves_auto_pm_store_as_it_is() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = with(&[
+        Setting::PmAutoStore.to("Off")?.in_profile(Profile::Pm3),
+        Setting::Beep.to("Off")?.in_profile(Profile::Pm3),
+    ])?;
+    let mut copies = Vec::new();
+    for (from, to) in [
+        (Profile::Pm3, Profile::PmOff),
+        (Profile::Pm1, Profile::Pm3),
+        (Profile::PmOff, Profile::Pm1),
+        (Profile::Pm3, Profile::Pm2),
+    ] {
+        let backup = folder.file(&format!("{from} to {to}.d750"));
+        let copy = move |memory: &mut Configuration| Ok(memory.copy_profile(from, to)?);
+        let report = radio.change_memory(backup, copy).await?;
+        let changed = report.changed().iter();
+        let changed = changed.filter(|difference| difference.setting() != Setting::PowerOnMessage);
+        copies.push(changed.map(ToString::to_string).collect::<Vec<_>>());
+    }
+    assert_eq!(
+        copies,
+        [
+            vec!["Menu 920 Beep: On -> Off"],
+            vec![
+                "Menu 240 Auto PM Store in PM3: Off -> On",
+                "Menu 920 Beep in PM3: Off -> On",
+            ],
+            vec!["Menu 920 Beep in PM1: On -> Off"],
+            vec![],
+        ]
+    );
+    Ok(())
+}
+
+/// The default of TX Inhibit is Off, and the radio can transmit then. The other
+/// defaults that a change alone needs a permission for do nothing in a profile
+/// that was reset.
 #[tokio::test]
 async fn a_profile_is_reset_once_it_may_transmit() -> TestResult {
     let folder = Folder::new()?;
     let changed = [
-        Setting::Beep.to("Off")?.in_profile(Profile::Pm3),
-        Setting::PowerOnMessage.to("HI")?.in_profile(Profile::Pm3),
-    ];
+        Setting::Beep.to("Off")?,
+        Setting::PowerOnMessage.to("HI")?,
+        Setting::AprsBeaconMethod.to("Manual")?,
+        Setting::AprsObject1Method.to("Off")?,
+        Setting::RemoteAnswerBack.to("Off")?,
+    ]
+    .map(|change| change.in_profile(Profile::Pm3));
     let inhibit = Setting::TxInhibit.to("On")?.in_profile(Profile::Pm3);
     let mut radio = with(&[changed.as_slice(), &[inhibit]].concat())?;
     let reset = |memory: &mut Configuration| Ok(memory.reset_profile(Profile::Pm3)?);
@@ -362,8 +408,105 @@ async fn a_profile_is_reset_once_it_may_transmit() -> TestResult {
         changed,
         [
             "Menu 110 TX Inhibit in PM3: On -> Off",
+            "Menu 510 APRS Beacon Method in PM3: Manual -> Auto",
+            "Menu 516 APRS Object 1 Method in PM3: Off -> Temp.",
             "Menu 902 Power-on Message in PM3: \"HI\" -> \"PM 3\"",
             "Menu 920 Beep in PM3: Off -> On",
+            "Menu 949 Remote Answer Back in PM3: Off -> On",
+        ]
+    );
+    Ok(())
+}
+
+/// PM Off can hold any byte at the place of Auto PM Store.
+#[tokio::test]
+async fn a_reset_of_pm_off_leaves_auto_pm_store_as_it_is() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = with(&[Setting::Beep.to("Off")?])?;
+    put(&radio, 0x5_1418, &[0]);
+    let reset = |memory: &mut Configuration| Ok(memory.reset_profile(Profile::PmOff)?);
+    let report = radio.change_memory(folder.file("a.d750"), reset).await?;
+    let changed: Vec<String> = report.changed().iter().map(ToString::to_string).collect();
+    assert_eq!(changed, ["Menu 920 Beep: Off -> On"]);
+    assert_eq!(memory(&radio).get(0x5_1418), Some(&0));
+    Ok(())
+}
+
+/// DV Data Mode is one setting for all profiles, but each has its own port for
+/// it (Menu 985). The default is that of the main unit.
+#[tokio::test]
+async fn a_reset_that_moves_the_dv_data_has_to_be_allowed() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = with(&[
+        Setting::DvDataMode.to("On")?,
+        Setting::DvInterface.to("Bluetooth")?,
+        Setting::DvInterface
+            .to("USB (Panel)")?
+            .in_profile(Profile::Pm3),
+    ])?;
+    let original = memory(&radio);
+    let reset = |memory: &mut Configuration| Ok(memory.reset_profile(Profile::Pm3)?);
+    let refused = failed(radio.change_memory(folder.file("a.d750"), reset).await)?;
+    let is_named = refused.to_string().contains("Menu 985");
+    assert!(
+        is_named && refused.to_string().contains("allow_transmit"),
+        "{refused}"
+    );
+    assert!(memory(&radio) == original, "nothing was written");
+
+    let moved = Setting::DvInterface.to("USB (Main Unit)")?;
+    let moved = moved.in_profile(Profile::Pm3).allow_transmit();
+    let report = radio
+        .change_memory(folder.file("b.d750"), move |memory| {
+            memory.reset_profile(Profile::Pm3)?;
+            memory.change_settings([moved])?;
+            Ok(())
+        })
+        .await?;
+    assert_eq!(report.changed().len(), 1, "{report}");
+    Ok(())
+}
+
+/// With the default, the beacons are sent as soon as somebody turns on APRS
+/// mode. Only a profile that was reset, or is a copy of one, may get it without
+/// a permission, because that mode is off there.
+#[tokio::test]
+async fn a_copy_takes_the_permissions_of_a_reset_along() -> TestResult {
+    let folder = Folder::new()?;
+    let manual = Setting::AprsBeaconMethod.to("Manual")?;
+    let mut radio = with(&[
+        manual.clone().in_profile(Profile::Pm1),
+        manual.in_profile(Profile::Pm3),
+    ])?;
+    let original = memory(&radio);
+
+    let over_a_reset = |memory: &mut Configuration| {
+        memory.reset_profile(Profile::Pm3)?;
+        memory.copy_profile(Profile::Pm2, Profile::Pm3)?;
+        Ok(())
+    };
+    let refused = failed(
+        radio
+            .change_memory(folder.file("a.d750"), over_a_reset)
+            .await,
+    )?;
+    assert!(refused.to_string().contains("Menu 510"), "{refused}");
+    assert!(memory(&radio) == original, "nothing was written");
+
+    let of_a_reset = |memory: &mut Configuration| {
+        memory.reset_profile(Profile::Pm3)?;
+        memory.copy_profile(Profile::Pm3, Profile::Pm1)?;
+        Ok(())
+    };
+    let report = radio
+        .change_memory(folder.file("b.d750"), of_a_reset)
+        .await?;
+    let changed: Vec<String> = report.changed().iter().map(ToString::to_string).collect();
+    assert_eq!(
+        changed,
+        [
+            "Menu 510 APRS Beacon Method in PM1: Manual -> Auto",
+            "Menu 510 APRS Beacon Method in PM3: Manual -> Auto",
         ]
     );
     Ok(())
@@ -419,11 +562,7 @@ async fn a_copied_value_is_allowed_by_a_change_to_it() -> TestResult {
         })
         .await?;
     let changed: Vec<Setting> = report.changed().iter().map(Difference::setting).collect();
-    let expected = [
-        Setting::Vox,
-        Setting::ReflectorHostsUrl,
-        Setting::PowerOnMessage,
-    ];
+    let expected = [Setting::Vox, Setting::ReflectorHostsUrl];
     assert_eq!(changed, expected, "{report}");
     Ok(())
 }

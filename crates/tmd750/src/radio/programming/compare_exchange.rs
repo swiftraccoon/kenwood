@@ -7,8 +7,7 @@ use super::exchange::{damaged, halves, write_request};
 use super::{McpSession, Progress};
 use crate::error::{Error, McpError, McpWriteOperation};
 use crate::protocol::mcp::{ACK, regions};
-use crate::radio::menu::{MenuUpdateError, MenuUpdatePlan};
-use crate::types::{Address, Page};
+use crate::types::{Address, Page, Region};
 use kenwood_transport::Transport;
 
 #[cfg(test)]
@@ -135,6 +134,15 @@ impl PageReplacement {
             .collect()
     }
 
+    /// Whether it changes the byte `place`.
+    pub(super) fn changes(&self, place: Region) -> bool {
+        let start = self.page.address().as_u32();
+        place.start().checked_sub(start).is_some_and(|offset| {
+            let offset = offset as usize;
+            self.expected.get(offset) != self.replacement.get(offset)
+        })
+    }
+
     /// The first byte of `current` that is not the expected one, in a part of the
     /// page that does not hold its new bytes either.
     fn first_foreign_byte(&self, current: &[u8]) -> Option<usize> {
@@ -245,7 +253,8 @@ impl<T: Transport> McpSession<'_, T> {
     /// the disk; [`PageReplacement`] has them. When it returns an error, the page
     /// is not written. The session is [kept alive](Self::keep_alive_while) until
     /// the futures of `before_write` and `progress` are done, however long they
-    /// take. They must not block the thread:
+    /// take. When it cannot go on, they are dropped. They must not block the
+    /// thread:
     ///
     /// ```no_run
     /// use kenwood_tmd750::Error;
@@ -279,7 +288,9 @@ impl<T: Transport> McpSession<'_, T> {
     ///
     /// This does not look at what the pages mean.
     /// [`Settings::plan`](crate::Settings::plan) does, and makes the pages for a
-    /// change of settings.
+    /// change of settings. But before a change that the operation panel could
+    /// [undo](super#what-the-panel-stores-by-itself), it waits for
+    /// [`Self::clock_setup_left`], and only then compares the pages.
     ///
     /// After an error the pages that are written already keep their new bytes;
     /// [`Self::journal`] lists them.
@@ -306,55 +317,6 @@ impl<T: Transport> McpSession<'_, T> {
     pub async fn compare_exchange_pages<S, P>(
         &mut self,
         replacements: &[PageReplacement],
-        before_write: impl FnMut(&PageReplacement) -> S,
-        progress: impl FnMut(Progress) -> P,
-    ) -> Result<McpCompareExchangeReport, Error>
-    where
-        S: Future<Output = io::Result<()>>,
-        P: Future<Output = ()>,
-    {
-        self.radio.require_mcp_ready()?;
-        self.require_write_target()?;
-        self.compare_exchange_admitted(replacements, before_write, progress)
-            .await
-    }
-
-    /// Write a [`MenuUpdatePlan`], as [`Self::compare_exchange_pages`] does.
-    ///
-    /// The radio must have the identity that the plan was made for. The plan also
-    /// has pages that it does not change, such as the one with the format of the
-    /// memory. They are compared too.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MenuUpdateError`] for another identity, before anything is sent,
-    /// and the errors of [`Self::compare_exchange_pages`].
-    pub async fn compare_exchange_menu_update<S, P>(
-        &mut self,
-        plan: &MenuUpdatePlan,
-        before_write: impl FnMut(&PageReplacement) -> S,
-        progress: impl FnMut(Progress) -> P,
-    ) -> Result<McpCompareExchangeReport, MenuUpdateError>
-    where
-        S: Future<Output = io::Result<()>>,
-        P: Future<Output = ()>,
-    {
-        self.radio.require_mcp_ready()?;
-        let identity = self
-            .radio
-            .identity()
-            .ok_or(McpError::RecoveryRequired)
-            .map_err(Error::from)?;
-        plan.validate_identity(identity)?;
-        Ok(self
-            .compare_exchange_admitted(plan.replacements(), before_write, progress)
-            .await?)
-    }
-
-    /// Write pages, after the caller has checked the session and the radio.
-    async fn compare_exchange_admitted<S, P>(
-        &mut self,
-        replacements: &[PageReplacement],
         mut before_write: impl FnMut(&PageReplacement) -> S,
         mut progress: impl FnMut(Progress) -> P,
     ) -> Result<McpCompareExchangeReport, Error>
@@ -362,6 +324,7 @@ impl<T: Transport> McpSession<'_, T> {
         S: Future<Output = io::Result<()>>,
         P: Future<Output = ()>,
     {
+        self.require_write_target()?;
         validate_batch(replacements)?;
         self.compare_exchange_validated(replacements, &mut before_write, &mut progress)
             .await
@@ -386,6 +349,9 @@ impl<T: Transport> McpSession<'_, T> {
         S: Future<Output = io::Result<()>>,
         P: Future<Output = ()>,
     {
+        // Before the pages are compared, so that nothing changes them in between.
+        let left = self.clock_setup_left(replacements).await?;
+        let _is_over = self.wait_unless(left, || false).await?;
         let mut report = McpCompareExchangeReport::default();
         let mut read = Vec::with_capacity(replacements.len());
         for replacement in replacements {
@@ -408,12 +374,11 @@ impl<T: Transport> McpSession<'_, T> {
             if replacement.is_noop() {
                 report.unchanged_pages.push(replacement.page);
             } else if current != replacement.replacement {
-                let (saved, alive) = self.keep_alive_while(before_write(replacement)).await;
+                let saved = self.keep_alive_while(before_write(replacement)).await?;
                 saved.map_err(|source| McpError::IntentJournal {
                     address: replacement.page.address().as_u32(),
                     source,
                 })?;
-                alive?;
                 self.write_page(replacement, current).await?;
                 report.verified_pages.push(replacement.page);
             }
@@ -421,8 +386,7 @@ impl<T: Transport> McpSession<'_, T> {
                 done: index + 1,
                 total: replacements.len(),
             };
-            let ((), alive) = self.keep_alive_while(progress(done)).await;
-            alive?;
+            self.keep_alive_while(progress(done)).await?;
         }
         Ok(report)
     }

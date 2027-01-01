@@ -99,6 +99,7 @@ const FULL_CIRCLE: u16 = 360;
 /// It is shown in the words of the radio, such as `Fixed`, `WX`, `TH-D75` or
 /// `GOOD/GGA`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[doc(alias = "Display Filter")]
 #[non_exhaustive]
 pub enum StationKind {
     /// It sent its identification.
@@ -168,6 +169,7 @@ pub enum GpsSentence {
 
 /// What the packets of a Mic-E device say when they do not say the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[doc(alias = "MicEncoder")]
 pub enum MicEDevice {
     /// Nothing.
     Unknown,

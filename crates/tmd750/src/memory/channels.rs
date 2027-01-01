@@ -12,9 +12,8 @@ use super::{Configuration, NotRead};
 use crate::error::ValidationError;
 use crate::types::{
     BandCode, CHANNEL_NAME_SIZE, CHANNEL_RECORD_SIZE, CatMemoryChannelRecord, ChannelName,
-    CurrentMemorySelector, EMPTY_CHANNEL_RECORD, FLAG_RECORD_SIZE, Frequency, MemoryChannelAddress,
-    OperatingMode, PhysicalChannel, Region, StepSize, StoredChannel, StoredChannelEntry,
-    WeatherChannel,
+    EMPTY_CHANNEL_RECORD, FLAG_RECORD_SIZE, Frequency, MemoryChannelAddress, OperatingMode,
+    PhysicalChannel, Region, StepSize, StoredChannel, StoredChannelEntry, WeatherChannel,
 };
 
 mod aprs;
@@ -129,6 +128,7 @@ pub(crate) const fn name_region(slot: u16) -> Region {
 ///
 /// [`StoredChannelFlag`]: crate::types::StoredChannelFlag
 #[derive(Clone, PartialEq, Eq)]
+#[doc(alias = "Memory Channel List")]
 pub struct Channels {
     flags: Vec<[u8; FLAG_RECORD_SIZE]>,
     records: Vec<[u8; CHANNEL_RECORD_SIZE]>,
@@ -213,6 +213,7 @@ impl Channels {
     /// Scan or of the priority channel, where `ME` leaves it out, and
     /// [`ChannelsError::Channel`] for a mode above 15, which the record has no
     /// room for.
+    #[doc(alias = "M.IN")]
     pub fn set(
         &mut self,
         address: MemoryChannelAddress,
@@ -390,28 +391,14 @@ impl Channels {
         *of_mut(&mut self.names, slot) = *name.as_bytes();
     }
 
-    /// Give the APRS channel or a weather channel, which have the record in
-    /// `slot`, another frequency and step. The other bytes stay.
-    ///
-    /// The code in the flags of such a channel is certain only for the frequencies
-    /// from 136 to 174 MHz, so others are refused.
-    fn retune(
-        &mut self,
-        channel: CurrentMemorySelector,
-        slot: u16,
-        frequency: Frequency,
-        step: StepSize,
-    ) -> Result<(), ChannelsError> {
-        if !CallBand::Vhf.contains(frequency) {
-            return Err(ChannelsError::VhfFrequency { channel, frequency });
-        }
+    /// Give the record in `slot` another frequency and step. The other bytes stay.
+    fn retune(&mut self, slot: u16, frequency: Frequency, step: StepSize) {
         let record = of_mut(&mut self.records, slot);
         for (stored, byte) in record.iter_mut().zip(frequency.as_hz().to_le_bytes()) {
             *stored = byte;
         }
         let [_, _, _, _, _, _, _, _, steps, ..] = record;
         *steps = step.as_raw() << 4 | *steps & 0x0F;
-        Ok(())
     }
 }
 
@@ -540,12 +527,17 @@ pub enum ChannelsError {
         /// The channel.
         channel: WeatherChannel,
     },
-    /// The APRS channel and the weather channels are changed only to frequencies
-    /// from 136 to 174 MHz.
+    /// The APRS channel can only have a frequency that both bands receive.
+    #[error("the APRS channel can have 136 to 174, 216 to 260 or 410 to 470 MHz, not {frequency}")]
+    AprsFrequency {
+        /// The frequency.
+        frequency: Frequency,
+    },
+    /// A weather channel can only have a frequency from 136 to 174 MHz.
     #[error("{channel}: receive frequency {frequency} is outside 136 to 174 MHz")]
-    VhfFrequency {
+    WeatherFrequency {
         /// The channel.
-        channel: CurrentMemorySelector,
+        channel: WeatherChannel,
         /// The receive frequency.
         frequency: Frequency,
     },

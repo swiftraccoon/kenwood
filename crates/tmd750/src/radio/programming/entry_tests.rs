@@ -1,15 +1,18 @@
-//! Tests of the entry into programming mode, when its reply is late or missing.
+//! Tests of the entry into programming mode, when the radio transmits and when
+//! its reply is late or missing.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::exchange::LONG_ACK;
 use super::script::{Script, Step};
-use super::{ENTRY_ANSWER_TIME, McpSession};
+use super::{ENTRY_ANSWER_TIME, McpSession, TRANSMISSION_LIMIT, TRANSMISSION_POLL_INTERVAL};
 use crate::error::{Error, McpError, ProtocolError, TimeoutOperation};
 use crate::protocol::mcp::{ACK, ENTER, EXIT, Header, NAK, regions};
 use crate::radio::Radio;
+use crate::radio::exchange::SCAN_END;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -23,6 +26,20 @@ fn bytes(name: &str) -> Vec<u8> {
         "model" => b"ID TM-D750\r".to_vec(),
         "version" => b"FV 1.03\r".to_vec(),
         "variant" => b"TY K,2,1\r".to_vec(),
+        "squelch" => b"SQ 0\r".to_vec(),
+        "level" => b"SQ 0,7\r".to_vec(),
+        "vox" => b"VD\r".to_vec(),
+        "delay" => b"VD 3\r".to_vec(),
+        "unknown-delay" => b"VD 9\r".to_vec(),
+        "gps" => b"GP\r".to_vec(),
+        "receiver" => b"GP 1,0\r".to_vec(),
+        "gateway" => b"GW\r".to_vec(),
+        "off" => b"GW 0\r".to_vec(),
+        "direct" => b"GW 1\r".to_vec(),
+        "terminal" => b"GW 2\r".to_vec(),
+        "bands" => b"BC\r".to_vec(),
+        "ptt-a" => b"BC 1,0\r".to_vec(),
+        "ptt-b" => b"BC 0,1\r".to_vec(),
         "0M" => b"0M\r".to_vec(),
         "?" => b"?\r".to_vec(),
         "N" => b"N\r".to_vec(),
@@ -34,6 +51,7 @@ fn bytes(name: &str) -> Vec<u8> {
         "E" => vec![EXIT],
         "read" => Header::read_request(regions::SMALLEST_PAGE).to_vec(),
         "page" => [&Header::write_request(regions::SMALLEST_PAGE)[..], &[7; 32]].concat(),
+        "end-of-the-connection" => Vec::new(),
         _ => unreachable!("{name} has no bytes"),
     }
 }
@@ -44,11 +62,206 @@ const IDENTIFY: [Step; 3] = [
     ("type", "1:variant"),
 ];
 
+/// The radio takes the squelch level that it has.
+const TAKES_THE_LEVEL: [Step; 2] = [("squelch", "0:level"), ("level", "0:level")];
+
+/// The radio refuses that level, the delay of VOX that it has, and the settings
+/// of its GPS receiver.
+const REFUSES_THE_LEVEL: [Step; 5] = refuses("squelch", "0:level", "level");
+const REFUSES_THE_DELAY: [Step; 5] = refuses("vox", "0:delay", "delay");
+const REFUSES_THE_RECEIVER: [Step; 5] = refuses("gps", "0:receiver", "receiver");
+
+/// The radio refuses `change` after `answer` to `reading`. It is asked after
+/// each `N` whether that was its answer, and gets the change once more after
+/// [`SCAN_END`].
+const fn refuses(reading: &'static str, answer: &'static str, change: &'static str) -> [Step; 5] {
+    [
+        (reading, answer),
+        (change, "0:N"),
+        ("identify", "0:model"),
+        (change, "0:N"),
+        ("identify", "0:model"),
+    ]
+}
+
+/// The radio refuses every change.
+fn transmits() -> Vec<Step> {
+    [REFUSES_THE_LEVEL, REFUSES_THE_DELAY, REFUSES_THE_RECEIVER].concat()
+}
+
+/// How long it takes until each change was refused twice.
+const LOOK: Duration = SCAN_END.saturating_mul(3);
+/// From one look to the next.
+const BETWEEN_LOOKS: Duration = LOOK.saturating_add(TRANSMISSION_POLL_INTERVAL);
+
+/// The radio goes on refusing every change until the limit.
+fn transmits_to_the_limit() -> Result<Vec<Step>, std::num::TryFromIntError> {
+    let after_the_first = TRANSMISSION_LIMIT.saturating_sub(LOOK).as_millis();
+    let looks = 1 + usize::try_from(after_the_first.div_ceil(BETWEEN_LOOKS.as_millis()))?;
+    Ok(transmits().repeat(looks))
+}
+
+/// The times that can pass until the limit is noticed.
+const TO_THE_LIMIT: Range<Duration> =
+    TRANSMISSION_LIMIT..TRANSMISSION_LIMIT.saturating_add(BETWEEN_LOOKS);
+
 /// A radio that has said which one it is.
 async fn identified(steps: &[Step]) -> Result<Radio<Script>, Error> {
     let mut radio = Radio::new(Script::new(bytes, &[&IDENTIFY, steps].concat()));
     let _identity = radio.identify().await?;
     Ok(radio)
+}
+
+/// The same for one that receives.
+async fn receiving(steps: &[Step]) -> Result<Radio<Script>, Error> {
+    identified(&[&TAKES_THE_LEVEL, steps].concat()).await
+}
+
+/// In programming mode its transmitter would stay on.
+#[tokio::test(start_paused = true)]
+async fn the_entry_waits_for_the_end_of_a_transmission() -> TestResult {
+    let entry: &[Step] = &[("enter", "970:0M")];
+    let steps = [&transmits().repeat(2), &TAKES_THE_LEVEL[..], entry].concat();
+    let mut radio = identified(&steps).await?;
+    let started = Instant::now();
+    let session = radio.enter_mcp().await?;
+    assert!(session.is_ready());
+    let waited = 2 * BETWEEN_LOOKS;
+    assert_eq!(started.elapsed(), waited + Duration::from_millis(970));
+    assert!(radio.may_be_in_programming_mode());
+    assert_eq!(radio.into_transport().left(), []);
+    Ok(())
+}
+
+/// PTT calls over the air when DV Gateway Mode is off, and always on band B.
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_goes_on_transmitting_is_not_asked_to_enter() -> TestResult {
+    let is_off: &[Step] = &[("gateway", "0:off")];
+    let is_on_band_b: &[Step] = &[("gateway", "0:terminal"), ("bands", "0:ptt-b")];
+    for state in [is_off, is_on_band_b] {
+        let steps = [&transmits_to_the_limit()?[..], state, &IDENTIFY].concat();
+        let mut radio = identified(&steps).await?;
+        let started = Instant::now();
+        let result = radio.enter_mcp().await.map(drop);
+        assert!(
+            matches!(result, Err(Error::Mcp(McpError::Transmitting))),
+            "{state:?}: {result:?}"
+        );
+        let waited = started.elapsed();
+        assert!(TO_THE_LIMIT.contains(&waited), "{state:?}: {waited:?}");
+        assert!(!radio.may_be_in_programming_mode(), "{state:?}");
+        let _identity = radio.identify().await?;
+        assert_eq!(radio.into_transport().left(), [], "{state:?}");
+    }
+    Ok(())
+}
+
+/// Such a call turns no transmitter on, and can last until the program with the
+/// modem ends it.
+#[tokio::test(start_paused = true)]
+async fn a_call_over_the_gateway_delays_the_entry_only() -> TestResult {
+    for mode in ["0:direct", "0:terminal"] {
+        let entry: &[Step] = &[("gateway", mode), ("bands", "0:ptt-a"), ("enter", "970:0M")];
+        let steps = [&transmits_to_the_limit()?[..], entry].concat();
+        let mut radio = identified(&steps).await?;
+        let started = Instant::now();
+        let session = radio.enter_mcp().await?;
+        assert!(session.is_ready(), "{mode}");
+        let waited = started.elapsed().saturating_sub(Duration::from_millis(970));
+        assert!(TO_THE_LIMIT.contains(&waited), "{mode}: {waited:?}");
+        assert_eq!(radio.into_transport().left(), [], "{mode}");
+    }
+    Ok(())
+}
+
+/// It can refuse some changes for other reasons, hold a value that this crate
+/// does not know, or not know a command.
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_does_not_refuse_every_change_enters_at_once() -> TestResult {
+    let takes_the_delay: &[Step] = &[("vox", "0:delay"), ("delay", "0:delay")];
+    let takes_the_receiver: &[Step] = &[("gps", "0:receiver"), ("receiver", "0:receiver")];
+    let unknown_delay: &[Step] = &[("vox", "0:unknown-delay")];
+    let does_not_know = |reading| [(reading, "0:?"), ("identify", "0:model")].repeat(2);
+    for (steps, waited) in [
+        ([&REFUSES_THE_LEVEL, takes_the_delay].concat(), SCAN_END),
+        (
+            [
+                &REFUSES_THE_LEVEL[..],
+                &REFUSES_THE_DELAY,
+                takes_the_receiver,
+            ]
+            .concat(),
+            2 * SCAN_END,
+        ),
+        (
+            [&REFUSES_THE_LEVEL, unknown_delay, takes_the_receiver].concat(),
+            SCAN_END,
+        ),
+        (
+            ["squelch", "vox", "gps"].map(does_not_know).concat(),
+            Duration::ZERO,
+        ),
+    ] {
+        let entry: &[Step] = &[("enter", "970:0M")];
+        let mut radio = identified(&[&steps, entry].concat()).await?;
+        let started = Instant::now();
+        let session = radio.enter_mcp().await?;
+        assert!(session.is_ready(), "{steps:?}");
+        let time = waited + Duration::from_millis(970);
+        assert_eq!(started.elapsed(), time, "{steps:?}");
+        assert_eq!(radio.into_transport().left(), [], "{steps:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_before_the_entry_leaves_the_radio_as_it_is() -> TestResult {
+    let ends = [&transmits()[..], &TAKES_THE_LEVEL].concat();
+    for (steps, stop, waited) in [
+        (TAKES_THE_LEVEL.to_vec(), 1, Duration::ZERO),
+        (transmits().repeat(2), 2, BETWEEN_LOOKS + LOOK),
+        (ends, 2, BETWEEN_LOOKS),
+    ] {
+        let mut radio = identified(&[&steps[..], &IDENTIFY].concat()).await?;
+        let started = Instant::now();
+        let mut asked = 0;
+        let should_stop = || {
+            asked += 1;
+            asked == stop
+        };
+        let session = radio.enter_mcp_unless(should_stop).await?;
+        assert!(session.is_none(), "{steps:?}");
+        assert_eq!(started.elapsed(), waited, "{steps:?}");
+        assert!(!radio.may_be_in_programming_mode(), "{steps:?}");
+        let _identity = radio.identify().await?;
+        assert_eq!(radio.into_transport().left(), [], "{steps:?}");
+    }
+    Ok(())
+}
+
+/// Before the request for programming mode the radio cannot be there.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_ends_before_the_request_is_no_entry() -> TestResult {
+    let before: &[Step] = &[("squelch", "0:end-of-the-connection")];
+    let after = [
+        &TAKES_THE_LEVEL[..],
+        &[("enter", "0:end-of-the-connection")],
+    ]
+    .concat();
+    for (steps, may_be_there) in [(before, false), (&after, true)] {
+        let mut radio = identified(steps).await?;
+        let result = radio.enter_mcp().await.map(drop);
+        assert!(
+            matches!(result, Err(Error::Transport(_))),
+            "{steps:?}: {result:?}"
+        );
+        assert_eq!(
+            radio.may_be_in_programming_mode(),
+            may_be_there,
+            "{steps:?}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
@@ -138,7 +351,7 @@ async fn the_session_begins_when_the_radio_is_in_programming_mode() -> TestResul
     ];
     for (case, steps, milliseconds) in cases {
         let page: &[Step] = &[("read", "20:page"), ("06", "3:06")];
-        let mut radio = identified(&[steps, page].concat()).await?;
+        let mut radio = receiving(&[steps, page].concat()).await?;
         let started = Instant::now();
         let mut session = radio
             .enter_mcp()
@@ -159,7 +372,7 @@ async fn the_session_begins_when_the_radio_is_in_programming_mode() -> TestResul
 #[tokio::test(start_paused = true)]
 async fn a_radio_that_only_answers_commands_has_ignored_the_entry() -> TestResult {
     let steps: &[Step] = &[("enter", ""), ("identify", "3:model")];
-    let mut radio = identified(&[steps, &IDENTIFY].concat()).await?;
+    let mut radio = receiving(&[steps, &IDENTIFY].concat()).await?;
     let started = Instant::now();
     let result = radio.enter_mcp().await.map(drop);
     assert!(
@@ -173,6 +386,7 @@ async fn a_radio_that_only_answers_commands_has_ignored_the_entry() -> TestResul
         matches!(session, Err(Error::Mcp(McpError::SessionNotActive))),
         "{session:?}"
     );
+    assert!(!radio.may_be_in_programming_mode());
     let _identity = radio.identify().await?;
     assert_eq!(radio.into_transport().left(), [], "commands go on");
     Ok(())
@@ -191,7 +405,7 @@ async fn an_entry_without_an_answer_is_not_repeated() -> TestResult {
             ("06", ""),
             ("E", ""),
         ];
-        let mut radio = identified(steps).await?;
+        let mut radio = receiving(steps).await?;
         let started = Instant::now();
         let result = radio.enter_mcp().await.map(drop);
         assert!(
@@ -209,6 +423,7 @@ async fn an_entry_without_an_answer_is_not_repeated() -> TestResult {
             matches!(session, Err(Error::Mcp(McpError::RecoveryRequired))),
             "{entry:?}: {session:?}"
         );
+        assert!(radio.may_be_in_programming_mode(), "{entry:?}");
         let command = radio.identify().await;
         assert!(
             matches!(command, Err(Error::Mcp(McpError::RecoveryRequired))),
@@ -227,7 +442,7 @@ async fn commands_go_on_after_a_refused_entry() -> TestResult {
         &[("enter", ""), ("identify", "3:?"), ("identify", "3:model")],
     ];
     for steps in cases {
-        let mut radio = identified(&[steps, &IDENTIFY].concat()).await?;
+        let mut radio = receiving(&[steps, &IDENTIFY].concat()).await?;
         let result = radio.enter_mcp().await.map(drop);
         assert!(
             matches!(
@@ -242,6 +457,7 @@ async fn commands_go_on_after_a_refused_entry() -> TestResult {
             matches!(session, Err(Error::Mcp(McpError::SessionNotActive))),
             "{steps:?}: {session:?}"
         );
+        assert!(!radio.may_be_in_programming_mode(), "{steps:?}");
         let _identity = radio.identify().await?;
         assert_eq!(radio.into_transport().left(), [], "{steps:?}");
     }

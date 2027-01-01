@@ -13,14 +13,17 @@ use checked_newtype::{
 use crate::error::{SettingName, ValidationError};
 
 /// The transmit power of a band (`PC`): one of the three levels that the
-/// `[LOW]` key of the panel goes through.
+/// `[LOW]` key of the panel goes through. A radio that is too hot transmits
+/// with less power, or not at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[doc(alias = "Output Power")]
+#[doc(alias = "High Temperature")]
 pub enum PowerLevel {
-    /// High (`0`).
+    /// 50 watts, or 20 on 220 MHz (`0`).
     High = 0,
-    /// Medium (`1`).
+    /// 10 watts (`1`).
     Medium = 1,
-    /// Low (`2`).
+    /// 5 watts (`2`).
     Low = 2,
 }
 
@@ -62,7 +65,8 @@ impl fmt::Display for PowerLevel {
 /// The squelch level of a band (`SQ`), `0` to `31`.
 ///
 /// [`Radio::set_squelch`](crate::Radio::set_squelch) says how long a level
-/// lasts.
+/// lasts, and [`Setting::SMeterSquelchA`](crate::Setting::SMeterSquelchA) which
+/// signal the S-meter squelch (Menu 103) needs for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SquelchLevel(u8);
 
@@ -814,7 +818,15 @@ pub enum BeaconMethod {
     /// The BCON key, or [`Radio::send_aprs_beacon`](crate::Radio::send_aprs_beacon)
     /// (`0`).
     Manual = 0,
-    /// The release of PTT (`1`).
+    /// The release of PTT, and the end of
+    /// [`Radio::transmit`](crate::Radio::transmit) (`1`).
+    ///
+    /// With APRS on the control band and PTT on the other one, the radio did not
+    /// stop transmitting on `RX`, until its time-out timer ended that
+    /// ([`Setting::TimeOutTimer`](crate::Setting::TimeOutTimer), Menu 111).
+    /// [`Radio::transmit`](crate::Radio::transmit) chooses another control band
+    /// then. This was tried with firmware 1.02 and 1.03 in an emulator, and not
+    /// with the PTT key.
     Ptt = 1,
     /// A fixed time between two beacons (`2`). The radio transmits by itself.
     Auto = 2,
@@ -1820,24 +1832,24 @@ mod tests {
 
     #[test]
     fn aprs_callsign_accepts_the_radio_domain_and_rejects_the_rest() -> TestResult {
-        for text in ["NOCALL", "KQ4NIT", "A", "AB1CD", "KQ4NIT-1", "KQ4NIT-15"] {
+        for text in ["NOCALL", "AB1CDE", "A", "AB1CD", "AB1CDE-1", "AB1CDE-15"] {
             let callsign = AprsCallsign::new(text)?;
             assert_eq!(callsign.as_str(), text);
             assert_eq!(callsign.to_string(), text);
         }
         assert_eq!(
-            AprsCallsign::new("KQ4NIT-15")?.as_str().len(),
+            AprsCallsign::new("AB1CDE-15")?.as_str().len(),
             AprsCallsign::MAX_LEN
         );
         for text in [
             "",
-            "kq4nit",
+            "ab1cde",
             "ABCDEFG",
-            "KQ4NIT-0",
-            "KQ4NIT-16",
-            "KQ4NIT-",
-            "KQ4NIT-05",
-            "KQ4-NIT",
+            "AB1CDE-0",
+            "AB1CDE-16",
+            "AB1CDE-",
+            "AB1CDE-05",
+            "AB1-CDE",
         ] {
             assert!(AprsCallsign::new(text).is_err(), "{text} must be rejected");
         }

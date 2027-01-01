@@ -148,6 +148,8 @@ struct FakeHost {
     fail_host: bool,
     waits: usize,
     cancel_on_wait: Option<(usize, Arc<AtomicBool>)>,
+    /// The number of the wait that goes on without end.
+    endless_wait: Option<usize>,
 }
 
 impl FakeHost {
@@ -182,6 +184,7 @@ impl FakeHost {
             fail_host: false,
             waits: 0,
             cancel_on_wait: None,
+            endless_wait: None,
         }
     }
 
@@ -308,21 +311,21 @@ impl ControlHost for FakeHost {
             .map_or(Duration::ZERO, |elapsed| *elapsed)
     }
 
-    fn wait(&mut self, duration: Duration) -> impl Future<Output = ()> {
-        std::future::poll_fn(move |_| {
-            let result = self
-                .shared
-                .record(Seen::Wait(duration))
-                .and_then(|()| self.shared.advance(duration));
-            assert!(result.is_ok(), "record simulated wait: {result:?}");
-            self.waits += 1;
-            if let Some((ordinal, cancelled)) = &self.cancel_on_wait
-                && *ordinal == self.waits
-            {
-                cancelled.store(true, Ordering::Relaxed);
-            }
-            std::task::Poll::Ready(())
-        })
+    async fn wait(&mut self, duration: Duration) {
+        let result = self
+            .shared
+            .record(Seen::Wait(duration))
+            .and_then(|()| self.shared.advance(duration));
+        assert!(result.is_ok(), "record simulated wait: {result:?}");
+        self.waits += 1;
+        if let Some((ordinal, cancelled)) = &self.cancel_on_wait
+            && *ordinal == self.waits
+        {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        if self.endless_wait == Some(self.waits) {
+            std::future::pending::<()>().await;
+        }
     }
 
     async fn close(&mut self, connection: Connection) -> Result<(), CloseFailure> {
@@ -690,11 +693,14 @@ async fn absent_endpoint_is_polled_then_reported_after_the_budget() -> TestResul
     let report = readiness(&mut host, &AtomicBool::new(false)).await?;
     assert!(report.succeeded());
     let attempt = report.attempts.first().ok_or("attempt")?;
-    assert_eq!(attempt.enumerations.len(), 3);
-    assert!(
-        host.seen()?
-            .contains(&format!("{:?}", Seen::Wait(ENUMERATION_INTERVAL)))
-    );
+    let polled: Vec<Duration> = attempt
+        .enumerations
+        .iter()
+        .take(3)
+        .map(|enumeration| enumeration.elapsed)
+        .collect();
+    let expected = [0, 1, 2].map(|times| ENUMERATION_INTERVAL.saturating_mul(times));
+    assert_eq!(polled, expected, "the port is looked for until it is back");
 
     let mut host = FakeHost::new([ready_script()]);
     host.snapshot = Vec::new();
@@ -707,6 +713,79 @@ async fn absent_endpoint_is_polled_then_reported_after_the_budget() -> TestResul
         ))
     ));
     host.assert_wire(&[])?;
+    Ok(())
+}
+
+/// While the panel starts, its port is there and nobody reads it.
+#[tokio::test]
+async fn the_panel_is_left_alone_while_it_starts() -> TestResult {
+    let (here, away) = (vec![endpoint()], Vec::new());
+    let last_moment = READINESS_BUDGET.saturating_sub(ATTEMPT_ALLOWANCE);
+    // It is looked for every quarter of a second while it is away.
+    let away_for = |time: Duration| {
+        let looks = time.as_millis() / ENUMERATION_INTERVAL.as_millis();
+        let mut snapshots: VecDeque<_> = (0..looks).map(|_| away.clone()).collect();
+        snapshots.push_back(here.clone());
+        snapshots
+    };
+    let second = Duration::from_secs(1);
+    let mut twice = away_for(second);
+    twice.extend(away_for(second));
+    for (snapshots, answered_after, case) in [
+        (VecDeque::from([here.clone()]), Duration::ZERO, "never away"),
+        (away_for(second), second.saturating_add(PANEL_START), "once"),
+        (
+            twice,
+            // The look that finds it there for the first time is a second before
+            // the next one.
+            second.saturating_mul(3).saturating_add(PANEL_START),
+            "twice",
+        ),
+        (
+            away_for(last_moment.saturating_sub(second)),
+            last_moment,
+            "back when the time is nearly over",
+        ),
+    ] {
+        let mut host = FakeHost::new([ready_script()]);
+        host.snapshots = snapshots;
+        let report = readiness(&mut host, &AtomicBool::new(false)).await?;
+        assert!(report.succeeded(), "{case}: {report:?}");
+        assert_eq!(report.elapsed, answered_after, "{case}");
+        host.assert_wire(&[IDENTITY_WRITES])?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_while_the_panel_starts_prevents_open() -> TestResult {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut host = FakeHost::new([ready_script()]);
+    host.snapshots = VecDeque::from([Vec::new(), vec![endpoint()]]);
+    // The first wait is before the search, the second while the port is away.
+    host.cancel_on_wait = Some((3, Arc::clone(&cancelled)));
+    let report = readiness(&mut host, &cancelled).await?;
+    assert_eq!(report.ending, ReadinessEnding::Cancelled);
+    host.assert_wire(&[])?;
+    Ok(())
+}
+
+/// The main unit's port comes back when the radio is ready.
+#[tokio::test]
+async fn the_main_units_port_is_used_as_soon_as_it_is_back() -> TestResult {
+    let mut host = FakeHost::new(Vec::new());
+    host.snapshots = VecDeque::from([Vec::new(), vec![main_unit()]]);
+    let mut attempt = ReadinessAttempt::pending();
+    let limits = Limits {
+        started: Duration::ZERO,
+        budget: READINESS_BUDGET,
+        allowance: ATTEMPT_ALLOWANCE,
+    };
+    let place = main_unit().into();
+    let stop = AtomicBool::new(false);
+    let found = await_endpoint(&mut host, &place, &mut attempt, &stop, limits).await;
+    assert_eq!(found, Some(place));
+    assert_eq!(host.now(), ENUMERATION_INTERVAL, "no other wait");
     Ok(())
 }
 
@@ -832,6 +911,16 @@ async fn one_of_several_ports_is_not_guessed() -> TestResult {
         "the port did not come back, and it can be any of /dev/cu.first, /dev/cu.second"
     );
     host.assert_wire(&[])?;
+
+    // What is there at the end is the reason.
+    let mut host = FakeHost::new([ready_script()]);
+    host.snapshots = VecDeque::from([others.clone(), Vec::new()]);
+    let report = readiness(&mut host, &AtomicBool::new(false)).await?;
+    let error = report.last_error();
+    assert!(
+        matches!(error, Some(ReadinessError::EndpointAbsent { .. })),
+        "{error:?}"
+    );
 
     // The port from before is found among them as soon as it is back.
     let mut host = FakeHost::new([ready_script()]);
@@ -1075,8 +1164,9 @@ async fn a_new_path_restarts_the_quiet_period() -> TestResult {
 
 #[tokio::test]
 async fn the_settle_wait_does_not_guess_among_several_ports() -> TestResult {
+    let others = vec![panel_at("/dev/cu.first"), panel_at("/dev/cu.second")];
     let mut host = FakeHost::new(Vec::new());
-    host.snapshot = vec![panel_at("/dev/cu.first"), panel_at("/dev/cu.second")];
+    host.snapshot = others.clone();
     let report = await_settled(&mut host, &endpoint(), &AtomicBool::new(false)).await;
     assert!(
         matches!(
@@ -1086,6 +1176,18 @@ async fn the_settle_wait_does_not_guess_among_several_ports() -> TestResult {
         "{report:?}"
     );
     assert_eq!(report.elapsed, SETTLE_BUDGET);
+
+    // What is there at the end is the reason.
+    let mut host = FakeHost::new(Vec::new());
+    host.snapshots = VecDeque::from([others, Vec::new()]);
+    let report = await_settled(&mut host, &endpoint(), &AtomicBool::new(false)).await;
+    assert!(
+        matches!(
+            report.outcome,
+            SettleOutcome::Failed(ReadinessError::Unsettled { .. })
+        ),
+        "{report:?}"
+    );
     Ok(())
 }
 

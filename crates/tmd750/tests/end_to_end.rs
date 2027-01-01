@@ -3,6 +3,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_gateway_core as _;
 use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
@@ -70,6 +71,8 @@ async fn a_changed_pm_name_is_one_written_page() -> TestResult {
     mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"FV\r", b"FV 1.02\r");
     mock.expect(b"TY\r", b"TY K,2,1\r");
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
     mock.expect(ENTER, b"0M\r");
     for page in &pages {
         script_read(&mut mock, *page, &stored(*page, &before)?);

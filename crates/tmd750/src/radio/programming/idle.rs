@@ -7,7 +7,7 @@ use super::McpSession;
 use crate::error::Error;
 use crate::protocol::mcp::regions;
 use kenwood_transport::Transport;
-use tokio::time::timeout_at;
+use tokio::time::{Instant, sleep, timeout_at};
 
 #[cfg(test)]
 mod tests;
@@ -48,7 +48,7 @@ pub(in crate::radio) fn may_have_expired(silence: Duration) -> bool {
 }
 
 impl<T: Transport> McpSession<'_, T> {
-    /// Run `work` to its end and keep the session alive meanwhile.
+    /// Run `work`, and keep the session alive meanwhile.
     ///
     /// Use it for whatever can take long between two pages, such as saving a
     /// file: the radio gives up a session in which nothing is sent for
@@ -65,27 +65,61 @@ impl<T: Transport> McpSession<'_, T> {
     /// #     bytes: Vec<u8>,
     /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let save = tokio::task::spawn_blocking(move || std::fs::write("pages.bin", bytes));
-    /// let (saved, alive) = session.keep_alive_while(save).await;
-    /// saved??;
-    /// alive?;
+    /// session.keep_alive_while(save).await???;
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// Returns the output of `work` in any case, and whether the session can
-    /// go on: the second value is the session-state error of a session that was
-    /// not ready, or the error of the page read that failed.
-    pub async fn keep_alive_while<F: Future>(&mut self, work: F) -> (F::Output, Result<(), Error>) {
+    /// Returns the output of `work`. When the session cannot go on, this drops
+    /// `work` and returns at once, so that a program has the time to
+    /// [end the session](crate::Radio::end_lost_session) at another port.
+    ///
+    /// A thread goes on with its work after that. To wait for it later, give this
+    /// `&mut save` and keep the handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session-state error of a session that is not ready, and does not
+    /// begin `work` then. Returns the errors of [`Self::read_page`] when a reading
+    /// fails.
+    pub async fn keep_alive_while<F: Future>(&mut self, work: F) -> Result<F::Output, Error> {
+        self.radio.require_mcp_ready()?;
         let mut work = pin!(work);
-        let mut alive = self.radio.require_mcp_ready();
-        while alive.is_ok() {
+        loop {
             let due = self.radio.last_mcp_exchange() + KEEP_ALIVE_INTERVAL;
             if let Ok(output) = timeout_at(due, work.as_mut()).await {
-                return (output, alive);
+                return Ok(output);
             }
-            alive = self.read_smallest_page().await;
+            self.read_smallest_page().await?;
         }
-        (work.await, alive)
+    }
+
+    /// Wait for `time` and keep the session alive meanwhile, unless `should_stop`
+    /// ends the wait.
+    ///
+    /// `should_stop` is asked at once, and then every [`KEEP_ALIVE_INTERVAL`]. When
+    /// it returns `true`, this returns `false`. The session can go on in both
+    /// cases.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::read_page`], as soon as the session cannot go
+    /// on.
+    pub async fn wait_unless(
+        &mut self,
+        time: Duration,
+        mut should_stop: impl FnMut() -> bool,
+    ) -> Result<bool, Error> {
+        let begun = Instant::now();
+        while !should_stop() {
+            let left = time.saturating_sub(begun.elapsed());
+            if left.is_zero() {
+                return Ok(true);
+            }
+            let step = sleep(left.min(KEEP_ALIVE_INTERVAL));
+            self.keep_alive_while(step).await?;
+        }
+        Ok(false)
     }
 
     /// Find out whether the radio still listens after a long pause, before

@@ -410,14 +410,15 @@ impl fmt::Display for CrossToneField {
     }
 }
 
-/// The kind of squelch for D-STAR signals (Menu 620).
+/// The digital squelch (Menu 620): which D-STAR calls open the squelch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DigitalSquelch {
-    /// Off (`0`).
+    /// Every call (`0`).
     Off = 0,
-    /// Code squelch (`1`), which uses a [`DigitalCode`].
+    /// Code squelch (`1`): calls with the same [`DigitalCode`].
     Code = 1,
-    /// Callsign squelch (`2`).
+    /// Callsign squelch (`2`): calls to the callsign of this radio. All eight
+    /// characters have to be the same.
     Callsign = 2,
 }
 

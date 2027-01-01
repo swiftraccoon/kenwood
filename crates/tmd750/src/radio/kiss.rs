@@ -55,6 +55,22 @@
 //! # }
 //! ```
 //!
+//! # With firmware 1.02
+//!
+//! **Update a radio with firmware 1.02 to 1.03 before it transmits packets.**
+//! It can go on transmitting after one, and then only switching it off ends
+//! that. The fault is in the program of the radio, and nothing in this crate
+//! avoids it. In an emulator it happened after 5 of about 12,900 packets. In
+//! APRS mode it can happen after a packet that the radio relays.
+//!
+//! # When the radio switches itself off
+//!
+//! Auto Power Off (Menu 991, [`Setting::AutoPowerOff`]) does not count packets
+//! as use of the radio. While it is on, a radio in KISS mode switches itself
+//! off when nobody has used it for the time that is set. So turn it off for a
+//! station that nobody attends. This was seen with the firmware running in an
+//! emulator.
+//!
 //! # When a program did not end KISS mode
 //!
 //! KISS mode stays on until something ends it, also when the radio is switched
@@ -72,6 +88,7 @@
 //! that program.
 //!
 //! [`Setting::AprsDataBand`]: crate::Setting::AprsDataBand
+//! [`Setting::AutoPowerOff`]: crate::Setting::AutoPowerOff
 //! [`Setting::KissInterface`]: crate::Setting::KissInterface
 //! [`TmD750`]: crate::TmD750
 //! [`TmD750::enter_kiss`]: crate::TmD750::enter_kiss
@@ -82,18 +99,19 @@ use std::time::Duration;
 
 use ax25_codec::Ax25Packet;
 use kenwood_transport::Transport;
-use kiss_link::{KissLink, KissLinkError, KissSettings, PacketPort, Received};
-use kiss_tnc::{FEND, KissFrame};
-use tokio::time::{Instant, sleep, timeout};
+use kiss_link::{DataRate, KissLink, KissLinkError, KissSettings, PacketPort, Received};
+use kiss_tnc::{FEND, KissCommand, KissFrame, KissPort};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
-use super::transmit::tnc_reply;
-use super::{ProtocolState, Radio};
+use super::programming::TRANSMISSION_LIMIT;
+use super::transmit::{is_refusal, tnc_changed, tnc_reply};
+use super::{ProtocolState, Radio, Transmission};
 use crate::error::{CommandName, Error, ProtocolError, TimeoutOperation};
 use crate::pc_output::PcOutput;
 use crate::protocol::cat::{Command, LINE_TERMINATOR};
 use crate::radio::Identity;
 use crate::transport::RadioPort;
-use crate::types::{Band, OperatingMode, SelectableTncMode, TncMode, TncState};
+use crate::types::{Band, SelectableTncMode, TncMode, TncState};
 
 /// How long the radio takes to hand the port over after it has answered the
 /// command.
@@ -102,6 +120,18 @@ pub(super) const PORT_CHANGE: Duration = Duration::from_millis(50);
 /// How long to wait after the end of KISS mode. The radio does not hear a
 /// command that comes within about 3 ms.
 const END_PAUSE: Duration = Duration::from_millis(100);
+
+/// How long the radio takes at most from the end of a packet at its port until
+/// its transmitter is on, when it does not wait for the channel or for another
+/// slot. A radio with firmware 1.03 began within 50 ms, and one in an emulator,
+/// which does not have the signal processor, after 110.
+const BEGINS_WITHIN: Duration = Duration::from_millis(300);
+
+/// The longest TX delay of Menu 509. A session cannot read the one that is set.
+const LONGEST_TX_DELAY: Duration = Duration::from_secs(1);
+
+/// One transmission in this many can take longer than a session waits for it.
+const ODDS: u64 = 10_000;
 
 /// The frame that ends KISS mode.
 const END: [u8; 3] = [FEND, 0xFF, FEND];
@@ -136,12 +166,17 @@ const MODEM_REPLY_TIME: Duration = Duration::from_millis(300);
 /// program is responsible for every transmission and needs the license for
 /// it.**
 ///
-/// It never says whether it has transmitted a packet, and **it can lose packets
-/// that come close together**: what is more than about 3 KB at once, and one
-/// that comes in the 20 ms in which it turns the transmitter on or off. It may
-/// transmit nothing more after such a packet until KISS mode ends. So leave
-/// time between packets: at 1,200 bit/s, 100 bytes take about 0.7 seconds on
-/// the air.
+/// It never says whether it has transmitted a packet. In an emulator it loses
+/// one that comes at the wrong moment: in the about 30 ms in which it turns the
+/// transmitter on for another one or, with firmware 1.02, in the 20 ms before
+/// it turns that off. After that it transmits nothing more until KISS mode
+/// begins again. So a session gives it one packet at a time, and the next one
+/// when that must be over on a free channel
+/// ([how long that takes](Self::send_packet)).
+///
+/// **On a busy channel nobody can know that time, and the radio could still
+/// lose a packet.** When nothing goes out any more, [end](Self::exit) KISS mode
+/// and begin it again.
 ///
 /// A packet can have up to 4,096 bytes, in both directions.
 ///
@@ -161,9 +196,35 @@ const MODEM_REPLY_TIME: Duration = Duration::from_millis(300);
 #[derive(Debug)]
 pub struct KissSession<T: Transport + 'static = RadioPort> {
     link: KissLink<T>,
+    /// The frames that the link has not got yet.
+    waiting: VecDeque<KissFrame>,
+    pace: Pace,
+    /// A call has returned an error of the connection.
+    has_failed: bool,
+    /// The frame that ends KISS mode was put into the queue.
+    has_ended: bool,
     data_band: Band,
     tnc_before: TncState,
     kept: Kept,
+}
+
+/// When a [`KissSession`] gives the radio its next frame.
+///
+/// The radio throws dice for each transmission: at once when the channel is
+/// free, and then in every slot, until it transmits. This was tried with
+/// firmware 1.02 and 1.03 in an emulator.
+#[derive(Debug)]
+struct Pace {
+    tx_delay: Duration,
+    persistence: u8,
+    slot_time: Duration,
+    tx_tail: Duration,
+    bits_per_second: u32,
+    /// The time for the packet that the link has got, until the connection has
+    /// taken it.
+    given: Option<Duration>,
+    /// When the radio has transmitted every packet that it has got.
+    over_at: Instant,
 }
 
 /// What a [`Radio`] knows apart from its connection, for the time after KISS
@@ -205,26 +266,50 @@ impl<T: Transport + 'static> KissSession<T> {
         self.tnc_before
     }
 
-    /// Set how the radio transmits packets.
+    /// Set how the radio transmits the packets that follow. Those that wait in the
+    /// queue go out first, with the values from before.
     ///
-    /// The radio does not confirm the values. They hold until KISS mode ends. When
-    /// it begins, the packet speed is that of Menu 505, and the transmission goes
-    /// on for 30 ms after the last data.
+    /// The radio does not confirm the values. They hold until KISS mode ends. It
+    /// begins with these, as the user manual says:
+    ///
+    /// | Field | Value |
+    /// |---|---|
+    /// | `data_rate` | that of Menu 505 ([`Setting::AprsDataSpeed`]) |
+    /// | `tx_delay` | that of Menu 509 ([`Setting::AprsTxDelay`]) |
+    /// | `persistence` | 128 |
+    /// | `slot_time` | 100 ms |
+    /// | `tx_tail` | 30 ms |
+    /// | `duplex` | half: the radio waits for a free channel |
+    ///
+    /// The session calculates from them when a packet must be over on a free
+    /// channel. One in 10,000 takes longer. The session cannot read the two menus,
+    /// and counts with 1,200 bit/s and a TX delay of 1 second until they are set
+    /// here.
     ///
     /// # Errors
     ///
     /// Returns the errors of [`KissLink::flush`].
+    ///
+    /// [`Setting::AprsDataSpeed`]: crate::Setting::AprsDataSpeed
+    /// [`Setting::AprsTxDelay`]: crate::Setting::AprsTxDelay
     pub fn configure(
         &mut self,
         settings: &KissSettings,
     ) -> impl Future<Output = Result<(), KissLinkError>> + Send + use<'_, T> {
-        self.link.configure(settings)
+        let queued = frames_of(settings).try_for_each(|frame| self.queue_frame(&frame));
+        self.send_queued(queued)
     }
 
     /// Send a packet. **The radio transmits it.**
     ///
     /// This returns when the connection has taken the packet, not when it was
-    /// transmitted.
+    /// transmitted. The connection gets it when the one before it must be over on a
+    /// free channel. With nothing set, that is 3.5 seconds after a packet of 100
+    /// bytes. Two values of [`configure`](Self::configure) make it shorter:
+    ///
+    /// - `tx_delay`: 2.7 seconds with 200 ms, the default of Menu 509.
+    /// - `persistence`: 1.4 seconds with 255 as well. The radio then transmits as
+    ///   soon as the channel is free, even when other stations wait for that, too.
     ///
     /// # Errors
     ///
@@ -233,7 +318,7 @@ impl<T: Transport + 'static> KissSession<T> {
         &mut self,
         packet: &Ax25Packet,
     ) -> impl Future<Output = Result<(), KissLinkError>> + Send + use<'_, T> {
-        self.link.send_packet(packet)
+        self.send_frame(&KissFrame::data(packet.to_bytes()))
     }
 
     /// Send a KISS frame. **The radio transmits a data frame.**
@@ -247,7 +332,8 @@ impl<T: Transport + 'static> KissSession<T> {
         &mut self,
         frame: &KissFrame,
     ) -> impl Future<Output = Result<(), KissLinkError>> + Send + use<'_, T> {
-        self.link.send_frame(frame)
+        let queued = self.queue_frame(frame);
+        self.send_queued(queued)
     }
 
     /// Put a packet into the queue, without waiting. The next call of a method that
@@ -257,7 +343,7 @@ impl<T: Transport + 'static> KissSession<T> {
     ///
     /// Returns the errors of [`KissLink::queue_frame`].
     pub fn queue_packet(&mut self, packet: &Ax25Packet) -> Result<(), KissLinkError> {
-        self.link.queue_packet(packet)
+        self.queue_frame(&KissFrame::data(packet.to_bytes()))
     }
 
     /// Put a KISS frame into the queue, like [`queue_packet`](Self::queue_packet).
@@ -266,41 +352,97 @@ impl<T: Transport + 'static> KissSession<T> {
     ///
     /// Returns the errors of [`KissLink::queue_frame`].
     pub fn queue_frame(&mut self, frame: &KissFrame) -> Result<(), KissLinkError> {
-        self.link.queue_frame(frame)
+        if self.has_failed {
+            return Err(KissLinkError::Failed);
+        }
+        if self.has_ended {
+            return Err(KissLinkError::Ended);
+        }
+        self.has_ended = frame.command == KissCommand::Return;
+        self.waiting.push_back(frame.clone());
+        Ok(())
     }
 
-    /// Wait until the connection has taken everything of the queue.
+    /// Wait until the connection has taken everything of the queue. That takes some
+    /// [seconds for each packet](Self::send_packet). Those that the radio receives
+    /// meanwhile are not lost.
     ///
     /// # Errors
     ///
     /// Returns the errors of [`KissLink::flush`].
     pub async fn flush(&mut self) -> Result<(), KissLinkError> {
-        self.link.flush().await
+        while let Some(over_at) = self.write_next().await? {
+            sleep_until(over_at).await;
+        }
+        Ok(())
     }
 
-    /// Wait for the next packet, however long that takes. This sends the queue
-    /// first.
+    /// Wait for the next packet, however long that takes. This also sends the
+    /// queue.
     ///
     /// # Errors
     ///
     /// Returns the errors of [`KissLink::receive`]. A damaged packet is no error,
     /// but a [`Received::NoPacket`].
     pub async fn receive(&mut self) -> Result<Received, KissLinkError> {
-        self.link.receive().await
+        loop {
+            let received = match self.write_next().await? {
+                None => self.link.receive().await,
+                Some(over_at) => match timeout_at(over_at, self.link.receive()).await {
+                    Ok(received) => received,
+                    Err(_elapsed) => continue,
+                },
+            };
+            self.has_failed |= received.is_err();
+            return received;
+        }
+    }
+
+    /// Send the queue, unless putting the frames of this call into it has failed.
+    async fn send_queued(
+        &mut self,
+        queued: Result<(), KissLinkError>,
+    ) -> Result<(), KissLinkError> {
+        queued?;
+        self.flush().await
+    }
+
+    /// Write the frames that the radio can get now. Returns when it can get the
+    /// next one, if there is one.
+    async fn write_next(&mut self) -> Result<Option<Instant>, KissLinkError> {
+        loop {
+            // A dropped call can have left one there.
+            let written = self.link.flush().await;
+            self.has_failed |= written.is_err();
+            written?;
+            self.pace.is_taken();
+            if self.waiting.is_empty() {
+                return Ok(None);
+            }
+            if self.pace.over_at > Instant::now() {
+                return Ok(Some(self.pace.over_at));
+            }
+            if let Some(frame) = self.waiting.pop_front() {
+                self.pace.give(&frame);
+                self.link.queue_frame(&frame)?;
+            }
+        }
     }
 
     /// End KISS mode, and take the radio back for commands.
     ///
-    /// The queue is sent first. **Then wait some seconds before you call this**, so
-    /// that the radio can transmit the last packet. It can drop packets that came
-    /// less than about 0.1 seconds ago. It transmits the others after KISS mode,
-    /// and refuses to change the TNC or a mode meanwhile
-    /// ([`ProtocolError::NotAvailable`]).
+    /// The queue is sent first, and the end follows when the last packet must be
+    /// over on a free channel, [seconds later](Self::send_packet). On a busy one
+    /// the radio can still have packets then. It transmits them after KISS mode, on
+    /// the same band, and refuses to change the TNC or a mode meanwhile
+    /// ([`ProtocolError::NotAvailable`]). In an emulator, firmware 1.03 started
+    /// again when it received a packet before they were out.
     ///
     /// The TNC is off after this, on the data band from before KISS mode
-    /// ([`tnc_before`](Self::tnc_before)). The radio refuses that band while it is
-    /// in DV, DR or AM or hidden, and while the radio transmits. Then the band of
-    /// KISS mode stays, and this is no error.
+    /// ([`tnc_before`](Self::tnc_before)). The radio refuses that band while it
+    /// transmits, so this waits for the end of these packets, for ten seconds at
+    /// most. The radio also refuses a band that is in DV, DR or AM or hidden. When
+    /// it goes on refusing, the band of KISS mode stays, and this is no error.
     ///
     /// Await this to its end. Dropping its future closes the connection, and KISS
     /// mode may stay on.
@@ -312,7 +454,11 @@ impl<T: Transport + 'static> KissSession<T> {
     /// KISS mode may be on then. [`Radio::end_kiss`] is the next step, on the radio
     /// that the error holds or on a new connection.
     pub async fn exit(mut self) -> Result<Radio<T>, KissModeError<T>> {
-        let ended = self.link.end().await;
+        let ended = if self.has_ended {
+            self.flush().await
+        } else {
+            self.send_frame(&KissFrame::return_command()).await
+        };
         let Self {
             link,
             tnc_before,
@@ -330,7 +476,8 @@ impl<T: Transport + 'static> KissSession<T> {
         }
     }
 
-    /// Give the connection back, to close it. The radio stays in KISS mode.
+    /// Give the connection back, to close it. The radio stays in KISS mode. Packets
+    /// that wait in the queue are not sent.
     #[must_use]
     pub fn into_transport(self) -> T {
         self.link.into_transport()
@@ -351,6 +498,103 @@ impl<T: Transport + 'static> PacketPort for KissSession<T> {
     async fn receive(&mut self) -> Result<Received, Self::Error> {
         self.receive().await
     }
+}
+
+impl Pace {
+    /// A radio in a new KISS mode, with the slowest values that its menus can have.
+    fn new() -> Self {
+        Self {
+            tx_delay: LONGEST_TX_DELAY,
+            persistence: 128,
+            slot_time: Duration::from_millis(100),
+            tx_tail: Duration::from_millis(30),
+            bits_per_second: 1_200,
+            given: None,
+            over_at: Instant::now(),
+        }
+    }
+
+    /// Take note of a frame that the link gets now: a packet, or a new value.
+    fn give(&mut self, frame: &KissFrame) {
+        if frame.command == KissCommand::Data {
+            self.given = Some(self.time_for(frame.data.len()));
+            return;
+        }
+        let Some(&value) = frame.data.first() else {
+            return;
+        };
+        let time = Duration::from_millis(10) * u32::from(value);
+        match frame.command {
+            KissCommand::TxDelay => self.tx_delay = time,
+            KissCommand::Persistence => self.persistence = value,
+            KissCommand::SlotTime => self.slot_time = time,
+            KissCommand::TxTail => self.tx_tail = time,
+            KissCommand::SetHardware => {
+                let is_fast = value == DataRate::Bps9600.to_wire_byte();
+                self.bits_per_second = if is_fast { 9_600 } else { 1_200 };
+            }
+            KissCommand::Data | KissCommand::FullDuplex | KissCommand::Return => {}
+        }
+    }
+
+    /// The connection has taken everything that the link has got.
+    fn is_taken(&mut self) {
+        if let Some(time) = self.given.take() {
+            self.over_at = Instant::now() + time;
+        }
+    }
+
+    /// How long the radio takes to transmit a packet of this many bytes on a free
+    /// channel, but for one packet in [`ODDS`].
+    fn time_for(&self, bytes: usize) -> Duration {
+        let slots = throws(self.persistence) - 1;
+        // With a checksum of two bytes, a flag on both sides, and after five equal bits
+        // one more at most.
+        let bits = u32::try_from((bytes + 4) * 8 * 6 / 5).unwrap_or(u32::MAX);
+        let packet = Duration::from_secs(bits.into()) / self.bits_per_second;
+        BEGINS_WITHIN + self.slot_time * slots + self.tx_delay + packet + self.tx_tail
+    }
+}
+
+/// How often the radio throws its dice until it transmits, but for one time in
+/// [`ODDS`]. Of 255 throws, `persistence + 1` succeed.
+fn throws(persistence: u8) -> u32 {
+    const ALL: u64 = 1_000_000_000_000;
+    let fails = u64::from(254_u8.saturating_sub(persistence));
+    let mut left = ALL;
+    let mut throws = 0;
+    while left > ALL / ODDS {
+        left = left * fails / 255;
+        throws += 1;
+    }
+    throws
+}
+
+/// The frames that set these values.
+fn frames_of(settings: &KissSettings) -> impl Iterator<Item = KissFrame> + use<> {
+    let KissSettings {
+        tx_delay,
+        persistence,
+        slot_time,
+        tx_tail,
+        duplex,
+        data_rate,
+    } = *settings;
+    let values = [
+        (KissCommand::TxDelay, tx_delay.map(u8::from)),
+        (KissCommand::Persistence, persistence.map(u8::from)),
+        (KissCommand::SlotTime, slot_time.map(u8::from)),
+        (KissCommand::TxTail, tx_tail.map(u8::from)),
+        (KissCommand::FullDuplex, duplex.map(u8::from)),
+        (KissCommand::SetHardware, data_rate.map(u8::from)),
+    ];
+    values.into_iter().filter_map(|(command, value)| {
+        Some(KissFrame {
+            port: KissPort::ZERO,
+            command,
+            data: vec![value?],
+        })
+    })
 }
 
 /// KISS mode did not begin or did not end. Holds the error and the radio.
@@ -417,7 +661,10 @@ impl<T: Transport + 'static> Radio<T> {
     /// (`TN 2`).
     ///
     /// The [module](self) shows how, and says which port of the radio this has to
-    /// be. The band has to be in FM or NFM.
+    /// be. The band has to be [shown](Self::set_band_display) and in FM or NFM.
+    ///
+    /// Update a radio with firmware 1.02 first: with that it can go on transmitting
+    /// after a packet until it is switched off ([more](self#with-firmware-102)).
     ///
     /// Await this to its end. Dropping its future closes the connection, and KISS
     /// mode may stay on.
@@ -427,19 +674,23 @@ impl<T: Transport + 'static> Radio<T> {
     /// The error holds the radio ([`KissModeError::into_radio`]).
     ///
     /// - [`Error::KissOnOtherPort`]: Menu 984 names another port than this one.
-    /// - [`Error::KissNeedsFm`]: the band is in another mode.
+    /// - [`Error::BandHidden`]: the band is not shown.
+    /// - [`Error::TncNeedsFm`]: the band is in another mode than FM or NFM.
     /// - [`ProtocolError::NotAvailable`]: the radio refuses for another reason. It
-    ///   does so while it transmits, perhaps packets of the last KISS mode. Try
-    ///   again some seconds later.
+    ///   does so while it transmits. This waits for up to three seconds, after
+    ///   which a packet of the last KISS mode is over.
     /// - [`Error::UnsupportedWriteTarget`]: this crate does not change this radio.
     ///
-    /// After these four the radio takes commands, and its TNC is as it was. If the
-    /// radio refuses that, too, the TNC is off, on `data_band`.
+    /// After these five the radio takes commands, and its TNC does what it did
+    /// before. This returns [`Error::TncChanged`] in place of the error when the
+    /// radio refuses that by now: it transmits for longer than a packet takes, or
+    /// the band of before is hidden or in another mode. So it does when this crate
+    /// does not know the mode of before.
     ///
     /// After any other of the [errors of a command](Self#errors), the connection
-    /// has ended and KISS mode may be on. Once, the USB port of the panel vanished
-    /// in this moment ([`Error::LostEnteringKiss`]). Open the port again and call
-    /// [`end_kiss`](Self::end_kiss) before the next try.
+    /// has ended, and KISS mode may be on or the TNC off. Once, the USB port of the
+    /// panel vanished in this moment ([`Error::LostEnteringKiss`]). Open the port
+    /// again and call [`end_kiss`](Self::end_kiss) before the next try.
     pub async fn enter_kiss(mut self, data_band: Band) -> Result<KissSession<T>, KissModeError<T>> {
         let tnc_before = match self.start_kiss(data_band).await {
             Ok(before) => before,
@@ -450,6 +701,10 @@ impl<T: Transport + 'static> Radio<T> {
         let link = KissLink::with_received(self.transport, received);
         Ok(KissSession {
             link,
+            waiting: VecDeque::new(),
+            pace: Pace::new(),
+            has_failed: false,
+            has_ended: false,
             data_band,
             tnc_before,
             kept: Kept {
@@ -483,6 +738,12 @@ impl<T: Transport> Radio<T> {
     /// # }
     /// ```
     ///
+    /// The other program has to leave time between its packets, as [`KissSession`]
+    /// does. The radio can lose one that comes too early, and transmits nothing
+    /// more until KISS mode begins again
+    /// ([more](KissSession#what-the-radio-does-with-packets)). With firmware 1.02
+    /// it can go on transmitting after a packet ([more](self#with-firmware-102)).
+    ///
     /// KISS mode stays on when this connection is closed, and when the radio is
     /// switched off and on. The radio keeps `data_band` as Menu 506. If KISS mode
     /// is already on for another port and this band, nothing changes.
@@ -492,20 +753,26 @@ impl<T: Transport> Radio<T> {
     /// cannot see or change that. [`enter_kiss`](Self::enter_kiss) at that port
     /// does.
     ///
+    /// **Do not [transmit](Self::transmit) while the other program sends packets.**
+    /// Firmware 1.02 loses those that come meanwhile, and transmits no other one
+    /// until KISS mode ends. Firmware 1.03 transmits them afterwards. This was seen
+    /// in an emulator.
+    ///
     /// # Errors
     ///
     /// - [`Error::KissOnThisPort`]: Menu 984 names this port. KISS mode has ended
     ///   again.
-    /// - [`Error::KissNeedsFm`], [`ProtocolError::NotAvailable`] and
-    ///   [`Error::UnsupportedWriteTarget`], as for
-    ///   [`enter_kiss`](Self::enter_kiss).
+    /// - [`Error::BandHidden`], [`Error::TncNeedsFm`],
+    ///   [`ProtocolError::NotAvailable`] and [`Error::UnsupportedWriteTarget`], as
+    ///   for [`enter_kiss`](Self::enter_kiss).
     ///
-    /// After these four the radio takes commands, and its TNC is as it was. If the
-    /// radio refuses that, too, the TNC is off, on `data_band`.
+    /// After these five the radio takes commands, and its TNC does what it did
+    /// before, or this returns [`Error::TncChanged`], as
+    /// [`enter_kiss`](Self::enter_kiss) does.
     ///
     /// After any other of the [errors of a command](Self#errors), and when this
-    /// future is dropped, KISS mode may be on, at this port or another one. Call
-    /// [`end_kiss`](Self::end_kiss) next.
+    /// future is dropped, KISS mode may be on, at this port or another one, or the
+    /// TNC off. Call [`end_kiss`](Self::end_kiss) next.
     pub async fn start_kiss_on_other_port(&mut self, data_band: Band) -> Result<(), Error> {
         self.require_write_target().await?;
         let before = self.get_tnc_mode().await?;
@@ -517,12 +784,18 @@ impl<T: Transport> Radio<T> {
             // This port has answered, so another one has the packets.
             return Ok(());
         }
-        self.turn_on_kiss(data_band).await.map_err(lost)?;
-        if self.end_kiss_here().await.map_err(lost)?.mode == TncMode::Kiss {
-            return Ok(());
-        }
-        self.restore_tnc(before).await?;
-        Err(Error::KissOnThisPort)
+        // Nothing has changed when the radio refuses this.
+        self.turn_tnc_off(data_band).await?;
+        let error = match self.turn_on_kiss(data_band).await.map_err(lost) {
+            Ok(()) => {
+                if self.end_kiss_here().await.map_err(lost)?.mode == TncMode::Kiss {
+                    return Ok(());
+                }
+                Error::KissOnThisPort
+            }
+            Err(error) => error,
+        };
+        Err(self.not_begun(error, before).await)
     }
 
     /// End KISS mode at this port, whatever has happened there before.
@@ -532,6 +805,9 @@ impl<T: Transport> Radio<T> {
     /// nothing has changed: KISS mode at another port goes on, and
     /// [`set_tnc_mode`](Self::set_tnc_mode) ends that. Menu 506 keeps the data band
     /// of the KISS mode that has ended.
+    ///
+    /// The radio still sends the packets that it had taken from the program. One
+    /// that came less than 0.2 seconds before this can be lost.
     ///
     /// ```no_run
     /// use kenwood_tmd750::Radio;
@@ -549,12 +825,22 @@ impl<T: Transport> Radio<T> {
     /// Like [`identify`](Self::identify), this is sent after a command that was not
     /// answered, too, and makes the connection usable again.
     ///
+    /// While the end of a transmission [is missing](Self#dropped-futures), `RX`
+    /// goes in front of each of up to three questions, and each may take
+    /// [`RELEASE_TIMEOUT`](super::RELEASE_TIMEOUT). At a silent port that is over
+    /// 24 seconds in all.
+    ///
     /// # Errors
     ///
     /// Returns the [errors of every command](Self#errors). In programming mode, and
     /// after it, nothing is sent.
     pub async fn end_kiss(&mut self) -> Result<(), Error> {
         self.require_normal_operation()?;
+        if self.transmission == Transmission::EndOwed {
+            // Unless the port is in KISS mode, this ends the transmission at once.
+            // It is sent again below, for its answer.
+            self.write_all(&Command::Receive.encode()).await?;
+        }
         if self.unanswered.is_some() || self.protocol_state == ProtocolState::CatUncertain {
             // KISS mode can be about to begin. The radio does not hear an end that
             // comes before that.
@@ -575,6 +861,10 @@ impl<T: Transport> Radio<T> {
     /// - In KISS mode the radio answers nothing, but perhaps a packet comes. This
     ///   ends KISS mode when the second `ID` has no answer either, which takes
     ///   three to five seconds.
+    ///
+    /// While the end of a transmission [is missing](Self#dropped-futures), `RX`
+    /// goes in front of each `ID`, and each may take
+    /// [`RELEASE_TIMEOUT`](super::RELEASE_TIMEOUT).
     ///
     /// ```no_run
     /// use kenwood_tmd750::Radio;
@@ -609,10 +899,8 @@ impl<T: Transport> Radio<T> {
                 self.output.clear();
             }
             match self.identify().await {
-                Err(Error::Timeout {
-                    operation: TimeoutOperation::Command(CommandName::Id),
-                    ..
-                }) => {}
+                Err(error)
+                    if matches!(unanswered(&error), Some(CommandName::Id | CommandName::Rx)) => {}
                 identified => return identified,
             }
         }
@@ -673,35 +961,51 @@ impl<T: Transport> Radio<T> {
             // This port has answered, so another one has the packets.
             return Err(Error::KissOnOtherPort);
         }
-        self.turn_on_kiss(data_band).await.map_err(lost)?;
-        match self.turn_on_kiss_again(data_band).await.map_err(lost) {
+        // Nothing has changed when the radio refuses this.
+        self.turn_tnc_off(data_band).await?;
+        match self.turn_on_kiss_twice(data_band).await.map_err(lost) {
             Ok(()) => Ok(before),
-            Err(
-                error @ (Error::KissOnOtherPort
-                | Error::KissNeedsFm { .. }
-                | Error::Protocol(ProtocolError::NotAvailable { .. })),
-            ) => {
-                self.restore_tnc(before).await?;
-                Err(error)
-            }
-            Err(error) => Err(error),
+            Err(error) => Err(self.not_begun(error, before).await),
         }
     }
 
-    /// Turn KISS mode off and on, which shows whether this port has the packets.
+    /// Turn KISS mode on, off, and on again, which shows whether this port has the
+    /// packets.
     ///
     /// It also brings the radio into step. When a program was stopped in the middle
     /// of a frame, the radio goes on with that in the next KISS mode, whenever that
     /// is. It would take every frame for the gap between two, and transmit nothing.
-    async fn turn_on_kiss_again(&mut self, data_band: Band) -> Result<(), Error> {
+    async fn turn_on_kiss_twice(&mut self, data_band: Band) -> Result<(), Error> {
+        self.turn_on_kiss(data_band).await?;
         if self.end_kiss_here().await?.mode == TncMode::Kiss {
             return Err(Error::KissOnOtherPort);
         }
+        self.turn_tnc_off(data_band).await?;
         self.turn_on_kiss(data_band).await
     }
 
-    /// Turn KISS mode on, at whatever port.
+    /// Turn KISS mode on, at whatever port, after [`Self::turn_tnc_off`].
+    ///
+    /// The radio refuses it when a transmission has begun in the meantime. The
+    /// pause has to follow the end of that, so this then begins again, once.
     async fn turn_on_kiss(&mut self, data_band: Band) -> Result<(), Error> {
+        match self.begin_kiss(data_band).await {
+            Err(Error::Protocol(ProtocolError::NotAvailable { .. })) => {
+                self.turn_tnc_off(data_band).await?;
+                self.begin_kiss(data_band).await
+            }
+            begun => begun,
+        }
+    }
+
+    /// Turn KISS mode on when no transmission has just ended.
+    ///
+    /// The program of the main unit can stop when `TN 2` is the first command after
+    /// a change of the volume, which another program can make in the pause. So a
+    /// reading comes right before it.
+    async fn begin_kiss(&mut self, data_band: Band) -> Result<(), Error> {
+        self.await_quiet(CommandName::Tn).await?;
+        let _still_off = self.get_tnc_mode().await?;
         let requested = TncState {
             mode: TncMode::Kiss,
             data_band,
@@ -709,10 +1013,7 @@ impl<T: Transport> Radio<T> {
         let command = Command::EnterKiss { data_band };
         let echoed = match self.query(command.clone(), tnc_reply).await {
             Err(refusal @ Error::Protocol(ProtocolError::NotAvailable { .. })) => {
-                return Err(match self.get_operating_mode(data_band).await? {
-                    OperatingMode::Fm | OperatingMode::Nfm => refusal,
-                    _ => Error::KissNeedsFm { band: data_band },
-                });
+                return Err(self.tnc_refusal(data_band, refusal).await?);
             }
             echoed => echoed?,
         };
@@ -738,42 +1039,66 @@ impl<T: Transport> Radio<T> {
             data_band: band_before,
         };
         if self.tnc_after_end().await? != off {
-            self.put_tnc_back(SelectableTncMode::Off, band_before)
+            let _tnc = self
+                .put_tnc_back(SelectableTncMode::Off, band_before)
                 .await?;
         }
         Ok(())
     }
 
-    /// Put the TNC back to what it did before a KISS mode that has not begun as
-    /// requested.
-    async fn restore_tnc(&mut self, before: TncState) -> Result<(), Error> {
+    /// The error of a call with which KISS mode has not begun as requested, for
+    /// this `reason`. If the radio takes commands at this port, the TNC does what
+    /// it did `before` again, or the error says what it does.
+    async fn not_begun(&mut self, reason: Error, before: TncState) -> Error {
+        let takes_commands = matches!(reason, Error::KissOnOtherPort | Error::KissOnThisPort);
+        if !takes_commands && !is_refusal(&reason) {
+            return reason;
+        }
         let mode = match before.mode {
             TncMode::Aprs => SelectableTncMode::Aprs,
             _ => SelectableTncMode::Off,
         };
-        self.put_tnc_back(mode, before.data_band).await
+        match self.put_tnc_back(mode, before.data_band).await {
+            Ok(now) => tnc_changed(before, now, reason),
+            Err(error) => error,
+        }
     }
 
     /// End KISS mode, which can still be on at another port, and put the TNC back
-    /// to `mode` on the data band from before.
+    /// to `mode` on the data band from before. Returns what it does then.
     ///
     /// The radio refuses a band that is in DV, DR or AM or hidden, and any band
     /// while it transmits. Then only KISS mode ends.
+    ///
+    /// All packets that the radio has got go out as one transmission after KISS
+    /// mode. When the TNC is to be off, this waits for its end, for
+    /// [`TRANSMISSION_LIMIT`] at most.
     async fn put_tnc_back(
         &mut self,
         mode: SelectableTncMode,
         band_before: Band,
-    ) -> Result<(), Error> {
-        match self.set_tnc_mode(mode, band_before).await {
-            Err(Error::Protocol(ProtocolError::NotAvailable { .. })) => {
-                let tnc = self.get_tnc_mode().await?;
-                if tnc.mode == TncMode::Kiss {
-                    self.set_tnc_mode(SelectableTncMode::Off, tnc.data_band)
-                        .await?;
-                }
-                Ok(())
+    ) -> Result<TncState, Error> {
+        let put_back = match mode {
+            SelectableTncMode::Off => {
+                self.turn_tnc_off_within(band_before, TRANSMISSION_LIMIT)
+                    .await
             }
-            result => result,
+            SelectableTncMode::Aprs => self.set_tnc_mode(mode, band_before).await,
+        };
+        match put_back {
+            Ok(()) => Ok(TncState {
+                mode: TncMode::from(mode),
+                data_band: band_before,
+            }),
+            Err(error) if is_refusal(&error) || matches!(error, Error::TncChanged { .. }) => {
+                let mut tnc = self.get_tnc_mode().await?;
+                if tnc.mode == TncMode::Kiss {
+                    self.turn_tnc_off(tnc.data_band).await?;
+                    tnc.mode = TncMode::Off;
+                }
+                Ok(tnc)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -791,10 +1116,7 @@ impl<T: Transport> Radio<T> {
         // question. The `?` for that can go to another port.
         for _ in 0..2 {
             match self.ask_after_end().await {
-                Err(Error::Timeout {
-                    operation: TimeoutOperation::Command(_),
-                    ..
-                }) => {}
+                Err(error) if unanswered(&error).is_some() => {}
                 answer => return answer,
             }
         }
@@ -829,6 +1151,19 @@ impl<T: Transport> Radio<T> {
             drop(self.receive_buffer.drain(..=end));
         }
         Ok(())
+    }
+}
+
+/// The command that was not answered, if that is the `error`. It can be the
+/// `RX` that goes out first after a dropped transmission.
+fn unanswered(error: &Error) -> Option<CommandName> {
+    match error {
+        Error::Timeout {
+            operation: TimeoutOperation::Command(name),
+            ..
+        } => Some(*name),
+        Error::ReleaseUnconfirmed { release, .. } => unanswered(release),
+        _ => None,
     }
 }
 

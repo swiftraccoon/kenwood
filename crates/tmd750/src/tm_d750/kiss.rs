@@ -1,10 +1,10 @@
 //! KISS mode in one call.
 
 use super::{Failure, TmD750, TmD750Error, Written};
-use crate::error::{Error, ProtocolError};
-use crate::radio::Radio;
+use crate::error::Error;
 use crate::radio::kiss::KissSession;
 use crate::radio::readiness::ControlHost;
+use crate::radio::{Radio, is_refusal};
 use crate::transport::Interface;
 use crate::types::Band;
 
@@ -15,6 +15,13 @@ impl<H: ControlHost> TmD750<H> {
     /// Menu 984 ([`Setting::KissInterface`]) names that port. This tries the
     /// connection in use first, and then the other USB ports of the radio that are
     /// connected. [`radio::kiss`] says what a program can do with the session.
+    ///
+    /// Update a radio with firmware 1.02 to 1.03 first: with 1.02 it can go on
+    /// transmitting after a packet until it is switched off
+    /// ([more](crate::radio::kiss#with-firmware-102)).
+    ///
+    /// [D-STAR data mode](Self::run_dstar_data) has to be off: the radio would
+    /// transmit the commands for the other port.
     ///
     /// End it with [`KissSession::exit`], and drop its radio before the next call
     /// on this `TmD750`. If your program is stopped before that, or drops this call
@@ -39,11 +46,20 @@ impl<H: ControlHost> TmD750<H> {
     ///
     /// # Errors
     ///
-    /// Returns [`TmD750Error`]. Its cause is [`Error::KissOnOtherPort`] when Menu
-    /// 984 names a port that this does not reach, [`Error::KissNeedsFm`] when the
-    /// band is in another mode, and [`ProtocolError::NotAvailable`] when the radio
-    /// refuses because it transmits, perhaps packets of the last KISS mode. When
-    /// KISS mode may be on, [`TmD750Error::written`] is [`Written::Partly`].
+    /// Returns [`TmD750Error`]. Its cause is one of these:
+    ///
+    /// - [`Error::KissOnOtherPort`]: Menu 984 names a port that this does not
+    ///   reach.
+    /// - [`Error::BandHidden`]: single band display hides the band.
+    /// - [`Error::TncNeedsFm`]: the band is in another mode than FM or NFM.
+    /// - [`ProtocolError::NotAvailable`](crate::error::ProtocolError::NotAvailable):
+    ///   the radio refuses for another reason. It does so while it transmits. This
+    ///   waits for up to three seconds, after which a packet of the last KISS mode
+    ///   is over.
+    ///
+    /// [`TmD750Error::written`] is [`Written::Partly`] when KISS mode may be on,
+    /// and after [`Error::TncChanged`]: a transmission has begun during the call,
+    /// and the TNC is off now.
     ///
     /// [`Setting::KissInterface`]: crate::Setting::KissInterface
     /// [`radio::kiss`]: crate::radio::kiss
@@ -80,14 +96,18 @@ impl<H: ControlHost> TmD750<H> {
     /// Close the connection after KISS mode did not begin.
     async fn kiss_failed(&mut self, radio: Radio<H::Connection>, error: Error) -> TmD750Error {
         let _closed = self.close(radio.into_transport()).await;
-        let written = match error {
-            Error::KissOnOtherPort
-            | Error::KissNeedsFm { .. }
-            | Error::Silent
-            | Error::ModemOnThisPort
-            | Error::Protocol(ProtocolError::NotAvailable { .. })
-            | Error::UnsupportedWriteTarget { .. } => Written::Nothing,
-            _ => Written::Partly,
+        let is_unchanged = is_refusal(&error)
+            || matches!(
+                error,
+                Error::KissOnOtherPort
+                    | Error::Silent
+                    | Error::ModemOnThisPort
+                    | Error::UnsupportedWriteTarget { .. }
+            );
+        let written = if is_unchanged {
+            Written::Nothing
+        } else {
+            Written::Partly
         };
         TmD750Error::new(Failure::Radio(error), written)
     }

@@ -66,6 +66,21 @@ impl OtherRadios {
         }
     }
 
+    /// The radios in `candidates`, a list from the time while this one is away:
+    /// every port of a TM-D750.
+    pub(crate) fn while_away(mut candidates: Vec<SerialCandidate>) -> Self {
+        candidates.retain(SerialCandidate::is_tmd750);
+        Self { ports: candidates }
+    }
+
+    /// Look for those [`beside`](Self::beside) the radio again, and keep the ports
+    /// with other USB ids that are still in `candidates`.
+    pub(crate) fn look_beside(&mut self, port: &SerialCandidate, candidates: &[SerialCandidate]) {
+        self.ports
+            .retain(|other| candidates.contains(other) && !are_alike(other, port));
+        self.ports.extend(Self::beside(port, candidates).ports);
+    }
+
     /// Whether there are none.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -243,6 +258,30 @@ mod tests {
         assert!(
             OtherRadios::beside(&original, &[original.clone(), panel]).is_empty(),
             "the panel is a part of the same radio, as far as is known"
+        );
+    }
+
+    #[test]
+    fn a_port_that_stays_while_the_radio_is_away_is_left_out() {
+        let original = endpoint("/dev/ttyACM0", TMD750_MAIN_PID);
+        let panel = endpoint("/dev/ttyACM2", TMD750_PANEL_PID);
+        let foreign = endpoint("/dev/ttyACM3", 0x9023);
+        let mut others = OtherRadios::while_away(vec![panel.clone(), foreign.clone()]);
+        let second = endpoint("/dev/ttyACM1", TMD750_MAIN_PID);
+        let mut all = vec![original.clone(), second, panel, foreign.clone()];
+        others.look_beside(&original, &all);
+        assert_eq!(
+            others.leave_out(all.clone()),
+            [original.clone(), foreign.clone()],
+            "it stays known beside those of the same kind"
+        );
+        let panel = all.remove(2);
+        others.look_beside(&original, &all);
+        all.push(panel.clone());
+        assert_eq!(
+            others.leave_out(all),
+            [original, foreign, panel],
+            "a port that has gone away can be that of any radio"
         );
     }
 

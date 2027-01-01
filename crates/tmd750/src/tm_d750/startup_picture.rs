@@ -94,11 +94,14 @@ impl<H: ControlHost> TmD750<H> {
     /// # }
     /// ```
     ///
-    /// This uses programming mode: the radio stops receiving and starts again.
+    /// This uses programming mode: the radio stops receiving and starts again. Soon
+    /// after a start it can take some seconds longer, until the operation panel
+    /// gives its pictures.
     ///
     /// # Errors
     ///
-    /// Returns [`TmD750Error`]; reading changes nothing.
+    /// Returns [`TmD750Error`]; reading changes nothing, but [WLAN](super#wlan)
+    /// can stay off.
     pub async fn read_startup_picture(&mut self) -> Result<StartupPicture, TmD750Error> {
         self.startup_picture(None).await
     }
@@ -109,7 +112,8 @@ impl<H: ControlHost> TmD750<H> {
     ///
     /// # Errors
     ///
-    /// Returns [`TmD750Error`]; reading changes nothing.
+    /// Returns [`TmD750Error`]; reading changes nothing, but [WLAN](super#wlan)
+    /// can stay off.
     pub async fn read_startup_picture_in(
         &mut self,
         profile: Profile,
@@ -224,12 +228,8 @@ impl<H: ControlHost> TmD750<H> {
                     backup,
                     replacements,
                 };
-                let planned = Planned {
-                    undo: plan.undo(),
-                    value: plan.into_report(),
-                    before: Some(settings),
-                };
-                Ok((writes, planned))
+                let undo = plan.undo();
+                Ok((writes, Planned::writing(undo, plan.into_report(), settings)))
             })
             .await?;
         Ok(StartupPictureReport {
@@ -252,6 +252,7 @@ impl<H: ControlHost> TmD750<H> {
         let picture = |profile: Profile| regions::startup_picture(profile).pages();
         let further = Further {
             count: picture(Profile::PmOff).len(),
+            within: regions::STARTUP_BITMAP,
             pages: Box::new(move |read| {
                 // When the radio names no profile that there is, no picture is read,
                 // and `Settings::new` says so below.

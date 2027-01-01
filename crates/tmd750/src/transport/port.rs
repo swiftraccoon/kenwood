@@ -11,9 +11,7 @@ use kenwood_transport::bluetooth::{
     BluetoothDeviceSelector, BluetoothOpenCancellation, BluetoothService,
     BluetoothTransport as Paired, PairedBluetoothDevice,
 };
-use kenwood_transport::serial::{
-    CloseMode, FlowControl, LineState, SerialOptions, SerialTransport,
-};
+use kenwood_transport::serial::{FlowControl, LineState, SerialOptions, SerialTransport};
 use kenwood_transport::{Transport, TransportError};
 
 use super::{Endpoint, Interface};
@@ -93,7 +91,11 @@ impl RadioPort {
             Endpoint::Serial(port) => {
                 Link::Serial(SerialTransport::open(&port.path, serial_options(baud))?)
             }
-            Endpoint::Bluetooth { address, channel } => open_paired(address, *channel).await?,
+            // On the heap, because the future of every call holds this one, and on
+            // Linux it is large.
+            Endpoint::Bluetooth { address, channel } => {
+                Box::pin(open_paired(address, *channel)).await?
+            }
         };
         Ok(Self {
             link,
@@ -229,7 +231,6 @@ const fn serial_options(baud: NonZeroU32) -> SerialOptions {
         flow_control: FlowControl::Hardware,
         dtr: LineState::Assert,
         rts: LineState::Assert,
-        close_mode: CloseMode::Shutdown,
     }
 }
 
@@ -246,7 +247,6 @@ mod tests {
         assert!(matches!(options.flow_control, FlowControl::Hardware));
         assert!(matches!(options.dtr, LineState::Assert));
         assert!(matches!(options.rts, LineState::Assert));
-        assert!(matches!(options.close_mode, CloseMode::Shutdown));
     }
 
     #[test]

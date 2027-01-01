@@ -22,13 +22,15 @@
 //! | To | Use |
 //! |---|---|
 //! | find the port | [`discover_serial`], [`named_port`] |
+//! | find the other USB port of the radio | [`other_ports`] |
 //! | connect over Bluetooth | [`RadioPort::connect`] with an [`Endpoint`], and [`bluetooth`] to find the radio among the paired devices |
 //! | find the port again after the radio was gone from USB | [`readiness`](crate::radio::readiness), or [`reenumeration`] |
 //!
 //! The main unit and the operation panel each have a USB port, and the panel
 //! has Bluetooth. The radio takes commands on all three. The USB ids tell which
 //! port is which. That the radio is a TM-D750 is only certain after
-//! [`Radio::identify`](crate::Radio::identify), which asks it.
+//! [`Radio::identify`](crate::Radio::identify), which asks it. The user manual
+//! says that it does not support a USB hub.
 
 use std::num::NonZeroU32;
 
@@ -184,6 +186,51 @@ pub fn named_port<'a>(path: &str, ports: &'a [SerialCandidate]) -> Option<&'a Se
     listed(path).or_else(|| listed(std::fs::canonicalize(path).ok()?.to_str()?))
 }
 
+/// The USB ports of the radio besides `endpoint` in `ports`, a list of
+/// [`discover_serial`]: that of the main unit, then that of the operation panel.
+///
+/// A program that uses [programming mode](crate::radio::programming) itself
+/// keeps them open meanwhile, so that no other program sends anything there.
+///
+/// Nothing tells which ports belong to the same radio. So this leaves out ports
+/// of which there are several of one kind, and returns none when `endpoint` is
+/// such a port. One that is returned can still be that of another radio.
+///
+/// ```
+/// use kenwood_tmd750::transport::{Endpoint, KENWOOD_VID, SerialCandidate, other_ports};
+/// use kenwood_tmd750::transport::{TMD750_MAIN_PID, TMD750_PANEL_PID};
+///
+/// let port = |path: &str, pid| SerialCandidate {
+///     path: path.to_owned(),
+///     vid: Some(KENWOOD_VID),
+///     pid: Some(pid),
+/// };
+/// let main_unit = port("COM5", TMD750_MAIN_PID);
+/// let panel = port("COM6", TMD750_PANEL_PID);
+/// let ports = [main_unit.clone(), panel.clone()];
+/// assert_eq!(other_ports(&Endpoint::from(main_unit), &ports), [&panel]);
+/// ```
+#[must_use]
+pub fn other_ports<'a>(
+    endpoint: &Endpoint,
+    ports: &'a [SerialCandidate],
+) -> Vec<&'a SerialCandidate> {
+    let of = |kind| {
+        let is_of_kind = move |port: &&SerialCandidate| port.interface() == Some(kind);
+        ports.iter().filter(is_of_kind)
+    };
+    let in_use = |kind| endpoint.interface() == Some(kind);
+    let mut kinds = vec![Interface::MainUnitUsb, Interface::PanelUsb];
+    if kinds
+        .iter()
+        .any(|kind| in_use(*kind) && of(*kind).count() > 1)
+    {
+        return Vec::new();
+    }
+    kinds.retain(|kind| !in_use(*kind) && of(*kind).count() == 1);
+    kinds.into_iter().flat_map(of).collect()
+}
+
 /// Put ports into the order of [`discover_serial`]. Those of the same kind keep
 /// their order.
 #[must_use]
@@ -250,6 +297,49 @@ mod tests {
             let named = named_port(path, &ports).map(|port| port.path.as_str());
             assert_eq!(named, found, "{path}");
         }
+    }
+
+    #[test]
+    fn the_other_ports_are_those_of_the_only_radio() -> Result<(), Box<dyn std::error::Error>> {
+        let panel = |path: &str| SerialCandidate {
+            pid: Some(TMD750_PANEL_PID),
+            ..main_unit(path)
+        };
+        let unknown = |path: &str| SerialCandidate {
+            path: path.to_owned(),
+            vid: Some(0x1234),
+            pid: Some(1),
+        };
+        let at = Endpoint::from;
+        let paired = Endpoint::Bluetooth {
+            address: "00:11:22:33:44:55".parse()?,
+            channel: None,
+        };
+        let (one, two) = (["main"], ["main", "main 2"]);
+        for (endpoint, main_units, panels, others) in [
+            (
+                at(main_unit("main")),
+                &one[..],
+                &["panel"][..],
+                &["panel"][..],
+            ),
+            (at(panel("panel")), &one, &["panel"], &["main"]),
+            (at(main_unit("main")), &one, &[], &[]),
+            (at(main_unit("main")), &one, &["panel", "panel 2"], &[]),
+            (at(main_unit("main")), &two, &["panel"], &[]),
+            (at(panel("panel")), &two, &["panel"], &[]),
+            (paired.clone(), &one, &["panel"], &["main", "panel"]),
+            (paired, &two, &["panel"], &["panel"]),
+            (at(unknown("other")), &one, &["panel"], &["main", "panel"]),
+        ] {
+            let mut ports = vec![unknown("other"), unknown("other 2")];
+            ports.extend(panels.iter().map(|path| panel(path)));
+            ports.extend(main_units.iter().map(|path| main_unit(path)));
+            let found = other_ports(&endpoint, &ports);
+            let paths: Vec<&str> = found.iter().map(|port| port.path.as_str()).collect();
+            assert_eq!(paths, others, "{endpoint}: {main_units:?}, {panels:?}");
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

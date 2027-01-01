@@ -178,6 +178,19 @@ pub enum Error {
         /// The step.
         step: crate::types::StepSize,
     },
+    /// Reverse would take the band to a frequency in another of its ranges, such as
+    /// from the 144 MHz band to the air band. The key `[REV]` does nothing there
+    /// either, so nothing was sent.
+    ///
+    /// [`VfoBand::range_mhz`](crate::memory::vfo::VfoBand::range_mhz) has the
+    /// ranges.
+    #[error("band {band} has no reverse here, because {frequency} is in another of its ranges")]
+    ReverseLeavesRange {
+        /// The band.
+        band: crate::types::Band,
+        /// Where the band transmits now, and would receive then.
+        frequency: crate::types::Frequency,
+    },
     /// A band cannot be tuned to the frequency, because it is between the multiples
     /// of all steps. Nothing was sent.
     ///
@@ -202,6 +215,17 @@ pub enum Error {
         band: crate::types::Band,
         /// The transmit frequency.
         transmit: crate::types::Frequency,
+    },
+    /// The band is not in VFO mode, and only its VFO takes this change. Nothing was
+    /// sent.
+    ///
+    /// [`Radio::set_tuning_mode`](crate::Radio::set_tuning_mode) goes to VFO mode.
+    #[error("band {band} has to be in VFO mode for this change; it is in {mode} mode")]
+    NotInVfoMode {
+        /// The band.
+        band: crate::types::Band,
+        /// The mode that it is in.
+        mode: crate::types::TuningMode,
     },
     /// Nothing is stored in the channel, so the band did not go to it.
     #[error("channel {channel} is empty")]
@@ -243,36 +267,64 @@ pub enum Error {
         /// The control band.
         control: crate::types::Band,
     },
-    /// The radio transmits only on its PTT band, and `band` is the other one. It
-    /// was not told to transmit.
+    /// Someone went on tuning the radio for a second or selected a band, or another
+    /// program did. The radio was not told to transmit: it would do so elsewhere,
+    /// or could [stop answering](crate::Radio#while-others-use-the-radio).
     ///
-    /// [`Radio::set_band_control`](crate::Radio::set_band_control) makes `band` the
-    /// PTT band.
+    /// Try again when nobody uses the radio.
     #[error(
-        "band {band} is not the PTT band (band {ptt}); select it with Radio::set_band_control \
-         first"
+        "someone tunes the radio or selects a band, so it was not told to transmit; try again \
+         when nobody uses it"
     )]
-    NotPttBand {
-        /// The band that was to transmit.
-        band: crate::types::Band,
-        /// The PTT band.
-        ptt: crate::types::Band,
-    },
-    /// Single band display hides the PTT band, so it is switched off. The radio was
-    /// not told to transmit.
+    BeingTuned,
+    /// The radio has transmitted, but on another band or frequency than it was to:
+    /// just before, someone tuned it or selected a band or a mode, or another
+    /// program did. The transmission has ended.
+    ///
+    /// Tune the band again, and then try again.
+    #[error(
+        "the radio has transmitted on another band or frequency, because someone changed it just \
+         before; it receives again; tune it, and then try again"
+    )]
+    TransmittedElsewhere,
+    /// The radio has begun to transmit, and has ended that by itself within a tenth
+    /// of a second. It does so when another program gives it a packet at that
+    /// moment in [KISS mode](crate::radio::kiss), and sends that in its place.
+    ///
+    /// Try again.
+    #[error(
+        "the radio has ended the transmission right after its beginning, as it does to send a \
+         packet of another program; try again"
+    )]
+    TransmissionEnded,
+    /// Single band display hides the band, so it is switched off: it does not
+    /// transmit and has no packets. Nothing was sent on it, and nothing was
+    /// changed.
     ///
     /// Show both bands with
-    /// [`Radio::set_band_display`](crate::Radio::set_band_display), or make the
-    /// band that is shown the PTT band with
+    /// [`Radio::set_band_display`](crate::Radio::set_band_display), or use the one
+    /// that is shown. To show the hidden one in its place, make it the control band
+    /// and the PTT band with
     /// [`Radio::set_band_control`](crate::Radio::set_band_control).
     #[error(
-        "single band display hides the PTT band (band {ptt}); show both bands, or make the other \
-         one the PTT band"
+        "single band display hides band {band}, so it is switched off; show both bands, or use \
+         the other one"
     )]
-    PttBandHidden {
-        /// The PTT band.
-        ptt: crate::types::Band,
+    BandHidden {
+        /// The band.
+        band: crate::types::Band,
     },
+    /// In Direct Mode (Menu 650) band A has the calls over the network, and only
+    /// the PTT key begins one. The radio was not told to transmit.
+    ///
+    /// Band B transmits as usual.
+    /// [`Setting::DvGatewayMode`](crate::Setting::DvGatewayMode) turns Direct Mode
+    /// off.
+    #[error(
+        "in Direct Mode (Menu 650) only the PTT key begins a call on band A; transmit on band B, \
+         or turn the mode off"
+    )]
+    DirectModeNeedsPtt,
     /// The radio sends a single beacon only with the beacon method Manual (Menu
     /// 510), and has another one. It was not told to transmit.
     ///
@@ -282,6 +334,34 @@ pub enum Error {
     BeaconsNotManual {
         /// The method that the radio has.
         method: crate::types::BeaconMethod,
+    },
+    /// The radio has taken the command to send a beacon, and was not seen to
+    /// transmit one.
+    ///
+    /// It sends none while its callsign for APRS is `NOCALL`
+    /// ([`Radio::set_aprs_callsign`](crate::Radio::set_aprs_callsign)), while its
+    /// GPS receiver is selected and has no position, and with TX Inhibit on
+    /// ([`Setting::TxInhibit`](crate::Setting::TxInhibit), Menu 110). On a slow
+    /// connection a short beacon at 9600 bps can have gone out all the same.
+    #[error(
+        "the radio was not seen to send the beacon; check its callsign for APRS, its position and \
+         TX Inhibit (Menu 110)"
+    )]
+    BeaconNotSent,
+    /// The radio has taken the command to send a beacon, and waits because band
+    /// `band` stays busy. It sends the beacon as soon as the band is free.
+    ///
+    /// Until then the next method that changes something waits for the beacon, too,
+    /// and can return this. With an open squelch the band is always busy:
+    /// [`Radio::set_squelch`](crate::Radio::set_squelch) closes it, and does not
+    /// wait.
+    #[error(
+        "band {band} stays busy, so the radio has not sent the beacon yet; it will as soon as the \
+         band is free"
+    )]
+    BeaconWaits {
+        /// The band of the TNC.
+        band: crate::types::Band,
     },
     /// With the beacon method Manual (Menu 510) the radio sends no beacons by
     /// itself that could be turned on or off. Nothing was changed.
@@ -314,18 +394,135 @@ pub enum Error {
     )]
     KissOnOtherPort,
     /// KISS mode was to be turned on for a program at another port, but Menu 984
-    /// names the port of this connection.
+    /// names the port of this connection, or one that has the data of
+    /// [D-STAR data mode](crate::radio::dstar_data).
     ///
     /// Set the menu ([`Setting::KissInterface`](crate::Setting::KissInterface)) to
     /// the port of that program.
     #[error(
-        "KISS mode uses the port that Menu 984 names, and that is this one; set the menu to the \
-         port of the program that sends and receives the packets"
+        "KISS mode uses the port that Menu 984 names, and that is this one or has the data of \
+         D-STAR data mode; set the menu to the port of the program that sends and receives the \
+         packets"
     )]
     KissOnThisPort,
-    /// The radio refused KISS mode, because the band is in DV, DR or AM mode.
-    #[error("band {band} has to be in FM or NFM for KISS mode")]
-    KissNeedsFm {
+    /// The display was not changed, because KISS mode is on for a band that it
+    /// shows.
+    ///
+    /// A program can send a packet at any time then, and the radio can stop
+    /// answering when the display changes just before that
+    /// ([more](crate::Radio#as-a-transmission-begins)). End KISS mode first, with
+    /// [`KissSession::exit`](crate::radio::kiss::KissSession::exit) or
+    /// [`Radio::set_tnc_mode`](crate::Radio::set_tnc_mode).
+    ///
+    /// Besides [`Radio::set_band_display`], this comes from [`Radio::transmit`] and
+    /// [`Radio::set_band_control`] while one band is shown. They need the other one
+    /// as well, or in its place. The radio has not transmitted then.
+    ///
+    /// [`Radio::set_band_control`]: crate::Radio::set_band_control
+    /// [`Radio::set_band_display`]: crate::Radio::set_band_display
+    /// [`Radio::transmit`]: crate::Radio::transmit
+    #[error(
+        "the display cannot change while KISS mode is on, because the radio could stop answering; \
+         end KISS mode first"
+    )]
+    KissModeOn,
+    /// The band is in DV, DR or AM, and so the radio refused to use its packet
+    /// modem, the TNC, on it. Nothing was changed.
+    ///
+    /// [`Radio::set_operating_mode`](crate::Radio::set_operating_mode) sets the
+    /// mode.
+    #[error("band {band} has to be in FM or NFM for the TNC, and it is in another mode")]
+    TncNeedsFm {
+        /// The band.
+        band: crate::types::Band,
+    },
+    /// APRS or KISS mode has not begun, and the TNC does not do what it did before
+    /// any more.
+    ///
+    /// The TNC is off for a moment before either mode begins. When a transmission
+    /// begins just then and goes on for some seconds, the radio refuses the mode,
+    /// and also the one from before.
+    /// [`Radio::set_tnc_mode`](crate::Radio::set_tnc_mode) sets that again when the
+    /// transmission is over. The KISS mode of a program at another port stays off
+    /// after any refusal, until
+    /// [`Radio::start_kiss_on_other_port`](crate::Radio::start_kiss_on_other_port).
+    #[error("{reason}; the TNC is {now} now, and was {before} before")]
+    TncChanged {
+        /// What the TNC did before the call.
+        before: crate::types::TncState,
+        /// What it does now.
+        now: crate::types::TncState,
+        /// Why the mode has not begun.
+        reason: Box<Self>,
+    },
+    /// The band is neither in DV nor in DR, so it cannot send D-STAR data. Nothing
+    /// was sent.
+    ///
+    /// [`Radio::tune`](crate::Radio::tune) and
+    /// [`Radio::set_operating_mode`](crate::Radio::set_operating_mode) set the
+    /// mode.
+    #[error("band {band} has to be in DV or DR to send D-STAR data, and it is in another mode")]
+    DataNeedsDv {
+        /// The band.
+        band: crate::types::Band,
+    },
+    /// The selected callsign MY (Menu 610) is empty, and without one the radio
+    /// sends no D-STAR data. Nothing was sent.
+    ///
+    /// [`Radio::set_dstar_callsign`](crate::Radio::set_dstar_callsign) stores one,
+    /// and [`Radio::set_dstar_slot`](crate::Radio::set_dstar_slot) selects it.
+    #[error("the radio sends D-STAR data only with a callsign, and the selected MY is empty")]
+    NoDstarCallsign,
+    /// The radio was not seen to transmit the D-STAR data.
+    ///
+    /// It drops data when TX Inhibit is on
+    /// ([`Setting::TxInhibit`](crate::Setting::TxInhibit), Menu 110), and when it
+    /// does not transmit on the frequency
+    /// ([`Radio::transmit`](crate::Radio::transmit) says on which it does). It also
+    /// does so while it sends packets or receives a call, and it does not always
+    /// show that call.
+    /// [`DataSession::send`](crate::radio::dstar_data::DataSession::send) tries
+    /// again for [`CHANNEL_LIMIT`](crate::radio::dstar_data::CHANNEL_LIMIT) before
+    /// it returns this.
+    ///
+    /// On a slow connection it can have transmitted the data all the same, and this
+    /// comes at once. The data can go out twice then when it is sent again.
+    #[error(
+        "the radio was not seen to transmit the D-STAR data; check TX Inhibit (Menu 110), whether \
+         it transmits on this frequency, and whether it is busy with packets"
+    )]
+    DataNotTaken,
+    /// The band stayed busy, so the D-STAR data was not sent. Another station
+    /// transmits there, or the squelch of the band is open.
+    ///
+    /// [`DataSession::send`](crate::radio::dstar_data::DataSession::send) waits for
+    /// the end of a call that the band receives, for
+    /// [`CHANNEL_LIMIT`](crate::radio::dstar_data::CHANNEL_LIMIT) at most. With an
+    /// open squelch every channel is busy, so it does not wait then.
+    /// [`Radio::set_squelch`](crate::Radio::set_squelch) closes it.
+    #[error(
+        "band {band} stays busy, so the D-STAR data was not sent: another station transmits there, \
+         or the squelch of the band is open"
+    )]
+    ChannelBusy {
+        /// The band.
+        band: crate::types::Band,
+    },
+    /// The D-STAR data came to the radio at the moment at which the band began to
+    /// receive a call, and
+    /// [has blocked it](crate::radio::dstar_data#a-blocked-radio). The data did not
+    /// go out and will not.
+    ///
+    /// The radio transmits nothing now, takes no data and refuses every change. It
+    /// still answers questions, and gives the program what it receives. The next
+    /// call that the band receives ends this. So does the end of
+    /// [`TmD750::run_dstar_data`](crate::TmD750::run_dstar_data), which makes the
+    /// radio start again: return from the program to send more soon.
+    #[error(
+        "the D-STAR data came just as band {band} began to receive a call, and was not sent; the \
+         radio sends nothing until that band receives another call or the data mode ends"
+    )]
+    DataBlocked {
         /// The band.
         band: crate::types::Band,
     },
@@ -362,14 +559,24 @@ pub enum Error {
         /// Where it was before the step, and still is.
         position: crate::types::Stepped,
     },
+    /// The radio ignored a reset three times, but answers other commands. Nothing
+    /// was reset.
+    ///
+    /// Menu 999 resets it at the radio.
+    #[error(
+        "the radio answers, but ignored the reset three times; try again, or use Menu 999 at the \
+         radio"
+    )]
+    ResetIgnored,
     /// The radio may still transmit, because it did not confirm the end (`RX`) of a
     /// transmission.
     ///
     /// [`Radio::receive`](crate::Radio::receive) sends the end again.
     #[error("the transmitter may still be keyed: {release}")]
     ReleaseUnconfirmed {
-        /// Why the beginning (`TX`) failed although it may have reached the radio, or
-        /// `None` when the radio confirmed it.
+        /// Why the call that was to begin a transmission failed. `None` when it had
+        /// not failed, or when an earlier call was dropped or has not ended the
+        /// transmission.
         transmit: Option<Box<Self>>,
         /// Why the end failed.
         release: Box<Self>,
@@ -638,6 +845,13 @@ pub enum ValidationError {
         /// The text.
         text: String,
     },
+    /// Reverse was to be switched on in a stored channel with a transmit
+    /// frequency of its own. The radio stores no reverse for one.
+    #[error(
+        "a channel with a transmit frequency of its own has no reverse; exchange its two \
+         frequencies instead"
+    )]
+    SplitHasNoReverse,
 }
 
 /// The radio refused a command, or did not answer as expected.
@@ -716,7 +930,10 @@ pub enum ProtocolError {
     /// The radio answered `N`: it does not take the command in its present state.
     /// It transmits, scans, does not show the band, or is in a mode that does not
     /// have the setting.
-    #[error("{command} answered N; it is unavailable in the radio's current state")]
+    #[error(
+        "{command} answered N: the radio transmits, scans, does not show the band, or is in a \
+         mode that does not have this"
+    )]
     NotAvailable {
         /// The command.
         command: CommandName,
@@ -826,6 +1043,15 @@ pub enum McpError {
          a cross-band repeater or under wireless remote control"
     )]
     EntryIgnored,
+    /// The radio went on transmitting for [`TRANSMISSION_LIMIT`], so it was not
+    /// asked to enter programming mode, where its transmitter would stay on. The
+    /// connection goes on. [`Radio::receive`] ends a transmission that a program
+    /// has begun.
+    ///
+    /// [`Radio::receive`]: crate::Radio::receive
+    /// [`TRANSMISSION_LIMIT`]: crate::radio::programming::TRANSMISSION_LIMIT
+    #[error("the radio goes on transmitting, so programming mode was not begun")]
+    Transmitting,
     /// The radio refused a request to read or to write a page. The page has not
     /// changed, and the session goes on.
     #[error("the radio refused the request for the page at {address} (len {len})")]
@@ -1037,12 +1263,6 @@ pub enum SchemaError {
         expected: usize,
         /// How many were given.
         actual: usize,
-    },
-    /// A profile was named for a setting that all profiles share.
-    #[error("field {field} is the same in every profile; name none")]
-    UnexpectedProfile {
-        /// The name of the field.
-        field: &'static str,
     },
     /// The bytes of the field were not read from the radio.
     #[error("field {field}: {source}")]

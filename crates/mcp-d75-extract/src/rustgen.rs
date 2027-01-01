@@ -55,22 +55,17 @@ const TMD750_TARGET: Target = Target {
     catalog: true,
     module_docs: &[
         "//!",
-        "//! The table has every setting, also those that a program must not change.",
-        "//! [`MenuField::write_policy`] says which ones a",
-        "//! [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) takes.",
+        "//! [`settings`](crate::settings) has the same settings with the names, the menu",
+        "//! numbers and the values of the radio. This table has what that module does not",
+        "//! tell: where a value is in the memory, and how it is stored.",
     ],
-    field_docs: &[
-        "/// A setting: its place in the memory, its format and its choices.",
-        "///",
-        "/// [`MenuField::write_policy`] says whether a",
-        "/// [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) changes it.",
-    ],
+    field_docs: &["/// A setting: its place in the memory, its format and its choices."],
     descriptor_doc: "Name, address, distance between the profiles, and format.",
     registry_docs: &[
         "/// Every setting that MCP-D750 stores.",
         "///",
-        "/// Not all of them are for a program to change, see",
-        "/// [`MenuField::write_policy`].",
+        "/// [`Setting::ALL`](crate::Setting::ALL) has them with the names of the radio's",
+        "/// menu.",
     ],
 };
 
@@ -697,9 +692,9 @@ fn menu_field_entry_lines(
 ///
 /// It is the file `src/memory/menu_fields.rs` of `kenwood-thd75` or
 /// `kenwood-tmd750`, and uses the module `schema` beside it and the crate
-/// `kenwood-schema`. A setting has one address. If the TM-D750 keeps a value for
-/// each profile, the table also has the distance from one profile to the next.
-/// The same manifest always gives the same text.
+/// `kenwood-schema`. A setting has one address. If the TM-D750 keeps a value
+/// for each profile, the table also has the distance from one profile to the
+/// next. The same manifest always gives the same text.
 ///
 /// ```
 /// use mcp_d75_extract::{Manifest, rust_text};

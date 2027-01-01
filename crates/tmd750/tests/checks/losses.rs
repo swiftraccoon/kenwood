@@ -1,15 +1,21 @@
-//! A programming session in which messages are lost.
+//! A programming session in which messages are lost, or the connection breaks.
 
+use std::io;
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use kenwood_tmd750::Radio;
 use kenwood_tmd750::protocol::mcp::{ACK, EXIT, READ, WRITE, regions};
 use kenwood_tmd750::radio::programming::PageReplacement;
-use kenwood_tmd750::radio::readiness::{ControlHost, await_settled, verify_readiness};
-use kenwood_tmd750::transport::{DEFAULT_BAUD, Endpoint};
+use kenwood_tmd750::radio::readiness::{
+    CloseFailure, ControlHost, ControlStage, await_settled, verify_readiness,
+};
+use kenwood_tmd750::tm_d750::Written;
+use kenwood_tmd750::transport::{DEFAULT_BAUD, Endpoint, Interface, SerialCandidate};
 use kenwood_tmd750::types::Address;
+use kenwood_tmd750::{Radio, Setting, TmD750};
 use kenwood_transport::{Transport, TransportError};
 
 use super::{Findings, TestResult};
@@ -27,6 +33,25 @@ enum Loss {
     Message(u8),
     /// The radio gets the message, but its answer does not arrive.
     Answer(u8),
+    /// The connection breaks before the message is written.
+    ConnectionBefore(u8),
+    /// The connection breaks with the message in it: it was written, and does not
+    /// get to the radio.
+    ConnectionWith(u8),
+    /// The connection breaks when the radio has got the message.
+    ConnectionAfter(u8),
+}
+
+impl Loss {
+    const fn first_byte(self) -> u8 {
+        match self {
+            Self::Message(byte)
+            | Self::Answer(byte)
+            | Self::ConnectionBefore(byte)
+            | Self::ConnectionWith(byte)
+            | Self::ConnectionAfter(byte) => byte,
+        }
+    }
 }
 
 /// What a connection loses next. This is empty again when it has happened.
@@ -47,10 +72,8 @@ impl Next {
 
     /// Take the loss that happens to this message.
     fn take_for(&self, message: &[u8]) -> Option<Loss> {
-        self.lock().take_if(|loss| {
-            let (Loss::Message(start) | Loss::Answer(start)) = *loss;
-            message.starts_with(&[start])
-        })
+        self.lock()
+            .take_if(|loss| message.starts_with(&[loss.first_byte()]))
     }
 }
 
@@ -61,6 +84,18 @@ struct Lossy<T> {
     next: Next,
     /// Whether everything that arrives is lost, until the next message goes out.
     is_deaf: bool,
+    is_broken: bool,
+}
+
+impl<T> Lossy<T> {
+    const fn new(connection: T, next: Next) -> Self {
+        Self {
+            connection,
+            next,
+            is_deaf: false,
+            is_broken: false,
+        }
+    }
 }
 
 impl<T: Transport> Transport for Lossy<T> {
@@ -75,13 +110,24 @@ impl<T: Transport> Transport for Lossy<T> {
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         let loss = self.next.take_for(data);
         self.is_deaf = matches!(loss, Some(Loss::Answer(_)));
-        if matches!(loss, Some(Loss::Message(_))) {
+        self.is_broken |= matches!(loss, Some(Loss::ConnectionBefore(_)));
+        if self.is_broken {
+            return Err(TransportError::Write(io::ErrorKind::BrokenPipe.into()));
+        }
+        self.is_broken = matches!(
+            loss,
+            Some(Loss::ConnectionWith(_) | Loss::ConnectionAfter(_))
+        );
+        if matches!(loss, Some(Loss::Message(_) | Loss::ConnectionWith(_))) {
             return Ok(());
         }
         self.connection.write(data).await
     }
 
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        if self.is_broken {
+            return Err(TransportError::Read(io::ErrorKind::BrokenPipe.into()));
+        }
         loop {
             let length = self.connection.read(buf).await?;
             if length == 0 || !self.is_deaf {
@@ -97,6 +143,122 @@ impl<T: Transport> Transport for Lossy<T> {
     fn set_baud_rate(&mut self, baud: NonZeroU32) -> Result<(), TransportError> {
         self.connection.set_baud_rate(baud)
     }
+}
+
+/// A computer whose connection at one interface of the radio loses what its
+/// [`Next`] says.
+#[derive(Debug)]
+struct LossyHost<H> {
+    host: H,
+    interface: Option<Interface>,
+    next: Next,
+}
+
+impl<H: ControlHost + Send> ControlHost for LossyHost<H> {
+    type Connection = Lossy<H::Connection>;
+
+    fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError> {
+        self.host.enumerate()
+    }
+
+    async fn open(
+        &mut self,
+        endpoint: &Endpoint,
+        baud: NonZeroU32,
+    ) -> Result<Self::Connection, TransportError> {
+        let next = if endpoint.interface() == self.interface {
+            self.next.clone()
+        } else {
+            Next::default()
+        };
+        let connection = self.host.open(endpoint, baud).await?;
+        Ok(Lossy::new(connection, next))
+    }
+
+    fn now(&self) -> Duration {
+        self.host.now()
+    }
+
+    fn wait(&mut self, duration: Duration) -> impl Future<Output = ()> + Send {
+        self.host.wait(duration)
+    }
+
+    fn close(
+        &mut self,
+        connection: Self::Connection,
+    ) -> impl Future<Output = Result<(), CloseFailure>> + Send {
+        self.host.close(connection.connection)
+    }
+
+    fn stage(&mut self, stage: ControlStage) {
+        self.host.stage(stage);
+    }
+}
+
+/// A connection that breaks costs one call. The radio leaves programming mode
+/// at its other USB port, and the next call works although nobody has turned
+/// it off and on.
+///
+/// This needs that port. Beep Volume (Menu 921) is another one afterwards.
+pub(crate) async fn a_break_costs_one_call<H: ControlHost + Send>(
+    host: H,
+    endpoint: Endpoint,
+    folder: &Path,
+    findings: &mut Findings,
+) -> TestResult {
+    let next = Next::default();
+    let host = LossyHost {
+        host,
+        interface: endpoint.interface(),
+        next: next.clone(),
+    };
+    let mut radio = TmD750::with_host(host, endpoint);
+    let volume = Setting::BeepVolume;
+    let mut held = radio.read_setting(volume).await?;
+    for (number, loss) in [
+        Loss::ConnectionBefore(READ),
+        Loss::ConnectionBefore(ACK),
+        Loss::ConnectionBefore(WRITE),
+        Loss::ConnectionAfter(WRITE),
+        Loss::ConnectionBefore(EXIT),
+        Loss::ConnectionWith(EXIT),
+        Loss::ConnectionAfter(EXIT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let new = if held == "Level 3" {
+            "Level 4"
+        } else {
+            "Level 3"
+        };
+        let what = next.lose(loss, findings);
+        let backup = folder.join(format!("break-{number}.d750"));
+        let changed = radio.change_settings(backup, [volume.to(new)?]).await;
+        let (written, may_be_stuck, text) = match changed {
+            Ok(report) => (Written::Everything, false, report.to_string()),
+            Err(error) => (
+                error.written(),
+                error.needs_power_cycle(),
+                error.to_string(),
+            ),
+        };
+        let expected = match loss.first_byte() {
+            WRITE => Written::Partly,
+            EXIT => Written::Everything,
+            _ => Written::Nothing,
+        };
+        let is_right = written == expected && !may_be_stuck;
+        findings.holds(is_right, format!("{what}: {text}"));
+
+        let now = radio.read_setting(volume).await?;
+        let is_stored = loss.first_byte() == EXIT || loss == Loss::ConnectionAfter(WRITE);
+        let holds = if is_stored { new } else { held.as_str() };
+        findings.holds(now == holds, format!("{what}: the radio holds {now}"));
+        held = now;
+    }
+    findings.holds(next.lock().is_none(), "the last loss did not happen");
+    Ok(())
 }
 
 /// A session goes on when a message is lost on its way to the radio, or the
@@ -117,11 +279,8 @@ pub(crate) async fn a_session_survives_losses<H: ControlHost>(
             findings.holds(settled.settled(), format!("the port: {settled:?}"));
         }
         let next = Next::default();
-        let mut radio = Radio::new(Lossy {
-            connection: host.open(endpoint, DEFAULT_BAUD).await?,
-            next: next.clone(),
-            is_deaf: false,
-        });
+        let connection = host.open(endpoint, DEFAULT_BAUD).await?;
+        let mut radio = Radio::new(Lossy::new(connection, next.clone()));
         let identity = radio.identify().await?;
         change_a_page(&mut radio, &next, exit, findings).await?;
         findings.holds(next.lock().is_none(), "the last loss did not happen");

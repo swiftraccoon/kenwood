@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::memory::{encode_text, is_gateway_callsign_text};
+use crate::memory::encode_text;
 use crate::types::{AprsCallsign, RESERVED_MODULES};
 
 /// The text a setting accepts.
@@ -203,7 +203,7 @@ impl Form {
             Self::DstarCallsign => text
                 .bytes()
                 .all(|byte| is_letter_or_digit(byte) || matches!(byte, b' ' | b'/')),
-            Self::GatewayOwnCallsign => is_gateway_callsign_text(text),
+            Self::GatewayOwnCallsign => is_gateway_own_callsign(text),
             Self::GatewayCallsign => is_gateway_callsign(text),
             Self::Server => is_plain_word(text),
             Self::Url if text.bytes().all(is_address_byte) => ["http://", "https://"]
@@ -249,16 +249,39 @@ const fn is_code_byte(byte: u8) -> bool {
     is_letter_or_digit(byte) || byte == b'-'
 }
 
+/// Whether DV Gateway takes `text`, which has no space at its end, as an own
+/// callsign: one to six letters and digits, then nothing or a
+/// [module](is_module) in the eighth place.
+///
+/// After six, a letter or digit can stand in the seventh place, too, and then
+/// any of them in the eighth.
+fn is_gateway_own_callsign(text: &str) -> bool {
+    let (callsign, rest) = text.split_at_checked(6).unwrap_or((text, ""));
+    let base = callsign.trim_end_matches(' ');
+    let is_complete = match rest.as_bytes() {
+        [] => true,
+        [b' ', module] => is_module(*module),
+        [_] | [_, _] => base.len() == callsign.len() && rest.bytes().all(is_letter_or_digit),
+        _ => false,
+    };
+    is_complete && !base.is_empty() && base.bytes().all(is_letter_or_digit)
+}
+
 /// Whether `text` names a gateway: a callsign filled up to seven characters
-/// with spaces, then a letter that is not reserved.
+/// with spaces, then a [module](is_module).
 fn is_gateway_callsign(text: &str) -> bool {
-    let Some((callsign, letter)) = text.split_at_checked(7) else {
+    let Some((callsign, module)) = text.split_at_checked(7) else {
         return false;
     };
-    let base = callsign.trim_end();
-    matches!(letter.as_bytes(), [byte] if byte.is_ascii_uppercase() && !RESERVED_MODULES.contains(byte))
+    let base = callsign.trim_end_matches(' ');
+    matches!(module.as_bytes(), [module] if is_module(*module))
         && !base.is_empty()
         && base.bytes().all(is_letter_or_digit)
+}
+
+/// A letter that is not reserved.
+fn is_module(byte: u8) -> bool {
+    byte.is_ascii_uppercase() && !RESERVED_MODULES.contains(&byte)
 }
 
 /// Whether a shell takes `text` for one word, or none, and passes it on as it
@@ -406,14 +429,45 @@ mod tests {
         );
         check(
             rule(Form::GatewayOwnCallsign, 0, 8),
-            &[("n0call a", "N0CALL A"), ("N0CALL", "N0CALL"), ("", "")],
-            &["N0CALL G", "N0CALL 1", "N0 CALL", "N0CALL/P"],
+            &[
+                ("n0call a", "N0CALL A"),
+                ("N0CALL", "N0CALL"),
+                ("K1A", "K1A"),
+                ("K1A    C", "K1A    C"),
+                ("N0CALLZ", "N0CALLZ"),
+                ("N0CALLZ9", "N0CALLZ9"),
+                ("N0CALLZG", "N0CALLZG"),
+                ("", ""),
+            ],
+            &[
+                "N0CALL G",
+                "N0CALL I",
+                "N0CALL S",
+                "N0CALL 1",
+                "N0CALL\tA",
+                "N0 CALL",
+                "N0CALL/",
+                "N0CALL/P",
+                "N0CALLZ/",
+                "K1A   Z",
+                "K1A   ZA",
+                "K1A\u{a0}  A",
+                "N0CALLABC",
+                "\u{c9}",
+            ],
         );
         check(
             rule(Form::GatewayCallsign, 0, 8),
             &[("n0call a", "N0CALL A"), ("K1A    B", "K1A    B"), ("", "")],
             &[
-                "N0CALL", "N0CALL G", "N0CALL I", "N0CALL S", "N0CALL 1", "K1 A   B",
+                "N0CALL",
+                "N0CALL G",
+                "N0CALL I",
+                "N0CALL S",
+                "N0CALL 1",
+                "N0CALL\tA",
+                "K1 A   B",
+                "K1A\u{a0}  B",
             ],
         );
     }

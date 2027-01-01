@@ -180,9 +180,10 @@ answers to commands.
 
 ## Limits
 
-- Tried with a radio: a TM-D750 with firmware 1.02, with calls to the radio. A
-  call from the radio was tried only with its firmware, 1.02 and 1.03, in an
-  emulator.
+- Tried with a radio: a TM-D750 with firmware 1.03 and a reflector on the same
+  computer. A call that PTT began arrived there, and one from there was passed
+  on to the radio. With a reflector on the internet, an earlier version passed
+  calls on to a radio with firmware 1.02.
 - The link goes to one module of one reflector at a time.
 - `StationEvent::Missed` counts the events that were lost because the program
   had not taken the last 256.

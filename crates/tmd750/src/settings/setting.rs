@@ -92,6 +92,16 @@ impl Setting {
             .any(|field| field.is_per_profile())
     }
 
+    /// Whether [`TmD750::restore`](crate::TmD750::restore) leaves this setting as
+    /// it is in the radio.
+    ///
+    /// Such a setting decides which profile is in use, what the radio transmits by
+    /// itself, how it connects to other devices or when it turns itself off.
+    #[must_use]
+    pub const fn is_kept_by_restore(self) -> bool {
+        self.spec().kept
+    }
+
     /// A change of this setting to `value`, written the way the radio shows it.
     ///
     /// Upper and lower case, spaces and the spelling of a unit do not matter, a
@@ -210,7 +220,7 @@ impl FromStr for Setting {
         if let Some(setting) = named {
             return Ok(setting);
         }
-        let menu = Menu::new(wanted.strip_prefix("menu").unwrap_or(&wanted)).ok();
+        let menu = Menu::new(&wanted).ok();
         let candidates: Vec<Self> = menu.map_or_else(
             || Self::matching(text).collect(),
             |menu| menu.settings().collect(),

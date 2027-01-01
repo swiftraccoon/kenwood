@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use kenwood_tmd750::protocol::cat::Response;
+use kenwood_tmd750::protocol::line::CatLine;
 use kenwood_tmd750::types::{
     BacklightControl, Band, BandControl, BandDisplay, ClockComponents, CurrentMemorySelector,
     Frequency, OperatingMode, PowerLevel, RealTimeClock, SelectableMode, SelectableTncMode,
@@ -169,6 +171,8 @@ pub(crate) async fn the_whole_radio_takes_every_value<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
 ) -> TestResult {
+    // One band alone would have to keep both roles.
+    radio.set_band_display(BandDisplay::Dual).await?;
     let roles = BANDS.map(|control| BANDS.map(|ptt| BandControl { control, ptt }));
     set_and_read!(
         findings,
@@ -202,15 +206,19 @@ pub(crate) async fn the_whole_radio_takes_every_value<T: Transport>(
 }
 
 /// Settings that have a command, with every value of [`values`]. Each is set
-/// back after that.
+/// back after that. A connection over Bluetooth needs Bluetooth itself as
+/// `left_out`.
 pub(crate) async fn settings_take_their_values<T: Transport>(
     radio: &mut Radio<T>,
+    left_out: Option<Setting>,
     findings: &mut Findings,
 ) -> TestResult {
+    // One band alone would have to keep both roles.
+    radio.set_band_display(BandDisplay::Dual).await?;
     for setting in Setting::ALL
         .iter()
         .copied()
-        .filter(|setting| setting.has_command())
+        .filter(|setting| setting.has_command() && Some(*setting) != left_out)
     {
         let first = radio.get_setting(setting).await?;
         for value in values(setting) {
@@ -281,6 +289,7 @@ async fn check_step<T: Transport>(
     findings: &mut Findings,
 ) -> TestResult {
     let what = format!("step {step} on band {band} at {hz} Hz");
+    let before = radio.get_channel_record(band).await?;
     let result = radio.set_step_size(band, step).await;
     if step == StepSize::Hz8330 && hz != 118_000_000 {
         findings.refused(&what, result);
@@ -288,6 +297,9 @@ async fn check_step<T: Transport>(
     }
     let _done = findings.value(&what, result);
     findings.equal(&what, radio.get_step_size(band).await, &step);
+    let record = radio.get_channel_record(band).await;
+    let steps = record.map(|record| (record.receive_step, record.transmit_step));
+    findings.equal(&what, steps, &(step, before.transmit_step));
     let start = radio.get_frequency(band).await?;
     for count in [StepCount::ONE, StepCount::new(7)?] {
         let above = Frequency::new(start.as_hz() + step.as_hz() * u32::from(count.get()))?;
@@ -369,8 +381,9 @@ pub(crate) async fn the_packet_mode_changes<T: Transport>(
     Ok(())
 }
 
-/// The TNC is off for the time that its band is hidden. Turned off on the other
-/// band, it stays off. The caller has set the manual beacon method.
+/// The TNC is off for the time that its band is hidden, and cannot be turned on
+/// there. Turned off on the other band, it stays off. The caller has set the
+/// manual beacon method.
 pub(crate) async fn the_packet_mode_of_a_hidden_band_ends<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -390,6 +403,13 @@ pub(crate) async fn the_packet_mode_of_a_hidden_band_ends<T: Transport>(
         radio.set_tnc_mode(SelectableTncMode::Aprs, hidden).await?;
         radio.set_band_display(BandDisplay::Single).await?;
         findings.equal(&what, radio.get_tnc_mode().await, &off(hidden));
+        for mode in [SelectableTncMode::Aprs, SelectableTncMode::Off] {
+            let set = radio.set_tnc_mode(mode, hidden).await;
+            findings.holds(
+                matches!(set, Err(Error::BandHidden { band }) if band == hidden),
+                format!("{what}, then {mode:?}: {set:?}"),
+            );
+        }
         let set = radio.set_tnc_mode(SelectableTncMode::Off, shown).await;
         let _done = findings.value(&what, set);
         findings.equal(&what, radio.get_tnc_mode().await, &off(shown));
@@ -398,6 +418,26 @@ pub(crate) async fn the_packet_mode_of_a_hidden_band_ends<T: Transport>(
         findings.equal(&what, radio.get_tnc_mode().await, &off(shown));
         radio.set_tnc_mode(SelectableTncMode::Off, hidden).await?;
     }
+    Ok(())
+}
+
+/// The commands without a method, but for those that [`CatLine`] refuses.
+pub(crate) async fn commands_without_a_method_are_answered_as_documented<T: Transport>(
+    radio: &mut Radio<T>,
+    findings: &mut Findings,
+) -> TestResult {
+    for line in [
+        "AI", "BL", "BS", "FS", "FT", "FR", "GM", "AI 1", "BL 0", "BS 0", "FS 0", "FT 0", "FR 1",
+        "GM 0", "PS 0", "8C", "8D", "8F", "8G", "8L", "8S", "8V", "8W",
+    ] {
+        let reply = radio.send_cat_line(&CatLine::new(line)?).await;
+        findings.equal(line, reply, &Response::Rejected);
+    }
+    let reply = radio.send_cat_line(&CatLine::new("0E")?).await;
+    findings.equal("0E", reply, &Response::NotAvailable);
+    let reply = radio.send_cat_line(&CatLine::new("SD 1")?).await;
+    let expected = Response::from_bytes(b"SD 1,0\r")?;
+    findings.equal("SD 1", reply, &expected);
     Ok(())
 }
 

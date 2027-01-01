@@ -36,10 +36,12 @@ use std::time::Duration;
 use kenwood_transport::Transport;
 use tokio::time::Instant;
 
+use super::beacon::Beacon;
 use super::receive::{Wait, discarded, is_dv_data};
+use super::roles::ToPutBack;
 use super::{
     BLUETOOTH_WRITE_TIMEOUT, DEFAULT_TIMEOUT, FIRST_REPLY_TIMEOUT, ProtocolState, RELEASE_TIMEOUT,
-    Radio, value_in,
+    RESET_TIMEOUT, Radio, Transmission, value_in,
 };
 use crate::error::{CommandName, Error, ProtocolError, TimeoutOperation};
 use crate::pc_output::PcOutput;
@@ -53,7 +55,7 @@ use crate::types::{BandControl, RadioModel};
 /// emulator.
 pub(super) const SCAN_END: Duration = Duration::from_millis(50);
 
-/// How long a band has to keep its frequency before a command that the radio
+/// How long the bands have to stay as they are before a command that the radio
 /// never answers while someone tunes it.
 ///
 /// The radio was busy for up to 37 ms after a click of the tuning dial or a key
@@ -61,8 +63,8 @@ pub(super) const SCAN_END: Duration = Duration::from_millis(50);
 /// another port. This was tried with firmware 1.02 and 1.03 in an emulator.
 pub(super) const TUNING_TIME: Duration = Duration::from_millis(80);
 
-/// How often the frequency is read at most to see that. A band that is still
-/// not at rest is scanning, or someone goes on turning the dial.
+/// How often the bands are read at most to see that. When they are still not at
+/// rest, the radio is scanning, or someone goes on turning the dial.
 pub(super) const TUNING_LOOKS: u32 = 12;
 
 /// How long a command waits for its answer before a [`Question`] follows it,
@@ -76,6 +78,14 @@ pub(super) const PATIENCE: Duration = Duration::from_millis(300);
 /// after it and not the command. Also how many questions follow a command at
 /// most.
 const TRIES: usize = 3;
+
+/// What the radio says of its bands at one moment.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Look {
+    pub(super) roles: BandControl,
+    /// The reply with the frequency of the control band.
+    pub(super) tuned: Response,
+}
 
 /// A reading that changes nothing and that the radio answers at any time. It
 /// follows a command to find out whether the radio has answered that.
@@ -219,12 +229,33 @@ impl<T: Transport> Radio<T> {
     }
 
     /// Finish what dropped futures have left, and check that the radio takes
-    /// commands.
-    ///
-    /// This ends the transmission of a dropped [`Self::transmit_until`], and waits
-    /// for the reply to a dropped command, which it discards.
+    /// commands. After a transmission, put back the control band and the display if
+    /// the radio takes that now.
     pub(crate) async fn ready(&mut self) -> Result<(), Error> {
-        if self.release_owed || self.unanswered.is_some() {
+        self.ready_but_lent().await?;
+        let is_over = self.transmission == Transmission::Ended && self.beacon == Beacon::Over;
+        if is_over && self.to_put_back != ToPutBack::NOTHING {
+            Box::pin(self.put_back_or_later(Duration::ZERO)).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::ready`] before the bands get other roles: an error when the radio
+    /// does not take back what an earlier call has lent it.
+    ///
+    /// The refusal can be the end of a scan. The next change would be taken, and
+    /// the radio would transmit on whatever frequency the scan has reached.
+    pub(super) async fn ready_with_all_back(&mut self) -> Result<(), Error> {
+        self.ready_but_lent().await?;
+        self.put_back().await
+    }
+
+    /// [`Self::ready`] without putting anything back.
+    ///
+    /// This sends the end of a transmission that [is owed](Transmission::EndOwed),
+    /// and waits for the reply to a dropped command, which it discards.
+    pub(super) async fn ready_but_lent(&mut self) -> Result<(), Error> {
+        if self.transmission == Transmission::EndOwed || self.unanswered.is_some() {
             // On the heap, because the future of every method holds this one.
             Box::pin(self.finish_dropped()).await?;
         }
@@ -232,8 +263,8 @@ impl<T: Transport> Radio<T> {
     }
 
     async fn finish_dropped(&mut self) -> Result<(), Error> {
-        if self.release_owed {
-            self.release(None).await?;
+        if self.transmission == Transmission::EndOwed {
+            self.release().await?;
         }
         let Some(Unanswered { command, wait }) = self.unanswered.as_deref().cloned() else {
             return Ok(());
@@ -256,8 +287,8 @@ impl<T: Transport> Radio<T> {
     /// Read the model (`ID`), also after a command that was not answered. When the
     /// radio answers, it takes commands again.
     pub(crate) async fn read_model(&mut self) -> Result<RadioModel, Error> {
-        if self.release_owed {
-            self.release(None).await?;
+        if self.transmission == Transmission::EndOwed {
+            self.release().await?;
         }
         self.require_normal_operation()?;
         let command = Command::Identify;
@@ -268,13 +299,6 @@ impl<T: Transport> Radio<T> {
         })
     }
 
-    /// Send `RX` at once, also after a command that was not answered, and return
-    /// its reply.
-    pub(crate) async fn release_command(&mut self) -> Result<Response, Error> {
-        self.require_normal_operation()?;
-        self.exchange(&Command::Receive).await
-    }
-
     /// [`Self::ready`], and wait until nobody tunes the radio.
     ///
     /// A command that [needs that](Command::needs_a_band_at_rest) looks again. A
@@ -282,7 +306,18 @@ impl<T: Transport> Radio<T> {
     /// that little time passes between the two.
     pub(super) async fn ready_at_rest(&mut self) -> Result<(), Error> {
         self.ready().await?;
-        self.await_band_at_rest().await
+        let _at_rest = self.await_rest().await?;
+        Ok(())
+    }
+
+    /// Check that the bands stay as they are for [`TUNING_TIME`] from now on, and
+    /// return what the radio has said of them last.
+    ///
+    /// What was seen before does not count: until a moment ago the other band can
+    /// have been the control band, and someone can have tuned that.
+    pub(super) async fn require_rest(&mut self) -> Result<Look, Error> {
+        self.tuned_since = None;
+        self.await_rest().await?.ok_or(Error::BeingTuned)
     }
 
     /// Send `command` and return the reply that answers it.
@@ -297,49 +332,65 @@ impl<T: Transport> Radio<T> {
         Ok(response)
     }
 
-    /// Wait until the control band has kept its frequency for [`TUNING_TIME`].
+    /// Wait until the bands have stayed as they are for [`TUNING_TIME`]. Returns
+    /// the last look at them, or `None` when they are still not at rest.
     ///
     /// This does not wait for the end of a scan. The radio answers `N` then, and
     /// ends it.
-    async fn await_band_at_rest(&mut self) -> Result<(), Error> {
-        let roles = self.ask_now(&Command::GetBandControl).await?;
-        let Response::BandControl(BandControl { control: band, .. }) = roles else {
-            return Ok(());
-        };
+    pub(super) async fn await_rest(&mut self) -> Result<Option<Look>, Error> {
         for _ in 0..TUNING_LOOKS {
-            let tuned = self.ask_now(&Command::GetFrequency { band }).await?;
+            let Some(look) = self.look().await? else {
+                return Ok(None);
+            };
             let now = Instant::now();
             let since = match &self.tuned_since {
-                Some((before, since)) if *before == tuned => *since,
+                Some((before, since)) if *before == look => *since,
                 _ => now,
             };
-            self.tuned_since = Some((tuned, since));
+            self.tuned_since = Some((look.clone(), since));
             let at_rest = since + TUNING_TIME;
             if at_rest <= now {
-                break;
+                return Ok(Some(look));
             }
             tokio::time::sleep_until(at_rest).await;
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Read the roles of the bands, and then the frequency of the control band.
+    /// Returns `None` when the radio does not name the roles.
+    pub(super) async fn look(&mut self) -> Result<Option<Look>, Error> {
+        let Response::BandControl(roles) = self.ask_now(&Command::GetBandControl).await? else {
+            return Ok(None);
+        };
+        let band = roles.control;
+        let tuned = self.ask_now(&Command::GetFrequency { band }).await?;
+        Ok(Some(Look { roles, tuned }))
     }
 
     /// Send `command`, when the radio can take it, and return the reply that
     /// answers it.
     async fn ask(&mut self, command: &Command) -> Result<Response, Error> {
         if command.needs_a_band_at_rest() {
+            // First, so that little time passes after the look at the bands.
+            let _is_out = self.await_beacon().await?;
             // On the heap, because the future of every method holds this one.
-            Box::pin(self.await_band_at_rest()).await?;
+            let _at_rest = Box::pin(self.await_rest()).await?;
         }
         self.ask_now(command).await
     }
 
-    /// Send `command` and return the reply that answers it.
+    /// Send `command` and return the reply that answers it. A change
+    /// [waits for a beacon](Command::waits_for_a_beacon) first.
     ///
     /// When the reply was lost, the command is sent again, unless it would do more
     /// the second time.
-    async fn ask_now(&mut self, command: &Command) -> Result<Response, Error> {
+    pub(super) async fn ask_now(&mut self, command: &Command) -> Result<Response, Error> {
         // On the heap, because the future of every method holds this one.
         Box::pin(async {
+            if command.waits_for_a_beacon() {
+                let _is_out = self.await_beacon().await?;
+            }
             let tries = if command.may_be_repeated() { TRIES } else { 1 };
             for _ in 0..tries {
                 self.take_arrived().await;
@@ -355,6 +406,16 @@ impl<T: Transport> Radio<T> {
             })
         })
         .await
+    }
+
+    /// [`Self::ask_now`], and return what `extract` finds in the reply.
+    pub(super) async fn ask_for<V>(
+        &mut self,
+        command: &Command,
+        extract: fn(&Response) -> Option<V>,
+    ) -> Result<V, Error> {
+        let response = self.ask_now(command).await?;
+        value_in(&response, command.name(), extract)
     }
 
     /// Write `command` and begin the wait for its reply.
@@ -539,6 +600,7 @@ impl<T: Transport> Radio<T> {
         let least = match command.name().as_str() {
             "BT" if command.is_write() => BLUETOOTH_WRITE_TIMEOUT,
             "RX" => RELEASE_TIMEOUT,
+            "SR" => RESET_TIMEOUT,
             _ => Duration::ZERO,
         };
         let next = self.next_reply_timeout.take().unwrap_or_default();

@@ -102,6 +102,24 @@ impl<R> Listed<R> {
         &self.unreadable
     }
 
+    /// Put `entry` on top, into the slot that the radio takes for a new one, and
+    /// return the slot. In a full list it takes the place of the oldest entry, or
+    /// there is `None` if `may_go` keeps that one.
+    pub(super) fn add(&mut self, entry: R, may_go: impl FnOnce(&R) -> bool) -> Option<u8> {
+        let free = (0..).take(SLOTS).find(|slot| self.in_slot(*slot).is_none());
+        let slot = match free {
+            Some(slot) => slot,
+            None => self.entries.pop_if(|(_, oldest)| may_go(oldest))?.0,
+        };
+        self.entries.insert(0, (slot, entry));
+        Some(slot)
+    }
+
+    /// Change the entry with this number, counted from 0 for the newest.
+    pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut R> {
+        self.entries.get_mut(index).map(|(_, entry)| entry)
+    }
+
     pub(super) fn remove(&mut self, index: usize) -> Option<R> {
         (index < self.entries.len()).then(|| self.entries.remove(index).1)
     }

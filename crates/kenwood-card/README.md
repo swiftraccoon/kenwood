@@ -58,6 +58,10 @@ The configuration files belong to the radio libraries, [`kenwood-thd75`] for
 lists in the memory of the radio into the rows of this crate, and back.
 [`nmea-codec`] reads the GPS logs, `GPS_LOG/*.nme`.
 
+By their user manuals, both radios take microSD and microSDHC cards of up to
+32 GB with the file system FAT32, and no microSDXC cards. A folder can have at
+most 255 files, but `QSO_LOG` of a TM-D750 4,000.
+
 [`kenwood-thd75`]: https://github.com/swiftraccoon/kenwood/tree/main/crates/thd75
 [`kenwood-tmd750`]: https://github.com/swiftraccoon/kenwood/tree/main/crates/tmd750
 [`nmea-codec`]: https://github.com/swiftraccoon/kenwood/tree/main/crates/nmea-codec
@@ -76,6 +80,10 @@ A list or log is a `Table` with typed rows.
   byte: its encoding, its line ends and the text of every cell stay. This holds
   for a file that an editor saved in UTF-8, too. The only exception is Shift-JIS
   text with a character that has two codes there.
+- **A new list has the form of the TM-D750.** The radio refuses a list in UTF-8
+  with a byte-order mark, and lines that end with `LF` alone (firmware 1.02 and
+  1.03, in an emulator). `CallsignList::new(list.into_rows())` turns one that an
+  editor saved like that into one that it takes.
 - **An unknown value costs no row.** A cell keeps its text, and its value is
   `None`. `Table::unrecognized` names the line and column of each such cell, and
   `Table::check` refuses them for a program that needs every value.
@@ -99,7 +107,7 @@ for cell in log.unrecognized() {
     eprintln!("{cell}");
     # assert_eq!(
     #     cell.to_string(),
-    #     "line 2, column Mode: expected `DV`, `FM` or `FM-N`, got \"C4FM\"",
+    #     "line 2, column Mode: expected `DV`, `FM`, `FM-N` or `NFM`, got \"C4FM\"",
     # );
 }
 # assert_eq!(log.unrecognized().count(), 1);

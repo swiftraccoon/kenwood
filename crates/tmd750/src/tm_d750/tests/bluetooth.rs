@@ -10,6 +10,7 @@ use tokio::time::Instant;
 use super::terminal::{changed, version};
 use super::*;
 use crate::memory::StartupPicture;
+use crate::radio::readiness::BLUETOOTH_SETTLE;
 use crate::settings::PlanError;
 use crate::tm_d750::simulator::{BLUETOOTH_ANSWERS, BLUETOOTH_PAUSE, KISS};
 use crate::types::DvGatewayMode;
@@ -17,7 +18,7 @@ use crate::types::DvGatewayMode;
 type TestError = Box<dyn std::error::Error>;
 
 const MAIN: &[Interface] = &[Interface::MainUnitUsb];
-const BOTH: &[Interface] = &[Interface::MainUnitUsb, Interface::PanelUsb];
+pub(super) const BOTH: &[Interface] = &[Interface::MainUnitUsb, Interface::PanelUsb];
 
 /// A computer with a radio whose Bluetooth is on in the profile in use,
 /// connected by these USB ports, too.
@@ -44,7 +45,7 @@ fn endpoint() -> Result<Endpoint, TestError> {
 }
 
 /// The radio of [`computer`] over Bluetooth.
-fn paired(usb: &[Interface]) -> Result<TmD750<Computer>, TestError> {
+pub(super) fn paired(usb: &[Interface]) -> Result<TmD750<Computer>, TestError> {
     Ok(TmD750::with_host(computer(usb)?, endpoint()?))
 }
 
@@ -104,13 +105,17 @@ async fn everything_works_without_a_cable() -> TestResult {
 }
 
 /// The radio does not answer sooner over Bluetooth, and a call says so by
-/// waiting.
+/// waiting. The first connection that it tries is the one that is made.
 #[tokio::test(start_paused = true)]
 async fn a_call_returns_when_the_radio_can_answer_again() -> TestResult {
     let mut radio = paired(&[])?;
     let _settings = radio.read_settings().await?;
     let returned = radio.host().now();
-    assert!(returned.as_secs() >= 26, "it has answered: {returned:?}");
+    assert!(
+        returned >= BLUETOOTH_ANSWERS,
+        "it has answered: {returned:?}"
+    );
+    assert_eq!(radio.host().machine().unreached, 0, "no try was wasted");
     assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
     assert_eq!(
         radio.host().now(),
@@ -120,6 +125,7 @@ async fn a_call_returns_when_the_radio_can_answer_again() -> TestResult {
     Ok(())
 }
 
+/// The radio has just begun to start, and the computer takes it for connected.
 #[tokio::test(start_paused = true)]
 async fn a_paired_radio_that_starts_is_waited_for() -> TestResult {
     let minute = Duration::from_secs(60);
@@ -127,15 +133,160 @@ async fn a_paired_radio_that_starts_is_waited_for() -> TestResult {
     radio.host().machine().restart();
     let _identity = radio.wait_until_ready(minute).await?;
     assert_eq!(radio.host().now(), BLUETOOTH_ANSWERS);
+    assert_eq!(radio.host().machine().unreached, 1, "the old link ended");
+
+    // A call that asks once fails when that link ends, and tries no longer.
+    let began = radio.host().now();
+    radio.host().machine().restart();
+    let error = failed(radio.read_setting(Setting::VoxGain).await)?;
+    assert!(
+        matches!(error.failure(), Failure::Bluetooth { .. }),
+        "{error}"
+    );
+    let took = radio.host().now().saturating_sub(began);
+    assert!(took < Duration::from_secs(6), "{took:?}");
 
     set_fault(&radio, Fault::OutOfReach);
+    let began = radio.host().now();
     let error = failed(radio.wait_until_ready(minute).await)?;
     assert!(
         matches!(error.failure(), Failure::Bluetooth { .. }),
         "{error}"
     );
-    let waited = radio.host().now().saturating_sub(BLUETOOTH_ANSWERS);
+    let waited = radio.host().now().saturating_sub(began);
     assert!((60..100).contains(&waited.as_secs()), "{waited:?}");
+    Ok(())
+}
+
+/// A [`Computer`] whose waits take as long as they say, so that a call can be
+/// stopped meanwhile.
+struct InTime(Computer);
+
+impl ControlHost for InTime {
+    type Connection = <Computer as ControlHost>::Connection;
+
+    fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError> {
+        self.0.enumerate()
+    }
+
+    fn open(
+        &mut self,
+        endpoint: &Endpoint,
+        baud: NonZeroU32,
+    ) -> impl Future<Output = Result<Self::Connection, TransportError>> + Send {
+        self.0.open(endpoint, baud)
+    }
+
+    fn now(&self) -> Duration {
+        self.0.now()
+    }
+
+    async fn wait(&mut self, duration: Duration) {
+        let tick = Duration::from_millis(50);
+        let end = self.now() + duration;
+        while self.now() < end {
+            tokio::time::sleep(tick).await;
+            self.0.wait(tick).await;
+        }
+    }
+}
+
+/// Longer than the radio takes to start.
+const LONG: Duration = Duration::from_secs(120);
+
+/// How long the next call takes, `pause` after the last one.
+async fn next_call(radio: &mut TmD750<InTime>, pause: Duration) -> Result<Duration, TestError> {
+    tokio::time::sleep(pause).await;
+    radio.host().0.machine().pass(pause);
+    let began = radio.host().now();
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+    Ok(radio.host().now().saturating_sub(began))
+}
+
+/// A stop ends the wait for a radio that starts at once. The next call waits
+/// for what is left of it, and makes two connections. After 3 seconds the old
+/// link still stands, so a call that did not wait would lose a try.
+#[tokio::test(start_paused = true)]
+async fn the_next_call_waits_for_the_rest_of_a_start() -> TestResult {
+    let second = Duration::from_secs(1);
+    for (stopped_after, pause) in [
+        (second * 3, Duration::ZERO),
+        (second * 12, Duration::ZERO),
+        (second * 12, LONG),
+    ] {
+        let mut radio = TmD750::with_host(InTime(computer(&[])?), endpoint()?);
+        let restarting = at_step(&mut radio, SessionStep::Restarting);
+        radio.stop_when(async move {
+            let _reached = restarting.await;
+            tokio::time::sleep(stopped_after).await;
+        });
+        let _settings = radio.read_settings().await?;
+        let waited = radio.host().now();
+        assert!(waited >= stopped_after, "{waited:?}");
+        assert!(waited < stopped_after + second, "{waited:?}");
+
+        // The stop was for the next call.
+        radio.stop_handle().stopped().await;
+        let took = next_call(&mut radio, pause).await?;
+        let left = BLUETOOTH_ANSWERS.saturating_sub(waited + pause);
+        assert_eq!(took, left + BLUETOOTH_PAUSE, "{stopped_after:?} {pause:?}");
+        let unreached = radio.host().0.machine().unreached;
+        assert_eq!(unreached, 0, "no try was wasted: {stopped_after:?}");
+    }
+    Ok(())
+}
+
+/// Nobody has waited for the end of the session of a dropped call. It counts
+/// from when it was, not from when the next call finds out.
+#[tokio::test(start_paused = true)]
+async fn a_start_of_long_ago_is_not_waited_for() -> TestResult {
+    let mut radio = TmD750::with_host(InTime(computer(&[])?), endpoint()?);
+    let step = SessionStep::Reading(Progress {
+        done: 3,
+        total: Settings::pages().len(),
+    });
+    let reached = at_step(&mut radio, step);
+    tokio::select! {
+        biased;
+        message = reached => message?,
+        result = radio.read_settings() => {
+            return Err(format!("it ended before {step}: {result:?}").into());
+        }
+    }
+    let took = next_call(&mut radio, LONG).await?;
+    assert_eq!(
+        took, BLUETOOTH_PAUSE,
+        "two connections, one after the other"
+    );
+    Ok(())
+}
+
+/// A session that waits for the panel's clock can last longer than the wait for
+/// a start, which counts from the end of the session all the same.
+#[tokio::test(start_paused = true)]
+async fn a_start_counts_from_the_end_of_a_dropped_session() -> TestResult {
+    let folder = Folder::new()?;
+    let on = Setting::NtpAutoCorrection.to("On")?;
+    let off = Setting::NtpAutoCorrection.to("Off")?;
+    let mut radio = TmD750::with_host(InTime(computer(&[])?), endpoint()?);
+    let _started = radio.change_settings(folder.file("a.d750"), [on]).await?;
+    let waiting = at_step(&mut radio, SessionStep::AwaitingClock);
+    let dropped = async {
+        let reached = waiting.await;
+        tokio::time::sleep(BLUETOOTH_SETTLE).await;
+        reached
+    };
+    tokio::select! {
+        biased;
+        reached = dropped => reached?,
+        result = radio.change_settings(folder.file("b.d750"), [off]) => {
+            return Err(format!("it ended before it was dropped: {result:?}").into());
+        }
+    }
+    let took = next_call(&mut radio, Duration::ZERO).await?;
+    assert_eq!(took, BLUETOOTH_ANSWERS + BLUETOOTH_PAUSE);
+    let unreached = radio.host().0.machine().unreached;
+    assert_eq!(unreached, 0, "no try was wasted");
     Ok(())
 }
 
@@ -202,17 +353,22 @@ async fn turning_bluetooth_off_has_to_be_allowed() -> TestResult {
         memory.change_settings([stored_off])?;
         Ok(())
     };
-    let error = failed(radio.change_memory(&backup, change).await)?;
-    assert!(
-        matches!(
-            error.failure(),
-            Failure::Refused(PlanError::NotAllowed {
-                setting: Setting::Bluetooth,
-                ..
-            })
-        ),
-        "{error}"
-    );
+    let in_change = radio.change_memory(&backup, change).await;
+    let reset = |memory: &mut Configuration| Ok(memory.reset_profile(Profile::PmOff)?);
+    let by_reset = radio.change_memory(&backup, reset).await;
+    for refused in [in_change, by_reset] {
+        let error = failed(refused)?;
+        assert!(
+            matches!(
+                error.failure(),
+                Failure::Refused(PlanError::NotAllowed {
+                    setting: Setting::Bluetooth,
+                    ..
+                })
+            ),
+            "{error}"
+        );
+    }
     assert!(memory(&radio) == original, "nothing was written");
     assert_eq!(folder.files()?, 0, "nothing to save");
 
@@ -222,6 +378,28 @@ async fn turning_bluetooth_off_has_to_be_allowed() -> TestResult {
     let mut usb = found(radio.host().clone())?;
     let report = usb.change_settings(folder.file("b.d750"), [off]).await?;
     assert_eq!(report.to_string(), "Menu 930 Bluetooth: On -> Off");
+    Ok(())
+}
+
+/// The default of Menu 930 is Off.
+#[tokio::test(start_paused = true)]
+async fn the_profile_in_use_is_reset_while_bluetooth_stays_on() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = paired(BOTH)?;
+    let quiet = Setting::Beep.to("Off")?;
+    let _report = radio
+        .change_settings(folder.file("a.d750"), [quiet])
+        .await?;
+    let on = Setting::Bluetooth.to("On")?;
+    let reset = move |memory: &mut Configuration| {
+        memory.reset_profile(Profile::PmOff)?;
+        memory.change_settings([on])?;
+        Ok(())
+    };
+    let report = radio.change_memory(folder.file("b.d750"), reset).await?;
+    let changed: Vec<String> = report.changed().iter().map(ToString::to_string).collect();
+    assert_eq!(changed, ["Menu 920 Beep: Off -> On"]);
+    assert_eq!(radio.read_settings().await?.get(Setting::Bluetooth), "On");
     Ok(())
 }
 

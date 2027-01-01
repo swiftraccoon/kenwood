@@ -1,5 +1,6 @@
 //! Tests of the time limit in programming mode, on the paused clock.
 
+use std::pin::pin;
 use std::time::Duration;
 
 use kenwood_transport::MockTransport;
@@ -21,6 +22,8 @@ fn entering() -> MockTransport {
     mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"FV\r", b"FV 1.02\r");
     mock.expect(b"TY\r", b"TY K,2,1\r");
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
     mock.expect(b"0M PROGRAM\r", b"0M\r");
     mock
 }
@@ -62,9 +65,7 @@ async fn slow_work_leaves_no_long_pause() -> TestResult {
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
     let started = Instant::now();
-    let (output, alive) = session.keep_alive_while(slow_work()).await;
-    alive?;
-    assert_eq!(output, "done");
+    assert_eq!(session.keep_alive_while(slow_work()).await?, "done");
     assert_eq!(
         started.elapsed(),
         SESSION_IDLE_LIMIT + KEEP_ALIVE_INTERVAL / 2,
@@ -79,40 +80,96 @@ async fn slow_work_leaves_no_long_pause() -> TestResult {
 async fn quick_work_costs_nothing() -> TestResult {
     let mut radio = Radio::new(entering());
     let mut session = radio.enter_mcp().await?;
-    let (output, alive) = session.keep_alive_while(async { 7 }).await;
-    alive?;
-    assert_eq!(output, 7);
+    assert_eq!(session.keep_alive_while(async { 7 }).await?, 7);
     radio.into_transport().assert_complete();
     Ok(())
 }
 
+/// The program has to end the session at another port, before the radio gives
+/// it up. The work can go on after that.
 #[tokio::test(start_paused = true)]
-async fn work_ends_even_when_the_session_does_not_go_on() -> TestResult {
+async fn a_session_that_fails_does_not_wait_for_the_work() -> TestResult {
+    let request = Header::read_request(regions::SMALLEST_PAGE);
+    for is_broken in [true, false] {
+        let mut mock = entering();
+        if is_broken {
+            mock.expect_eof(&request);
+        } else {
+            silent(&mut mock, &request, LONE_ACKS_IN_ALL);
+            mock.expect_hang(&[EXIT]);
+        }
+        let mut radio = Radio::new(mock);
+        let mut session = radio.enter_mcp().await?;
+        let started = Instant::now();
+        let mut work = pin!(slow_work());
+        match session.keep_alive_while(work.as_mut()).await {
+            Err(Error::Transport(_)) if is_broken => {
+                assert_eq!(started.elapsed(), KEEP_ALIVE_INTERVAL, "it returns at once");
+            }
+            // The pause was too short for an expired session.
+            Err(Error::Timeout {
+                operation: TimeoutOperation::McpPage,
+                ..
+            }) if !is_broken => {}
+            other => return Err(format!("the session cannot go on: {other:?}").into()),
+        }
+        assert_eq!(work.await, "done");
+
+        let mut has_begun = false;
+        let refused = session.keep_alive_while(async { has_begun = true }).await;
+        assert!(
+            matches!(refused, Err(Error::Mcp(McpError::RecoveryRequired))),
+            "{refused:?}"
+        );
+        assert!(!has_begun, "work without a session does not begin");
+        radio.into_transport().assert_complete();
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_leaves_no_long_pause_and_can_be_stopped() -> TestResult {
+    const LONG: Duration = Duration::from_mins(1);
+    // Each has the look for a stop that finds one, how long the wait lasts, and how
+    // many pages are read meanwhile.
+    for (time, stop_at, lasts, pages) in [
+        (KEEP_ALIVE_INTERVAL * 3, 0, KEEP_ALIVE_INTERVAL * 3, 2),
+        (LONG, 3, KEEP_ALIVE_INTERVAL * 2, 1),
+        (LONG, 1, Duration::ZERO, 0),
+        (Duration::ZERO, 0, Duration::ZERO, 0),
+        (Duration::ZERO, 1, Duration::ZERO, 0),
+    ] {
+        let mut mock = entering();
+        for _ in 0..pages {
+            reads(&mut mock, regions::SMALLEST_PAGE, 0x42);
+        }
+        mock.expect(&[EXIT], &[ACK]);
+        let mut radio = Radio::new(mock);
+        let mut session = radio.enter_mcp().await?;
+        let started = Instant::now();
+        let mut looks = 0;
+        let is_over = session
+            .wait_unless(time, || {
+                looks += 1;
+                looks == stop_at
+            })
+            .await?;
+        assert_eq!(is_over, stop_at == 0, "{time:?}, {stop_at}");
+        assert_eq!(started.elapsed(), lasts, "{time:?}, {stop_at}");
+        session.exit().await?;
+        radio.into_transport().assert_complete();
+    }
+
     let mut mock = entering();
     let request = Header::read_request(regions::SMALLEST_PAGE);
     silent(&mut mock, &request, LONE_ACKS_IN_ALL);
     mock.expect_hang(&[EXIT]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
-    let (output, alive) = session.keep_alive_while(slow_work()).await;
-    assert_eq!(output, "done");
-    assert!(
-        matches!(
-            alive,
-            Err(Error::Timeout {
-                operation: TimeoutOperation::McpPage,
-                ..
-            })
-        ),
-        "the pause was short: {alive:?}"
-    );
-    let (output, alive) = session.keep_alive_while(slow_work()).await;
-    assert_eq!(output, "done");
-    assert!(
-        matches!(alive, Err(Error::Mcp(McpError::RecoveryRequired))),
-        "{alive:?}"
-    );
-    radio.into_transport().assert_complete();
+    let started = Instant::now();
+    let waited = session.wait_unless(LONG, || false).await;
+    assert!(matches!(waited, Err(Error::Timeout { .. })), "{waited:?}");
+    assert!(started.elapsed() < LONG, "it does not wait to the end");
     Ok(())
 }
 
@@ -171,8 +228,8 @@ async fn a_request_after_a_long_pause_says_that_the_session_ended() -> TestResul
 }
 
 /// A callback that keeps the thread from everything else runs between the last
-/// look at a page and its write.
-#[tokio::test]
+/// look at a page and its write. The clock goes on during it alone.
+#[tokio::test(start_paused = true)]
 async fn a_blocking_callback_is_followed_by_a_page_read_before_the_write() -> TestResult {
     let page = Page::new(Address::new(512)?, 256)?;
     let change = PageReplacement::new(page, &[0; 256], &[1; 256])?;
@@ -196,7 +253,9 @@ async fn a_blocking_callback_is_followed_by_a_page_read_before_the_write() -> Te
             .compare_exchange_pages(
                 std::slice::from_ref(&change),
                 |_page| {
+                    tokio::time::resume();
                     std::thread::sleep(SESSION_IDLE_LIMIT);
+                    tokio::time::pause();
                     async { Ok(()) }
                 },
                 |_progress| async {},

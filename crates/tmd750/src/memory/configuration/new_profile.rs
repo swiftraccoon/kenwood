@@ -4,6 +4,7 @@
 //! firmware 1.02 and 1.03. The addresses are those of PM Off. A byte that is in
 //! none of the lists here is zero.
 
+use super::POWER_ON_MESSAGE;
 use crate::types::{PROFILE_STRIDE, Profile};
 
 /// The type of the radio that holds this.
@@ -11,9 +12,6 @@ pub(super) const RADIO_TYPE: &str = "K,2,1";
 
 /// Where PM Off begins.
 pub(super) const START: u32 = 0x5_0000;
-
-/// Where the Power-on Message is.
-const POWER_ON_MESSAGE: u32 = 0x5_0570;
 
 /// The bytes that are `0xFF`, from an address up to another one.
 const UNSET: [(u32, u32); 49] = [

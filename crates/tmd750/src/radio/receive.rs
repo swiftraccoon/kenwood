@@ -6,7 +6,7 @@ use std::time::Duration;
 use kenwood_transport::{Transport, TransportError};
 use tokio::time::Instant;
 
-use super::{MAX_CAT_LINE_BYTES, OUTPUT_LINES_KEPT, ProtocolState, Radio};
+use super::{MAX_CAT_LINE_BYTES, OUTPUT_LINES_KEPT, ProtocolState, Radio, Transmission};
 use crate::error::{Error, ProtocolError, TimeoutOperation};
 use crate::pc_output::PcOutput;
 use crate::protocol::cat::{LINE_TERMINATOR, Response};
@@ -115,7 +115,7 @@ impl<T: Transport> Radio<T> {
     /// a command before was not answered, this returns the
     /// [error of a command](Self#errors).
     pub async fn next_output(&mut self) -> Result<PcOutput, Error> {
-        if self.release_owed || self.output.is_empty() {
+        if self.transmission == Transmission::EndOwed || self.output.is_empty() {
             self.ready().await?;
         }
         match self.take_output() {
@@ -278,18 +278,15 @@ impl<T: Transport> Radio<T> {
     /// Wait for more bytes and add them to the received ones.
     pub(super) async fn receive_more(&mut self) -> Result<(), Error> {
         let mut buffer = [0; 256];
-        let count = self
-            .transport
-            .read(&mut buffer)
-            .await
-            .map_err(Error::Transport)?;
-        if count == 0 {
-            return Err(closed("connection closed while reading a radio reply"));
-        }
-        let chunk = buffer
-            .get(..count)
-            .ok_or_else(|| closed("transport returned more bytes than the buffer holds"))?;
-        self.receive_buffer.extend(chunk);
+        let received = match self.transport.read(&mut buffer).await {
+            Ok(0) => Err(closed("connection closed while reading a radio reply")),
+            Ok(count) => buffer
+                .get(..count)
+                .ok_or_else(|| closed("transport returned more bytes than the buffer holds")),
+            Err(error) => Err(error),
+        };
+        let received = received.map_err(|error| self.failed(error))?;
+        self.receive_buffer.extend(received);
         Ok(())
     }
 }
@@ -307,9 +304,9 @@ pub(super) fn discarded(line: &[u8]) {
     tracing::debug!(line = %line.escape_ascii(), "discarded a line that answers no command");
 }
 
-fn closed(detail: &'static str) -> Error {
-    Error::Transport(TransportError::Disconnected(std::io::Error::new(
+fn closed(detail: &'static str) -> TransportError {
+    TransportError::Disconnected(std::io::Error::new(
         std::io::ErrorKind::UnexpectedEof,
         detail,
-    )))
+    ))
 }

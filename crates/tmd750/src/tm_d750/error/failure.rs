@@ -84,10 +84,16 @@ pub enum Failure {
     },
     /// No USB port of the radio is connected besides the connection in use, or
     /// several could be it.
-    /// [`TmD750::start_terminal`](crate::TmD750::start_terminal) needs one.
+    /// [`TmD750::start_terminal`](crate::TmD750::start_terminal) and
+    /// [`TmD750::run_dstar_data`](crate::TmD750::run_dstar_data) need one, because
+    /// the port of the modem or of the data takes no commands.
+    ///
+    /// `run_dstar_data` takes only a port that has gone away when the radio started
+    /// again. It fails with this as well when the computer was too busy to look at
+    /// that moment, 2 to 3.5 seconds after the settings were changed.
     #[error(
-        "no other USB port of the radio was found: Terminal Mode makes one a modem, which takes no \
-         commands"
+        "no other USB port of the radio was found: this needs two ports, one for commands and \
+         one for the modem or the data"
     )]
     OtherPortMissing,
     /// Terminal Mode is on, and the radio does not answer as a modem at this USB
@@ -103,8 +109,12 @@ pub enum Failure {
         /// The name of the port.
         port: String,
     },
-    /// Several radios are connected, and another one than before answers at the
-    /// port. Its serial number says so.
+    /// Another radio than before answers at the port, as its serial number says: it
+    /// has come there during this call, or several radios are connected.
+    ///
+    /// What this call has changed, and what
+    /// [`TmD750Error::undo`](super::TmD750Error::undo) puts back, is in the first
+    /// one. When only one radio is connected, the next call takes that.
     #[error("another TM-D750 than before answers at {port}")]
     AnotherRadio {
         /// The name of the port.
@@ -152,6 +162,8 @@ pub enum Failure {
     /// read or written. The text of the [`TmD750Error`](super::TmD750Error) says
     /// which, and [`TmD750Error::session`](super::TmD750Error::session) has the
     /// error of the exchange that failed.
+    /// [`TmD750Error::needs_power_cycle`](super::TmD750Error::needs_power_cycle)
+    /// says whether to turn the radio off and on.
     #[error("the radio stopped answering while its memory was read or written")]
     CutOff,
     /// The radio changed its memory after it was read, before anything was
@@ -254,6 +266,8 @@ impl Failure {
             Error::Mcp(McpError::VerifyMismatch { address, .. }) => {
                 (Self::NotKept { page: *address }, Some(error))
             }
+            // Another port was there to end programming mode.
+            Error::Transport(_) if exit == SessionExit::Acknowledged => (Self::CutOff, Some(error)),
             _ if exit.needs_power_cycle() => (Self::CutOff, Some(error)),
             _ => (Self::Radio(reason_of(error)), None),
         }
@@ -276,7 +290,7 @@ impl Failure {
     pub(super) fn advice(&self) -> Option<&'static str> {
         match self {
             Self::PortInUse { .. } | Self::OtherPortInUse { .. } => Some("close it and try again"),
-            Self::OtherPortMissing => Some("connect another USB port of the radio"),
+            Self::OtherPortMissing => Some("connect another USB port of the radio, and try again"),
             Self::NoModem { .. } => {
                 Some("undo the changes, or set DV Gateway Mode (Menu 650) to Off at the radio")
             }
@@ -303,6 +317,9 @@ impl Failure {
                  that it is still paired",
             ),
             Self::Unpairs { .. } => Some("do it at a USB port of the radio"),
+            Self::Radio(Error::Mcp(McpError::Transmitting)) => {
+                Some("end the transmission and try again")
+            }
             Self::MemoryChanged { .. }
             | Self::Radio(Error::Protocol(ProtocolError::EntryReply { .. })) => Some("try again"),
             Self::Radio(Error::Mcp(McpError::DamagedRequest { .. })) => {
@@ -311,8 +328,11 @@ impl Failure {
             Self::NoAnswer(ReadinessError::EndpointAbsent { .. }) => {
                 Some("check the cable, or turn the radio off and on")
             }
-            Self::NoAnswer(ReadinessError::Ambiguous { .. }) | Self::AnotherRadio { .. } => {
+            Self::NoAnswer(ReadinessError::Ambiguous { .. }) => {
                 Some("name the port of the radio with TmD750::at")
+            }
+            Self::AnotherRadio { .. } => {
+                Some("connect the first one again, or name its port with TmD750::at")
             }
             Self::NoAnswer(
                 ReadinessError::Enumeration(_)

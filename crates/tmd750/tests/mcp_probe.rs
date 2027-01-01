@@ -3,6 +3,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_gateway_core as _;
 use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
@@ -47,8 +48,21 @@ fn identified() -> MockTransport {
     mock
 }
 
-fn entered() -> MockTransport {
+/// Expect the two commands which show that the radio does not transmit.
+fn receives(mock: &mut MockTransport) {
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
+}
+
+/// A radio that is asked to enter programming mode next.
+fn receiving() -> MockTransport {
     let mut mock = identified();
+    receives(&mut mock);
+    mock
+}
+
+fn entered() -> MockTransport {
+    let mut mock = receiving();
     mock.expect(ENTER, b"0M\r");
     mock
 }
@@ -112,6 +126,7 @@ async fn a_probe_ends_the_kiss_mode_that_was_left_on() -> TestResult {
     mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"FV\r", b"FV 1.03\r");
     mock.expect(b"TY\r", b"TY K,2,1\r");
+    receives(&mut mock);
     mock.expect(ENTER, b"0M\r");
     read(&mut mock, global, 7);
     read(&mut mock, profile, 7);
@@ -132,7 +147,7 @@ async fn a_probe_stops_when_the_caller_says_so() -> TestResult {
     for stop in 1..=5_usize {
         let mut mock = match stop {
             1 => MockTransport::new(),
-            2 => identified(),
+            2 => receiving(),
             _ => entered(),
         };
         let mut expected = parts()?.to_vec();
@@ -211,18 +226,66 @@ async fn a_part_that_fails_keeps_the_one_before_it() -> TestResult {
     Ok(())
 }
 
+/// The cable is pulled after the second part, before it, or when the caller has
+/// stopped the probe there. Then the radio confirms the end at its other port.
+#[tokio::test]
+async fn a_probe_that_ended_elsewhere_is_complete_if_no_part_is_missing() -> TestResult {
+    let parts = parts()?;
+    for (missing, stage) in [
+        (0, McpProbeStage::Exit { was_stopped: false }),
+        (1, McpProbeStage::ProfileRead),
+        (1, McpProbeStage::Exit { was_stopped: true }),
+    ] {
+        let is_stopped = stage == McpProbeStage::Exit { was_stopped: true };
+        let mut mock = entered();
+        for part in parts.iter().take(parts.len() - missing) {
+            read(&mut mock, *part, 7);
+        }
+        // Whatever is written now fails, because the script is over.
+        let mut radio = Radio::new(mock);
+        let mut asked = 0;
+        let mut report = radio
+            .probe_mcp(|| {
+                asked += 1;
+                // The fourth time is before the second part.
+                is_stopped && asked >= 4
+            })
+            .await;
+        assert!(radio.has_lost_a_session(), "{stage:?}");
+        let McpProbeOutcome::Failed { stage: failed, .. } = report.outcome else {
+            return Err(format!("the connection failed: {report:?}").into());
+        };
+        assert_eq!(failed, stage);
+
+        report.mark_ended_elsewhere();
+        assert_eq!(report.exit, SessionExit::Acknowledged);
+        let is_right = match stage {
+            McpProbeStage::Exit { was_stopped: true } => {
+                matches!(report.outcome, McpProbeOutcome::Cancelled)
+            }
+            McpProbeStage::Exit { was_stopped: false } => {
+                matches!(report.outcome, McpProbeOutcome::AwaitingCatVerification)
+            }
+            _ => matches!(report.outcome, McpProbeOutcome::Failed { .. }),
+        };
+        assert!(is_right, "{report:?}");
+        radio.into_transport().assert_complete();
+    }
+    Ok(())
+}
+
 /// It ignores the request, refuses it, or answers nothing at all.
 #[tokio::test(start_paused = true)]
 async fn the_report_tells_a_radio_that_did_not_enter_from_one_that_may_have() -> TestResult {
-    let mut ignored = identified();
+    let mut ignored = receiving();
     ignored.expect_hang(ENTER);
     ignored.expect(b"ID\r", b"ID TM-D750\r");
     ignored.pend_when_empty();
-    let mut refused = identified();
+    let mut refused = receiving();
     refused.expect(ENTER, b"N\r");
     refused.expect(b"ID\r", b"ID TM-D750\r");
     refused.pend_when_empty();
-    let mut silent = identified();
+    let mut silent = receiving();
     silent.expect_hang(ENTER);
     fall_silent(&mut silent);
     for (mock, exit) in [
@@ -285,7 +348,7 @@ async fn the_report_says_whether_the_radio_took_the_exit() -> TestResult {
                 matches!(
                     report.outcome,
                     McpProbeOutcome::Failed {
-                        stage: McpProbeStage::Exit,
+                        stage: McpProbeStage::Exit { was_stopped: false },
                         error: Error::Protocol(ProtocolError::MissingAck {
                             stage: AckStage::Exit,
                             byte: NAK

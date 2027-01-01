@@ -380,6 +380,8 @@ pub enum TimeoutOperation {
     McpPage,
     /// The byte that confirms something.
     Acknowledgement(AckStage),
+    /// The end of a transmission.
+    EndOfTransmission,
 }
 
 impl std::fmt::Display for TimeoutOperation {
@@ -390,6 +392,7 @@ impl std::fmt::Display for TimeoutOperation {
             Self::ProgrammingEntry => formatter.pad("programming mode entry"),
             Self::McpPage => formatter.pad("MCP page"),
             Self::Acknowledgement(stage) => stage.fmt(formatter),
+            Self::EndOfTransmission => formatter.pad("end of the transmission"),
         }
     }
 }

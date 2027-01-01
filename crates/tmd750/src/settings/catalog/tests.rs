@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use kenwood_schema::{CodecSpec, DecodedFieldValue};
 
 use super::*;
-use crate::memory::{FieldDescriptor, MenuField, MenuWritePolicy, menu_field};
+use crate::memory::{FieldDescriptor, MenuField, menu_field};
 use crate::settings::numbers::SpeedDistance;
 use crate::settings::typed::squeeze;
 use crate::settings::{InvalidValue, kind};
@@ -97,9 +97,11 @@ fn every_registered_field_belongs_to_one_setting() {
             "radio.BandBShow430",
             "radio.BandBShowUhf",
             "radio.BandBShowVhf",
+            "radio.ControlBand",
             "radio.CustomStartupScreen",
             "radio.KeyLock",
             "radio.Mute",
+            "radio.PttBand",
             "radio.SdCardSlot",
             "radio.VisualScanWaterfall",
             "radio.VisualScanWaterfallSpeed",
@@ -143,6 +145,74 @@ fn each_row_agrees_with_the_menu_and_with_itself() {
             spec.description
         );
     }
+}
+
+/// The comment of the position calls for help with one of its values, and does
+/// nothing with the others.
+#[test]
+fn a_restore_keeps_what_can_need_a_permission() {
+    let restored: Vec<Setting> = Setting::ALL
+        .iter()
+        .copied()
+        .filter(|setting| matches!(setting.spec().gate, Some(Gate::Values(..))))
+        .filter(|setting| !setting.is_kept_by_restore())
+        .collect();
+    assert_eq!(restored, [Setting::AprsPositionComment]);
+}
+
+/// Without its mark, a setting here would change with every backup that is
+/// restored, and nothing would say so.
+#[test]
+fn a_restore_keeps_these_without_a_permission_too() {
+    let kept: Vec<Setting> = Setting::ALL
+        .iter()
+        .copied()
+        .filter(|setting| setting.is_kept_by_restore() && setting.spec().gate.is_none())
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            Setting::PmAutoStore,
+            Setting::ActiveProfile,
+            Setting::VoiceMessageDigitalAutoReply,
+            Setting::GpsPcOutput,
+            Setting::GpsPortBaudRate,
+            Setting::GpsPortInput,
+            Setting::GpsPortOutput,
+            Setting::AprsDataSpeed,
+            Setting::AprsDataBand,
+            Setting::AprsAutoChannel,
+            Setting::AprsLockPtt,
+            Setting::AprsBeaconInterval,
+            Setting::AprsBeaconDecay,
+            Setting::AprsBeaconProportionalPathing,
+            Setting::AprsObject1Type,
+            Setting::AprsObject2Type,
+            Setting::AprsObject3Type,
+            Setting::AprsWeatherTxInterval,
+            Setting::AprsAutoReplyDelay,
+            Setting::AprsPcOutput,
+            Setting::DvDirectReply,
+            Setting::DvAutoReplyTiming,
+            Setting::DvGatewayType,
+            Setting::DvGatewayTerminalMode,
+            Setting::IpDhcp,
+            Setting::Wlan,
+            Setting::Bluetooth,
+            Setting::BluetoothDeviceName,
+            Setting::BluetoothAutoConnect,
+            Setting::PowerKey,
+            Setting::UsbAudioInOut,
+            Setting::GpsOutputInterface,
+            Setting::AprsOutputInterface,
+            Setting::KissInterface,
+            Setting::DvInterface,
+            Setting::DvGatewayInterface,
+            Setting::ExternalDataBand,
+            Setting::ExternalDataSpeed,
+            Setting::AutoPowerOff,
+        ]
+    );
 }
 
 #[test]
@@ -276,19 +346,33 @@ fn storable(field: &MenuField) -> BTreeSet<i32> {
         .filter_map(|code| i32::try_from(code).ok())
         .filter(|code| {
             let value = kind::number(&field.descriptor, *code);
-            if field.write_policy() == MenuWritePolicy::Ordinary {
-                field
-                    .validate_ordinary_value(value.as_field_value())
-                    .is_ok()
-            } else {
-                field.validate_patch_value(value.as_field_value()).is_ok()
-            }
+            field.descriptor.encode(value.as_field_value()).is_ok()
         })
         .collect()
 }
 
+/// Fields of which the registry knows only what their bytes can hold, besides
+/// the 30 group links.
+const WITHOUT_A_LIMIT: [&str; 14] = [
+    "gps.Distance",
+    "aprs.StatusTextSelect",
+    "aprs.ObjectUsedNo",
+    "aprs.SlowRateTime",
+    "aprs.FastRateTime",
+    "aprs.TurnAngleDeg",
+    "aprs.TurnSlopeDegSpeed",
+    "aprs.TurnTimeTime",
+    "aprs.FilterPositionLimit",
+    "aprs.UIcheck",
+    "dv.MyDvMessageSelect",
+    "dv.MyCallsignSelectDvGateway",
+    "dv.ReflectorHostsSelect",
+    "dv.AutoUpdateUrlSelect",
+];
+
 #[test]
 fn domains_are_those_of_the_registry() {
+    let mut narrower = Vec::new();
     for setting in Setting::ALL.iter().copied() {
         for field in registered(setting) {
             let name = field.descriptor.name;
@@ -318,13 +402,17 @@ fn domains_are_those_of_the_registry() {
             let mut known = storable(field);
             let unlisted = UNLISTED.iter().filter(|(owner, _)| *owner == name);
             known.extend(unlisted.map(|(_, code)| code));
-            if field.write_policy() == MenuWritePolicy::UnresolvedDomain {
-                assert!(ours.is_subset(&known), "{name} stores {ours:?}");
-            } else {
-                assert_eq!(ours, known, "{name}");
+            assert!(ours.is_subset(&known), "{name} stores {ours:?}");
+            if ours != known {
+                narrower.push(name);
             }
         }
     }
+    let (links, others): (Vec<&str>, Vec<&str>) = narrower
+        .into_iter()
+        .partition(|name| name.starts_with("radio.GroupLink"));
+    assert_eq!(links.len(), 30, "{links:?}");
+    assert_eq!(others, WITHOUT_A_LIMIT);
 }
 
 /// The keys of the microphone have every function of the panel's keys, and

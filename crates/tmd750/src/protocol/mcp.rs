@@ -15,6 +15,11 @@
 //!
 //! The radio also answers with [`NAK`] when it refuses a page.
 //!
+//! [`McpSession`](crate::radio::programming::McpSession) never sends the
+//! request to fill a page: one that is damaged on its way could overwrite more
+//! than the page. It never sends an `F` either. That ends programming mode like
+//! [`EXIT`], but before, the radio sets some bytes of its profiles to `0xFF`.
+//!
 //! A request has at most 240 bytes. The panel passes a longer one on in parts,
 //! and the radio does not report a lost part. So a page of 256 bytes is written
 //! in two halves.
@@ -382,16 +387,19 @@ impl PagePatch {
 /// | [`profile_menu`](regions::profile_menu) | the settings of one profile | always |
 /// | [`POSITION_MEMORY`](regions::POSITION_MEMORY) | the stored positions | on request |
 /// | [`startup_picture`](regions::startup_picture) | the start-up picture of one profile | on request |
-/// | [`APRS_STATIONS`](regions::APRS_STATIONS) | the APRS stations that the radio received | never |
-/// | [`APRS_MESSAGES`](regions::APRS_MESSAGES) | the APRS messages that it received and sent | never |
-/// | [`PAIRED_DEVICE_LIST`](regions::PAIRED_DEVICE_LIST) | the paired Bluetooth devices | never |
+/// | [`APRS_STATIONS`](regions::APRS_STATIONS) | the APRS stations that the radio received | on request |
+/// | [`APRS_MESSAGES`](regions::APRS_MESSAGES) | the APRS messages that it received and sent | on request |
+/// | [`PAIRED_DEVICE_LIST`](regions::PAIRED_DEVICE_LIST) | the paired Bluetooth devices | on request |
 /// | [`ACCESS_POINT_LIST`](regions::ACCESS_POINT_LIST) | the WLAN access points and passwords | on request |
-/// | [`RX_HISTORY`](regions::RX_HISTORY) | the D-STAR calls that the radio received | never |
-/// | [`TX_HISTORY`](regions::TX_HISTORY) | the D-STAR calls that it sent | never |
-/// | [`LINK_HISTORY`](regions::LINK_HISTORY) | the reflectors that it was linked to | never |
+/// | [`RX_HISTORY`](regions::RX_HISTORY) | the D-STAR calls that the radio received | on request |
+/// | [`TX_HISTORY`](regions::TX_HISTORY) | the D-STAR calls that it sent | on request |
+/// | [`LINK_HISTORY`](regions::LINK_HISTORY) | the reflectors that it was linked to | on request |
 ///
 /// Kenwood's program MCP-D750 transfers the first four, but not the others.
 /// This crate reads and writes them all.
+///
+/// The memory has more bytes between these parts. This crate can read them,
+/// except for [`REFUSED`](regions::REFUSED), and never writes them.
 pub mod regions {
     use crate::types::{Address, PAGE_SIZE_U32, Page, Profile, Region};
 
@@ -551,9 +559,10 @@ pub mod regions {
     /// The radio puts the bytes of the file in place of all of this, whether the
     /// file has them from a radio or not.
     /// [`Configuration::missing_for_import`](crate::memory::Configuration::missing_for_import)
-    /// says which of it was not read. The histories and the start-up pictures are
-    /// not taken. The page of the voice messages, `0x4ce00..0x4cf00`, is taken only
-    /// together with their sound (Menu 811), and is not in this list.
+    /// says which of it was not read. The radio takes neither the APRS lists nor
+    /// the start-up pictures, nor the histories of D-STAR, which it empties. It
+    /// takes the page of the voice messages, `0x4ce00..0x4cf00`, only together with
+    /// their sound (Menu 811), so that page is not in this list.
     #[must_use]
     pub fn card_import() -> Vec<Region> {
         vec![
@@ -847,10 +856,12 @@ mod tests {
         }
         let [calls, positions] = regions::RX_HISTORY;
         let histories = [calls, positions, regions::TX_HISTORY, regions::LINK_HISTORY];
-        for kept in histories.into_iter().chain(regions::REFUSED) {
+        let received = [regions::APRS_STATIONS, regions::APRS_MESSAGES].concat();
+        let not_taken = histories.into_iter().chain(received);
+        for region in not_taken.chain(regions::REFUSED) {
             assert!(
-                !import.iter().any(|part| part.overlaps(kept)),
-                "the radio keeps {kept:?}"
+                !import.iter().any(|part| part.overlaps(region)),
+                "the radio does not take {region:?}"
             );
         }
     }

@@ -9,7 +9,7 @@ use crate::error::FileError;
 use crate::file::{D750File, D750Layout, UnreadFill};
 use crate::memory::restore::{OperatingModes, RestoreError, RestorePlan};
 use crate::memory::{AccessPointList, Configuration, MemoryPart};
-use crate::protocol::mcp::regions::{menu_regions, pages_holding};
+use crate::protocol::mcp::regions::{card_import, menu_regions, pages_holding};
 use crate::radio::Identity;
 use crate::radio::programming::PageReplacement;
 use crate::radio::readiness::ControlHost;
@@ -28,14 +28,15 @@ impl<H: ControlHost> TmD750<H> {
     /// [`Setting::RemoteControlCode`].
     ///
     /// [`Self::restore`] puts the file back and leaves alone what is not in it;
-    /// [`Settings::from_d750`] reads it. Importing it at the radio (Menu 810) has
-    /// not been tested, and could erase what is not in it.
+    /// [`Settings::from_d750`] reads it. An import at the radio (Menu 810) erases
+    /// what is not in it: for that, use [`Self::back_up_for_card`].
     ///
     /// This uses programming mode: the radio stops receiving and starts again.
     ///
     /// # Errors
     ///
-    /// Returns [`TmD750Error`]; reading changes nothing.
+    /// Returns [`TmD750Error`]; reading changes nothing, but [WLAN](super#wlan)
+    /// can stay off.
     ///
     /// [`Setting::RemoteControlCode`]: crate::Setting::RemoteControlCode
     pub async fn back_up(&mut self, file: impl AsRef<Path>) -> Result<Configuration, TmD750Error> {
@@ -63,29 +64,59 @@ impl<H: ControlHost> TmD750<H> {
     ///
     /// # Errors
     ///
-    /// Returns [`TmD750Error`]; reading changes nothing.
+    /// Returns [`TmD750Error`]; reading changes nothing, but [WLAN](super#wlan)
+    /// can stay off.
     pub async fn back_up_with(
         &mut self,
         file: impl AsRef<Path>,
         parts: &[MemoryPart],
     ) -> Result<Configuration, TmD750Error> {
-        let file = file.as_ref().to_owned();
-        durable_file::check_new(&file).map_err(Failure::from)?;
-        self.read(Access::Read, pages_with(parts), Some(file)).await
+        self.save(file.as_ref(), pages_with(parts)).await
+    }
+
+    /// [`Self::back_up`] with all that the radio takes from its memory card
+    /// (Menu 810) in the file.
+    ///
+    /// Such an import replaces more than a standard backup has, among it the
+    /// position memory, the paired Bluetooth devices and the Wi-Fi networks. This
+    /// file has all of that. It holds the passwords of the networks as plain text.
+    ///
+    /// The lists of D-STAR calls are not in it, because every import empties them.
+    /// [`D750File`] says how to keep them, and
+    /// [how to import the file](D750File#what-an-import-at-the-radio-does).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TmD750Error`]; reading changes nothing, but [WLAN](super#wlan)
+    /// can stay off.
+    pub async fn back_up_for_card(
+        &mut self,
+        file: impl AsRef<Path>,
+    ) -> Result<Configuration, TmD750Error> {
+        let regions = [menu_regions(), card_import()].concat();
+        self.save(file.as_ref(), pages_holding(&regions)).await
     }
 
     /// Put the settings, channels and lists of the `.d750` file `file` back into
     /// the radio that it came from, after saving what the radio holds now in the
-    /// new file `backup`, like [`Self::back_up`].
+    /// new file `backup`, like [`Self::back_up`]. When nothing in the radio has to
+    /// change, neither the radio nor `backup` is written.
     ///
     /// Settings that decide what the radio transmits by itself, how it connects to
-    /// other devices, when it turns itself off and which profile is in use keep
-    /// their value; [`RestoreReport::kept`] lists those for which the file holds
-    /// another one. [`memory::restore`](crate::memory::restore) says what else
-    /// always stays as it is in the radio.
+    /// other devices, when it turns itself off and which profile is in use
+    /// [keep their value](crate::Setting::is_kept_by_restore);
+    /// [`RestoreReport::kept`] lists those for which the file holds another one.
+    /// [`memory::restore`](crate::memory::restore) says what else always stays as
+    /// it is in the radio.
     ///
     /// A [`MemoryPart`] in the file is left out. [`Self::restore_with`] puts it
     /// back too.
+    ///
+    /// A `.d750` file has no checksum, so one that was damaged is restored like any
+    /// other, but without the numbers that are no value of their setting. Restoring
+    /// `backup` takes that back, except for a value that
+    /// [needs a permission](crate::settings#values-that-need-a-permission):
+    /// [`RestoreReport::kept`] lists it then.
     ///
     /// # Errors
     ///
@@ -128,15 +159,17 @@ impl<H: ControlHost> TmD750<H> {
                 let settings = Settings::new(captured(identity, pages))?;
                 let plan = RestorePlan::new(&settings, &wanted, &parts, OperatingModes::Keep)?;
                 let writes = writes(path, settings.configuration(), plan.replacements())?;
-                let planned = Planned {
-                    value: RestoreReport::new(&settings, &plan),
-                    undo: Vec::new(),
-                    before: Some(settings),
-                };
-                Ok((writes, planned))
+                let report = RestoreReport::new(&settings, &plan);
+                Ok((writes, Planned::writing(Vec::new(), report, settings)))
             })
             .await?;
         Ok(report.with_backup(backup))
+    }
+
+    /// Read `pages` in one session, and save them in the new file `file`.
+    async fn save(&mut self, file: &Path, pages: Vec<Page>) -> Result<Configuration, TmD750Error> {
+        durable_file::check_new(file).map_err(Failure::from)?;
+        self.read(Access::Read, pages, Some(file.to_owned())).await
     }
 
     /// Read `pages` in one session, and save them in `file` when it is given.

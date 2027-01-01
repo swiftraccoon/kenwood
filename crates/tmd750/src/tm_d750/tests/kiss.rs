@@ -58,19 +58,32 @@ async fn a_kiss_port_that_is_not_connected_is_an_error() -> TestResult {
     Ok(())
 }
 
+/// The radio refuses KISS mode while it transmits, on a band in DV and on a
+/// hidden one.
 #[tokio::test(start_paused = true)]
-async fn a_radio_that_transmits_refuses_and_nothing_is_changed() -> TestResult {
-    let mut radio = with_both_ports(Interface::MainUnitUsb)?;
-    set_fault(&radio, Fault::Transmits);
-    let _none = radio.host().machine().readings.insert("MD 0", "MD 0,0");
-    let error = failed(radio.enter_kiss(Band::A).await)?;
-    assert_eq!(
-        error.to_string(),
-        "TN answered N; it is unavailable in the radio's current state; nothing was changed",
-        "{error:?}"
-    );
-    assert_eq!(error.written(), Written::Nothing, "{error}");
-    assert_eq!(opens_and_closes(&radio), (1, 1), "closed");
+async fn a_refusal_has_a_reason_and_nothing_is_changed() -> TestResult {
+    for (mode, roles, display, expected) in [
+        ("MD 0,0", "BC 0,0", "DL 0", "TN answered N"),
+        ("MD 0,1", "BC 0,0", "DL 1", "band A has to be in FM or NFM"),
+        (
+            "MD 0,1",
+            "BC 1,1",
+            "DL 1",
+            "single band display hides band A",
+        ),
+    ] {
+        let mut radio = with_both_ports(Interface::MainUnitUsb)?;
+        set_fault(&radio, Fault::Transmits);
+        for (name, reading) in [("MD 0", mode), ("BC", roles), ("DL", display)] {
+            let _before = radio.host().machine().readings.insert(name, reading);
+        }
+        let error = failed(radio.enter_kiss(Band::A).await)?;
+        let text = error.to_string();
+        assert!(text.starts_with(expected), "{text}");
+        assert!(text.ends_with("nothing was changed"), "{text}");
+        assert_eq!(error.written(), Written::Nothing, "{error}");
+        assert_eq!(opens_and_closes(&radio), (1, 1), "closed");
+    }
     Ok(())
 }
 

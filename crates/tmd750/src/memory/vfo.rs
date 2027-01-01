@@ -79,9 +79,9 @@ use checked_newtype::checked_integer_traits;
 use super::{Configuration, MenuFieldId, NotRead};
 use crate::error::{SettingName, ValidationError};
 use crate::types::{
-    Band, CurrentMemorySelector, Frequency, OperatingMode, PHYSICAL_CHANNEL_COUNT, Page,
-    PhysicalChannel, Profile, Region, SelectableMode, ShiftDirection, StepSize, StoredChannel,
-    TuningMode, WeatherChannel,
+    Band, ChannelTransmit, CurrentMemorySelector, Frequency, OperatingMode, PHYSICAL_CHANNEL_COUNT,
+    Page, PhysicalChannel, Profile, Region, SelectableMode, ShiftDirection, StepSize,
+    StoredChannel, TuningMode, WeatherChannel,
 };
 
 #[cfg(test)]
@@ -113,30 +113,20 @@ const SEGMENT_RANGES_MHZ: [(u16, u16); 17] = [
     (470, 524),
 ];
 
-/// Where the TM-D750A shifts by itself, from the User Manual: the first
-/// frequency in hertz, the first one above, and the shift.
-const TYPE_K_OFFSETS: [(u32, u32, ShiftDirection); 8] = [
-    (145_100_000, 145_500_000, ShiftDirection::Minus),
-    (146_000_000, 146_400_000, ShiftDirection::Plus),
-    (146_600_000, 147_000_000, ShiftDirection::Minus),
-    (147_000_000, 147_400_000, ShiftDirection::Plus),
-    (147_600_000, 148_000_000, ShiftDirection::Minus),
-    (223_920_000, 225_000_000, ShiftDirection::Minus),
-    (442_000_000, 445_000_000, ShiftDirection::Plus),
-    (447_000_000, 450_000_000, ShiftDirection::Minus),
-];
-
 /// The shift that the setting Auto Repeater Offset gives a TM-D750A, or `None`
-/// where it leaves the shift as it is.
-fn type_k_shift(frequency: Frequency) -> Option<ShiftDirection> {
-    let hz = frequency.as_hz();
-    if !matches!(hz, 136_000_000..174_000_000 | 216_000_000..470_000_000) {
+/// where it leaves the shift as it is. The offset always stays.
+const fn type_k_shift(frequency: Frequency) -> Option<ShiftDirection> {
+    if !matches!(
+        frequency.as_hz(),
+        136_000_000..174_000_000 | 216_000_000..470_000_000
+    ) {
         return None;
     }
-    let offset = TYPE_K_OFFSETS
-        .iter()
-        .find(|(lower, end, _)| (*lower..*end).contains(&hz));
-    Some(offset.map_or(ShiftDirection::Simplex, |(_, _, shift)| *shift))
+    Some(match ChannelTransmit::standard_for(frequency) {
+        ChannelTransmit::Plus(_) => ShiftDirection::Plus,
+        ChannelTransmit::Minus(_) => ShiftDirection::Minus,
+        ChannelTransmit::Simplex | ChannelTransmit::Split(_) => ShiftDirection::Simplex,
+    })
 }
 
 /// A range of frequencies for which band B remembers a step and a mode.
@@ -315,6 +305,26 @@ impl VfoBand {
         }
     }
 
+    /// The VFO band of `band` that has `frequency` in its range, or `None` when the
+    /// band does not receive it.
+    ///
+    /// ```
+    /// use kenwood_tmd750::memory::vfo::VfoBand;
+    /// use kenwood_tmd750::types::{Band, Frequency};
+    ///
+    /// let distress = Frequency::from_mhz_str("121.5")?;
+    /// assert_eq!(VfoBand::for_frequency(Band::A, distress), Some(VfoBand::A118));
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
+    /// ```
+    #[must_use]
+    pub fn for_frequency(band: Band, frequency: Frequency) -> Option<Self> {
+        let mhz = frequency.as_hz() / 1_000_000;
+        Self::ALL.into_iter().find(|vfo| {
+            let (first, end) = vfo.range_mhz();
+            vfo.band() == band && (u32::from(first)..u32::from(end)).contains(&mhz)
+        })
+    }
+
     /// Its record in `profile`.
     const fn record(self, profile: Profile) -> Region {
         let address = match self {
@@ -358,6 +368,7 @@ impl fmt::Display for VfoBand {
 /// The limits of a VFO band in whole megahertz. The upper one is the last
 /// megahertz that belongs to the band.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[doc(alias = "Programmable VFO")]
 pub struct VfoLimits {
     lower_mhz: u16,
     upper_mhz: u16,
@@ -726,12 +737,14 @@ impl VfoMemory {
     ///    [`StoredChannel::narrow_fm`].
     /// 3. The frequency is [rounded](Frequency::rounded_to) to a multiple of the
     ///    step.
-    /// 4. With [`Self::auto_repeater_offset`], the shift is the one that the User
-    ///    Manual gives for the TM-D750A from 136 to 174 MHz and from 216 to
+    /// 4. With [`Self::auto_repeater_offset`], the shift is that of
+    ///    [`ChannelTransmit::standard_for`] from 136 to 174 MHz and from 216 to
     ///    470 MHz. Elsewhere it stays, and so it does for a record with reverse
     ///    on, and on band A in DV mode.
     ///
-    /// Everything else in the record stays.
+    /// Everything else in the record stays, the offset and the tones too. With
+    /// reverse on, it transmits on the other side of the new frequency:
+    /// [`StoredChannel::transmit_frequency`] says where.
     ///
     /// # Errors
     ///
@@ -768,10 +781,10 @@ impl VfoMemory {
         }
         record.receive_frequency = tuned;
         let shifted = self.auto_offset
-            && !record.reverse
+            && !record.reverse()
             && (band == Band::B || record.mode.mode() != OperatingMode::Dv);
         if let Some(shift) = type_k_shift(tuned).filter(|_| shifted) {
-            record.shift = shift;
+            record.duplex.set_shift(shift);
         }
         Ok((target, record))
     }

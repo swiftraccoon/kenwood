@@ -316,6 +316,27 @@ fn the_calls_are_listed_as_at_the_radio() -> TestResult {
         in_order,
         "the one without a time, then the newest first, in the order of the slots in one second"
     );
+    let newest = history.newest().map(|call| call.record);
+    assert_eq!(newest, Some(at(COMMENT, 40)?), "it has a time");
+    Ok(())
+}
+
+#[test]
+fn a_list_without_a_time_has_no_newest_call() -> TestResult {
+    let none: Position = array(NO_POSITION)?;
+    let with_time = |time: [u8; 6]| -> Fixture<Record> {
+        let mut record: Record = array(PLAIN)?;
+        let stored = record.get_mut(44..50).ok_or("the time")?;
+        stored.copy_from_slice(&time);
+        Ok(record)
+    };
+    assert_eq!(RxHistory::default().newest(), None, "an empty list");
+    let unset = with_time([0xFF; 6])?;
+    let no_month = with_time([26, 13, 1, 0, 0, 0])?;
+    let calls = [(0, unset, none), (1, no_month, none)];
+    let history = RxHistory::read(&memory(&calls)?)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history.newest(), None, "nothing tells their order");
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::memory::ChangedPage;
 use crate::memory::configuration::fixture::{filled, standard};
-use crate::types::{Address, MemoryChannelAddress};
+use crate::types::{Address, MemoryChannelAddress, TransmitSetting};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -666,8 +666,8 @@ fn frequency_tuning_reproduces_what_fq_stored() -> TestResult {
         let (selected, record) = memory.frequency_record(Band::A, frequency(hz)?)?;
         let vfo = memory.vfo(Band::A);
         assert_eq!(selected, VfoBand::A144, "{hz}");
-        assert_eq!(record.shift, shift, "{hz}");
-        assert_eq!(record.transmit, vfo.transmit, "{hz}: the offset stays");
+        assert_eq!(record.shift(), shift, "{hz}");
+        assert_eq!(record.transmit(), vfo.transmit(), "{hz}: the offset stays");
         assert_eq!(record.tone_mode, vfo.tone_mode, "{hz}: the tone stays");
     }
     assert_eq!(
@@ -850,28 +850,36 @@ fn the_type_k_offset_plan_applies_only_where_the_radio_applies_it() -> TestResul
     let off = VfoMemory::read(&stored, Profile::PmOff)?;
     assert!(!off.auto_repeater_offset(), "the setting is off");
     let (_, kept) = off.frequency_record(Band::A, frequency(147_000_000)?)?;
-    assert_eq!(kept.shift, ShiftDirection::Minus, "the setting is off");
+    assert_eq!(kept.shift(), ShiftDirection::Minus, "the setting is off");
     Ok(())
 }
 
 #[test]
 fn the_shift_stays_with_reverse_and_on_band_a_in_dv_mode() -> TestResult {
     let mut memory = bench_vfo()?;
-    let mut reversed = memory.vfo(Band::A).clone();
-    reversed.reverse = true;
+    let mut digital = memory.vfo(Band::A).clone();
+    let mut reversed = digital.clone();
+    reversed.set_reverse(true)?;
     let _tuned = memory.tune(Band::A, reversed)?;
     let (_, kept) = memory.frequency_record(Band::A, frequency(147_000_000)?)?;
-    assert_eq!(kept.shift, ShiftDirection::Minus, "with reverse on");
-    let mut digital = memory.vfo(Band::A).clone();
-    digital.reverse = false;
+    assert_eq!(kept.shift(), ShiftDirection::Minus, "with reverse on");
+    assert!(kept.reverse(), "it stays on");
+    let TransmitSetting::Offset(offset) = kept.transmit() else {
+        return Err("a VFO has an offset".into());
+    };
+    assert_eq!(
+        kept.transmit_frequency()?.as_hz(),
+        147_000_000 + offset.as_hz(),
+        "on the other side"
+    );
     digital.mode = OperatingMode::Dv.try_into()?;
     let _tuned = memory.tune(Band::A, digital.clone())?;
     let (_, kept) = memory.frequency_record(Band::A, frequency(147_000_000)?)?;
-    assert_eq!(kept.shift, ShiftDirection::Minus, "band A in DV mode");
+    assert_eq!(kept.shift(), ShiftDirection::Minus, "band A in DV mode");
     let _tuned = memory.tune(Band::B, digital)?;
     let (_, shifted) = memory.frequency_record(Band::B, frequency(147_000_000)?)?;
     assert_eq!(shifted.mode.mode(), OperatingMode::Dv, "band B in DV mode");
-    assert_eq!(shifted.shift, ShiftDirection::Plus, "has the shift");
+    assert_eq!(shifted.shift(), ShiftDirection::Plus, "has the shift");
     Ok(())
 }
 
@@ -951,6 +959,29 @@ fn a_band_b_step_is_remembered_for_its_segment() -> TestResult {
         Some(StepSize::Hz5000),
         "band A keeps no segment steps"
     );
+    Ok(())
+}
+
+#[test]
+fn a_frequency_is_in_the_range_of_one_vfo_band() -> TestResult {
+    for (band, hz, vfo) in [
+        (Band::A, 135_999_999, Some(VfoBand::A118)),
+        (Band::A, 136_000_000, Some(VfoBand::A144)),
+        (Band::A, 173_999_999, Some(VfoBand::A144)),
+        (Band::A, 174_000_000, None),
+        (Band::A, 216_000_000, Some(VfoBand::A220)),
+        (Band::A, 410_000_000, Some(VfoBand::A430)),
+        (Band::B, 108_000_000, Some(VfoBand::B118)),
+        (Band::B, 136_000_000, Some(VfoBand::B144)),
+        (Band::B, 215_999_999, Some(VfoBand::BVhf)),
+        (Band::B, 216_000_000, Some(VfoBand::B200And300)),
+        (Band::B, 469_999_999, Some(VfoBand::B430)),
+        (Band::B, 470_000_000, Some(VfoBand::BUhf)),
+        (Band::B, 524_000_000, None),
+    ] {
+        let found = VfoBand::for_frequency(band, frequency(hz)?);
+        assert_eq!(found, vfo, "band {band}, {hz} Hz");
+    }
     Ok(())
 }
 

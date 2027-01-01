@@ -3,7 +3,10 @@ use crate::memory::Channels;
 use crate::memory::configuration::fixture::{filled, standard};
 use crate::memory::repeater_list::RepeaterListError;
 use crate::memory::repeater_list::fixtures::{AKIHABARA, bytes};
-use crate::types::{MemoryChannelAddress, TuningMode};
+use crate::memory::rx_history::RxHistory;
+use crate::memory::tx_history::TxHistory;
+use crate::protocol::mcp::regions::{RX_HISTORY, TX_HISTORY};
+use crate::types::{MemoryChannelAddress, TransmitSetting, TuningMode};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Fixture<T> = Result<T, Box<dyn std::error::Error>>;
@@ -124,6 +127,25 @@ fn a_selection_is_stored_as_the_radio_does() -> TestResult {
         Some(DrSelection::new(slot(0)?)),
         "band A stays"
     );
+    Ok(())
+}
+
+/// The radio switches reverse off when it goes to another repeater. The band
+/// would transmit on the wrong side of it.
+#[test]
+fn a_selection_switches_reverse_off() -> TestResult {
+    let before = memory()?;
+    let mut reversed = W1AW_B;
+    reversed[10] |= 1 << 3;
+    let mut on_the_input = before.clone();
+    on_the_input.put(RECORD_A, &reversed)?;
+    let mut expected = before;
+    expected.put(RECORD_A, &W1AW_B)?;
+    let after = with(&on_the_input, DrSelection::new(slot(0)?), Band::A)?;
+    assert!(after == expected, "the record of the repeater");
+    let record = StoredChannel::from_bytes(&W1AW_B)?;
+    assert_eq!(record.receive_frequency.as_hz(), 442_100_000);
+    assert_eq!(record.transmit_frequency()?.as_hz(), 447_100_000);
     Ok(())
 }
 
@@ -255,6 +277,196 @@ fn a_repeater_is_found_by_its_callsign() -> TestResult {
         }),
         "two repeaters have it"
     );
+    Ok(())
+}
+
+/// A call that the radio sent in DR mode (4) or in DV mode (1): its list, and
+/// its destination, RPT1 and RPT2 with the spaces of the history. It has no
+/// frequency.
+fn sent(mode: u8, list: u8, callsigns: &[u8; 24]) -> Fixture<SentCall> {
+    sent_on(0, mode, list, callsigns)
+}
+
+/// The same, while the radio received on this frequency in hertz.
+fn sent_on(frequency: u32, mode: u8, list: u8, callsigns: &[u8; 24]) -> Fixture<SentCall> {
+    let mut record = [0; 64];
+    (record[0], record[55], record[56]) = (0x7F, mode << 4, list);
+    record[16..40].copy_from_slice(callsigns);
+    record[46..50].copy_from_slice(&frequency.to_le_bytes());
+    let mut memory = filled(&TxHistory::regions(), 0xFF)?;
+    memory.put(TX_HISTORY.start(), &record)?;
+    Ok(TxHistory::read(&memory)?.get(0).ok_or("the call")?.clone())
+}
+
+#[test]
+fn a_sent_call_is_made_again() -> TestResult {
+    let memory = memory()?;
+    let hotspot = DrSelection::new(RepeaterSlot::new(RepeaterListKind::Hotspot, 0)?);
+    let repeater = |index| slot(index).map(DrSelection::new);
+    for (list, callsigns, selection) in [
+        (0xF5, b"CQCQCQ  JP1YLA AJP1YLA A", repeater(2)?),
+        (
+            0xF5,
+            b"REF030CLJP1YLA BJP1YLA G",
+            repeater(3)?.through_gateway(callsign("REF030CL")?),
+        ),
+        (
+            0xF5,
+            b"CQCQCQ  JP1YLA AJP1YLA C",
+            DrSelection {
+                route: DrRoute::DirectInput(callsign("JP1YLA C")?),
+                ..repeater(2)?
+            },
+        ),
+        (
+            0xF0,
+            b"W1AW    N0CALL BN0CALL G",
+            hotspot.through_gateway(callsign("W1AW")?),
+        ),
+        // The number of a tone.
+        (0x08, b"CQCQCQ  W1AW   CW1AW   C", repeater(1)?),
+    ] {
+        let call = sent(4, list, callsigns)?;
+        assert_eq!(
+            DrSelection::from_sent_call(&memory, &call)?,
+            selection,
+            "{call:?}"
+        );
+        let record = selection.channel(&memory)?;
+        assert_eq!(
+            (record.ur_call, record.rpt1, record.rpt2),
+            (
+                call.ur_callsign(),
+                call.rpt1_callsign(),
+                call.rpt2_callsign()
+            ),
+            "the radio sends the same callsigns"
+        );
+    }
+
+    let refused = |mode, callsigns| -> Fixture<DrError> {
+        let call = sent(mode, 0xF5, callsigns)?;
+        let result = DrSelection::from_sent_call(&memory, &call);
+        Ok(result.err().ok_or("it is refused")?)
+    };
+    for callsigns in [b"CQCQCQ  DIRECT  DIRECT  ", b"CQCQCQ  JP1YLA AJP1YLA A"] {
+        assert_eq!(refused(1, callsigns)?, DrError::NotInDrMode);
+    }
+    let empty = refused(4, b"CQCQCQ          JP1YLA A")?;
+    let source = ValidationError::EmptyCallsign;
+    assert_eq!(empty, DrError::NoRepeater { source });
+    let unreadable = refused(4, b"CQCQCQ  jp1yla AJP1YLA A")?;
+    assert!(
+        matches!(unreadable, DrError::NoRepeater { .. }),
+        "{unreadable:?}"
+    );
+    assert_eq!(
+        refused(4, b"CQCQCQ  N0CALL BN0CALL B")?,
+        DrError::NotListed {
+            kind: RepeaterListKind::Repeater,
+            callsign: DstarCallsign::new("N0CALL B")?
+        },
+        "it is a hotspot"
+    );
+    assert!(
+        matches!(
+            refused(4, b"CQCQCQ  W1AW   BW1AW   B")?,
+            DrError::ListedTwice { .. }
+        ),
+        "two repeaters have it"
+    );
+    Ok(())
+}
+
+/// The frequency tells entries with one callsign from each other. All hotspots
+/// with `DIRECT` have one.
+#[test]
+fn a_sent_call_goes_by_the_frequency_when_a_callsign_is_there_twice() -> TestResult {
+    let direct = |frequency| (b"DIRECT\0\0", b"DIRECT\0\0", frequency, 0, 0);
+    let hotspots = [438_800_000, 433_500_000, 145_670_000, 145_670_000].map(direct);
+    let mut memory = memory()?;
+    list(RepeaterListKind::Hotspot, &hotspots)?.store(&mut memory)?;
+    let hotspot = |index| RepeaterSlot::new(RepeaterListKind::Hotspot, index);
+    let reflector = b"REF030CLDIRECT  DIRECT  ";
+    let link = DrSelection::new(hotspot(1)?).through_gateway(callsign("REF030CL")?);
+    let repeater = |index| slot(index).map(DrSelection::new);
+    for (frequency, list, callsigns, selection) in [
+        (433_500_000, 0xF0, reflector, link),
+        (442_100_000, 0xF5, b"CQCQCQ  W1AW   BW1AW   B", repeater(0)?),
+        (442_200_000, 0xF5, b"CQCQCQ  W1AW   BW1AW   B", repeater(6)?),
+        // The list has another frequency for it since then.
+        (145_180_000, 0xF5, b"CQCQCQ  W1AW   CW1AW   C", repeater(1)?),
+    ] {
+        let call = sent_on(frequency, 4, list, callsigns)?;
+        let found = DrSelection::from_sent_call(&memory, &call)?;
+        assert_eq!(found, selection, "{call:?}");
+    }
+
+    for (frequency, first, second) in [(430_000_000, 0, 1), (145_670_000, 2, 3)] {
+        let call = sent_on(frequency, 4, 0xF0, reflector)?;
+        assert_eq!(
+            DrSelection::from_sent_call(&memory, &call),
+            Err(DrError::ListedTwice {
+                callsign: DstarCallsign::DIRECT,
+                first: hotspot(first)?,
+                second: hotspot(second)?,
+            }),
+            "none or two are on {frequency} Hz"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_received_call_is_answered_by_the_gateway() -> TestResult {
+    let mut received = filled(&RxHistory::regions(), 0xFF)?;
+    let [calls, _positions] = RX_HISTORY;
+    received.put(calls.start(), b"\x7F\0\0\0\xFF\xFF\xFF\xFFN0CALL  ")?;
+    let history = RxHistory::read(&received)?;
+    let call = history.get(0).ok_or("the call")?;
+    let in_use = DrSelection {
+        route: DrRoute::IntraZone(callsign("W1AW   C")?),
+        destination: callsign("W1AW")?,
+        entry: slot(0)?,
+    };
+    assert_eq!(
+        in_use.reply_to(call),
+        DrSelection::new(slot(0)?).through_gateway(callsign("N0CALL")?)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_digital_squelch_of_dr_mode_changes_alone() -> TestResult {
+    let mut memory = memory()?;
+    let selection = DrSelection::new(slot(0)?).through_gateway(callsign("REF030CL")?);
+    selection.store(&mut memory, PROFILE, Band::A)?;
+    selection.activate(&mut memory, PROFILE, Band::B)?;
+    let squelch = DrSquelch {
+        kind: DigitalSquelch::Code,
+        code: DigitalCode::new(42)?,
+    };
+    for (band, record) in [(Band::A, RECORD_A), (Band::B, IN_USE_B)] {
+        let off = DrSquelch::read(&memory, PROFILE, band)?;
+        assert_eq!(off.kind, DigitalSquelch::Off, "{band}");
+        let mut expected = memory.clone();
+        expected.put(record + 14, &[0xA9])?;
+        expected.put(record + 39, &[42])?;
+        squelch.store(&mut memory, PROFILE, band)?;
+        assert!(memory == expected, "{band}: two bytes of one record");
+        assert_eq!(DrSquelch::read(&memory, PROFILE, band)?, squelch, "{band}");
+        let read = DrSelection::read(&memory, PROFILE, band)?;
+        assert_eq!(read, Some(selection), "{band}");
+    }
+
+    memory.put(RECORD_A, &[0xFF; 40])?;
+    let before = memory.clone();
+    let result = squelch.store(&mut memory, PROFILE, Band::A);
+    assert!(
+        matches!(result, Err(DrError::Record { band: Band::A, .. })),
+        "{result:?}"
+    );
+    assert!(memory == before, "nothing changed");
     Ok(())
 }
 
@@ -563,7 +775,7 @@ fn a_band_takes_the_shift_and_the_offset_of_the_repeater() -> TestResult {
         let record = DrSelection::new(slot(index)?).channel(&memory)?;
         let offset = TransmitSetting::Offset(OffsetFrequency::new(offset)?);
         assert_eq!(
-            (record.shift, record.transmit),
+            (record.shift(), record.transmit()),
             (shift, offset),
             "slot {index}"
         );

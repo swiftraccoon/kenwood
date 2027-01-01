@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::sync::oneshot;
+
 use super::simulator::{Computer, Fault, MASS_STORAGE, PAIRED, port, steps};
 use super::*;
 use crate::error::Error;
@@ -16,6 +18,9 @@ use crate::types::{Band, Page, Profile, ResetKind};
 
 mod backup;
 mod bluetooth;
+mod cut_off;
+mod display;
+mod dstar_data;
 mod ending;
 mod failures;
 mod find;
@@ -28,11 +33,15 @@ mod settings;
 mod startup_picture;
 mod status;
 mod terminal;
+mod wlan;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// The pages of a complete backup.
 const EVERYTHING: usize = 1138;
+
+/// The pages that a long session reads first, to see whether WLAN is on.
+const WLAN_PAGES: usize = 8;
 
 /// A folder for the files of one test.
 struct Folder(PathBuf);
@@ -107,6 +116,20 @@ fn taken(steps: &Mutex<Vec<SessionStep>>) -> Vec<SessionStep> {
         .unwrap_or_default()
 }
 
+/// Send a message when a call comes to `step`.
+fn at_step<H: ControlHost>(radio: &mut TmD750<H>, step: SessionStep) -> oneshot::Receiver<()> {
+    let (reached, message) = oneshot::channel();
+    let mut reached = Some(reached);
+    radio.on_progress(move |now| {
+        if now == step
+            && let Some(reached) = reached.take()
+        {
+            let _sent = reached.send(());
+        }
+    });
+    message
+}
+
 fn memory(radio: &TmD750<Computer>) -> Vec<u8> {
     radio.host().machine().memory.clone()
 }
@@ -138,9 +161,20 @@ fn opens_and_closes(radio: &TmD750<Computer>) -> (usize, usize) {
     (machine.opens, machine.closes)
 }
 
+/// How often the radio went into programming mode.
+fn sessions(radio: &TmD750<Computer>) -> usize {
+    let heard = heard(radio);
+    heard.iter().filter(|line| *line == "0M PROGRAM").count()
+}
+
 /// The error of a call that has to fail.
 fn failed<T>(result: Result<T, TmD750Error>) -> Result<TmD750Error, &'static str> {
     result.err().ok_or("the call has to fail")
+}
+
+/// The error of a run that has to fail.
+fn error_of(result: Result<(), RunError>) -> Result<RunError, &'static str> {
+    result.err().ok_or("the run has to fail")
 }
 
 /// Two settings on different pages, neither with a command.
@@ -259,10 +293,16 @@ fn the_future_of_a_call_is_small() {
         ("restore", size(|radio| radio.restore("a", "b"))),
         ("read picture", size(TmD750::read_startup_picture)),
         ("reset", size(|radio| radio.reset("a", ResetKind::Vfo))),
+        ("WLAN off", size(TmD750::turn_wlan_off)),
+        ("WLAN on", size(|radio| radio.turn_wlan_on(&[]))),
         ("terminal", size(|radio| radio.start_terminal("a"))),
         (
             "terminal program",
             size(|radio| radio.run_terminal("a", async |_terminal| Ok(()))),
+        ),
+        (
+            "data program",
+            size(|radio| radio.run_dstar_data("a", async |_data| Ok(()))),
         ),
     ] {
         assert!(size <= 8 * 1024, "{call}: {size} bytes");
@@ -288,11 +328,20 @@ const _: fn(TmD750) = |mut radio| {
         let _report = radio.restore("c.d750", "b.d750").await?;
         let _modem = radio.start_terminal("d.d750").await?;
         let _held = radio.reset("e.d750", ResetKind::Vfo).await?;
+        let profiles = radio.turn_wlan_off().await?;
+        let _changed = radio.turn_wlan_on(&profiles).await?;
         let run = radio.run_terminal("f.d750", async |terminal| {
             let _status = terminal.radio.read_status().await?;
             Ok(())
         });
-        let _ended: Result<(), TerminalError> = run.await;
+        let _ended: Result<(), RunError> = run.await;
+        let run = radio.run_dstar_data("g.d750", async |data| {
+            let _bands = data.radio().get_band_control().await?;
+            let received = data.receive().await?;
+            data.send(Band::A, &received).await?;
+            Ok(())
+        });
+        let _ended: Result<(), RunError> = run.await;
         Ok::<(), TmD750Error>(())
     });
 };

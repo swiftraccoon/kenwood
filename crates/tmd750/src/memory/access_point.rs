@@ -255,6 +255,11 @@ impl fmt::Debug for AccessPoint {
 /// a standard backup does not hold the networks. The file that the radio saves
 /// with Menu 800 does, with their passwords.
 ///
+/// Turn WLAN off before you change the list
+/// ([`TmD750::turn_wlan_off`](crate::TmD750::turn_wlan_off)). When it is on,
+/// the operation panel may store the list as it was once more after it has
+/// joined a network. Nobody tried that on a radio.
+///
 /// Slots are counted from 0. A slot is empty, holds a network, or cannot be
 /// read.
 ///

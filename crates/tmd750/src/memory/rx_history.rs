@@ -157,6 +157,10 @@ impl ReceivedCall {
     }
 
     /// The comment that came with a position, up to 42 characters.
+    ///
+    /// The radio leaves out its first character, unless an altitude
+    /// (`/A=001789`) is in front of it: `Test` is stored as `est`. Firmware 1.02
+    /// and 1.03 did this in an emulator.
     #[must_use]
     pub fn comment(&self) -> String {
         history::text(&history::field::<42>(&self.record, 77))
@@ -178,6 +182,7 @@ impl ReceivedCall {
 
     /// The position that came with the call, if one did.
     #[must_use]
+    #[doc(alias = "GPS Data Display")]
     pub fn position(&self) -> Option<RxPosition> {
         RxPosition::from_record(&self.position)
     }
@@ -340,6 +345,7 @@ impl fmt::Display for RxPositionTime {
 /// The calls are in the order in which the radio lists them: the newest first,
 /// but those before all others that came in while the clock was not set.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[doc(alias = "RX History")]
 pub struct RxHistory {
     calls: Calls<ReceivedCall>,
 }
@@ -383,7 +389,21 @@ impl RxHistory {
         self.calls.is_empty()
     }
 
-    /// The calls, the newest first.
+    /// The last call, by the clock of the radio.
+    ///
+    /// A call that came in while the clock was not set has no
+    /// [time](ReceivedCall::received). Nothing tells when it was, so this is never
+    /// such a call, although the radio lists it first. Returns `None` if no call
+    /// has a time.
+    #[must_use]
+    #[doc(alias = "last")]
+    #[doc(alias = "latest")]
+    pub fn newest(&self) -> Option<&ReceivedCall> {
+        self.calls.newest()
+    }
+
+    /// The calls in the order in which the radio lists them. [`Self::newest`] is
+    /// the last call, which need not be the first one here.
     pub fn iter(
         &self,
     ) -> impl DoubleEndedIterator<Item = &ReceivedCall> + ExactSizeIterator + Clone {

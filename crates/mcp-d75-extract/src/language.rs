@@ -175,8 +175,8 @@ pub(crate) fn language_label(resource_key: &str, sections: &LanguageSections) ->
     None
 }
 
-/// Substitute C# `string.Format` arguments into a label template. A text loses its
-/// quotation marks and a number its cast, as in `(byte)1`.
+/// Substitute C# `string.Format` arguments into a label template. A text loses
+/// its quotation marks and a number its cast, as in `(byte)1`.
 pub(crate) fn format_resource_label(
     patterns: &Patterns,
     template: &str,

@@ -1,7 +1,7 @@
 use super::*;
 use crate::memory::channels::{flag_region, name_region, record_region};
 use crate::memory::configuration::fixture;
-use crate::types::{ChannelName, OperatingMode};
+use crate::types::{Band, ChannelName, OperatingMode};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -39,24 +39,44 @@ fn another_frequency_and_step_change_five_bytes() -> TestResult {
     Ok(())
 }
 
+/// The APRS channel can have every frequency that both bands receive, and the
+/// flags say which of the three ranges it is in.
 #[test]
-fn only_frequencies_with_a_known_code_are_stored() -> TestResult {
+fn both_bands_receive_the_aprs_channel() -> TestResult {
     let mut memory = fixture::standard(0x42)?;
     memory.put(0x3134, &FLAGS)?;
-    let mut channels = Channels::read(&memory)?;
-    let before = channels.clone();
-    for hz in [108_000_000, 135_999_999, 174_000_000, 432_500_000] {
+    let factory = Channels::read(&memory)?;
+    for hz in [
+        108_000_000,
+        135_999_999,
+        174_000_000,
+        215_999_999,
+        260_000_000,
+        409_999_999,
+        470_000_000,
+    ] {
         let frequency = Frequency::new(hz)?;
+        let mut channels = factory.clone();
         let refused = channels.set_aprs_channel(frequency, StepSize::Hz5000);
-        let expected = ChannelsError::VhfFrequency {
-            channel: CurrentMemorySelector::Aprs,
-            frequency,
-        };
+        let expected = ChannelsError::AprsFrequency { frequency };
         assert_eq!(refused, Err(expected), "{hz} Hz");
+        assert_eq!(channels, factory, "nothing was changed");
     }
-    assert_eq!(channels, before, "nothing was changed");
-    for hz in [136_000_000, 173_999_999] {
-        channels.set_aprs_channel(Frequency::new(hz)?, StepSize::Hz5000)?;
+    for (code, ends) in [
+        (1, [136_000_000, 173_999_999]),
+        (2, [216_000_000, 259_999_999]),
+        (3, [410_000_000, 469_999_999]),
+    ] {
+        for hz in ends {
+            let frequency = Frequency::new(hz)?;
+            let in_both = [Band::A, Band::B].map(|band| band.receives(frequency));
+            assert_eq!(in_both, [true; 2], "{hz} Hz");
+            let mut channels = factory.clone();
+            channels.set_aprs_channel(frequency, StepSize::Hz5000)?;
+            channels.store(&mut memory)?;
+            let flags: [u8; 4] = memory.array(flag_region(PhysicalChannel::APRS.index()))?;
+            assert_eq!(flags, [code, 0x00, 0x23, 0xFF], "{hz} Hz");
+        }
     }
     Ok(())
 }

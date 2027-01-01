@@ -630,7 +630,8 @@ pub struct BandControl {
     /// The control band, which the panel and [`Radio::step`](crate::Radio::step)
     /// tune.
     pub control: Band,
-    /// The PTT band, on which the radio transmits.
+    /// The PTT band, on which the radio transmits. It can name another one:
+    /// [`Radio::get_band_control`](crate::Radio::get_band_control) says when.
     pub ptt: Band,
 }
 

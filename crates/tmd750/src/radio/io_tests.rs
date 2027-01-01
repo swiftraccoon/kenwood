@@ -5,6 +5,7 @@ use kenwood_transport::TransportError;
 
 use super::receive::Wait;
 use super::*;
+use crate::radio::readiness::BLUETOOTH_SETTLE;
 use crate::status::fixture::Bench;
 use crate::types::TuningMode;
 
@@ -184,7 +185,7 @@ async fn a_reply_for_the_other_band_is_stale_and_the_command_times_out() -> Test
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stale_lines_share_the_commands_original_reply_deadline() -> TestResult {
     let mut transport = TestTransport::new([b"MD 1,1\r".to_vec(), b"MD 0,0\r".to_vec()]);
     transport.read_delay = Duration::from_millis(40);
@@ -523,7 +524,7 @@ impl Transport for HeldTransport {
 const SHORT_DEADLINE: Duration = Duration::from_millis(50);
 const HOLD: Duration = Duration::from_millis(300);
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_first_reply_held_past_the_regular_deadline_times_out() -> TestResult {
     let mut radio = Radio::new(HeldTransport::new([(HOLD, b"ID TM-D750\r".to_vec())]));
     radio.set_timeout(SHORT_DEADLINE);
@@ -541,7 +542,7 @@ async fn a_first_reply_held_past_the_regular_deadline_times_out() -> TestResult 
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_next_reply_deadline_covers_one_held_reply_only() -> TestResult {
     let mut radio = Radio::new(HeldTransport::new([
         (HOLD, b"ID TM-D750\r".to_vec()),
@@ -635,14 +636,15 @@ async fn bluetooth_writes_wait_longer_than_the_ordinary_deadline() -> TestResult
     Ok(())
 }
 
+/// The first connection comes [`BLUETOOTH_SETTLE`] after the exit.
 #[test]
-fn the_post_exit_first_reply_deadline_reaches_the_exit_bound_but_never_the_floor() -> TestResult {
+fn the_first_reply_after_an_exit_gets_what_is_left_of_its_bound() -> TestResult {
     let after_settle = BLUETOOTH_EXIT_REPLY_BOUND
-        .checked_sub(Duration::from_secs(5))
-        .ok_or("the exit bound must outlast a five-second settle")?;
+        .checked_sub(BLUETOOTH_SETTLE)
+        .ok_or("the first connection comes too late")?;
     for (since_exit, expected) in [
         (Duration::ZERO, BLUETOOTH_EXIT_REPLY_BOUND),
-        (Duration::from_secs(5), after_settle),
+        (BLUETOOTH_SETTLE, after_settle),
         (Duration::from_secs(19), Duration::from_secs(11)),
         (Duration::from_secs(20), BLUETOOTH_FIRST_REPLY_TIMEOUT),
         (Duration::from_secs(22), BLUETOOTH_FIRST_REPLY_TIMEOUT),

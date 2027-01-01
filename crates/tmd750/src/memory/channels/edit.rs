@@ -9,9 +9,9 @@ use crate::memory::gateway_destination::set_kind_of_destination;
 use crate::protocol::mcp::regions::pages_holding;
 use crate::types::{
     BandCode, CatChannelRecord, ChannelName, ChannelRepeater, ChannelTone, ChannelTransmit,
-    CrossTone, DigitalCode, DigitalSquelch, Frequency, MemoryChannelAddress, OffsetFrequency,
-    OperatingMode, Page, PhysicalChannel, SelectableMode, ShiftDirection, StepSize, StoredCallsign,
-    StoredChannel, StoredMode, ToneMode, TransmitSetting, Tuning, UrCallsign,
+    CrossTone, DigitalCode, DigitalSquelch, Frequency, MemoryChannelAddress, OperatingMode, Page,
+    PhysicalChannel, SelectableMode, StepSize, StoredCallsign, StoredChannel, StoredMode, ToneMode,
+    Tuning, UrCallsign,
 };
 
 /// Store the signaling and its codes in `channel`.
@@ -114,8 +114,12 @@ pub struct ChannelEdit {
     /// changed channel.
     pub source: Option<StoredChannel>,
     /// Receive frequency. The band code follows this frequency.
+    ///
+    /// Alone it leaves reverse as it is, and the channel transmits at the same
+    /// distance from it as before, or still on a frequency of its own.
     pub frequency: Option<Frequency>,
-    /// Shift and offset, or a transmit frequency of its own.
+    /// Shift and offset, or a transmit frequency of its own. Reverse goes off
+    /// unless the edit names it, too.
     /// [`ChannelTransmit::Simplex`] keeps an offset in the record.
     pub transmit: Option<ChannelTransmit>,
     /// Step on receive.
@@ -125,8 +129,16 @@ pub struct ChannelEdit {
     /// Operating mode. A channel in the mode [`OperatingMode::Dr`] is one that the
     /// radio would store from its DR mode, and needs a repeater.
     pub mode: Option<OperatingMode>,
-    /// Exchange the receive and transmit frequencies. A channel with a transmit
-    /// frequency of its own has no reverse.
+    /// Whether reverse is on. Switching it exchanges where the channel receives and
+    /// transmits, as the key `[REV]` does, and nothing changes when it is so
+    /// already.
+    ///
+    /// The `frequency` and the `transmit` of the same edit are those without
+    /// reverse. With 146.940 MHz, an offset of -0.6 MHz and reverse on, the channel
+    /// receives on 146.340 MHz and transmits on 146.940 MHz.
+    ///
+    /// A channel with a transmit frequency of its own has no reverse: exchange its
+    /// two frequencies instead.
     pub reverse: Option<bool>,
     /// Analog signaling.
     pub tone: Option<ChannelTone>,
@@ -161,27 +173,33 @@ impl ChannelEdit {
             .transpose()
     }
 
-    fn apply(&self, record: &mut StoredChannel) -> Result<(), ValidationError> {
-        let before = (record.mode, record.ur_call, record.route);
+    /// Set where the channel receives and transmits.
+    fn set_frequencies(&self, record: &mut StoredChannel) -> Result<(), ValidationError> {
+        // An edit that names reverse gives the frequency and the offset without it.
+        // It starts from there, so that it leads to the same channel each time.
+        if self.reverse.is_some() {
+            if self.frequency.is_some() {
+                record.duplex.drop_reverse();
+            } else if self.transmit.is_some() {
+                record.set_reverse(false)?;
+            }
+        }
         if let Some(frequency) = self.frequency {
             record.receive_frequency = frequency;
         }
         if let Some(transmit) = self.transmit {
-            use ShiftDirection::{Minus, Plus, Simplex};
-            use TransmitSetting::{Offset, Split};
-            (record.shift, record.transmit) = match transmit {
-                ChannelTransmit::Simplex => match record.transmit {
-                    Offset(offset) => (Simplex, Offset(offset)),
-                    Split(_) => (Simplex, Offset(OffsetFrequency::new(0)?)),
-                },
-                ChannelTransmit::Plus(offset) => (Plus, Offset(offset)),
-                ChannelTransmit::Minus(offset) => (Minus, Offset(offset)),
-                ChannelTransmit::Split(frequency) => (Simplex, Split(frequency)),
-            };
+            record.set_transmit(transmit);
         }
         if self.frequency.is_some() || self.transmit.is_some() {
-            check_shift(record)?;
+            let _is_in_range = record.transmit_frequency()?;
         }
+        self.reverse
+            .map_or(Ok(()), |reverse| record.set_reverse(reverse))
+    }
+
+    fn apply(&self, record: &mut StoredChannel) -> Result<(), ValidationError> {
+        let before = (record.mode, record.ur_call, record.route);
+        self.set_frequencies(record)?;
         if let Some(mode) = self.mode {
             record.change_mode(StoredMode::new(mode)?);
         }
@@ -196,7 +214,6 @@ impl ChannelEdit {
         }
         record.receive_step = self.receive_step.unwrap_or(record.receive_step);
         record.transmit_step = self.transmit_step.unwrap_or(record.transmit_step);
-        record.reverse = self.reverse.unwrap_or(record.reverse);
         record.digital_squelch = self.digital_squelch.unwrap_or(record.digital_squelch);
         record.digital_code = self.digital_code.unwrap_or(record.digital_code);
         record.keep();
@@ -208,22 +225,6 @@ impl ChannelEdit {
         }
         Ok(())
     }
-}
-
-/// The largest offset is smaller than the minimum frequency, and the sum of
-/// the two maxima fits in a u32.
-fn check_shift(record: &StoredChannel) -> Result<(), ValidationError> {
-    if let TransmitSetting::Offset(offset) = record.transmit {
-        let receive = record.receive_frequency.as_hz();
-        let hz = match record.shift {
-            ShiftDirection::Simplex => receive,
-            ShiftDirection::Plus => receive + offset.as_hz(),
-            ShiftDirection::Minus => receive - offset.as_hz(),
-            ShiftDirection::Minus7Point6MHz => receive - 7_600_000,
-        };
-        let _frequency = Frequency::new(hz)?;
-    }
-    Ok(())
 }
 
 impl Channels {
@@ -249,8 +250,9 @@ impl Channels {
     ///   999,
     /// - [`ChannelsError::NoRepeater`] for the mode DR when neither the edit nor
     ///   the record has a repeater,
-    /// - [`ChannelsError::Channel`] for a stored record that cannot be read, and
-    ///   when the shift would lead to a transmit frequency outside [`Frequency`].
+    /// - [`ChannelsError::Channel`] for a stored record that cannot be read, when
+    ///   the shift would lead to a transmit frequency outside [`Frequency`], and
+    ///   for reverse on a channel with a transmit frequency of its own.
     pub fn edit(
         &mut self,
         address: MemoryChannelAddress,
@@ -271,6 +273,7 @@ impl Channels {
             let new = edit.new_record().map_err(invalid)?;
             new.ok_or(ChannelsError::Empty { channel })?
         };
+        let received = record.receive_frequency;
         edit.apply(&mut record).map_err(invalid)?;
         if edit.mode == Some(OperatingMode::Dr) && !has_repeater(&record) {
             return Err(ChannelsError::NoRepeater { channel });
@@ -279,10 +282,13 @@ impl Channels {
         let lockout = matches!(address, MemoryChannelAddress::Regular(_))
             && edit.scan_lockout.unwrap_or(stored_lockout == 1);
         // A code that this crate does not compute stays while the frequency does.
-        let code = if edit.source.is_none() && edit.frequency.is_none() {
-            stored_code
-        } else {
+        let has_new_code = edit.source.is_some()
+            || edit.frequency.is_some()
+            || record.receive_frequency != received;
+        let code = if has_new_code {
             BandCode::for_frequency(record.receive_frequency).as_raw()
+        } else {
+            stored_code
         };
         self.put(channel, code, lockout, record.to_bytes());
         if let Some(group) = edit.group {

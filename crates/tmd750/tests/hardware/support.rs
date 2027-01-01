@@ -1,15 +1,21 @@
 //! The connected radio, and how a test leaves it as it was.
 
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kenwood_tmd750::memory::dr::DrSelection;
 use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
+use kenwood_tmd750::memory::restore::{OperatingModes, RestorePlan};
 use kenwood_tmd750::memory::vfo::{VfoBand, VfoMemory};
-use kenwood_tmd750::settings::Difference;
-use kenwood_tmd750::types::MemoryChannelAddress;
-use kenwood_tmd750::{Change, Channels, Configuration, MemoryPart, Profile, Setting, TmD750};
+use kenwood_tmd750::settings::{Difference, Settings};
+use kenwood_tmd750::transport::{SerialCandidate, discover_serial, other_ports};
+use kenwood_tmd750::types::{MemoryChannelAddress, RealTimeClock};
+use kenwood_tmd750::{
+    Change, Channels, Configuration, D750File, MemoryPart, Profile, Radio, Setting, TmD750,
+};
+use kenwood_transport::Transport;
 use tokio::sync::{Mutex, MutexGuard};
+use tokio::time::Instant;
 
 use crate::checks::commands::BANDS;
 use crate::checks::one_call::{changed_in, regions_with};
@@ -17,6 +23,13 @@ use crate::checks::records::plain;
 use crate::checks::steps::{PRIORITY, REPEATERS};
 use crate::checks::{Failure, Findings, TestResult, lists};
 use crate::reading::{Reading, readings};
+
+/// The name of the file with what the radio held before a test, until the radio
+/// holds that again.
+const NOT_PUT_BACK: &str = "not put back.d750";
+
+/// Its name afterwards.
+const PUT_BACK: &str = "before.d750";
 
 /// Wait until no other test uses the radio.
 pub(crate) async fn turn() -> MutexGuard<'static, ()> {
@@ -39,6 +52,43 @@ pub(crate) fn connected() -> Result<TmD750, Failure> {
     Ok(TmD750::at(&port)?)
 }
 
+/// The first of the [`other_ports`] of the radio.
+pub(crate) fn other_usb_port(tm_d750: &TmD750) -> Result<Option<SerialCandidate>, Failure> {
+    let ports = discover_serial()?;
+    let others = other_ports(tm_d750.endpoint(), &ports);
+    Ok(others.into_iter().next().cloned())
+}
+
+/// The clock of the radio at one moment. No file holds it.
+pub(crate) struct ClockBefore {
+    at: Instant,
+    shown: RealTimeClock,
+}
+
+impl ClockBefore {
+    /// Wait until the clock shows another second.
+    pub(crate) async fn read<T: Transport>(radio: &mut Radio<T>) -> Result<Self, Failure> {
+        let first = radio.get_real_time_clock().await?;
+        loop {
+            let shown = radio.get_real_time_clock().await?;
+            if shown != first {
+                let at = Instant::now();
+                return Ok(Self { at, shown });
+            }
+        }
+    }
+
+    /// Set the clock to the time that it would show if nobody had set it.
+    pub(crate) async fn put_back<T: Transport>(self, radio: &mut Radio<T>) -> TestResult {
+        let passed = self.at.elapsed().as_secs() + 1;
+        let seconds = self.shown.to_unix_time() + i64::try_from(passed)?;
+        let clock = RealTimeClock::from_unix_time(seconds)?;
+        tokio::time::sleep_until(self.at + Duration::from_secs(passed)).await;
+        radio.set_real_time_clock(clock).await?;
+        Ok(())
+    }
+}
+
 /// A radio that has the settings and channels of a new one for the time of a
 /// test.
 pub(crate) struct LikeNew {
@@ -46,47 +96,6 @@ pub(crate) struct LikeNew {
     pub(crate) tm_d750: TmD750,
     /// The folder for the files of the test.
     pub(crate) folder: PathBuf,
-}
-
-impl LikeNew {
-    /// Put back what the radio held before, and check that it holds it.
-    async fn put_back(
-        &mut self,
-        parts: &[MemoryPart],
-        before: &Configuration,
-        read_before: &[Reading],
-    ) -> TestResult {
-        let file = |name: &str| self.folder.join(name);
-        let report = self
-            .tm_d750
-            .restore_with(file("after.d750"), file("before.d750"), parts)
-            .await?;
-        let kept: Vec<Change> = report
-            .kept()
-            .iter()
-            .filter_map(Difference::to_change)
-            .map(Change::allow_transmit)
-            .map(Change::allow_disconnect)
-            .map(Change::allow_shell_commands)
-            .collect();
-        let _report = self
-            .tm_d750
-            .change_settings(file("kept.d750"), kept)
-            .await?;
-
-        let regions = regions_with(parts);
-        let now = self.tm_d750.read_memory(&regions).await?;
-        let changed = changed_in(before, &now, &regions)?;
-        if !changed.is_empty() {
-            return Err(format!("the memory differs at {changed:?}").into());
-        }
-        let read_now = readings(&mut self.tm_d750.connect().await?).await?;
-        let mut pairs = read_before.iter().zip(&read_now);
-        match pairs.find(|(before, now)| before != now) {
-            Some((reading, _)) => Err(format!("{} reports another value", reading.command).into()),
-            None => Ok(()),
-        }
-    }
 }
 
 /// Run `checks` on the connected radio with the settings and channels of a new
@@ -102,35 +111,148 @@ pub(crate) async fn on_a_radio_like_new(
 ) -> TestResult {
     let _turn = turn().await;
     let backups = variable("TMD750_BACKUPS", "a folder for backups of the radio")?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let backups = PathBuf::from(backups);
+    std::fs::create_dir_all(&backups)?;
+    require_put_back(&backups)?;
     let mut radio = LikeNew {
         tm_d750: connected()?,
-        folder: PathBuf::from(backups).join(format!("{name}-{now}")),
+        folder: backups.join(format!("{name}-{}", seconds()?)),
     };
-    std::fs::create_dir_all(&radio.folder)?;
-    let saved = radio.folder.join("before.d750");
-    println!("{name}: the radio is saved in {}", saved.display());
+    std::fs::create_dir(&radio.folder)?;
+    let saved = radio.folder.join(NOT_PUT_BACK);
+    println!("{name}: the radio is saved in {}", radio.folder.display());
 
     let read_before = readings(&mut radio.tm_d750.connect().await?).await?;
-    let before = radio
+    let _report = radio
         .tm_d750
-        .change_memory_with(&saved, parts, like_new)
-        .await?
-        .into_value();
+        .change_memory_with(&saved, parts, |memory| {
+            let before = memory.clone();
+            like_new(memory)?;
+            require_restorable(before, memory.clone())
+        })
+        .await?;
     let mut findings = Findings::default();
     let outcome = checks(&mut radio, &mut findings).await;
     let _done = findings.value(name, outcome);
-    let outcome = radio.put_back(parts, &before, &read_before).await;
-    let what = format!("NOT PUT BACK, restore {}", saved.display());
-    let _done = findings.value(what, outcome);
+    let outcome = put_back(&mut radio.tm_d750, &saved, &read_before).await;
+    let _done = findings.value(format!("NOT PUT BACK: {}", saved.display()), outcome);
     findings.conclude()
+}
+
+/// Refuse to change the radio while it may hold what an earlier test needed:
+/// the next backup would take that for its owner's settings.
+fn require_put_back(backups: &Path) -> TestResult {
+    for folder in std::fs::read_dir(backups)? {
+        let saved = folder?.path().join(NOT_PUT_BACK);
+        if saved.exists() {
+            return Err(format!(
+                "a test was interrupted, and what the radio held before is still in {0}. \
+                 Set TMD750_PUT_BACK to this file and run an_interrupted_test_is_undone, \
+                 or rename the file when the radio is in order",
+                saved.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to change a radio with a profile that shows one band and has the
+/// other one as PTT band. No restore puts that back, because the radio stops
+/// answering when it is to transmit there.
+fn require_restorable(before: Configuration, changed: Configuration) -> TestResult {
+    let [before, changed] = [Settings::new(before)?, Settings::new(changed)?];
+    let plan = RestorePlan::new(&changed, &before, &[], OperatingModes::Restore)?;
+    let is_kept = |setting| plan.kept().iter().any(|kept| kept.setting() == setting);
+    if is_kept(Setting::ControlBand)
+        || is_kept(Setting::PttBand)
+        || !plan.kept_displays().is_empty()
+    {
+        return Err(
+            "a profile hides its PTT band. Show both bands in every profile, or select the \
+             band that is shown"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Put back what the radio held before a test, which is in the file `saved`,
+/// and check that it holds it: its memory, and what the commands read. A file
+/// called [`NOT_PUT_BACK`] is then called [`PUT_BACK`].
+///
+/// This first ends a transmission that the test can have left. When that fails,
+/// the memory is put back all the same, as far as the radio lets it.
+pub(crate) async fn put_back(
+    tm_d750: &mut TmD750,
+    saved: &Path,
+    read_before: &[Reading],
+) -> TestResult {
+    let ended = end_transmission(tm_d750).await;
+    let back = put_memory_back(tm_d750, saved, read_before).await;
+    match (ended, back) {
+        (Err(ended), Err(back)) => {
+            Err(format!("{back}; before that, the radio took no RX: {ended}").into())
+        }
+        (ended, back) => ended.and(back),
+    }
+}
+
+async fn end_transmission(tm_d750: &mut TmD750) -> TestResult {
+    let mut radio = tm_d750.connect().await?;
+    let ended = radio.receive().await;
+    let closed = radio.close().await;
+    ended?;
+    closed?;
+    Ok(())
+}
+
+async fn put_memory_back(
+    tm_d750: &mut TmD750,
+    saved: &Path,
+    read_before: &[Reading],
+) -> TestResult {
+    let before = Configuration::from_d750(&D750File::from_bytes(&std::fs::read(saved)?)?)?;
+    let parts = before.parts();
+    let now = seconds()?;
+    let file = |name: &str| saved.with_file_name(format!("{name}-{now}.d750"));
+    let report = tm_d750.restore_with(file("after"), saved, &parts).await?;
+    let kept: Vec<Change> = report
+        .kept()
+        .iter()
+        .filter_map(Difference::to_change)
+        .map(Change::allow_transmit)
+        .map(Change::allow_disconnect)
+        .map(Change::allow_shell_commands)
+        .collect();
+    let _report = tm_d750.change_settings(file("kept"), kept).await?;
+
+    let regions = regions_with(&parts);
+    let memory = tm_d750.read_memory(&regions).await?;
+    let changed = changed_in(&before, &memory, &regions)?;
+    if !changed.is_empty() {
+        return Err(format!("the memory differs at {changed:?}").into());
+    }
+    let read_now = readings(&mut tm_d750.connect().await?).await?;
+    let mut pairs = read_before.iter().zip(&read_now);
+    if let Some((reading, _)) = pairs.find(|(before, now)| before != now) {
+        return Err(format!("{} reports another value", reading.command).into());
+    }
+    if saved.ends_with(NOT_PUT_BACK) {
+        std::fs::rename(saved, saved.with_file_name(PUT_BACK))?;
+    }
+    Ok(())
+}
+
+/// The time in seconds, for names that no earlier file has.
+fn seconds() -> Result<u64, Failure> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
 /// Give the radio the settings of a new one, and as channels only the priority
 /// channel on [`PRIORITY`]. DR mode gets the [`REPEATERS`], with the first of
-/// them selected. This returns what the radio held.
-fn like_new(memory: &mut Configuration) -> Result<Configuration, Failure> {
-    let before = memory.clone();
+/// them selected.
+fn like_new(memory: &mut Configuration) -> TestResult {
     memory.change_settings(factory_defaults()?)?;
     lists::clear_channels(memory)?;
     let mut channels = Channels::read(memory)?;
@@ -151,11 +273,11 @@ fn like_new(memory: &mut Configuration) -> Result<Configuration, Failure> {
         }
         vfo.store(memory)?;
     }
-    Ok(before)
+    Ok(())
 }
 
-/// The factory defaults of the settings, and TX Inhibit on. A value with which
-/// the radio transmits by itself is left out.
+/// The factory defaults of the settings, with TX Inhibit on and beacons only by
+/// command. A value with which the radio transmits by itself is left out.
 fn factory_defaults() -> Result<Vec<Change>, Failure> {
     let mut changes = Vec::new();
     for setting in Setting::ALL.iter().copied() {
@@ -163,6 +285,7 @@ fn factory_defaults() -> Result<Vec<Change>, Failure> {
             let value = match setting {
                 Setting::ActiveProfile | Setting::Bluetooth | Setting::UsbFunction => None,
                 Setting::TxInhibit => Some("On"),
+                Setting::AprsBeaconMethod => Some("Manual"),
                 _ => setting.factory_default_in(profile),
             };
             let Some(change) = value.map(|value| setting.to(value)).transpose()? else {
@@ -181,27 +304,78 @@ fn factory_defaults() -> Result<Vec<Change>, Failure> {
     Ok(changes)
 }
 
-/// Runs checks that use one connection, each after
-/// [`prepare`](crate::checks::tasks::prepare). When one cannot go on, the next
-/// one starts, as long as the radio answers.
-macro_rules! check_commands {
-    ($radio:ident, $findings:ident, [$($check:path),+ $(,)?]) => { $(
-        println!("  {}", stringify!($check));
-        $crate::checks::tasks::prepare(&mut $radio).await?;
-        let outcome = $check(&mut $radio, $findings).await;
-        let _done = $findings.value(stringify!($check), outcome);
-    )+ };
+/// Those of the checks `names` that have what `TMD750_ONLY` says in their
+/// names, or all of them.
+pub(crate) fn wanted(names: &[&'static str]) -> Vec<&'static str> {
+    let part = std::env::var("TMD750_ONLY").unwrap_or_default();
+    let mut wanted = names.to_vec();
+    wanted.retain(|name| name.contains(&part));
+    if wanted.is_empty() {
+        println!("nothing was tried: no check of this test has {part} in its name");
+    } else if wanted.len() < names.len() {
+        let (wanted, all) = (wanted.len(), names.len());
+        println!("TMD750_ONLY={part}: {wanted} of {all} checks");
+    }
+    wanted
 }
 
-/// Runs checks of the calls that do a whole task. When one cannot go on, the
+/// Runs the [`wanted`] checks on a radio like new, over one connection and each
+/// after [`prepare`](crate::checks::tasks::prepare). When one cannot go on, the
+/// next one starts, as long as the radio answers.
+macro_rules! check_commands {
+    ($name:literal, [$($check:path),+ $(,)?]) => {{
+        let wanted = $crate::support::wanted(&[$(stringify!($check)),+]);
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        $crate::support::on_a_radio_like_new($name, &[], async |like_new, findings| {
+            let mut radio = like_new.tm_d750.connect().await?;
+            $(if wanted.contains(&stringify!($check)) {
+                println!("  {}", stringify!($check));
+                $crate::checks::tasks::prepare(&mut radio).await?;
+                let outcome = $check(&mut radio, findings).await;
+                let _done = findings.value(stringify!($check), outcome);
+            })+
+            radio.close().await?;
+            Ok(())
+        })
+        .await
+    }};
+}
+
+/// A new folder in `parent` for the files of one check. Two checks can use the
+/// same name for a file.
+pub(crate) fn folder_of(check: &str, parent: &Path) -> Result<PathBuf, Failure> {
+    let name = check.rsplit("::").next().unwrap_or(check);
+    let folder = parent.join(name);
+    std::fs::create_dir(&folder)?;
+    Ok(folder)
+}
+
+/// Runs the [`wanted`] checks of calls that do a whole task on a radio like
+/// new, each after [`prepare`](crate::checks::tasks::prepare) and with a folder
+/// of its own. `$parts` is what else they change. When one cannot go on, the
 /// next one starts, as long as the radio answers.
 macro_rules! check_tasks {
-    ($radio:ident, $findings:ident, [$($check:path),+ $(,)?]) => { $(
-        println!("  {}", stringify!($check));
-        let _status = $radio.tm_d750.read_status().await?;
-        let outcome = $check(&mut $radio.tm_d750, &$radio.folder, $findings).await;
-        let _done = $findings.value(stringify!($check), outcome);
-    )+ };
+    ($name:literal, $parts:expr, [$($check:path),+ $(,)?]) => {{
+        let wanted = $crate::support::wanted(&[$(stringify!($check)),+]);
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        $crate::support::on_a_radio_like_new($name, $parts, async |like_new, findings| {
+            $(if wanted.contains(&stringify!($check)) {
+                println!("  {}", stringify!($check));
+                let mut radio = like_new.tm_d750.connect().await?;
+                $crate::checks::tasks::prepare(&mut radio).await?;
+                radio.close().await?;
+                let folder = $crate::support::folder_of(stringify!($check), &like_new.folder)?;
+                let outcome = $check(&mut like_new.tm_d750, &folder, findings).await;
+                let _done = findings.value(stringify!($check), outcome);
+            })+
+            Ok(())
+        })
+        .await
+    }};
 }
 
 pub(crate) use {check_commands, check_tasks};

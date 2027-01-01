@@ -181,6 +181,7 @@ impl fmt::Debug for SentCall {
 /// but those before all others that went out while the clock was not set. The
 /// radio lists only those that fit its present mode.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[doc(alias = "TX History")]
 pub struct TxHistory {
     calls: Calls<SentCall>,
 }
@@ -219,7 +220,21 @@ impl TxHistory {
         self.calls.is_empty()
     }
 
-    /// The calls, the newest first.
+    /// The last call, by the clock of the radio.
+    ///
+    /// A call that went out while the clock was not set has no
+    /// [time](SentCall::sent). Nothing tells when it was, so this is never such a
+    /// call, although the radio lists it first. Returns `None` if no call has a
+    /// time.
+    #[must_use]
+    #[doc(alias = "last")]
+    #[doc(alias = "latest")]
+    pub fn newest(&self) -> Option<&SentCall> {
+        self.calls.newest()
+    }
+
+    /// The calls in the order in which the radio lists them. [`Self::newest`] is
+    /// the last call, which need not be the first one here.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &SentCall> + ExactSizeIterator + Clone {
         self.calls.iter()
     }

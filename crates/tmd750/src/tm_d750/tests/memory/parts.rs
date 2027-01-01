@@ -4,7 +4,7 @@ use super::*;
 use crate::memory::{
     AccessPoint, AccessPointError, AccessPointSecurity, MemoryPart, restore::RestoreError,
 };
-use crate::protocol::mcp::regions::ACCESS_POINT_LIST;
+use crate::protocol::mcp::regions::{self, ACCESS_POINT_LIST};
 
 /// Zero the access-point pages of `radio` as firmware 1.02 does.
 fn empty_access_points(radio: &TmD750<Computer>) {
@@ -29,14 +29,20 @@ async fn networks_of(
 
 /// Fill what `radio` holds of `part` with a value for each address.
 fn fill_part(radio: &TmD750<Computer>, part: MemoryPart, step: u32) -> TestResult {
-    let mut machine = radio.host().machine();
     for region in part.regions() {
-        for address in region.start()..region.end() {
-            *machine
-                .memory
-                .get_mut(usize::try_from(address)?)
-                .ok_or("a byte of the memory")? = u8::try_from((address + step) % 251)?;
-        }
+        fill_region(radio, region, step)?;
+    }
+    Ok(())
+}
+
+/// Fill what `radio` holds in `region` with a value for each address.
+fn fill_region(radio: &TmD750<Computer>, region: Region, step: u32) -> TestResult {
+    let mut machine = radio.host().machine();
+    for address in region.start()..region.end() {
+        *machine
+            .memory
+            .get_mut(usize::try_from(address)?)
+            .ok_or("a byte of the memory")? = u8::try_from((address + step) % 251)?;
     }
     drop(machine);
     Ok(())
@@ -80,6 +86,47 @@ async fn a_backup_holds_and_names_the_parts_that_were_asked_for() -> TestResult 
         assert_eq!(read.parts(), parts, "{name}: every byte of them is 0xFF");
         assert!(read.pages().eq(saved.pages()), "{name}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backup_for_the_card_has_all_that_an_import_takes() -> TestResult {
+    let folder = Folder::new()?;
+    let path = folder.file("for the card.d750");
+    let mut radio = fresh()?;
+    let standard = radio.read_memory(&regions::menu_regions()).await?;
+    let others = standard.missing_for_import();
+    assert_ne!(others, [], "a standard backup lacks something");
+    for region in &others {
+        fill_region(&radio, *region, 0)?;
+    }
+
+    let saved = radio.back_up_for_card(&path).await?;
+    assert_eq!(saved.missing_for_import(), []);
+    assert!(saved.is_standard());
+    let file = D750File::from_bytes(&std::fs::read(&path)?)?;
+    assert_eq!(file.layout(), D750Layout::Radio);
+    let held = memory(&radio);
+    for region in [regions::menu_regions(), regions::card_import()].concat() {
+        let bytes = region.start() as usize..region.end() as usize;
+        assert!(
+            file.image_bytes().get(bytes.clone()) == held.get(bytes),
+            "{region:?} is as in the radio"
+        );
+    }
+    let parts = [
+        MemoryPart::AccessPoints,
+        MemoryPart::PairedDevices,
+        MemoryPart::PositionMemory,
+    ];
+    assert_eq!(file.header().parts().as_deref(), Some(parts.as_slice()));
+
+    let report = radio.restore(folder.file("none.d750"), &path).await?;
+    assert!(!report.memory_changed(), "it is a backup as well: {report}");
+    let opens = opens_and_closes(&radio);
+    let again = failed(radio.back_up_for_card(&path).await)?;
+    assert!(matches!(again.failure(), Failure::Backup(_)), "{again}");
+    assert_eq!(opens_and_closes(&radio), opens, "the file is there already");
     Ok(())
 }
 

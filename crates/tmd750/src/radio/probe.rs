@@ -39,7 +39,10 @@ pub enum McpProbeStage {
     /// Reading 255 bytes from address 327,681, among the settings of PM Off.
     ProfileRead,
     /// Leaving programming mode.
-    Exit,
+    Exit {
+        /// Whether the caller had stopped the probe before.
+        was_stopped: bool,
+    },
 }
 
 /// A page that was read.
@@ -108,6 +111,26 @@ impl McpProbeReport {
     fn fail(&mut self, stage: McpProbeStage, error: Error) {
         self.outcome = McpProbeOutcome::Failed { stage, error };
     }
+
+    /// Note that [`Radio::end_lost_session`] has ended programming mode at another
+    /// port of the radio.
+    ///
+    /// When nothing but the exit had failed, [`Self::outcome`] becomes what it
+    /// would have been without that.
+    pub fn mark_ended_elsewhere(&mut self) {
+        self.exit = SessionExit::Acknowledged;
+        if let McpProbeOutcome::Failed {
+            stage: McpProbeStage::Exit { was_stopped },
+            ..
+        } = self.outcome
+        {
+            self.outcome = if was_stopped {
+                McpProbeOutcome::Cancelled
+            } else {
+                McpProbeOutcome::AwaitingCatVerification
+            };
+        }
+    }
 }
 
 impl<T: Transport> Radio<T> {
@@ -120,8 +143,20 @@ impl<T: Transport> Radio<T> {
     /// ready](super::readiness).
     ///
     /// `should_cancel` is asked before each step. When it returns `true`, no more
-    /// is read. The radio waits meanwhile, so it has to return at once. Programming
-    /// mode is left in any case, also after a part that failed.
+    /// is read. The radio waits meanwhile, so it has to return at once.
+    ///
+    /// It does not look whether WLAN is on ([why that
+    /// matters](super::programming#with-wlan-on)): the two pages take less than a
+    /// second. Only a connection that loses answers can make it last longer,
+    /// because each page is asked for again for up to
+    /// [`ANSWER_LIMIT`](super::programming::ANSWER_LIMIT).
+    ///
+    /// After a part that failed, this leaves programming mode as well, and
+    /// [`McpProbeReport::exit`] says whether the radio did. When the connection
+    /// [has failed](Self::has_lost_a_session), end the mode [at another
+    /// port](Self::end_lost_session) and call
+    /// [`McpProbeReport::mark_ended_elsewhere`]. If the radio [may still be in
+    /// it](SessionExit::needs_power_cycle) then, turn it off and on.
     ///
     /// Await this to its end: when the future is dropped halfway, the radio has to
     /// be turned off and on.
@@ -138,14 +173,16 @@ impl<T: Transport> Radio<T> {
                 return report;
             }
         }
-        if should_cancel() {
-            report.outcome = McpProbeOutcome::Cancelled;
-            return report;
-        }
-        let mut session = match self.enter_mcp().await {
-            Ok(session) => session,
+        let mut session = match self.enter_mcp_unless(&mut should_cancel).await {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                report.outcome = McpProbeOutcome::Cancelled;
+                return report;
+            }
             Err(error) => {
-                report.exit = SessionExit::after_failed_entry(&error);
+                if self.may_be_in_programming_mode() {
+                    report.exit = SessionExit::RecoveryRequired;
+                }
                 report.fail(McpProbeStage::Entry, error);
                 return report;
             }
@@ -157,7 +194,8 @@ impl<T: Transport> Radio<T> {
         if let Err(error) = left
             && !matches!(report.outcome, McpProbeOutcome::Failed { .. })
         {
-            report.fail(McpProbeStage::Exit, error);
+            let was_stopped = matches!(report.outcome, McpProbeOutcome::Cancelled);
+            report.fail(McpProbeStage::Exit { was_stopped }, error);
         }
         report
     }
@@ -177,12 +215,12 @@ async fn read_probe<T: Transport>(
         ),
     ] {
         for page in region.pages() {
-            if should_cancel() {
-                report.outcome = McpProbeOutcome::Cancelled;
-                return;
-            }
-            match session.read_page(page).await {
-                Ok(data) => report.segments.push(McpProbeSegment { page, data }),
+            match session.read_page_unless(page, &mut *should_cancel).await {
+                Ok(Some(data)) => report.segments.push(McpProbeSegment { page, data }),
+                Ok(None) => {
+                    report.outcome = McpProbeOutcome::Cancelled;
+                    return;
+                }
                 Err(error) => {
                     report.fail(stage, error);
                     return;

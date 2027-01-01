@@ -3,8 +3,8 @@
 use crate::error::{CommandName, ProtocolError, ReplyField, ReplyFieldError};
 use crate::types::{
     CHANNEL_FIELD_COUNT, CatChannelRecord, CatMemoryChannelRecord, CrossToneField, DcsCode,
-    DigitalCode, DigitalSquelch, Frequency, OperatingMode, ShiftDirection, StepSize, ToneCode,
-    ToneMode, TransmitSetting, UrCallsign,
+    DigitalCode, DigitalSquelch, Duplex, Frequency, OperatingMode, ShiftDirection, StepSize,
+    ToneCode, ToneMode, TransmitSetting, UrCallsign,
 };
 
 use super::fields::{boolean, decimal_u8, field_error, fixed_decimal_u8, split_exact};
@@ -51,17 +51,18 @@ pub(crate) fn parse_channel_fields(
     Ok(CatChannelRecord {
         receive_frequency: Frequency::from_wire_str(receive_frequency)
             .map_err(validation(ReplyField::ReceiveFrequency))?,
-        transmit: TransmitSetting::from_wire_str(transmit)
-            .map_err(validation(ReplyField::Transmit))?,
+        duplex: Duplex::new(
+            TransmitSetting::from_wire_str(transmit).map_err(validation(ReplyField::Transmit))?,
+            ShiftDirection::try_from(decimal_u8(shift, command, ReplyField::Shift)?)
+                .map_err(validation(ReplyField::Shift))?,
+            boolean(reverse, command, ReplyField::Reverse)?,
+        ),
         receive_step: StepSize::from_wire_str(receive_step)
             .map_err(validation(ReplyField::ReceiveStep))?,
         transmit_step: StepSize::from_wire_str(transmit_step)
             .map_err(validation(ReplyField::TransmitStep))?,
         mode: OperatingMode::from(decimal_u8(mode, command, ReplyField::Mode)?),
         tone_mode: signaling,
-        reverse: boolean(reverse, command, ReplyField::Reverse)?,
-        shift: ShiftDirection::try_from(decimal_u8(shift, command, ReplyField::Shift)?)
-            .map_err(validation(ReplyField::Shift))?,
         tone_code: ToneCode::new(fixed_decimal_u8::<2>(
             tone_code,
             command,
@@ -119,7 +120,7 @@ pub(crate) fn parse_memory_channel(
     ];
     let channel = parse_channel_fields(&shared, CommandName::Me)?;
     let split = boolean(fields[11], CommandName::Me, ReplyField::Split)?;
-    if split != matches!(channel.transmit, TransmitSetting::Split(_)) {
+    if split != channel.duplex.split() {
         return Err(field_error(
             CommandName::Me,
             ReplyField::Split,
@@ -158,13 +159,13 @@ mod tests {
         let vfo = parse_channel_fields(&fields(VFO_A)?, CommandName::Fo)?;
         assert_eq!(vfo.receive_frequency.as_hz(), 145_190_000);
         assert_eq!(
-            vfo.transmit,
+            vfo.transmit(),
             TransmitSetting::Offset(OffsetFrequency::new(600_000)?)
         );
         assert_eq!(vfo.receive_step, StepSize::Hz5000);
         assert_eq!(vfo.mode, OperatingMode::Fm);
         assert_eq!(vfo.tone_mode, ToneMode::Off);
-        assert_eq!(vfo.shift, ShiftDirection::Minus);
+        assert_eq!(vfo.shift(), ShiftDirection::Minus);
         assert_eq!(vfo.tone_code.as_raw(), 8);
         assert_eq!(vfo.ur_call.as_str(), "CQCQCQ");
         let repeater = parse_channel_fields(&fields(DR_REPEATER)?, CommandName::Fo)?;
@@ -256,9 +257,9 @@ mod tests {
         assert_eq!(name, "021");
         assert!(record.split());
         assert!(record.scan_lockout);
-        assert_eq!(record.channel.shift, ShiftDirection::Simplex);
+        assert_eq!(record.channel.shift(), ShiftDirection::Simplex);
         assert_eq!(
-            record.channel.transmit,
+            record.channel.transmit(),
             TransmitSetting::Split(Frequency::new(447_000_000)?)
         );
         let short = parse_memory_channel("021,0446000000");

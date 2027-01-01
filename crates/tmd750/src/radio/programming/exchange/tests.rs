@@ -41,6 +41,8 @@ fn bytes(name: &str) -> Vec<u8> {
         "model" => b"ID TM-D750\r".to_vec(),
         "version" => b"FV 1.03\r".to_vec(),
         "variant" => b"TY K,2,1\r".to_vec(),
+        "squelch" => b"SQ 0\r".to_vec(),
+        "level" => b"SQ 0,7\r".to_vec(),
         "0M" => b"0M\r".to_vec(),
         "06" => vec![ACK],
         "long" => LONG_ACK.to_vec(),
@@ -103,6 +105,8 @@ async fn entered(steps: &[Step]) -> Result<Radio<Script>, Error> {
         ("identify", "1:model"),
         ("firmware", "1:version"),
         ("type", "1:variant"),
+        ("squelch", "1:level"),
+        ("level", "1:level"),
         ("enter", "900:0M"),
     ];
     let mut radio = Radio::new(Script::new(bytes, &[entry, steps].concat()));
@@ -245,8 +249,91 @@ async fn a_page_comes_when_an_answer_is_late() -> TestResult {
     .await
 }
 
+/// A request that brings nothing, and the lone ACK that the radio answers. This
+/// takes 403 ms.
+const NOTHING: [Step; 2] = [("R", ""), ("06", "3:15")];
+
+/// A panel that is still starting gives no start-up picture, while the main
+/// unit answers.
 #[tokio::test(start_paused = true)]
-async fn a_page_that_does_not_come_twice_is_an_error_and_the_session_goes_on() -> TestResult {
+async fn a_page_is_asked_for_as_long_as_the_radio_listens() -> TestResult {
+    let page: [Step; 2] = [("R", "20:old"), ("06", "3:06")];
+    let latest = [NOTHING.repeat(24), page.to_vec()].concat();
+    the_page_comes(&[("the page comes at last", &latest, 24 * 403 + 23)]).await?;
+
+    // Another answer can come meanwhile, once.
+    let refusal: [Step; 2] = [("R", "2:15"), ("06", "3:15")];
+    let refused = [&NOTHING[..], &refusal, &NOTHING, &page].concat();
+    let (result, _, ready) = read(&refused).await?;
+    assert_eq!(result?, contents("old"));
+    assert!(ready);
+
+    let (silence, time, ready) = read(&NOTHING.repeat(25)).await?;
+    assert!(
+        matches!(
+            silence,
+            Err(Error::Timeout {
+                operation: TimeoutOperation::McpPage,
+                timeout,
+            }) if timeout == time
+        ),
+        "{silence:?}"
+    );
+    assert_eq!(time, Duration::from_millis(25 * 403));
+    assert!(ready, "the radio answered the lone ACK");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_asking_for_a_page_stops_between_two_requests() -> TestResult {
+    let mut radio = entered(&NOTHING.repeat(3)).await?;
+    let mut session = radio.mcp_session()?;
+    let started = Instant::now();
+    let mut looks = 0;
+    let should_stop = || {
+        looks += 1;
+        looks == 4
+    };
+    assert_eq!(session.read_page_unless(PAGE, should_stop).await?, None);
+    assert_eq!(started.elapsed(), Duration::from_millis(3 * 403));
+    assert!(session.is_ready(), "the session can go on");
+    assert_eq!(radio.into_transport().left(), []);
+    Ok(())
+}
+
+/// A connection that holds every answer back for 250 ms. This takes 700 ms, and
+/// the second refusal comes when the page has been asked for again.
+const SLOW: [Step; 3] = [("R", ""), ("06", "250:15"), ("long", "250:15")];
+
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_to_a_lone_ack_does_not_refuse_the_page() -> TestResult {
+    let page: [Step; 4] = [
+        ("R", "270:old"),
+        ("06", "250:06"),
+        ("06", "250:15"),
+        ("06", "250:15"),
+    ];
+    let slow = [SLOW.repeat(5), page.to_vec()].concat();
+    the_page_comes(&[("the page comes at last", &slow, 5 * 700 + 720)]).await?;
+
+    let refusal: [Step; 2] = [("R", "2:15"), ("06", "3:15")];
+    // The radio takes the first lone ACK for something else. So nobody knows
+    // whether the first refusal is an answer to it.
+    let taken: [Step; 3] = [("R", ""), ("06", ""), ("long", "3:15")];
+    for (steps, refusals) in [(&SLOW, 2), (&taken, 3)] {
+        let steps = [&steps[..], &refusal.repeat(refusals)].concat();
+        let (result, _, ready) = read(&steps).await?;
+        assert!(
+            matches!(result, Err(Error::Mcp(McpError::Refused { .. }))),
+            "{refusals}: {result:?}"
+        );
+        assert!(ready, "{refusals}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_answer_than_the_page_twice_is_an_error_and_the_session_goes_on() -> TestResult {
     let twice = |steps: &[Step]| [steps, steps].concat();
     let (refusal, _, ready) = read(&twice(&[("R", "2:15"), ("06", "3:15")])).await?;
     assert!(
@@ -260,20 +347,6 @@ async fn a_page_that_does_not_come_twice_is_an_error_and_the_session_goes_on() -
         "{refusal:?}"
     );
     assert!(ready, "a refusal is an answer");
-
-    let (silence, time, ready) = read(&twice(&[("R", ""), ("06", "3:15")])).await?;
-    assert!(
-        matches!(
-            silence,
-            Err(Error::Timeout {
-                operation: TimeoutOperation::McpPage,
-                timeout: PAGE_ANSWER_TIME,
-            })
-        ),
-        "{silence:?}"
-    );
-    assert_eq!(time, Duration::from_millis(806));
-    assert!(ready, "the radio answered the lone ACK");
 
     let lost: &[Step] = &[("R", ""), ("06", "3:other"), ("06", "3:06"), ("06", "3:15")];
     let (other, _, ready) = read(&twice(lost)).await?;
@@ -341,28 +414,34 @@ async fn a_radio_that_answers_nothing_more_ends_the_session() -> TestResult {
 /// lone ACK for the byte that the page is filled with.
 #[tokio::test(start_paused = true)]
 async fn a_page_that_was_filled_by_a_damaged_request_is_told() -> TestResult {
-    let steps = [
-        ("R", ""),
-        ("06", "30:06"),
-        ("06", "3:15"),
-        ("R", "20:acks"),
-        ("06", "3:06"),
-    ];
-    let (result, _, ready) = read(&steps).await?;
-    assert!(
-        matches!(
-            result,
-            Err(Error::Mcp(McpError::DamagedRequest {
-                address: 512,
-                len: 256
-            }))
-        ),
-        "{result:?}"
-    );
-    assert!(ready, "the session can be ended");
-    // Nothing was damaged when such a page comes at once.
-    let (result, ..) = read(&[("R", "20:acks"), ("06", "3:06")]).await?;
-    assert_eq!(result?, [ACK; 256]);
+    let page: [Step; 2] = [("R", "20:acks"), ("06", "3:06")];
+    let filled: [Step; 3] = [("R", ""), ("06", "30:06"), ("06", "3:15")];
+    // Its answer was lost.
+    let silent: [Step; 3] = [("R", ""), ("06", ""), ("long", "3:15")];
+    for steps in [
+        [&filled[..], &page].concat(),
+        [&silent[..], &page].concat(),
+        [&NOTHING[..], &filled, &NOTHING, &page].concat(),
+    ] {
+        let (result, _, ready) = read(&steps).await?;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Mcp(McpError::DamagedRequest {
+                    address: 512,
+                    len: 256
+                }))
+            ),
+            "{steps:?}: {result:?}"
+        );
+        assert!(ready, "the session can be ended");
+    }
+    // Nothing was damaged when such a page comes at once, or when the radio has
+    // refused every lone ACK before.
+    for steps in [page.to_vec(), [&NOTHING.repeat(3)[..], &page].concat()] {
+        let (result, ..) = read(&steps).await?;
+        assert_eq!(result?, [ACK; 256], "{steps:?}");
+    }
     Ok(())
 }
 
@@ -378,7 +457,7 @@ async fn one_byte_can_stand_for_a_whole_page() -> TestResult {
 #[test]
 fn an_answer_is_told_from_what_came_before_it() {
     let page = Page::const_new(512, 3);
-    let answer = |bytes: &[u8]| PageAnswer::find(bytes, page);
+    let answer = |bytes: &[u8]| PageAnswer::find(bytes, page, 0);
     let read = |after_ack, end| {
         PageAnswer::Page(ReadPage {
             data: vec![7, 8, 9],
@@ -409,7 +488,11 @@ fn an_answer_is_told_from_what_came_before_it() {
     }
     for refused in [&b"\x15"[..], b"\x06\x15", b"\x15\x06"] {
         assert_eq!(answer(refused), PageAnswer::Refused, "{refused:?}");
+        let late = PageAnswer::find(refused, page, 1);
+        assert_eq!(late, PageAnswer::Incomplete, "{refused:?}");
     }
+    let one_more = PageAnswer::find(b"\x15\x15", page, 1);
+    assert_eq!(one_more, PageAnswer::Refused);
     assert_eq!(answer(b"W\0\x02\0\x03\x07\x08\x09"), read(false, 8));
     assert_eq!(answer(b"\x15W\0\x02\0\x03\x07\x08\x09\x06"), read(false, 9));
     assert_eq!(answer(b"\x06\x15W\0\x02\0\x03\x07\x08\x09"), read(true, 10));

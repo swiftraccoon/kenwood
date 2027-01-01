@@ -44,6 +44,11 @@ impl<C: StoredCall> Calls<C> {
         calls.sort_by_key(|(_, call)| Reverse(call.time()));
         Self(calls)
     }
+
+    /// The newest of the calls that have a time.
+    pub(super) fn newest(&self) -> Option<&C> {
+        self.iter().find(|call| clock(call.time()).is_some())
+    }
 }
 
 impl<C> Calls<C> {

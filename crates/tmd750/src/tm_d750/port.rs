@@ -4,14 +4,15 @@ use std::io;
 use std::time::Duration;
 
 use kenwood_transport::TransportError;
+use tokio::time::Instant;
 
 use super::neighbors::OwnPorts;
 use super::{Failure, TmD750, TmD750Error};
 use crate::error::{Error, ProtocolError};
 use crate::radio::readiness::{
-    Answer, CloseFailure, ConnectionAttempt, ControlHost, ControlStage, Expectation,
+    Answer, CloseFailure, ConnectionAttempt, ControlHost, ControlStage, Expectation, PANEL_START,
     READINESS_BUDGET, RETRY_INTERVAL, ReadinessEnding, ReadinessError, ReadinessOutcome,
-    SettleOutcome, await_answer, await_settled, settle_time, unless_cancelled,
+    SettleOutcome, await_answer, await_settled, pause, settle_time, unless_cancelled,
 };
 use crate::radio::session::{SessionExit, SessionStep};
 use crate::radio::{Identity, Radio};
@@ -42,17 +43,30 @@ pub(super) enum Condition {
     /// been done, or the radio did not come back in time. A call that gets no
     /// answer waits for one.
     MayRestart,
-    /// It was made to start again. A call waits until it has.
-    Restarts,
+    /// It was made to start again at this time. A call waits until it has.
+    Restarts(Duration),
     /// It was left in programming mode, and answers when it was turned off and on.
     Stuck,
 }
 
+/// What is known about the panel's port. It goes away once more within some
+/// seconds after the first answer of a radio that has started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PanelPort {
+    /// Nothing says that the radio has just started.
+    Unwatched,
+    /// The radio answered at this time, and can have started just before.
+    CanLeave(Duration),
+    /// The port had stayed for long enough at this time.
+    Steady(Duration),
+}
+
 /// How to wait for the radio.
 struct Patience {
-    /// How long to wait before looking for it.
-    first_wait: Duration,
-    /// How long to try after that.
+    /// When it began to start again. It is looked for once it can be back, or at
+    /// once with `None`.
+    since: Option<Duration>,
+    /// How long to try then.
     budget: Duration,
     /// The radio that has to answer. With `None`, any is right.
     identity: Option<Identity>,
@@ -64,7 +78,7 @@ impl Patience {
     /// To wait for whichever radio answers.
     const fn for_any_radio(budget: Duration) -> Self {
         Self {
-            first_wait: Duration::ZERO,
+            since: None,
             budget,
             identity: None,
             gateway: None,
@@ -142,11 +156,16 @@ impl<H: ControlHost> TmD750<H> {
     /// For `timeout` it tries again and again, also while another program has the
     /// port and while this user may not open it: on Linux, both can be so for a
     /// moment when the port is new. It finishes a try that has begun, which takes
-    /// up to ten seconds, or 40 over Bluetooth.
+    /// up to ten seconds, or 40 over Bluetooth. A radio whose panel has stopped
+    /// altogether can still have a USB port: at that one, a try takes about two
+    /// minutes on macOS.
     ///
-    /// The USB port of the operation panel goes away once more after the first
-    /// answer. So at that port this also waits until it has stayed for ten seconds,
-    /// however long the radio has been on.
+    /// The USB port of the operation panel is there before the panel has started.
+    /// When it comes back during this call, it is left alone for [`PANEL_START`].
+    /// It can go away once more after the first answer. So at that port this also
+    /// waits until it has stayed for ten seconds, however long the radio has been
+    /// on. At any other port, the next call that uses the panel's port as well,
+    /// such as [`TmD750::start_terminal`], waits for that.
     ///
     /// # Errors
     ///
@@ -174,16 +193,29 @@ impl<H: ControlHost> TmD750<H> {
             if is_final(&failure) || self.host.now() >= deadline {
                 return Err(failure.into());
             }
-            let pause = self.host.wait(RETRY_INTERVAL);
-            let _stopped = unless_cancelled(pause, self.stop.flag()).await;
-            self.look_again();
+            self.pause(RETRY_INTERVAL).await;
+            let is_back = self.look_again() && matches!(failure, Failure::PortMissing { .. });
+            if is_back && self.endpoint.interface() == Some(Interface::PanelUsb) {
+                let left = deadline.saturating_sub(self.host.now());
+                self.pause(PANEL_START.min(left)).await;
+            }
         }
+    }
+
+    /// Wait for `time`, or until the call is stopped.
+    async fn pause(&mut self, time: Duration) {
+        pause(&mut self.host, time, self.stop.flag()).await;
     }
 
     /// Ask the radio which one it is. At the panel's port, wait until that is
     /// steady, and ask once more.
     async fn ask_and_settle(&mut self) -> Result<Identity, Failure> {
         let identity = self.ask().await?;
+        // So the next call waits for the panel's port if this one does not, or was
+        // stopped meanwhile.
+        if !self.is_steady_still() {
+            self.panel = PanelPort::CanLeave(self.host.now());
+        }
         if self.endpoint.interface() != Some(Interface::PanelUsb) {
             return Ok(identity);
         }
@@ -202,18 +234,20 @@ impl<H: ControlHost> TmD750<H> {
     }
 
     /// Take the path that the port of the radio has now, which can be another one
-    /// after a start.
-    fn look_again(&mut self) {
+    /// after a start. Returns whether the port is there.
+    fn look_again(&mut self) -> bool {
         let Some(port) = self.endpoint.serial() else {
-            return;
+            return false;
         };
         // Opening the port fails, too, when the ports are not listed.
         let ports = self
             .others
             .leave_out(self.host.enumerate().unwrap_or_default());
-        if let Reenumeration::Ready(port) = select_pinned(port, &ports) {
-            self.endpoint = port.into();
-        }
+        let Reenumeration::Ready(port) = select_pinned(port, &ports) else {
+            return false;
+        };
+        self.endpoint = port.into();
+        true
     }
 
     /// Connect to the radio for what `stage` says, and check that a TM-D750
@@ -243,8 +277,8 @@ impl<H: ControlHost> TmD750<H> {
                     }
                     Patience::for_any_radio(READINESS_BUDGET)
                 }
-                Condition::Restarts => Patience {
-                    first_wait: settle_time(&self.endpoint),
+                Condition::Restarts(since) => Patience {
+                    since: Some(since),
                     identity: self.identity.clone(),
                     ..Patience::for_any_radio(READINESS_BUDGET)
                 },
@@ -358,20 +392,28 @@ impl<H: ControlHost> TmD750<H> {
     /// `endpoint`, after waiting until it stays if the radio has started since the
     /// last time.
     pub(super) async fn steady(&mut self, endpoint: Endpoint) -> Result<Endpoint, Failure> {
-        if self.is_steady {
-            return Ok(endpoint);
+        match self.panel {
+            PanelPort::CanLeave(_) => self.settle(endpoint).await,
+            PanelPort::Unwatched | PanelPort::Steady(_) => Ok(endpoint),
         }
-        self.settle(endpoint).await
     }
 
-    /// Wait until `endpoint` stays, if it is the panel's port, and return where it
-    /// is then. An earlier wait counts for [`STAYS_STEADY`].
+    /// Whether an earlier wait for the panel's port still counts, as it does for
+    /// [`STAYS_STEADY`].
+    fn is_steady_still(&self) -> bool {
+        matches!(
+            self.panel,
+            PanelPort::Steady(at) if self.host.now().saturating_sub(at) < STAYS_STEADY
+        )
+    }
+
+    /// Wait until `endpoint` stays, if it is the panel's port and
+    /// [is not steady still](Self::is_steady_still), and return where it is then.
     async fn settle(&mut self, endpoint: Endpoint) -> Result<Endpoint, Failure> {
         let Some(port) = endpoint.serial() else {
             return Ok(endpoint);
         };
-        let is_recent = |at| self.host.now().saturating_sub(at) < STAYS_STEADY;
-        if self.is_steady && self.settled_at.is_some_and(is_recent) {
+        if self.is_steady_still() {
             return Ok(endpoint);
         }
         if endpoint.interface() == Some(Interface::PanelUsb) {
@@ -384,8 +426,7 @@ impl<H: ControlHost> TmD750<H> {
         let report = await_settled(&mut own, port, self.stop.flag()).await;
         match report.outcome {
             SettleOutcome::Settled => {
-                self.is_steady = true;
-                self.settled_at = Some(self.host.now());
+                self.panel = PanelPort::Steady(self.host.now());
                 Ok(report.endpoint.into())
             }
             SettleOutcome::NotRequired => Ok(endpoint),
@@ -394,18 +435,22 @@ impl<H: ControlHost> TmD750<H> {
         }
     }
 
-    /// Wait for a radio that was made to start again, once the work of a call is
-    /// done.
+    /// Wait for a radio that was made to start again ([`Condition::Restarts`]),
+    /// once the work of a call is done.
     ///
-    /// The stop handle ends the wait and not the call, which has a result: the next
-    /// call waits then, and stops.
+    /// The stop handle ends the wait and not the call, which has a result. The next
+    /// call stops then, and the one after it waits for the rest of the time.
     pub(super) async fn await_restart(
         &mut self,
         identity: Identity,
         gateway: Option<DvGatewayMode>,
     ) -> Result<(), Failure> {
+        let since = match self.condition {
+            Condition::Restarts(since) => Some(since),
+            Condition::Answers | Condition::MayRestart | Condition::Stuck => None,
+        };
         let patience = Patience {
-            first_wait: settle_time(&self.endpoint),
+            since,
             budget: READINESS_BUDGET,
             identity: Some(identity),
             gateway,
@@ -420,8 +465,13 @@ impl<H: ControlHost> TmD750<H> {
     ///
     /// [`Failure::Stopped`] leaves the stop handle as it is.
     async fn await_radio(&mut self, patience: Patience) -> Result<(), Failure> {
+        let first_wait = match patience.since {
+            Some(_) => settle_time(&self.endpoint),
+            None => Duration::ZERO,
+        };
         let answer = Answer {
-            first_wait: patience.first_wait,
+            since: patience.since.unwrap_or_else(|| self.host.now()),
+            first_wait,
             budget: patience.budget,
             expected: Expectation {
                 identity: patience.identity.as_ref(),
@@ -430,6 +480,9 @@ impl<H: ControlHost> TmD750<H> {
         };
         self.observer.step(SessionStep::Restarting);
         self.host.stage(ControlStage::ReadinessAfterProgramming);
+        if let Some(since) = patience.since {
+            self.note_others(since).await;
+        }
         let mut own = OwnPorts {
             host: &mut self.host,
             others: &mut self.others,
@@ -439,7 +492,7 @@ impl<H: ControlHost> TmD750<H> {
         if let Some(endpoint) = report.endpoint() {
             self.endpoint = endpoint.clone();
             self.condition = Condition::Answers;
-            self.is_steady = false;
+            self.panel = PanelPort::CanLeave(self.host.now());
             return Ok(());
         }
         let last = report.attempts.pop();
@@ -484,17 +537,24 @@ impl<H: ControlHost> TmD750<H> {
     /// Wait until the session of a call that was dropped has ended.
     async fn await_dropped_call(&mut self) {
         if let Some(running) = &mut self.running {
-            let exit = running.await.unwrap_or(SessionExit::RecoveryRequired);
+            let ended = running.await;
             self.running = None;
-            self.session_ended(exit);
+            let (exit, at) =
+                ended.unwrap_or_else(|_error| (SessionExit::RecoveryRequired, Instant::now()));
+            self.session_ended(exit, at);
         }
     }
 
-    /// Note how a session has left the radio.
-    pub(super) const fn session_ended(&mut self, exit: SessionExit) {
+    /// Note how a session has left the radio, and when.
+    pub(super) fn session_ended(&mut self, exit: SessionExit, at: Instant) {
         match exit {
             SessionExit::NotEntered => {}
-            SessionExit::Acknowledged => self.condition = Condition::Restarts,
+            SessionExit::Acknowledged => {
+                // The host has a clock of its own.
+                let at = self.host.now().saturating_sub(at.elapsed());
+                self.condition = Condition::Restarts(at);
+                self.knows_others = false;
+            }
             SessionExit::NotAcknowledged | SessionExit::RecoveryRequired => {
                 self.condition = Condition::Stuck;
             }
@@ -512,9 +572,10 @@ impl<H: ControlHost> TmD750<H> {
         }
     }
 
-    /// Fail when the call was stopped, and allow the next one.
+    /// Fail when the call was stopped, and allow the next one. A panic of the
+    /// observer stops the call, too, when it is kept for its end.
     pub(super) fn check_stop(&self) -> Result<(), Failure> {
-        if self.stop.reset() {
+        if self.stop.reset() || self.observer.has_panicked() {
             return Err(Failure::Stopped);
         }
         Ok(())

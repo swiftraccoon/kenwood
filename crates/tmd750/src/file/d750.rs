@@ -1,5 +1,10 @@
 //! The `.d750` file, in which the radio and the official program save the
 //! radio's memory.
+//!
+//! It has no checksum. Reading it checks the header and the size only, so a
+//! damaged file can hold values that the radio never saved. A
+//! [restore](crate::memory::restore#what-is-restored) leaves out those that are
+//! no value of their setting.
 
 use std::fmt;
 use std::iter::{once, repeat};
@@ -276,8 +281,8 @@ fn type_code(radio_type: &RadioType) -> Result<u8, FileError> {
     }
 }
 
-/// The bytes that tell a radio how to start, each with its address and its
-/// value in a radio that starts as usual. No standard backup reads them.
+/// The bytes that tell a radio how to start, each with its address and a value
+/// with which it starts as usual. No standard backup reads them.
 const START_BYTES: [(usize, u8); 2] = [(6, 0), (7, 0xFF)];
 
 /// The value that a new file has where the memory was not read.
@@ -329,20 +334,43 @@ impl UnreadFill {
 /// # What an import at the radio does
 ///
 /// With Menu 810 the radio puts the bytes of a file in place of its settings,
-/// its channels and its lists. It takes all of them, those too that nobody read
-/// from a radio. After the import of a file that [`Self::from_configuration`]
-/// made from a standard backup, the settings and channels of the backup are in
-/// the radio, but the position memory, the paired Bluetooth devices and the
-/// Wi-Fi networks are lost.
+/// its channels and its lists, and starts again. It takes all that
+/// [`card_import`] lists, those bytes too that nobody read from a radio. So
+/// import only
 ///
-/// [`Configuration::missing_for_import`] lists what a file would lack. A file
-/// is safe to import when that is empty, which takes what [`card_import`]
-/// lists. The radio keeps its histories and its start-up pictures, whatever the
-/// file holds.
+/// - a file that the radio saved itself (Menu 800), also after
+///   [`Configuration::store`] has changed it
+/// - a file of [`TmD750::back_up_for_card`](crate::TmD750::back_up_for_card)
 ///
-/// No file that was made here has been imported with Menu 810. The firmware was
-/// tried in an emulator: programming mode put the bytes of such files into its
-/// memory, and it started again.
+/// A standard backup lacks the position memory, the paired Bluetooth devices,
+/// the Wi-Fi networks and more. An import of its file would put the fill in
+/// their place. [`Configuration::missing_for_import`] lists what a new file
+/// would lack.
+///
+/// An import also sets what a [restore](crate::memory::restore) leaves as it is
+/// in the radio, such as beacons and the profile in use. The APRS lists and the
+/// start-up pictures stay as they are.
+///
+/// Every import empties the lists of received and sent D-STAR calls and of the
+/// last reflectors, whatever the file has. Those of an earlier backup with
+/// [`MemoryPart::ReceivedLists`] can be stored again with
+/// [`TmD750::change_memory_with`](crate::TmD750::change_memory_with). A restore
+/// of that backup puts them back, too, but undoes the import.
+///
+/// To import a file:
+///
+/// 1. Copy it to the folder `KENWOOD/TM-D750/SETTINGS/DATA` of the memory card.
+///    The radio lists only names that end with `.d750` in lower case. A name
+///    may have 100 bytes with that.
+/// 2. Compare the copy with the original. The radio checks neither the values
+///    in a file nor how long it is. When one ends too early, it takes the first
+///    part and waits for the rest until it is turned off. At its next start it
+///    resets all settings and channels, and all lists but those of repeaters
+///    and hotspots.
+/// 3. Select the file with Menu 810.
+///
+/// Firmware 1.02 and 1.03 did this in an emulator. No file that was made here
+/// has been imported at a radio.
 ///
 /// # Format
 ///
@@ -352,7 +380,7 @@ impl UnreadFill {
 /// |---|---|---|---|
 /// | 0 | 8 | `TM-D750`, then `0xFF` | `MCP-D750` |
 /// | 8 | 8 | `V` and the firmware: `V1.02` | its own version: `V1.00` |
-/// | 16 | 7 | `TM-D750` | `TM-D750` |
+/// | 16 | 8 | `TM-D750`, then `0xFF` | the same |
 /// | 32 | 1 | 0 | 0 |
 /// | 64 | 64 | | the comment of its user, in the code page of the computer |
 /// | 128 | 3 | the radio's type: `K21` for `K,2,1` | the same |
@@ -361,8 +389,8 @@ impl UnreadFill {
 /// A new file has `0xFF` in all other places of the header, and after the
 /// version and the comment. Reading a file checks the places in the table, but
 /// for the comment, and keeps the others as they are. It does not check the
-/// last byte of the first eight in a file of the radio, nor whether the header
-/// names a version and a type, which only [`D750Header::identity`] needs.
+/// `0xFF` behind `TM-D750`, nor whether the header names a version and a type,
+/// which only [`D750Header::identity`] needs.
 ///
 /// The program keeps the comment of its user in the memory as well, in the 64
 /// bytes from the address `0x4E800`. A standard backup has them, too.
@@ -416,8 +444,9 @@ impl D750File {
     /// [`Configuration::store`], which leaves these bytes alone.
     ///
     /// An [import at the radio](Self#what-an-import-at-the-radio-does) takes many
-    /// of the filled bytes too. The two bytes that tell the radio how to start, 6
-    /// and 7, do not get the fill, but their usual values.
+    /// of the filled bytes too, and none when
+    /// [`Configuration::missing_for_import`] is empty. The two bytes that tell the
+    /// radio how to start, 6 and 7, do not get the fill, but their usual values.
     ///
     /// No file that was made here has been opened with the official program.
     ///

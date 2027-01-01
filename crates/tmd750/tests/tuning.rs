@@ -2,6 +2,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_gateway_core as _;
 use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
@@ -19,13 +20,13 @@ use tracing as _;
 
 use std::time::Duration;
 
-use kenwood_tmd750::error::{CommandName, ProtocolError};
+use kenwood_tmd750::error::{CommandName, ProtocolError, ValidationError};
 use kenwood_tmd750::protocol::cat::Response;
 use kenwood_tmd750::protocol::line::CatLine;
 use kenwood_tmd750::types::{
     CatChannelRecord, CatMemoryChannelRecord, ChannelSelector, ChannelTone, ChannelTransmit,
     CurrentMemorySelector, Frequency, MemoryChannelAddress, OffsetFrequency, SelectableMode,
-    StepCount, StepDirection, StepSize, Stepped, ToneCode, TransmitSetting, Tuning, UrCallsign,
+    StepCount, StepDirection, StepSize, Stepped, ToneCode, Tuning, TuningMode, UrCallsign,
     WeatherChannel,
 };
 use kenwood_tmd750::{Band, Error, Radio};
@@ -39,8 +40,11 @@ const TWO_METERS: &str = "0145190000,0000600000,2,2,0,0,0,0,0,0,2,08,08,000,0,CQ
 /// What is asked after an answer that does not confirm a command.
 const ID: (&str, &str) = ("ID", "ID TM-D750");
 
+/// Band A is in VFO mode.
+const IN_VFO_MODE: (&str, &str) = ("VM 0", "VM 0,0");
+
 /// No band is on a memory channel.
-const ON_NO_CHANNEL: [(&str, &str); 2] = [("VM 0", "VM 0,0"), ("VM 1", "VM 1,0")];
+const ON_NO_CHANNEL: [(&str, &str); 2] = [IN_VFO_MODE, ("VM 1", "VM 1,0")];
 
 /// A radio that is identified and then answers like this. It is asked for its
 /// `ID` after each `N`, which the script leaves out.
@@ -187,7 +191,7 @@ async fn a_step_in_the_tuning_takes_the_place_of_one_that_fits() -> TestResult {
 #[tokio::test]
 async fn what_a_band_cannot_have_is_refused_before_anything_is_sent() -> TestResult {
     let mut split = record(TWO_METERS).await?;
-    split.transmit = TransmitSetting::Split(mhz("146.0")?);
+    split.set_transmit(ChannelTransmit::Split(mhz("146.0")?));
     let mut between = record(TWO_METERS).await?;
     between.receive_frequency = mhz("145.1925")?;
     let mut elsewhere = record(TWO_METERS).await?;
@@ -336,23 +340,21 @@ async fn a_record_is_compared_with_what_the_radio_reports_afterwards() -> TestRe
 }
 
 #[tokio::test]
-async fn offset_tone_and_reverse_change_only_their_part_of_the_record() -> TestResult {
+async fn offset_and_tone_change_only_their_part_of_the_record() -> TestResult {
     let before = format!("FO 0,{TWO_METERS}");
     let shift = before
         .replacen("0000600000", "0001600000", 1)
         .replacen(",0,2,08", ",0,1,08", 1);
     let tone = before.replacen(",0,0,0,0,0,0,2,08,", ",0,1,0,0,0,0,2,12,", 1);
-    let reverse = before.replacen(",0,2,08,", ",1,2,08,", 1);
     let mut radio = radio(&[
+        IN_VFO_MODE,
         ("FO 0", &before),
         (&shift, &shift),
         ("FO 0", &shift),
+        IN_VFO_MODE,
         ("FO 0", &before),
         (&tone, &tone),
         ("FO 0", &tone),
-        ("FO 0", &before),
-        (&reverse, &reverse),
-        ("FO 0", &reverse),
     ])
     .await?;
     let plus = ChannelTransmit::Plus(OffsetFrequency::new(1_600_000)?);
@@ -362,9 +364,226 @@ async fn offset_tone_and_reverse_change_only_their_part_of_the_record() -> TestR
         .set_tone(Band::A, ChannelTone::Tone(ToneCode::new(12)?))
         .await?;
     assert_eq!(format!("FO 0,{}", toned.to_wire_fields()), tone);
-    let reversed = radio.set_reverse(Band::A, true).await?;
-    assert!(reversed.reverse, "{reversed}");
     radio.into_transport().assert_complete();
+    Ok(())
+}
+
+/// An `FO` line of band A with an offset of 600 kHz and a step of 5 kHz.
+fn repeater(hz: u32, reverse: u8, shift: u8) -> String {
+    format!("FO 0,{hz:010},0000600000,2,2,0,0,0,0,0,{reverse},{shift},08,08,000,0,CQCQCQ,0,00")
+}
+
+/// The numbers are those of the key `[REV]` with firmware 1.02 and 1.03 in the
+/// emulator.
+#[tokio::test]
+async fn reverse_exchanges_the_two_frequencies_as_the_key_does() -> TestResult {
+    for (shift, normal, reversed) in [
+        (1, 145_000_000, 145_600_000),
+        (2, 145_000_000, 144_400_000),
+        (0, 145_000_000, 145_000_000),
+    ] {
+        let off = repeater(normal, 0, shift);
+        let on = repeater(reversed, 1, shift);
+        let mut radio = radio(&[
+            IN_VFO_MODE,
+            ("FO 0", &off),
+            (&on, &on),
+            ("FO 0", &on),
+            // It is so already, and nothing is sent.
+            IN_VFO_MODE,
+            ("FO 0", &on),
+            IN_VFO_MODE,
+            ("FO 0", &on),
+            (&off, &off),
+            ("FO 0", &off),
+        ])
+        .await?;
+        for (reverse, line, transmits) in [
+            (true, &on, normal),
+            (true, &on, normal),
+            (false, &off, reversed),
+        ] {
+            let record = radio.set_reverse(Band::A, reverse).await?;
+            assert_eq!(&format!("FO 0,{}", record.to_wire_fields()), line);
+            assert_eq!(record.transmit_frequency()?.as_hz(), transmits, "{line}");
+        }
+        radio.into_transport().assert_complete();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_transmit_frequency_switches_reverse_off() -> TestResult {
+    let reversed = repeater(145_600_000, 1, 1);
+    let minus = ChannelTransmit::Minus(OffsetFrequency::new(600_000)?);
+    let shifted = repeater(145_600_000, 0, 2);
+    let mut one = radio(&[
+        IN_VFO_MODE,
+        ("FO 0", &reversed),
+        (&shifted, &shifted),
+        ("FO 0", &shifted),
+    ])
+    .await?;
+    let record = one.set_transmit(Band::A, minus).await?;
+    assert_eq!(record.receive_frequency, mhz("145.6")?);
+    assert_eq!(record.transmit_frequency()?, mhz("145")?);
+    one.into_transport().assert_complete();
+
+    // The radio keeps reverse with `FQ`.
+    let (near, tuned) = (repeater(146_940_000, 1, 1), repeater(146_940_000, 0, 2));
+    let mut other = radio(&[
+        IN_VFO_MODE,
+        ("FQ 0,0146940000", "FQ 0,0146940000"),
+        ("FO 0", &near),
+        (&tuned, &tuned),
+        ("FO 0", &tuned),
+    ])
+    .await?;
+    let repeater = Tuning::new(mhz("146.94")?, SelectableMode::Fm).transmit(minus);
+    let record = other.tune(Band::A, &repeater).await?;
+    assert_eq!(record.receive_frequency, mhz("146.94")?);
+    assert_eq!(record.transmit_frequency()?, mhz("146.34")?);
+    other.into_transport().assert_complete();
+    Ok(())
+}
+
+/// The key goes to a frequency between the steps, but the radio rounds the one
+/// in a record, and the band would transmit beside the one that was meant.
+#[tokio::test]
+async fn a_frequency_between_the_steps_is_never_sent() -> TestResult {
+    let line = |hz: u32, reverse: u8| {
+        format!("FO 0,{hz:010},0000605000,9,9,0,0,0,0,0,{reverse},1,08,08,000,0,CQCQCQ,0,00")
+    };
+    let (off, on) = (line(145_000_000, 0), line(145_605_000, 1));
+    let mut radio = radio(&[
+        IN_VFO_MODE,
+        ("FO 0", &off),
+        IN_VFO_MODE,
+        ("FO 0", &on),
+        IN_VFO_MODE,
+        ("FO 0", &on),
+        // The way back leads to a multiple of the step.
+        IN_VFO_MODE,
+        ("FO 0", &on),
+        (&off, &off),
+        ("FO 0", &off),
+    ])
+    .await?;
+    for result in [
+        radio.set_reverse(Band::A, true).await,
+        radio.set_tone(Band::A, ChannelTone::Off).await,
+        radio.set_transmit(Band::A, ChannelTransmit::Simplex).await,
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(Error::StepDoesNotFit { frequency, step: StepSize::Hz25000 })
+                    if frequency.as_hz() == 145_605_000
+            ),
+            "{result:?}"
+        );
+    }
+    let record = radio.set_reverse(Band::A, false).await?;
+    assert_eq!(format!("FO 0,{}", record.to_wire_fields()), off);
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+/// The key `[REV]` does nothing in each of these cases, with firmware 1.02 and
+/// 1.03 in the emulator.
+#[tokio::test]
+async fn reverse_stays_as_it_is_when_the_band_cannot_go_there() -> TestResult {
+    let nowhere = repeater(108_300_000, 0, 2);
+    let not_received = repeater(173_900_000, 0, 1);
+    let to_the_air_band = repeater(136_300_000, 0, 2);
+    let from_the_air_band = repeater(135_700_000, 1, 2);
+    let mut radio = radio(&[
+        IN_VFO_MODE,
+        ("FO 0", &nowhere),
+        IN_VFO_MODE,
+        ("FO 0", &not_received),
+        IN_VFO_MODE,
+        ("FO 0", &to_the_air_band),
+        IN_VFO_MODE,
+        ("FO 0", &from_the_air_band),
+    ])
+    .await?;
+    let result = radio.set_reverse(Band::A, true).await;
+    assert!(
+        matches!(
+            result,
+            Err(Error::Validation(ValidationError::FrequencyOutOfRange {
+                hz: 107_700_000
+            }))
+        ),
+        "{result:?}"
+    );
+    let result = radio.set_reverse(Band::A, true).await;
+    assert!(
+        matches!(
+            result,
+            Err(Error::NotReceived { band: Band::A, frequency }) if frequency.as_hz() == 174_500_000
+        ),
+        "{result:?}"
+    );
+    for (reverse, hz, text) in [
+        (
+            true,
+            135_700_000,
+            "band A has no reverse here, because 135.700000 MHz is in another of its ranges",
+        ),
+        (
+            false,
+            136_300_000,
+            "band A has no reverse here, because 136.300000 MHz is in another of its ranges",
+        ),
+    ] {
+        let result = radio.set_reverse(Band::A, reverse).await;
+        let Err(error) = result else {
+            return Err(format!("{hz}: {result:?}").into());
+        };
+        assert!(
+            matches!(
+                error,
+                Error::ReverseLeavesRange { band: Band::A, frequency } if frequency.as_hz() == hz
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.to_string(), text);
+    }
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+/// Nothing about the record matters then, so it is not even read: a channel can
+/// transmit on a frequency of its own, or be between the steps.
+#[tokio::test]
+async fn offset_tone_and_reverse_need_vfo_mode() -> TestResult {
+    for (reply, mode, text) in [
+        ("VM 0,1", TuningMode::Memory, "Memory"),
+        ("VM 0,2", TuningMode::Call, "CALL"),
+        ("VM 0,3", TuningMode::DStarRepeater, "DR"),
+    ] {
+        let mut radio = radio(&[("VM 0", reply); 3]).await?;
+        for result in [
+            radio.set_transmit(Band::A, ChannelTransmit::Simplex).await,
+            radio.set_tone(Band::A, ChannelTone::Off).await,
+            radio.set_reverse(Band::A, true).await,
+        ] {
+            let Err(error) = result else {
+                return Err(format!("{reply}: {result:?}").into());
+            };
+            assert!(
+                matches!(error, Error::NotInVfoMode { band: Band::A, mode: is } if is == mode),
+                "{reply}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("band A has to be in VFO mode for this change; it is in {text} mode")
+            );
+        }
+        radio.into_transport().assert_complete();
+    }
     Ok(())
 }
 
@@ -926,9 +1145,8 @@ async fn an_unreadable_channel_is_not_an_empty_one() -> TestResult {
 #[tokio::test(start_paused = true)]
 async fn a_channel_is_stored_from_a_tuning_and_erased() -> TestResult {
     let stored = "ME 040,0146940000,0000600000,2,2,0,1,0,0,0,0,0,2,12,08,000,0,CQCQCQ,0,00,0";
-    let frequency = ("FQ 1", "FQ 1,0446000000");
     // Nobody tunes the control band.
-    let at_rest = [("BC", "BC 1,0"), frequency];
+    let at_rest = [("BC", "BC 1,0"), ("FQ 1", "FQ 1,0446000000")];
     let write = [&ON_NO_CHANNEL[..], &[(stored, stored), ("ME 040", stored)]].concat();
     let erase = [
         &at_rest[..],
@@ -937,9 +1155,8 @@ async fn a_channel_is_stored_from_a_tuning_and_erased() -> TestResult {
         &[("ME 040,", "ME 040")],
     ]
     .concat();
-    let mut first = erase.clone();
     // The first time, it is seen twice at the same frequency.
-    first.insert(2, frequency);
+    let first = [&at_rest[..], &erase].concat();
     let mut radio = radio(
         &[
             &write[..],
@@ -985,18 +1202,17 @@ async fn a_channel_is_not_changed_under_a_band_that_cannot_follow() -> TestResul
         CatMemoryChannelRecord::from(near).to_wire_fields()
     );
     let lines = [near_line.as_str(), "ME 021,", "ME 021,x"].map(CatLine::new);
-    let frequency = ("FQ 1", "FQ 1,0446000000");
+    let at_rest = [("BC", "BC 1,1"), ("FQ 1", "FQ 1,0446000000")];
     for mode in ["VM 0,1", "VM 0,2"] {
         let on_it = [("VM 0", mode), ("MR 0", "MR 021")];
         let hidden = [&on_it[..], &[("DL", "DL 1"), ("BC", "BC 1,1")]].concat();
         let shown = [&on_it[..], &[("DL", "DL 0")]].concat();
-        let at_rest = [("BC", "BC 1,1"), frequency];
         let mut radio = radio(
             &[
                 &hidden[..],
                 &shown,
                 &at_rest,
-                &[frequency],
+                &at_rest,
                 &hidden,
                 &hidden,
                 &at_rest,
@@ -1134,9 +1350,8 @@ async fn a_channel_is_compared_with_what_the_radio_keeps() -> TestResult {
     let own_frequency = "0145190000,0446000000,2,2,0,0,0,0,0,1,1,0,08,08,000,0,,0,00,1";
     let regular = "0145190000,0446000000,2,2,0,0,0,0,0,0,1,0,08,08,000,0,CQCQCQ,0,00,1";
     let limit = "0145190000,0446000000,2,2,0,0,0,0,0,0,1,0,08,08,000,0,CQCQCQ,0,00,0";
-    let mut channel = record(TWO_METERS).await?;
-    channel.set_transmit(ChannelTransmit::Split(mhz("446")?));
-    channel.reverse = true;
+    let reversed = "0145190000,0446000000,2,2,0,0,0,0,0,1,0,08,08,000,0,CQCQCQ,0,00";
+    let mut channel = record(reversed).await?;
     channel.ur_call = UrCallsign::new("")?;
     let wanted = CatMemoryChannelRecord::from_channel(channel, true);
     for (address, name, kept) in [

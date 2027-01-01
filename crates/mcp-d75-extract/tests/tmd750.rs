@@ -414,11 +414,11 @@ fn manifest_round_trips_and_rustgen_emits_the_distance_between_profiles() -> Tes
 }
 
 #[test]
-fn the_table_says_that_a_program_must_not_change_every_setting() -> TestResult {
+fn the_table_says_where_the_names_of_the_radio_are() -> TestResult {
     let registry = rust_text(&manifest()?)?;
     for text in [
-        "/// Not all of them are for a program to change, see\n/// [`MenuField::write_policy`].",
-        "/// [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) changes it.",
+        "//!\n//! [`settings`](crate::settings) has the same settings with the names",
+        "///\n/// [`Setting::ALL`](crate::Setting::ALL) has them with the names",
     ] {
         assert!(registry.contains(text), "{text}");
     }

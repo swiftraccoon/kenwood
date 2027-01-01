@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use kenwood_schema::{CodecSpec, DecodedFieldValue};
 
 use super::*;
-use crate::settings::Accepts;
-use crate::settings::fixture::{factory, stored};
-use crate::settings::rules::RULES;
+use crate::settings::fixture::{factory, other_values, stored, with_one_band};
+use crate::settings::rules::{HIDDEN_PTT_BAND, RULES};
+use crate::settings::view::one_band_shown;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -93,21 +93,24 @@ fn a_plan_writes_only_the_pages_it_changes() -> TestResult {
     Ok(())
 }
 
+/// Whether the pages with `region` are compared before anything is written.
+fn compares(plan: &Plan, region: Region) -> bool {
+    let guarded = plan.guarded_replacements();
+    let guarded: Vec<Page> = guarded.iter().map(PageReplacement::page).collect();
+    let pages = pages_holding(&[region]);
+    pages.iter().all(|page| guarded.contains(page))
+}
+
+/// The same for those with a setting.
+fn relies_on(plan: &Plan, setting: Setting, profile: Profile) -> bool {
+    places(setting, profile).all(|(region, _)| compares(plan, region))
+}
+
 /// A plan made from an old backup has to fail when the radio was changed since,
 /// so it names every page that it was decided on.
 #[test]
 fn a_plan_names_the_pages_it_relies_on() -> TestResult {
     let settings = factory()?;
-    let compares = |plan: &Plan, region| {
-        let guarded = plan.guarded_replacements();
-        let guarded: Vec<Page> = guarded.iter().map(PageReplacement::page).collect();
-        let pages = pages_holding(&[region]);
-        pages.iter().all(|page| guarded.contains(page))
-    };
-    let relies_on = |plan: &Plan, setting, profile| {
-        places(setting, profile).all(|(region, _)| compares(plan, region))
-    };
-
     let plan = settings.plan([
         Setting::BeepVolume.to("Level 3")?,
         Setting::AprsMyCallsign
@@ -131,13 +134,49 @@ fn a_plan_names_the_pages_it_relies_on() -> TestResult {
     assert_eq!(same.replacements(), []);
     assert!(relies_on(&same, Setting::Beep, Profile::PmOff));
     let route = settings.plan([Setting::DvGatewayInterface.to("USB (Panel)")?])?;
-    for decides in [Setting::DvGatewayTerminalMode, Setting::DvGatewayMode] {
-        assert!(relies_on(&route, decides, Profile::PmOff), "{decides}");
+    assert!(relies_on(
+        &route,
+        Setting::DvGatewayTerminalMode,
+        Profile::PmOff
+    ));
+    // What decides together whether a port takes commands.
+    for (change, others) in [
+        (
+            Setting::DvGatewayMode.to("Direct Mode")?,
+            &[Setting::DvGatewayInterface, Setting::ControlBand][..],
+        ),
+        (
+            Setting::DvGatewayInterface.to("USB (Panel)")?,
+            &[Setting::DvGatewayMode, Setting::ControlBand],
+        ),
+        (
+            Setting::ControlBand.to("A Band")?,
+            &[Setting::DvGatewayMode, Setting::DvGatewayInterface],
+        ),
+        (
+            Setting::DvInterface.to("Bluetooth")?,
+            &[Setting::DvDataMode],
+        ),
+        (
+            Setting::DvDataMode.to("On")?.allow_transmit(),
+            &[Setting::DvInterface],
+        ),
+        (Setting::KissInterface.to("Bluetooth")?, &[Setting::TncMode]),
+        (Setting::TncMode.to("Off")?, &[Setting::KissInterface]),
+    ] {
+        let setting = change.setting();
+        let plan = settings.plan([change])?;
+        for other in others {
+            let is_named = relies_on(&plan, *other, Profile::PmOff);
+            assert!(is_named, "{setting} without {other}");
+        }
+        if others.contains(&Setting::ControlBand) {
+            assert!(
+                compares(&plan, one_band_shown(Profile::PmOff)),
+                "{setting} without the display"
+            );
+        }
     }
-    let data = settings.plan([Setting::DvInterface.to("Bluetooth")?])?;
-    assert!(relies_on(&data, Setting::DvDataMode, Profile::PmOff));
-    let kiss = settings.plan([Setting::KissInterface.to("Bluetooth")?])?;
-    assert!(relies_on(&kiss, Setting::TncMode, Profile::PmOff));
     // The two share a page, so what a plan names does not show it.
     assert!(related(Setting::TrackLog).any(|setting| setting == Setting::BuiltInGps));
     let scan = settings.plan([Setting::PriorityScan.to("Off")?])?;
@@ -162,6 +201,9 @@ fn a_plan_names_the_pages_it_relies_on() -> TestResult {
                 "{brought} in {profile}"
             );
         }
+    }
+    for role in BAND_ROLES {
+        assert!(relies_on(&recall, role, Profile::Pm1), "{role}");
     }
     Ok(())
 }
@@ -201,44 +243,7 @@ fn no_two_settings_share_a_bit() -> TestResult {
 #[test]
 fn every_setting_takes_and_keeps_another_value() -> TestResult {
     let settings = factory()?;
-    let mut changes = Vec::new();
-    for setting in Setting::ALL {
-        let samples = [
-            "Off",
-            "On",
-            "2",
-            "3",
-            "10",
-            "123",
-            "A",
-            "1.0.0.4",
-            "255.255.0.0",
-            "S 1",
-            "/>",
-            "+1",
-            "1",
-            "N0CALL B",
-            "http://example.com/hosts.txt",
-        ];
-        let choices = match setting.accepts() {
-            Accepts::Choice(choices) => choices.iter().collect::<Vec<_>>(),
-            _ => samples.to_vec(),
-        };
-        let mut others = choices
-            .into_iter()
-            .filter_map(|sample| setting.to(sample).ok())
-            .filter(|change| change.stored != settings.stored(*setting, Profile::PmOff));
-        let first = others.next().ok_or_else(|| format!("{setting}"))?;
-        if setting.is_per_profile() {
-            let second = others.next().unwrap_or_else(|| first.clone());
-            for (place, profile) in Profile::ALL.into_iter().enumerate() {
-                let change = if place % 2 == 0 { &first } else { &second };
-                changes.push(change.clone().in_profile(profile));
-            }
-        } else {
-            changes.push(first);
-        }
-    }
+    let changes = other_values(&settings)?;
     let all = holding(&settings, &changes)?;
     for change in &changes {
         let profile = change.profile().unwrap_or(Profile::PmOff);
@@ -552,7 +557,10 @@ fn counting_rule_cases() -> Result<Vec<RuleCase>, InvalidValue> {
 fn pair_rule_cases() -> Result<Vec<RuleCase>, InvalidValue> {
     let on = |setting: Setting| setting.to("On");
     let off = |setting: Setting| setting.to("Off");
+    let hidden = "the PTT band has to be the control band while the display shows one band";
     Ok(vec![
+        (vec![], vec![Setting::PttBand.to("B Band")?], hidden),
+        (vec![], vec![Setting::ControlBand.to("B Band")?], hidden),
         (
             vec![on(Setting::PriorityScan)?],
             vec![on(Setting::WxAlert)?],
@@ -614,7 +622,8 @@ fn pair_rule_cases() -> Result<Vec<RuleCase>, InvalidValue> {
 
 #[test]
 fn settings_that_exclude_one_another_are_refused() -> TestResult {
-    let factory = factory()?;
+    // The rule on the PTT band is about a display that shows one band.
+    let factory = with_one_band(&factory()?)?;
     let mut cases = counting_rule_cases()?;
     cases.extend(pair_rule_cases()?);
     for (held, changes, reason) in &cases {
@@ -665,6 +674,171 @@ fn settings_that_fit_together_are_accepted() -> TestResult {
     // The radio lets its user turn the GPS off while the track log is on.
     let recording = holding(&factory, &[Setting::TrackLog.to("On")?])?;
     let _off = recording.plan([Setting::BuiltInGps.to("Off")?])?;
+    Ok(())
+}
+
+/// The control band goes back whatever the display shows by then. The PTT band
+/// follows it when it would be hidden, in the profile in use and in another
+/// one.
+#[test]
+fn an_old_ptt_band_is_not_put_back_when_it_is_hidden() -> TestResult {
+    let bands = [("A Band", "B Band"), ("B Band", "A Band")];
+    for profile in [Profile::PmOff, Profile::Pm2] {
+        let roles = |control: &str, ptt: &str| {
+            let changes = [Setting::ControlBand.to(control)?, Setting::PttBand.to(ptt)?];
+            Ok::<_, InvalidValue>(changes.map(|change| change.in_profile(profile)))
+        };
+        let with_one_band = |settings: &Settings| {
+            let mut configuration = settings.configuration().clone();
+            configuration.put(one_band_shown(profile).start(), &[1])?;
+            Ok::<_, Box<dyn std::error::Error>>(Settings::new(configuration)?)
+        };
+        for (control, ptt) in bands {
+            let both_shown = holding(&factory()?, &roles(control, ptt)?)?;
+            for meanwhile in [control, ptt] {
+                let what = format!("{profile}: {control}, {ptt}, then {meanwhile}");
+                let sound = roles(control, control)?;
+                let sound = holding(&with_one_band(&both_shown)?, &sound)?;
+
+                let plan = both_shown.plan(roles(meanwhile, meanwhile)?)?;
+                let same = plan.after().plan(plan.undo())?;
+                assert_eq!(*same.after(), both_shown, "{what}");
+                let one_shown = with_one_band(plan.after())?;
+                let back = one_shown.plan(plan.undo())?;
+                assert_eq!(*back.after(), sound, "{what}, one band shown since");
+
+                // The PTT band was hidden before.
+                let hidden = with_one_band(&both_shown)?;
+                let plan = hidden.plan(roles(meanwhile, meanwhile)?)?;
+                let back = plan.after().plan(plan.undo())?;
+                assert_eq!(*back.after(), sound, "{what}, one band shown before");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Each profile has its own display, which says nothing about the PTT band of
+/// another one.
+#[test]
+fn the_ptt_band_of_a_profile_with_both_bands_goes_back() -> TestResult {
+    let profiles = [Profile::PmOff, Profile::Pm2];
+    let everywhere = |ptt: &str| {
+        let change = Setting::PttBand.to(ptt)?;
+        Ok::<_, InvalidValue>(profiles.map(|profile| change.clone().in_profile(profile)))
+    };
+    let split = holding(&factory()?, &everywhere("B Band")?)?;
+    let plan = split.plan(everywhere("A Band")?)?;
+    for shown_alone in profiles {
+        let mut configuration = plan.after().configuration().clone();
+        configuration.put(one_band_shown(shown_alone).start(), &[1])?;
+        let back = Settings::new(configuration)?.plan(plan.undo())?;
+        for profile in profiles {
+            let expected = if profile == shown_alone {
+                "A Band"
+            } else {
+                "B Band"
+            };
+            assert_eq!(
+                back.after().get_in(Setting::PttBand, profile),
+                expected,
+                "{profile}, one band shown in {shown_alone}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Only an undo lets the PTT band follow. What somebody asks for is done as it
+/// is, or refused.
+#[test]
+fn a_wanted_ptt_band_is_never_replaced() -> TestResult {
+    let split = holding(&factory()?, &[Setting::PttBand.to("B Band")?])?;
+    let plan = split.plan(all_to("B Band", &BAND_ROLES)?)?;
+    let shown = with_one_band(plan.after())?;
+    let mut changes = plan.undo();
+    changes.push(Setting::PttBand.to("B Band")?);
+    assert_eq!(
+        refusal(&shown, changes)?,
+        "the PTT band has to be the control band while the display shows one band"
+    );
+    Ok(())
+}
+
+/// The display is no setting, but a copied profile brings it along.
+#[test]
+fn a_display_that_hides_the_ptt_band_is_refused() -> TestResult {
+    let same = factory()?;
+    let _none = same.check_changed(&with_one_band(&same)?)?;
+    let split = holding(&same, &[Setting::PttBand.to("B Band")?])?;
+    let hidden = with_one_band(&split)?;
+    let refused = split.check_changed(&hidden);
+    assert!(
+        matches!(
+            refused,
+            Err(PlanError::Rule {
+                setting: Setting::PttBand,
+                profile: None,
+                condition: HIDDEN_PTT_BAND,
+            })
+        ),
+        "{refused:?}"
+    );
+    // It was hidden before, and somebody changes something else.
+    let louder = hidden.plan([Setting::BeepVolume.to("Level 7")?])?;
+    assert_eq!(hidden.check_changed(louder.after())?.len(), 1);
+    Ok(())
+}
+
+/// Its display comes with it, and the radio would stop answering when it is to
+/// transmit. An undo goes back to it all the same.
+#[test]
+fn a_profile_that_hides_its_ptt_band_is_not_recalled() -> TestResult {
+    let ptt_band = |band: &str| {
+        let change = Setting::PttBand.to(band)?;
+        Ok::<_, InvalidValue>(change.in_profile(Profile::Pm1))
+    };
+    let recall = || Setting::ActiveProfile.to("PM1");
+    let split = holding(&factory()?, &[ptt_band("B Band")?])?;
+    let _both_shown = split.plan([recall()?])?;
+    let mut configuration = split.configuration().clone();
+    configuration.put(one_band_shown(Profile::Pm1).start(), &[1])?;
+    let hidden = Settings::new(configuration)?;
+    assert_eq!(
+        refusal(&hidden, [recall()?])?,
+        "PM1: the PTT band has to be the control band while the display shows one band"
+    );
+    let _mended = hidden.plan([recall()?, ptt_band("A Band")?])?;
+
+    let in_use = holding(&hidden, &[recall()?])?;
+    let left = in_use.plan([Setting::ActiveProfile.to("PM2")?])?;
+    let back = left.after().plan(left.undo())?;
+    assert_eq!(*back.after(), in_use);
+    Ok(())
+}
+
+/// The gateway uses band A, but the radio also holds the mode while it shows
+/// band B alone. So the mode goes from every value to every other one there,
+/// and back.
+#[test]
+fn a_gateway_mode_changes_and_goes_back_while_band_a_is_hidden() -> TestResult {
+    const MODES: [&str; 3] = ["Off", "Direct Mode", "Terminal Mode"];
+    let mode = |mode: &str| Ok::<_, InvalidValue>(Setting::DvGatewayMode.to(mode)?.allow_all());
+    let bands = |band: &str| all_to(band, &[Setting::ControlBand, Setting::PttBand]);
+    let hidden = with_one_band(&holding(&factory()?, &bands("B Band")?)?)?;
+    for before in MODES {
+        let radio = holding(&hidden, &[mode(before)?])?;
+        for after in MODES {
+            for band in ["A Band", "B Band"] {
+                let mut changes = bands(band)?;
+                changes.push(mode(after)?);
+                let plan = radio.plan(changes)?;
+                let undo = plan.undo().into_iter().map(Change::allow_all);
+                let undone = plan.after().plan(undo)?;
+                assert_eq!(*undone.after(), radio, "{before}, {after}, {band}");
+            }
+        }
+    }
     Ok(())
 }
 

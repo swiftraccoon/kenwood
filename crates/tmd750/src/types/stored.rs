@@ -11,9 +11,10 @@ pub use repeater::{ChannelRepeater, RepeaterRoute, StoredTone};
 
 use crate::error::{SettingName, ValidationError};
 use crate::types::{
-    CatChannelRecord, CatMemoryChannelRecord, CrossToneField, CurrentMemorySelector, DcsCode,
-    DigitalCode, DigitalSquelch, Frequency, MemoryChannelAddress, OperatingMode, ProgramScanIndex,
-    SelectableMode, ShiftDirection, StepSize, ToneCode, ToneMode, TransmitSetting, UrCallsign,
+    CatChannelRecord, CatMemoryChannelRecord, ChannelTransmit, CrossToneField,
+    CurrentMemorySelector, DcsCode, DigitalCode, DigitalSquelch, DstarCallsign, Duplex, Frequency,
+    MemoryChannelAddress, OperatingMode, ProgramScanIndex, SelectableMode, ShiftDirection,
+    StepSize, ToneCode, ToneMode, TransmitSetting, UrCallsign,
 };
 
 mod name;
@@ -185,6 +186,35 @@ impl StoredCallsign {
         Ok(Self(bytes))
     }
 
+    /// A call to everybody who hears the repeater `area`, by way of the gateway: as
+    /// URCALL, `/`, the callsign and the module of that repeater.
+    ///
+    /// ```
+    /// use kenwood_tmd750::types::{DstarCallsign, StoredCallsign};
+    ///
+    /// let area = DstarCallsign::with_module("W1AW", 'B')?;
+    /// assert_eq!(StoredCallsign::gateway_cq(area)?.text(), "/W1AW  B");
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::InvalidCallsignText`] for a callsign without a
+    /// module, and for one that has more than the six characters for which there is
+    /// room.
+    #[doc(alias = "Area Repeater")]
+    pub fn gateway_cq(area: DstarCallsign) -> Result<Self, ValidationError> {
+        let parts = area.as_str().split_at_checked(6);
+        match parts.and_then(|(station, rest)| Some((station, rest.strip_prefix(' ')?))) {
+            Some((station, module)) if area.module().is_some() => {
+                Self::new(&format!("/{station}{module}"))
+            }
+            _ => Err(ValidationError::InvalidCallsignText {
+                text: area.to_string(),
+            }),
+        }
+    }
+
     /// The stored bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 8] {
@@ -320,10 +350,11 @@ forward_formats!(StoredMode, mode: Display);
 /// | 39 | | digital code |
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StoredChannel {
-    /// The frequency for receiving.
+    /// Where it receives. With another frequency here everything else stays, as in
+    /// [`CatChannelRecord::receive_frequency`].
     pub receive_frequency: Frequency,
-    /// The offset, or the frequency for transmitting with split on.
-    pub transmit: TransmitSetting,
+    /// Where it transmits.
+    pub(crate) duplex: Duplex,
     /// The tuning step for receiving.
     pub receive_step: StepSize,
     /// The tuning step for transmitting.
@@ -349,10 +380,6 @@ pub struct StoredChannel {
     pub mode_low_bits: ChannelModeBits,
     /// Which of the tones and codes below is in use.
     pub tone_mode: ToneMode,
-    /// Whether the frequencies for receiving and transmitting are exchanged.
-    pub reverse: bool,
-    /// The direction of the offset.
-    pub shift: ShiftDirection,
     /// The tone that is sent, as in [`CatChannelRecord::tone_code`], or the list of
     /// a D-STAR repeater.
     pub tone: StoredTone,
@@ -397,7 +424,7 @@ impl StoredChannel {
     /// Whether the channel has a frequency of its own for transmitting.
     #[must_use]
     pub const fn split(&self) -> bool {
-        matches!(self.transmit, TransmitSetting::Split(_))
+        self.duplex.split()
     }
 
     /// Give the channel another mode, as the commands `FO` and `ME` do: FM and
@@ -451,15 +478,17 @@ impl StoredChannel {
         ])?;
         Ok(Self {
             receive_frequency: Frequency::new(word(0))?,
-            transmit,
+            duplex: Duplex::new(
+                transmit,
+                ShiftDirection::try_from(byte(10) & 0x03)?,
+                byte(10) & 0x08 != 0,
+            ),
             receive_step: StepSize::try_from(byte(8) >> 4)?,
             transmit_step: StepSize::try_from(byte(8) & 0x0F)?,
             mode: StoredMode(OperatingMode::from(byte(9) >> 4)),
             narrow_fm: byte(9) & NARROW_FM != 0,
             mode_low_bits: ChannelModeBits(byte(9) & 0x07),
             tone_mode,
-            reverse: byte(10) & 0x08 != 0,
-            shift: ShiftDirection::try_from(byte(10) & 0x03)?,
             tone: StoredTone::from_byte(byte(11))?,
             ctcss_code: ToneCode::new(byte(12))?,
             dcs_code: DcsCode::new(byte(13))?,
@@ -477,7 +506,7 @@ impl StoredChannel {
     #[must_use]
     pub fn to_bytes(&self) -> [u8; CHANNEL_RECORD_SIZE] {
         let mut bytes = [0; CHANNEL_RECORD_SIZE];
-        let transmit_hz = match self.transmit {
+        let transmit_hz = match self.transmit() {
             TransmitSetting::Offset(offset) => offset.as_hz(),
             TransmitSetting::Split(frequency) => frequency.as_hz(),
         };
@@ -508,9 +537,9 @@ impl StoredChannel {
             (
                 10,
                 tone_nibble << 4
-                    | u8::from(self.reverse) << 3
+                    | u8::from(self.reverse()) << 3
                     | u8::from(self.split()) << 2
-                    | self.shift.as_raw(),
+                    | self.shift().as_raw(),
             ),
             (11, self.tone.to_byte()),
             (12, self.ctcss_code.as_raw()),
@@ -542,13 +571,11 @@ impl StoredChannel {
     pub fn cat_record(&self) -> Result<CatChannelRecord, ValidationError> {
         Ok(CatChannelRecord {
             receive_frequency: self.receive_frequency,
-            transmit: self.transmit,
+            duplex: self.duplex,
             receive_step: self.receive_step,
             transmit_step: self.transmit_step,
             mode: self.mode.mode(),
             tone_mode: self.tone_mode,
-            reverse: self.reverse,
-            shift: self.shift,
             tone_code: self.tone.reported(),
             ctcss_code: self.ctcss_code,
             dcs_code: self.dcs_code,
@@ -584,15 +611,13 @@ impl StoredChannel {
         let mode = StoredMode::new(channel.mode)?;
         let mut stored = Self {
             receive_frequency: channel.receive_frequency,
-            transmit: channel.transmit,
+            duplex: channel.duplex,
             receive_step: channel.receive_step,
             transmit_step: channel.transmit_step,
             mode,
             narrow_fm: before.get(9).is_some_and(|byte| byte & NARROW_FM != 0),
             mode_low_bits: ChannelModeBits::ZERO,
             tone_mode: channel.tone_mode,
-            reverse: channel.reverse,
-            shift: channel.shift,
             tone: channel.tone_code.into(),
             ctcss_code: channel.ctcss_code,
             dcs_code: channel.dcs_code,
@@ -609,11 +634,63 @@ impl StoredChannel {
         Ok(stored)
     }
 
+    /// Where it transmits, with the offset, the shift and reverse, as in
+    /// [`CatChannelRecord::transmit_frequency`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`Frequency::new`] when an offset leads out of the
+    /// range of that type.
+    pub const fn transmit_frequency(&self) -> Result<Frequency, ValidationError> {
+        self.duplex.transmit_frequency(self.receive_frequency)
+    }
+
+    /// The offset, or a transmit frequency of its own (split).
+    #[must_use]
+    pub const fn transmit(&self) -> TransmitSetting {
+        self.duplex.transmit()
+    }
+
+    /// On which side of `receive_frequency` it transmits while reverse is off. With
+    /// reverse on, it transmits on the other side.
+    #[must_use]
+    pub const fn shift(&self) -> ShiftDirection {
+        self.duplex.shift()
+    }
+
+    /// Whether reverse is on, as in [`CatChannelRecord::reverse`].
+    #[must_use]
+    pub const fn reverse(&self) -> bool {
+        self.duplex.reverse()
+    }
+
+    /// Set where it transmits, and switch reverse off, as
+    /// [`CatChannelRecord::set_transmit`] does.
+    pub const fn set_transmit(&mut self, transmit: ChannelTransmit) {
+        self.duplex.set_transmit(transmit);
+    }
+
+    /// Switch reverse on or off, and exchange the two frequencies, as
+    /// [`CatChannelRecord::set_reverse`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::SplitHasNoReverse`] for `true` when the channel
+    /// transmits on a frequency of its own, and otherwise the error of
+    /// [`Self::transmit_frequency`]. Nothing has changed then.
+    pub fn set_reverse(&mut self, reverse: bool) -> Result<(), ValidationError> {
+        if reverse && self.split() {
+            return Err(ValidationError::SplitHasNoReverse);
+        }
+        self.duplex
+            .set_reverse(&mut self.receive_frequency, reverse)
+    }
+
     /// Change what the radio does not keep in a channel that a command stores: it
     /// turns reverse off when the channel transmits on a frequency of its own, and
     /// makes `CQCQCQ` of an empty URCALL.
     pub(crate) fn keep(&mut self) {
-        self.reverse &= !self.split();
+        self.duplex.keep();
         if self.ur_call.text().is_empty() {
             self.ur_call = StoredCallsign::CQCQCQ;
         }
@@ -635,8 +712,8 @@ impl StoredChannel {
 /// | 410 to 470 MHz | `0x08` |
 /// | 470 to 524 MHz | `0x09` |
 ///
-/// The APRS channel, the weather channels and the CALL channels for VHF have
-/// `0x01`, those for 220 MHz `0x02`, and those for UHF `0x03`.
+/// The APRS channel, the weather channels and the CALL channels have `0x01` for
+/// 136 to 174 MHz, `0x02` for 216 to 260 MHz and `0x03` for 410 to 470 MHz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BandCode(u8);
 
@@ -1004,10 +1081,86 @@ mod tests {
         let simplex = "998,0146520000,0000600000,2,2,0,1,0,0,0,1,0,0,08,08,000,0,CQCQCQ,0,00,1";
         for (payload, reverse) in [(split, false), (simplex, true)] {
             let sent = cat_record(payload)?;
-            assert!(sent.channel.reverse, "asked for: {payload}");
+            assert!(sent.channel.reverse(), "asked for: {payload}");
             let stored = StoredChannel::from_cat_record(&sent)?;
-            assert_eq!(stored.reverse, reverse, "stored: {payload}");
+            assert_eq!(stored.reverse(), reverse, "stored: {payload}");
+            assert_eq!(
+                (stored.receive_frequency, stored.transmit_frequency()?),
+                (
+                    sent.channel.receive_frequency,
+                    sent.channel.transmit_frequency()?
+                ),
+                "{payload}"
+            );
         }
+        Ok(())
+    }
+
+    /// The flag means the same in the memory as in `FO` and `ME`, and what was read
+    /// is stored again as it was, also a combination that no command can store.
+    #[test]
+    fn a_stored_channel_keeps_its_reverse() -> TestResult {
+        for (transmit_hz, flags, transmits_on) in [
+            (600_000_u32, 0x01_u8, 145_600_000),
+            (600_000, 0x09, 144_400_000),
+            (600_000, 0x02, 144_400_000),
+            (600_000, 0x0A, 145_600_000),
+            (600_000, 0x08, 145_000_000),
+            (0, 0x03, 137_400_000),
+            (0, 0x0B, 152_600_000),
+            (145_300_000, 0x04, 145_300_000),
+            (145_300_000, 0x0C, 145_300_000),
+        ] {
+            let mut bytes = APRS_RECORD;
+            bytes[..4].copy_from_slice(&145_000_000_u32.to_le_bytes());
+            bytes[4..8].copy_from_slice(&transmit_hz.to_le_bytes());
+            bytes[10] = flags;
+            let stored = StoredChannel::from_bytes(&bytes)?;
+            assert_eq!(stored.to_bytes(), bytes, "{flags:#04x}");
+            assert_eq!(stored.reverse(), flags & 0x08 != 0, "{flags:#04x}");
+            assert_eq!(
+                stored.transmit_frequency()?.as_hz(),
+                transmits_on,
+                "{flags:#04x}"
+            );
+            let reported = stored.cat_record()?;
+            assert_eq!(reported.reverse(), stored.reverse(), "{flags:#04x}");
+            assert_eq!(
+                reported.transmit_frequency()?,
+                stored.transmit_frequency()?,
+                "{flags:#04x}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_split_takes_no_reverse_and_loses_one() -> TestResult {
+        let mut bytes = APRS_RECORD;
+        bytes[..4].copy_from_slice(&145_000_000_u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&145_300_000_u32.to_le_bytes());
+        bytes[10] = 0x04;
+        let mut split = StoredChannel::from_bytes(&bytes)?;
+        assert_eq!(
+            split.set_reverse(true),
+            Err(ValidationError::SplitHasNoReverse)
+        );
+        split.set_reverse(false)?;
+        assert_eq!(split.to_bytes(), bytes, "nothing changed");
+
+        // Another program can store both. The channel receives and transmits there
+        // as without reverse.
+        bytes[10] = 0x0C;
+        let mut reversed = StoredChannel::from_bytes(&bytes)?;
+        assert_eq!(
+            reversed.set_reverse(true),
+            Err(ValidationError::SplitHasNoReverse),
+            "the radio would not keep it"
+        );
+        assert_eq!(reversed.to_bytes(), bytes, "nothing changed");
+        reversed.keep();
+        split.keep();
+        assert_eq!(reversed.to_bytes(), split.to_bytes(), "as the radio stores");
         Ok(())
     }
 
@@ -1171,6 +1324,13 @@ mod tests {
         );
         assert!(StoredCallsign::new("W1AW/XYZ9").is_err());
         assert!(StoredCallsign::new("W1\rAW").is_err());
+        let area = DstarCallsign::with_module("N0CALL", 'B')?;
+        assert_eq!(StoredCallsign::gateway_cq(area)?.text(), "/N0CALLB");
+        for area in ["W1AW", "DIRECT", "N0CALL 1", "N0CALLAB"] {
+            let result = StoredCallsign::gateway_cq(DstarCallsign::new(area)?);
+            let text = area.to_owned();
+            assert_eq!(result, Err(ValidationError::InvalidCallsignText { text }));
+        }
         assert!(BandCode::new(0xFF).is_err());
         let bad_lockout = StoredChannelFlag::from_bytes([0x05, 0x02, 0x09, 0x00]);
         assert!(bad_lockout.is_err());

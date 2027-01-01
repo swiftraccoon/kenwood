@@ -1,8 +1,8 @@
 //! The QSO log: what a radio sent and received.
 //!
 //! The logs are in the folder `QSO_LOG`. Menu 180 of a TH-D75 and Menu 170 of a
-//! TM-D750 turn them on. A TM-D750 keeps at most 4,000 files; it logs no APRS
-//! packets, and its own position only when it has one.
+//! TM-D750 turn them on. A TM-D750 logs no APRS packets, and its own position
+//! only when it has one.
 
 use std::fmt;
 use std::str::FromStr;
@@ -48,9 +48,9 @@ pub type QsoLog = Table<QsoRow>;
 
 /// A row of the [`QsoLog`].
 ///
-/// The values are those that the user manual of the TH-D75 lists. The spellings
-/// of the TM-D750 are unverified. Columns whose form is not known are plain
-/// text.
+/// The values are those that the user manuals of both radios list. The
+/// spellings of the TM-D750 are unverified. Columns whose form is not known are
+/// plain text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QsoRow {
     /// `TX/RX`.
@@ -207,13 +207,17 @@ spellings! {
 
 spellings! {
     /// The column `Mode`.
-    pub enum QsoMode: "`DV`, `FM` or `FM-N`" {
+    ///
+    /// Narrow FM is `FM-N` in the user manual of the TH-D75 and `NFM` in that of
+    /// the TM-D750. Which of them a TM-D750 writes is unverified, so both are
+    /// read, and a new cell gets `FM-N`.
+    pub enum QsoMode: "`DV`, `FM`, `FM-N` or `NFM`" {
         /// `DV`: D-STAR voice.
         Dv = "DV",
         /// `FM`.
         Fm = "FM",
-        /// `FM-N`: narrow FM.
-        FmNarrow = "FM-N",
+        /// `FM-N` or `NFM`: narrow FM.
+        FmNarrow = "FM-N" | "NFM",
     }
 }
 

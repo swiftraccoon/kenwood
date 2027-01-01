@@ -35,6 +35,43 @@ async fn a_break_while_writing_leaves_the_way_back() -> TestResult {
     Ok(())
 }
 
+/// In programming mode its transmitter would stay on.
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_transmits_is_neither_read_nor_written() -> TestResult {
+    let folder = Folder::new()?;
+    let backup = folder.file("before.d750");
+    let mut radio = fresh()?;
+    let before = memory(&radio);
+    set_fault(&radio, Fault::Transmits);
+    let error = failed(radio.change_settings(&backup, two_pages()?).await)?;
+    assert_eq!(
+        error.to_string(),
+        "the radio goes on transmitting, so programming mode was not begun; nothing was changed; \
+         end the transmission and try again"
+    );
+    assert_eq!(error.written(), Written::Nothing);
+    assert!(!error.needs_power_cycle(), "it takes commands");
+    let heard = heard(&radio);
+    assert!(!was_programmed(&radio), "{heard:?}");
+    assert!(!heard.contains(&"RX".to_owned()), "it is not ours to end");
+    assert!(memory(&radio) == before, "nothing has changed");
+    assert_eq!(folder.files()?, 0, "nothing was read for a backup");
+
+    let by_command = [Setting::VoxGain.to(7)?];
+    let error = failed(radio.change_settings(&backup, by_command).await)?;
+    assert_eq!(
+        error.to_string(),
+        "VG answered N: the radio transmits, scans, does not show the band, or is in a mode that \
+         does not have this; nothing was changed"
+    );
+    assert_eq!(error.written(), Written::Nothing);
+
+    radio.host().machine().fault = None;
+    let report = radio.change_settings(&backup, two_pages()?).await?;
+    assert_eq!(report.changed().len(), 2, "{report}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn memory_that_changed_in_the_meantime_is_left_alone() -> TestResult {
     let folder = Folder::new()?;
@@ -92,27 +129,41 @@ async fn a_change_that_the_radio_does_not_keep_is_an_error() -> TestResult {
     Ok(())
 }
 
-/// The request for a page arrives as another one, which overwrites it.
+/// The request for a page arrives as another one, which overwrites it. A stop
+/// at that moment does not hide it.
 #[tokio::test(start_paused = true)]
 async fn a_call_that_only_reads_says_what_it_may_have_changed() -> TestResult {
     let plan = factory()?.plan(two_pages()?)?;
     let page = plan.replacements().first().ok_or("two pages")?.page();
-    let mut radio = fresh()?;
-    let before = memory(&radio);
-    set_fault(&radio, Fault::FillsOnRead(page));
-    let error = failed(radio.read_settings().await)?;
-    assert!(memory(&radio) != before, "the bytes of the page are lost");
-    assert_eq!(
-        error.to_string(),
-        format!(
-            "a request was damaged on its way inside the radio, which may have changed its memory \
-             in the wrong place (address {}, len {}); restore a backup to put it right",
-            page.address().as_u32(),
-            page.len()
-        )
-    );
-    assert_eq!(error.written(), Written::Partly);
-    assert!(!error.needs_power_cycle(), "the session ended in order");
+    for is_stopped in [false, true] {
+        let mut radio = fresh()?;
+        let before = memory(&radio);
+        set_fault(&radio, Fault::FillsOnRead(page));
+        let (stop, computer) = (radio.stop_handle(), radio.host().clone());
+        let ctrl_c = async move {
+            if is_stopped {
+                while computer.machine().fault.is_some() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                stop.stop();
+            }
+        };
+        let (read, ()) = tokio::join!(radio.read_settings(), ctrl_c);
+        let error = failed(read)?;
+        assert!(memory(&radio) != before, "the bytes of the page are lost");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "a request was damaged on its way inside the radio, which may have changed its \
+                 memory in the wrong place (address {}, len {}); restore a backup to put it right",
+                page.address().as_u32(),
+                page.len()
+            ),
+            "stopped: {is_stopped}"
+        );
+        assert_eq!(error.written(), Written::Partly);
+        assert!(!error.needs_power_cycle(), "the session ended in order");
+    }
     Ok(())
 }
 

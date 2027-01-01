@@ -171,6 +171,36 @@ fn new_takes_dtmf_digits_and_names_that_fit() {
 }
 
 #[test]
+fn a_query_has_two_digits_for_each_character() -> TestResult {
+    for (callsign, code) in [
+        ("W1AW", "0791102191#"),
+        ("w1aw", "0791102191#"),
+        ("ABCDEF", "07212223313233#"),
+        ("GHIJKL", "07414243515253#"),
+        ("MNOPQR", "07616263711172#"),
+        ("STUVWX", "07738182839192#"),
+        ("YZ0123", "07931200102030#"),
+        ("456789", "07405060708090#"),
+        ("A", "0721#"),
+    ] {
+        let query = DtmfMemoryEntry::query_by_call(callsign)?;
+        assert_eq!(query.code(), code, "{callsign}");
+        assert_eq!(query.name().to_string(), callsign.to_ascii_uppercase());
+    }
+    for callsign in ["", "W1AW-L", "W1AW/P", "W1 AW", "N0CALL9", "Ä1AW"] {
+        let refused = DtmfMemoryError::InvalidCallsign {
+            callsign: callsign.to_ascii_uppercase(),
+        };
+        assert_eq!(
+            DtmfMemoryEntry::query_by_call(callsign),
+            Err(refused),
+            "{callsign}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn stored_fields_must_be_zero_filled_text_of_their_character_set() -> TestResult {
     let named = DtmfMemoryEntry::new("AB", "12")?;
     let (good_name, good_code) = (*named.name_bytes(), *named.code_bytes());

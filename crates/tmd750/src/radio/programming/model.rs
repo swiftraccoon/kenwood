@@ -168,6 +168,7 @@ impl Model {
             b"ID\r" => &b"ID TM-D750\r"[..],
             b"FV\r" => b"FV 1.03\r",
             b"TY\r" => b"TY K,2,1\r",
+            b"SQ 0\r" | b"SQ 0,7\r" => b"SQ 0,7\r",
             ENTER => {
                 self.state = State::Request;
                 self.active = at;

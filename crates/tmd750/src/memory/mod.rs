@@ -39,9 +39,8 @@
 //! | restoring a saved configuration | [`TmD750::restore`], [`restore::RestorePlan`] |
 //! | changes in a `.d750` file | [`Configuration::store`] |
 //! | lists as files of the microSD card | [`card`] |
-//! | the settings once more, by the names that Kenwood's program has for them and with fewer checks | [`menu_field`], [`Configuration::field`], [`Configuration::set_field`], [`TextSetting`], [`MenuUpdatePlan`] |
+//! | the settings once more, by the names that Kenwood's program has for them and with fewer checks | [`menu_field`], [`Configuration::field`], [`Configuration::set_field`] |
 //!
-//! [`MenuUpdatePlan`]: crate::radio::menu::MenuUpdatePlan
 //! [`TmD750::change_memory`]: crate::TmD750::change_memory
 //! [`TmD750::read_memory`]: crate::TmD750::read_memory
 //! [`TmD750::restore`]: crate::TmD750::restore
@@ -61,9 +60,6 @@ pub use menu_fields::{
     MCP_D750_MENU_FIELDS, MCP_D750_SCHEMA_VERSION, MCP_D750_SOURCE_SHA256, MenuField, MenuFieldId,
     menu_field,
 };
-pub use menu_patch::MenuValueError;
-pub(crate) use menu_policy::is_gateway_callsign_text;
-pub use menu_policy::{MenuWritePolicy, MenuWritePolicyError};
 pub(crate) use my_callsigns::{
     MY_CALLSIGN_ENTRY_SIZE, MY_CALLSIGN_LIST_ADDRESS, MY_CALLSIGN_SELECTION_ADDRESS,
 };
@@ -73,7 +69,6 @@ pub use schema::{FieldDescriptor, PatchPlanner, PatchSet};
 pub use startup_picture::{StartupPicture, StartupPictureError};
 pub use stored_text::{StoredText, StoredTextError};
 pub(crate) use stored_text::{decode_lossy, encode_text};
-pub use text::{TextError, TextMetadata, TextPreview, TextSetting};
 
 mod access_point;
 mod aprs_list;
@@ -90,8 +85,6 @@ pub mod dtmf;
 pub mod gateway_destination;
 mod history;
 mod menu_fields;
-mod menu_patch;
-mod menu_policy;
 pub mod mic_e;
 mod my_callsigns;
 pub(crate) mod part;
@@ -103,7 +96,6 @@ pub mod rx_history;
 mod schema;
 mod startup_picture;
 mod stored_text;
-mod text;
 pub mod tx_history;
 #[cfg(test)]
 mod unchanged_tests;

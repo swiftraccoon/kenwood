@@ -48,6 +48,31 @@ impl Band {
             Self::B => matches!(frequency.as_hz(), 108_000_000..524_000_000),
         }
     }
+
+    /// Whether the band transmits on `frequency`.
+    ///
+    /// ```
+    /// use kenwood_tmd750::types::{Band, Frequency};
+    ///
+    /// let calling = Frequency::from_mhz_str("146.520")?;
+    /// assert!(Band::A.transmits(calling));
+    /// let weather = Frequency::from_mhz_str("162.550")?;
+    /// assert!(!Band::A.transmits(weather));
+    /// # Ok::<(), kenwood_tmd750::error::ValidationError>(())
+    /// ```
+    ///
+    /// Both bands of a TM-D750A transmit from 144 to 148 MHz, 222 to 225 MHz and
+    /// 430 to 450 MHz, but not on the last frequency of each range. This is about
+    /// the frequency on which the radio transmits, which is not the received one
+    /// with a shift or reverse
+    /// ([`transmit_frequency`](crate::types::CatChannelRecord::transmit_frequency)).
+    #[must_use]
+    pub const fn transmits(self, frequency: Frequency) -> bool {
+        matches!(
+            frequency.as_hz(),
+            144_000_000..148_000_000 | 222_000_000..225_000_000 | 430_000_000..450_000_000
+        )
+    }
 }
 
 impl fmt::Display for Band {
@@ -181,6 +206,12 @@ impl From<SelectableMode> for OperatingMode {
 /// It still takes a new volume, steps band B, and transmits on band B. This was
 /// tried with firmware 1.02 and 1.03 in an emulator.
 ///
+/// A radio that starts with band B alone on the display
+/// ([`BandDisplay::Single`]) reports Terminal Mode and refuses the same
+/// changes, but is no modem: it takes commands at each port. It becomes one at
+/// the next start with band A on the display.
+///
+/// [`BandDisplay::Single`]: crate::types::BandDisplay::Single
 /// [`ProtocolError::NotAvailable`]: crate::error::ProtocolError::NotAvailable
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DvGatewayMode {
@@ -274,6 +305,24 @@ mod tests {
             assert_eq!(on_both(hz)?, (false, true), "{hz}");
         }
         assert_eq!(on_both(Frequency::MAX_HZ)?, (false, false), "524 MHz");
+        Ok(())
+    }
+
+    #[test]
+    fn both_bands_transmit_in_the_amateur_bands_up_to_their_last_hertz() -> TestResult {
+        for band in [Band::A, Band::B] {
+            let transmits = |hz| Frequency::new(hz).map(|frequency| band.transmits(frequency));
+            for (first, end) in [
+                (144_000_000, 148_000_000),
+                (222_000_000, 225_000_000),
+                (430_000_000, 450_000_000),
+            ] {
+                assert!(!transmits(first - 1)?, "band {band} before {first}");
+                assert!(transmits(first)?, "band {band} on {first}");
+                assert!(transmits(end - 1)?, "band {band} before {end}");
+                assert!(!transmits(end)?, "band {band} on {end}");
+            }
+        }
         Ok(())
     }
 

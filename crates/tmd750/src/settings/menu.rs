@@ -70,7 +70,8 @@ pub enum MenuAccess {
     /// Through one or more [`Setting`]s, and for the rest of the menu through
     /// this item of the library, named by its path in the crate.
     SettingsAndLibrary(&'static str),
-    /// Through this item of the library, named by its path in the crate.
+    /// Through this item of the library, named by its path in the crate. Two of
+    /// them have ` or ` in between.
     Library(&'static str),
     /// Only at the radio itself.
     RadioOnly,
@@ -94,6 +95,9 @@ macro_rules! access {
     ((settings and $item:literal)) => {
         MenuAccess::SettingsAndLibrary($item)
     };
+    (($item:literal or $other:literal)) => {
+        MenuAccess::Library(concat!($item, " or ", $other))
+    };
     ($item:literal) => {
         MenuAccess::Library($item)
     };
@@ -108,6 +112,9 @@ macro_rules! access_text {
     };
     ((settings and $item:literal)) => {
         concat!("[`Setting`] and ", access_text!($item))
+    };
+    (($item:literal or $other:literal)) => {
+        concat!(access_text!($item), " or ", access_text!($other))
     };
     ($item:literal) => {
         concat!("[`", $item, "`](crate::", $item, ")")
@@ -360,8 +367,8 @@ menus! {
         "61A" "Auto Reply";
     }
     Digital "Digital Squelch" {
-        "620" "Select Type" => "Radio::set_channel_record";
-        "621" "Digital Code" => "Radio::set_channel_record";
+        "620" "Select Type" => ("Radio::set_channel_record" or "memory::dr::DrSquelch");
+        "621" "Digital Code" => ("Radio::set_channel_record" or "memory::dr::DrSquelch");
     }
     Digital "GPS Data TX" {
         "630" "GPS Info. in Frame";
@@ -413,14 +420,14 @@ menus! {
         "711" "Access Point List" => "memory::AccessPointList";
     }
     SdCard "Export" {
-        "800" "Config Data" => "file::D750File";
+        "800" "Config Data" => "TmD750::back_up_for_card";
         "801" "Config Data + V.Msg" => radio;
         "802" "Repeater List Only" => "memory::repeater_list::RepeaterList::to_repeater_list";
         "803" "Callsign List Only" => "memory::callsign_list::CallsignList::to_card";
         "804" "Hotspot List Only" => "memory::repeater_list::RepeaterList::to_hotspot_list";
     }
     SdCard "Import" {
-        "810" "Config Data" => "memory::restore::RestorePlan";
+        "810" "Config Data" => "TmD750::restore";
         "811" "Config Data + V.Msg" => radio;
         "812" "Repeater List Only" => "memory::Configuration::import_repeaters";
         "813" "Callsign List Only" => "memory::Configuration::import_callsigns";
@@ -527,12 +534,16 @@ menus! {
 }
 
 impl Menu {
-    /// The menu with this number, such as `921` or `50A`.
+    /// The menu with this number, such as `921`, `50A` or `Menu 921`.
     ///
     /// # Errors
     ///
     /// Returns [`UnknownMenu`] for a number the radio's menu does not have.
     pub fn new(number: &str) -> Result<Self, UnknownMenu> {
+        let number = match number.trim().split_at_checked(4) {
+            Some((word, number)) if word.eq_ignore_ascii_case("menu") => number,
+            _ => number,
+        };
         Self::ALL
             .iter()
             .copied()
@@ -678,6 +689,7 @@ mod tests {
     #[test]
     fn a_menu_is_found_by_its_number() -> Result<(), UnknownMenu> {
         assert_eq!(Menu::new(" 50a ")?.title(), "APRS Lock");
+        assert_eq!(Menu::new(" menu 50A")?, Menu::new("50A")?);
         assert_eq!("921".parse::<Menu>()?.to_string(), "Menu 921 Beep Volume");
         for unknown in ["", "9", "998", "92l", "Beep Volume"] {
             assert_eq!(Menu::new(unknown), Err(UnknownMenu(())), "{unknown:?}");

@@ -23,7 +23,7 @@ use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort};
 use kenwood_tmd750::types::{
     CatMemoryChannelRecord, DstarSlot, MemoryChannelAddress, StoredChannel,
 };
-use kenwood_tmd750::{Channels, Configuration, MemoryPart, Profile, Radio};
+use kenwood_tmd750::{Channels, Configuration, MemoryPart, Profile, Radio, Setting};
 use kenwood_transport::Transport;
 
 use crate::checks::commands::BANDS;
@@ -75,7 +75,6 @@ pub(crate) async fn readings<T: Transport>(radio: &mut Radio<T>) -> Result<Vec<R
         get_serial_information(),
         get_power_status(),
         get_am_high_cut(),
-        get_band_control(),
         get_band_display(),
         get_backlight_control(),
         get_my_position_selection(),
@@ -93,6 +92,13 @@ pub(crate) async fn readings<T: Transport>(radio: &mut Radio<T>) -> Result<Vec<R
         get_bluetooth(),
         get_memory_channel(MemoryChannelAddress::regular(0)?),
     );
+    // As PTT band the radio names the band of its last transmission until it
+    // starts again, and that can have been a beacon.
+    let roles = radio.get_band_control().await?;
+    readings.push(Reading {
+        command: "the control band".to_owned(),
+        value: roles.control.to_string(),
+    });
     Ok(readings)
 }
 
@@ -129,7 +135,8 @@ async fn the_memory_is_read() -> TestResult {
     let mut findings = Findings::default();
     let mut tm_d750 = connected()?;
     let memory = tm_d750.read_memory(&regions_with(&MemoryPart::ALL)).await?;
-    every_list_is_readable(&memory, &mut findings)?;
+    findings.holds(memory.parts() == MemoryPart::ALL, "a part is missing");
+    everything_is_known("the radio", &memory, &mut findings)?;
 
     let mut radio = tm_d750.connect().await?;
     let settings = Settings::new(memory.clone())?;
@@ -149,40 +156,69 @@ async fn the_memory_is_read() -> TestResult {
     findings.conclude()
 }
 
-/// Read each list. An entry that cannot be read is a difference.
-fn every_list_is_readable(memory: &Configuration, findings: &mut Findings) -> TestResult {
+/// Every setting in `memory` has a value that the library knows, and every list
+/// in it can be read, with all its entries. `name` says whose memory it is.
+pub(crate) fn everything_is_known(
+    name: &str,
+    memory: &Configuration,
+    findings: &mut Findings,
+) -> TestResult {
+    let settings = Settings::new(memory.clone())?;
+    for setting in Setting::ALL.iter().copied() {
+        for profile in Profile::ALL {
+            let is_known = settings.get_in(setting, profile).is_recognized();
+            let what = format!("{name}: {setting} in {profile} has an unknown value");
+            findings.holds(is_known, what);
+        }
+    }
+
     macro_rules! readable {
         ($($list:ident($($argument:expr)?)),+ $(,)?) => { $(
             let list = $list::read(memory $(, $argument)?)?;
             for entry in list.unreadable() {
-                findings.holds(false, format!("{}: {entry}", stringify!($list)));
+                let list = stringify!($list);
+                findings.holds(false, format!("{name}: {list}: {entry}"));
             }
         )+ };
     }
     readable!(
-        AccessPointList(),
-        AprsMessages(),
-        AprsStations(),
         CallsignList(),
         DtmfMemories(),
         MicETypeCodeTables(),
-        PositionMemory(),
         RepeaterList(RepeaterListKind::Repeater),
         RepeaterList(RepeaterListKind::Hotspot),
         VoiceMessages(),
     );
-    let _devices = PairedDeviceList::read(memory)?;
+    let _channels = Channels::read(memory)?;
     let _names = RepeaterNames::read(memory)?;
-    let _received = RxHistory::read(memory)?;
-    let _sent = TxHistory::read(memory)?;
-    let _linked = LinkHistory::read(memory)?;
     for profile in Profile::ALL {
         readable!(MyCallsignList(profile));
         let _destinations = GatewayDestinations::read(memory, profile)?;
         let _vfo = VfoMemory::read(memory, profile)?;
-        let _picture = StartupPicture::read(memory, profile)?;
         for band in BANDS {
             let _repeater = DrSelection::read(memory, profile, band)?;
+        }
+    }
+    for part in memory.parts() {
+        match part {
+            MemoryPart::AccessPoints => {
+                readable!(AccessPointList());
+            }
+            MemoryPart::PairedDevices => {
+                let _devices = PairedDeviceList::read(memory)?;
+            }
+            MemoryPart::PositionMemory => {
+                readable!(PositionMemory());
+            }
+            MemoryPart::StartupPicture(profile) => {
+                let _picture = StartupPicture::read(memory, profile)?;
+            }
+            MemoryPart::ReceivedLists => {
+                readable!(AprsMessages(), AprsStations());
+                let _received = RxHistory::read(memory)?;
+                let _sent = TxHistory::read(memory)?;
+                let _linked = LinkHistory::read(memory)?;
+            }
         }
     }
     Ok(())

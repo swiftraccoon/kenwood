@@ -5,13 +5,18 @@
 //!
 //! ```text
 //! /// What the setting does, for the documentation and `Setting::description`.
-//! Variant "Label" FIELD => "menu" kind(rule) default "value" needs gate for "value";
+//! #[doc(alias = "Other Name")]
+//! Variant "Label" FIELD
+//!     => "menu" kind(rule) default "value" needs gate for "value" kept by_restore;
 //! ```
 //!
-//! `FIELD` names a field of the generated registry, `(own FIELD)` one of
-//! [`own`]. The menu is `none` for a setting without a number. The default is a
-//! list in parentheses, from PM Off to PM5, where the profiles differ. The gate
-//! `allow_shell_commands` names no value.
+//! An alias, of which most settings have none, is another name of the setting
+//! in the manual. `FIELD` names a field of the generated registry,
+//! `(own FIELD)` one of [`own`]. The menu is `none` for a setting without a
+//! number. The default is a list in parentheses, from PM Off to PM5, where the
+//! profiles differ. The gate `allow_shell_commands` names no value.
+//! `kept by_restore` marks a setting that
+//! [`TmD750::restore`](crate::TmD750::restore) leaves as it is in the radio.
 
 use kenwood_schema::CodecSpec;
 
@@ -41,6 +46,8 @@ pub(super) struct Spec {
     /// What a new radio holds in each profile.
     pub(super) defaults: Option<[&'static str; Profile::ALL.len()]>,
     pub(super) gate: Option<Gate>,
+    /// Whether a restore leaves it as it is in the radio.
+    pub(super) kept: bool,
     pub(super) kind: Kind,
 }
 
@@ -148,6 +155,14 @@ mod own {
         CodecSpec::Byte { min: 0, max: 1 },
     );
     pub(super) const MUTE: FieldDescriptor = per_profile("radio.Mute", 0x5_1406, CodecSpec::Bool);
+
+    /// Which of the two bands has a role.
+    const fn band(name: &'static str, base: u32) -> FieldDescriptor {
+        per_profile(name, base, CodecSpec::Byte { min: 0, max: 1 })
+    }
+
+    pub(super) const CONTROL_BAND: FieldDescriptor = band("radio.ControlBand", 0x5_0195);
+    pub(super) const PTT_BAND: FieldDescriptor = band("radio.PttBand", 0x5_140A);
 
     /// What a key of the microphone does. The registry has this byte, too, but
     /// without the last function.
@@ -456,6 +471,24 @@ macro_rules! gate_text {
     };
 }
 
+macro_rules! kept {
+    (()) => {
+        false
+    };
+    ((by_restore)) => {
+        true
+    };
+}
+
+macro_rules! kept_text {
+    (()) => {
+        ""
+    };
+    ((by_restore)) => {
+        " [`TmD750::restore`](crate::TmD750::restore) leaves it as it is in the radio."
+    };
+}
+
 macro_rules! about {
     (($($line:literal)+)) => {
         concat!($($line),+)
@@ -469,19 +502,19 @@ macro_rules! about {
 macro_rules! settings {
     ($([$section:ident] $(
         $(#[doc = $about:literal])+
-        $($name:ident $label:literal $field:tt),+
+        $($(#[doc(alias = $alias:literal)])* $name:ident $label:literal $field:tt),+
         => $menu:tt $kind:ident $(($($rule:tt)*))? $(default $default:tt)?
-        $(needs $permission:ident $(for $($gated:literal)+)?)?;
+        $(needs $permission:ident $(for $($gated:literal)+)?)? $(kept $kept:ident)?;
     )+)+) => {
         settings! { @ $($(
             $section ($($about)+) $menu ($kind $(($($rule)*))?)
-            ($($default)?) ($($permission $($($gated)+)?)?)
-            $($name $label $field),+;
+            ($($default)?) ($($permission $($($gated)+)?)?) ($($kept)?)
+            $($($alias)* $name $label $field),+;
         )+)+ }
     };
     (@ $(
-        $section:ident $about:tt $menu:tt $kind:tt $default:tt $gate:tt
-        $($name:ident $label:literal $field:tt),+;
+        $section:ident $about:tt $menu:tt $kind:tt $default:tt $gate:tt $kept:tt
+        $($($alias:literal)* $name:ident $label:literal $field:tt),+;
     )+) => {
         /// One setting of the radio.
         ///
@@ -494,7 +527,9 @@ macro_rules! settings {
                 #[doc = concat!(
                     about!($about), "\n\n", menu_text!($menu $label), " Accepts ",
                     accepted_text!($kind), ".", default_text!($default), gate_text!($kind $gate),
+                    kept_text!($kept),
                 )]
+                $(#[doc(alias = $alias)])*
                 $name,
             )+)+
         }
@@ -514,6 +549,7 @@ macro_rules! settings {
                         description: about!($about).trim_ascii(),
                         defaults: defaults!($default),
                         gate: gate!($gate),
+                        kept: kept!($kept),
                         kind: kind!($kind $field),
                     } },)+)+
                 }
@@ -531,7 +567,10 @@ settings! {
         => "101" choice(BEAT_SHIFT_TYPES) default "Type 1";
 
     /// Opens the band's squelch when the S-meter reaches the squelch level,
-    /// instead of by the noise. This helps in noisy places.
+    /// instead of by the noise. This helps in noisy places. With firmware 1.02 and
+    /// 1.03, squelch level 0 is open, and 1, 4, 7, 11, 15, 19, 23, 27 and 31 are
+    /// the lowest levels that need 1, 2 and so on up to 9 on the S-meter. These
+    /// levels were not tried on a radio.
     SMeterSquelchA "S-Meter Squelch A Band" RADIO_SMETER_SQUELCH_ABAND,
     SMeterSquelchB "S-Meter Squelch B Band" RADIO_SMETER_SQUELCH_BBAND
         => "103" switch default "Off";
@@ -564,7 +603,8 @@ settings! {
     /// the control band while this is on. With band B as the control band, the
     /// radio can miss a command that transmits, turns on APRS mode or erases a
     /// channel, and then it answers nothing until it is switched off and on. One
-    /// that switches the attenuator of band B can do that with either band.
+    /// that switches the attenuator of band B can do that with either band. In DV
+    /// Data Mode the radio stops taking data for band B after some calls.
     WxAlert "WX Alert" RADIO_WX_ALERT
         => "107" switch default "Off";
 
@@ -596,9 +636,29 @@ settings! {
     BandBShowUhf "Band B UHF" (own BAND_B_UHF)
         => none switch default "On";
 
-    /// Blocks every transmission: PTT, VOX, the DATA connector and beacons.
+    /// The band that the panel tunes and sets, which the manual calls operating
+    /// band. With one band on the display, it is the one shown, and has to be the
+    /// PTT band as well. At the radio: BAND SEL of a band, which makes it the PTT
+    /// band as well, or a PF key with the function CTRL, such as PF2 of a new
+    /// radio.
+    ControlBand "Control Band" (own CONTROL_BAND)
+        => none choice(BANDS) default "A Band";
+
+    /// The band on which the radio transmits when someone presses PTT, which the
+    /// manual calls transmitting band. With one band on the display, it has to be
+    /// the one shown. In Direct Mode and Terminal Mode (Menu 650), PTT makes a call
+    /// over the internet on band A only. On band B it transmits over the air as
+    /// usual. At the radio: BAND SEL of a band, which makes it the control band as
+    /// well. The command that reads this names the band of the last transmission,
+    /// also when that was a beacon or another packet on the other band. Programming
+    /// mode reads the right one.
+    PttBand "PTT Band" (own PTT_BAND)
+        => none choice(BANDS) default "A Band";
+
+    /// Blocks every transmission: PTT, VOX, the DATA connector, beacons and other
+    /// packets, D-STAR data, and the commands of a program.
     TxInhibit "TX Inhibit" RADIO_TX_INHIBIT
-        => "110" switch default "Off" needs allow_transmit for "Off";
+        => "110" switch default "Off" needs allow_transmit for "Off" kept by_restore;
 
     /// Ends a transmission that lasts longer than this. It cannot be turned
     /// off.
@@ -641,14 +701,14 @@ settings! {
     /// busy. The channel Pri has to be stored first, with a frequency that band B
     /// receives. The radio does not scan it while only band A is shown, or while
     /// band A and Pri are both in DV or DR mode. It cannot be on together with WX
-    /// Alert. While the radio stays on Pri, band B is the control band, and nearly
-    /// every command that changes something is refused. If the radio starts again
-    /// then, as it does after programming mode, band B loses its frequency. At all
-    /// other times a program should make band A the control band. With band B as
-    /// the control band, the radio can miss a command that transmits, turns on APRS
-    /// mode or erases a channel, and then it answers nothing until it is switched
-    /// off and on. One that switches the attenuator of band B can do that with
-    /// either band.
+    /// Alert. Turn it off for DV Data Mode. While the radio stays on Pri, band B is
+    /// the control band, and nearly every command that changes something is
+    /// refused. If the radio starts again then, as it does after programming mode,
+    /// band B loses its frequency. At all other times a program should make band A
+    /// the control band. With band B as the control band, the radio can miss a
+    /// command that transmits, turns on APRS mode or erases a channel, and then it
+    /// answers nothing until it is switched off and on. One that switches the
+    /// attenuator of band B can do that with either band.
     PriorityScan "Priority Scan" RADIO_PRIORITY_SCAN
         => "134" switch default "Off";
 
@@ -678,8 +738,10 @@ settings! {
     AutoWeatherScan "Auto Weather Scan" RADIO_AUTO_WEATHER_SCAN
         => "137" choice(WEATHER_SCAN_TIMES) default "Off";
 
-    /// Selects the repeater shift that belongs to the frequency tuned in VFO
-    /// mode. It does nothing while reverse is on.
+    /// Selects the repeater shift that belongs to the frequency tuned in VFO mode.
+    /// The radio then uses the offset that the band has (Menu 140). The manual says
+    /// that this turns the tone on, too. It does not when a command tunes the band,
+    /// so a program sets the tone itself. It does nothing while reverse is on.
     AutoOffset "Auto Offset" RADIO_AUTO_OFFSET
         => "141" switch default "On";
 
@@ -692,12 +754,13 @@ settings! {
     /// radio into a repeater. Only on the TM-D750A.
     RepeaterMode "Repeater Mode" RADIO_REPEATER_MODE
         => "143" choice(REPEATER_MODES) default "Cross Band"
-        needs allow_transmit for "Cross Band" "Locked TX:A Band" "Locked TX:B Band";
+        needs allow_transmit for "Cross Band" "Locked TX:A Band" "Locked TX:B Band"
+        kept by_restore;
 
     /// Keeps a repeater transmitting for about half a second after the received
     /// signal ends. Only on the TM-D750A.
     RepeaterTxHold "Repeater TX Hold" RADIO_REPEATER_TX_HOLD
-        => "144" switch default "Off" needs allow_transmit for "On";
+        => "144" switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// The callsign that a repeater sends in Morse code to identify itself, when
     /// Menu 146 is On (Morse). Only on the TM-D750A.
@@ -708,14 +771,14 @@ settings! {
     /// Morse code, or with the voice message of Menu 313. Only on the TM-D750A.
     RepeaterIdTx "Repeater ID TX" RADIO_REPEATER_ID_TX
         => "146" choice(REPEATER_ID_MODES) default "Off"
-        needs allow_transmit for "On (Morse)" "On (Voice)";
+        needs allow_transmit for "On (Morse)" "On (Voice)" kept by_restore;
 
     /// Transmits when a sound arrives, without PTT. On (AF) listens to the
     /// microphone and USB audio, On (Data) to USB audio and the DATA connector.
     /// Any sound keys the radio, so connect a headset first.
     Vox "VOX" RADIO_VOX
         => "150" choice(VOX_MODES) default "Off"
-        needs allow_transmit for "On (AF)" "On (Data)";
+        needs allow_transmit for "On (AF)" "On (Data)" kept by_restore;
 
     /// How easily a sound starts a VOX transmission: 9 reacts to a quiet voice,
     /// 0 to nothing.
@@ -728,7 +791,7 @@ settings! {
 
     /// Lets VOX transmit while the band is receiving a signal.
     VoxTxOnBusy "VOX TX on Busy" RADIO_VOX_TX_ON_BUSY
-        => "153" switch default "Off" needs allow_transmit for "On";
+        => "153" switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// How fast a stored DTMF code is sent. A smaller value is faster.
     DtmfEncodeSpeed "DTMF Encode Speed" RADIO_DTMF_SPEED
@@ -793,12 +856,12 @@ settings! {
     /// the radio starts again, as it does after programming mode. A change made in
     /// programming mode stays. PM Off has no such choice.
     PmAutoStore "Auto PM Store" PM_PM_AUTO_STORE
-        => "240" switch default "On";
+        => "240" switch default "On" kept by_restore;
 
     /// The programmable memory (PM) profile in use. Each profile holds its own
     /// copy of most settings. At the radio: PM.
     ActiveProfile "Active Profile" PM_PM_SELECT
-        => none choice(PROFILES) default "PM Off";
+        => none choice(PROFILES) default "PM Off" kept by_restore;
 
     /// The name the radio shows for profile PM1.
     Profile1Name "PM1 Name" PM_PM_NAME_1
@@ -837,12 +900,12 @@ settings! {
         => "311" switch default "On";
 
     /// The voice message sent as the automatic reply to a D-STAR call when Menu
-    /// 61A is On (Voice).
+    /// 61A is On (Voice). It has to be recorded at the radio first (Menu 310).
     VoiceMessageDigitalAutoReply "Digital Auto Reply Voice Message" RADIO_DIGITAL_AUTO_REPLY
-        => "312" choice(DIGITAL_AUTO_REPLIES) default "Off";
+        => "312" choice(DIGITAL_AUTO_REPLIES) default "Off" kept by_restore;
 
     /// The voice message that identifies the repeater when Menu 146 is On (Voice).
-    /// Only on the TM-D750A.
+    /// It has to be recorded at the radio first (Menu 310). Only on the TM-D750A.
     RepeaterIdVoice "Repeater ID Voice" RADIO_REPEATER_ID_VOICE
         => "313" choice(VOICE_MESSAGES) default "Voice Message 1";
 
@@ -929,7 +992,7 @@ settings! {
     /// Sends the sentences of the built-in GPS receiver to a computer, through
     /// the port of Menu 982.
     GpsPcOutput "GPS PC Output" GPS_PC_OUTPUT
-        => "403" switch default "Off";
+        => "403" switch default "Off" kept by_restore;
 
     /// Which satellites the sentences for a computer or the microSD card report.
     GpsSatelliteInfoOutput "GPS Satellite Info Output" GPS_SAT_INFO_OUTPUT
@@ -988,18 +1051,18 @@ settings! {
 
     /// The speed of the GPS port. An NMEA receiver uses 4800 bps.
     GpsPortBaudRate "GPS Port Baud Rate" GPS_GPS_PORT_BAUD_RATE
-        => "420" choice(GPS_PORT_SPEEDS) default "4800 bps";
+        => "420" choice(GPS_PORT_SPEEDS) default "4800 bps" kept by_restore;
 
     /// What is connected to the GPS port: a GPS receiver, or a weather station of
     /// the named maker. The position of a GPS receiver is used only while the
     /// built-in GPS (Menu 400) is off.
     GpsPortInput "GPS Port Input" GPS_GPS_PORT_INPUT
-        => "421" choice(GPS_PORT_INPUTS) default "Off";
+        => "421" choice(GPS_PORT_INPUTS) default "Off" kept by_restore;
 
     /// What the GPS port sends: received stations as waypoints, or differential
     /// GPS corrections.
     GpsPortOutput "GPS Port Output" GPS_GPS_PORT_OUTPUT
-        => "422" choice(GPS_PORT_OUTPUTS) default "Off";
+        => "422" choice(GPS_PORT_OUTPUTS) default "Off" kept by_restore;
 
     [Aprs]
 
@@ -1091,21 +1154,23 @@ settings! {
     /// Mode. At the radio the APRS key changes the mode. The radio's menu does not
     /// show it.
     TncMode "TNC Mode" (own TNC_MODE)
-        => none choice(TNC_MODES) default "Off" needs allow_transmit for "APRS" "KISS";
+        => none choice(TNC_MODES) default "Off" needs allow_transmit for "APRS" "KISS"
+        kept by_restore;
 
     /// The packet speed of the built-in TNC. It has to match the APRS network.
     AprsDataSpeed "APRS Data Speed" APRS_TNC_DATA_SPEED
-        => "505" choice(DATA_SPEEDS) default "1200 bps";
+        => "505" choice(DATA_SPEEDS) default "1200 bps" kept by_restore;
 
     /// The band that receives and sends APRS packets.
     AprsDataBand "APRS Data Band" APRS_TNC_DATA_BAND
-        => "506" choice(BANDS) default "A Band";
+        => "506" choice(BANDS) default "A Band" kept by_restore;
 
     /// Tunes the data band to the stored APRS channel when APRS is turned on with
     /// the key at the radio. Turning APRS on by command leaves the frequency as it
     /// is.
+    #[doc(alias = "Automatic Frequency Settings")]
     AprsAutoChannel "APRS Auto Channel Setting" APRS_AUTO_CH_SETTING
-        => "507" switch default "Off";
+        => "507" switch default "Off" kept by_restore;
 
     /// What makes the built-in TNC wait before it transmits: any signal on the
     /// data band, packet data at its own speed, or nothing.
@@ -1126,7 +1191,7 @@ settings! {
     /// Keeps PTT from transmitting on the data band while APRS is on. The radio
     /// then also refuses the command to transmit.
     AprsLockPtt "APRS Lock PTT" APRS_PTT
-        => "50A" switch default "Off";
+        => "50A" switch default "Off" kept by_restore;
 
     /// Keeps the APRS key from ending APRS mode. The radio then also refuses each
     /// command for the TNC, such as the one that starts KISS mode.
@@ -1135,30 +1200,35 @@ settings! {
 
     /// What sends a beacon: the BCON key, the release of PTT, a fixed interval,
     /// or the speed and course of the vehicle. The last three do so only while APRS
-    /// Beacon TX is on.
+    /// Beacon TX is on. With PTT, let the band without APRS mode be the control
+    /// band when a program transmits, also after APRS mode and this method have
+    /// ended. Otherwise its command did not end the transmission in an emulator.
+    /// The time-out timer did (Menu 111).
     AprsBeaconMethod "APRS Beacon Method" APRS_BEACON_TX_METHOD
         => "510" choice(BEACON_METHODS) default "Auto"
-        needs allow_transmit for "Auto" "SmartBeaconing";
+        needs allow_transmit for "Auto" "SmartBeaconing" kept by_restore;
 
     /// Whether the radio sends beacons in APRS mode with the methods PTT, Auto and
     /// SmartBeaconing. At the radio the BCON key turns this on and off. With the
     /// method Manual the key sends one beacon instead, and this has no effect. The
     /// radio's menu does not show it.
     AprsBeaconTx "APRS Beacon TX" (own BEACON_TX)
-        => none switch default "Off" needs allow_transmit for "On";
+        => none switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// The time between beacons with the method Auto, and the shortest time
     /// between them with the method PTT. Menu 512 makes it longer for a station
     /// that does not move. 0.2 and 0.5 min load the APRS network; the radio asks
-    /// before it takes them.
+    /// before it takes them. SmartBeaconing has Menus 530 to 535 instead of this,
+    /// the decay algorithm and proportional pathing.
     AprsBeaconInterval "APRS Beacon Initial Interval" APRS_BEACON_TX_INTERVAL
-        => "511" choice(BEACON_INTERVALS) default "1 min";
+        => "511" choice(BEACON_INTERVALS) default "1 min" kept by_restore;
 
     /// Sends automatic beacons less and less often while the position does not
     /// change: 1, 2, 4, 8 and 16 minutes after one another, and then every 32
     /// minutes. A longer interval of Menu 511 goes before a shorter one of these.
+    /// It has no effect with SmartBeaconing.
     AprsBeaconDecay "APRS Beacon Decay Algorithm" APRS_BEACON_TX_DECAY
-        => "512" switch default "On";
+        => "512" switch default "On" kept by_restore;
 
     /// At or below this speed the station counts as stopped, until it reaches the
     /// moving speed: the decay algorithm then spaces its beacons out. Default is 1
@@ -1167,10 +1237,10 @@ settings! {
     AprsStoppedSpeed "APRS Stopped Speed" (own STOPPED_SPEED)
         => none beacon_speed(0 ..= 99) default "Default";
 
-    /// Changes the path from beacon to beacon, so that only some are relayed
-    /// far.
+    /// Changes the path from beacon to beacon, so that only some are relayed far.
+    /// It has no effect with SmartBeaconing.
     AprsBeaconProportionalPathing "APRS Beacon Proportional Pathing" APRS_BEACON_TX_PROPORTION
-        => "513" switch default "On";
+        => "513" switch default "On" kept by_restore;
 
     /// At or above this speed the station counts as moving, until it falls to the
     /// stopped speed: its beacons then have the interval of Menu 511, and
@@ -1197,7 +1267,7 @@ settings! {
     /// it off after the last transmission with the method Temp. The radio's menu
     /// does not show it.
     AprsObjectTx "APRS Object TX" (own OBJECT_TX)
-        => none switch default "Off" needs allow_transmit for "On";
+        => none switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// The name under which other stations list this object.
     AprsObject1Name "APRS Object 1 Name" APRS_OBJECT_LIST_0_NAME,
@@ -1210,7 +1280,7 @@ settings! {
     AprsObject1Type "APRS Object 1 Type" APRS_OBJECT_LIST_0_OBJECT_TX_FORMAT,
     AprsObject2Type "APRS Object 2 Type" APRS_OBJECT_LIST_1_OBJECT_TX_FORMAT,
     AprsObject3Type "APRS Object 3 Type" APRS_OBJECT_LIST_2_OBJECT_TX_FORMAT
-        => "516" choice(OBJECT_TYPES) default "Live Object";
+        => "516" choice(OBJECT_TYPES) default "Live Object" kept by_restore;
 
     /// How the object is repeated once APRS Object TX is on: Off sends nothing,
     /// Temp. sends it eight times in 32 minutes, with ever longer pauses, and Auto
@@ -1219,7 +1289,8 @@ settings! {
     AprsObject2Method "APRS Object 2 Method" APRS_OBJECT_LIST_1_OBJECT_TX_INTERVAL,
     AprsObject3Method "APRS Object 3 Method" APRS_OBJECT_LIST_2_OBJECT_TX_INTERVAL
         => "516" choice(OBJECT_METHODS) default "Temp."
-        needs allow_transmit for "Temp." "Auto (15min)" "Auto (30min)" "Auto (60min)";
+        needs allow_transmit for "Temp." "Auto (15min)" "Auto (30min)" "Auto (60min)"
+        kept by_restore;
 
     /// The latitude of this object.
     AprsObject1Latitude "APRS Object 1 Latitude" (
@@ -1272,11 +1343,11 @@ settings! {
     /// Sends the readings of a weather station that is connected to the GPS port
     /// and selected in Menu 421.
     AprsWeatherTx "APRS Weather TX" APRS_WEATHER_TX
-        => "517" switch default "Off" needs allow_transmit for "On";
+        => "517" switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// The time between two weather reports.
     AprsWeatherTxInterval "APRS Weather TX Interval" APRS_WEATHER_TX_INTERVAL
-        => "518" choice(WEATHER_INTERVALS) default "5 min";
+        => "518" choice(WEATHER_INTERVALS) default "5 min" kept by_restore;
 
     /// Starts the status text with the frequency of the voice band, so that
     /// others can call there.
@@ -1386,7 +1457,7 @@ settings! {
     /// AA: before the text. Messages that come while it waits to answer (Menu
     /// 563) get one answer together.
     AprsAutoReply "APRS Auto Reply" APRS_AUTO_REPLY_ON_OFF
-        => "561" switch default "Off" needs allow_transmit for "On";
+        => "561" switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// Whose messages are answered: one callsign, every callsign that starts
     /// with the letters before an asterisk, or everyone. Nobody when it is empty.
@@ -1397,7 +1468,7 @@ settings! {
     /// dial meanwhile cancels the answer, and so does a step up or down by
     /// command. Other commands do not.
     AprsAutoReplyDelay "APRS Auto Reply Delay Time" APRS_AUTO_REPLY_DELAY_TIME
-        => "563" choice(REPLY_DELAYS) default "10 sec";
+        => "563" choice(REPLY_DELAYS) default "10 sec" kept by_restore;
 
     /// The text of the automatic answer. While it is empty, there is no answer.
     AprsAutoReplyMessage "APRS Auto Reply Message Text" APRS_AUTO_REPLY_MESSAGE
@@ -1430,9 +1501,11 @@ settings! {
     AprsVoice "APRS Voice" APRS_APRS_VOICE
         => "575" switch default "Off";
 
-    /// Relays packets whose path asks for this station by its callsign.
+    /// Relays packets whose path asks for this station by its callsign. After one
+    /// of them, firmware 1.02 can go on transmitting until the radio is switched
+    /// off. Update it to 1.03 first.
     AprsDigipeat "APRS Digipeat (My Call)" APRS_DIGIPEAT_MY_CALLSIGN
-        => "580" switch default "Off" needs allow_transmit for "On";
+        => "580" switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// How long UIdigipeat, UIflood and UItrace do not relay the same packet
     /// again. Digipeat (My Call) always does.
@@ -1440,9 +1513,11 @@ settings! {
         => "581" number(0 ..= 250, "sec") default "28 sec";
 
     /// Relays packets whose path asks for one of the aliases of Menu 583, and
-    /// puts this station's callsign in its place.
+    /// puts this station's callsign in its place. After one of them, firmware 1.02
+    /// can go on transmitting until the radio is switched off. Update it to 1.03
+    /// first.
     AprsUiDigipeat "APRS UIdigipeat" APRS_UIDIGIPEAT
-        => "582" switch default "Off" needs allow_transmit for "On";
+        => "582" switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// The aliases that Menu 582 answers to. Without one, firmware 1.02 and 1.03
     /// relay nothing with that menu. Menu 580 answers to this station's callsign.
@@ -1451,9 +1526,10 @@ settings! {
 
     /// Relays packets whose path counts hops under the alias of Menu 585, such
     /// as CA3-3, without recording every station on the way. Meant for regional
-    /// paths.
+    /// paths. After one of them, firmware 1.02 can go on transmitting until the
+    /// radio is switched off. Update it to 1.03 first.
     AprsUiFlood "APRS UIflood" APRS_UIFLOOD
-        => "584" switch default "Off" needs allow_transmit for "On";
+        => "584" switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// The alias that Menu 584 answers to, without its digits.
     AprsUiFloodAlias "APRS UIflood Alias" APRS_UIFLOOD_ALIASES
@@ -1465,9 +1541,11 @@ settings! {
         => "586" choice(SUBSTITUTIONS) default "First";
 
     /// Relays packets whose path counts hops under the alias of Menu 588, such
-    /// as WIDE2-1, and records this station's callsign in the path.
+    /// as WIDE2-1, and records this station's callsign in the path. After one of
+    /// them, firmware 1.02 can go on transmitting until the radio is switched off.
+    /// Update it to 1.03 first.
     AprsUiTrace "APRS UItrace" APRS_UITRACE
-        => "587" switch default "Off" needs allow_transmit for "On";
+        => "587" switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// The alias that Menu 587 answers to, without its digits.
     AprsUiTraceAlias "APRS UItrace Alias" APRS_UITRACE_ALIASES
@@ -1476,18 +1554,21 @@ settings! {
     /// What goes to a computer through the port of Menu 983: the packets as
     /// received, or waypoints.
     AprsPcOutput "APRS PC Output" APRS_PC_OUTPUT
-        => "590" choice(PACKET_OUTPUTS) default "Off";
+        => "590" choice(PACKET_OUTPUTS) default "Off" kept by_restore;
 
-    /// The destination name of messages, objects and weather reports. Altnet sends
-    /// the name of the Altnet Address, which has to be set, and lists only stations
-    /// that send the same one. Messages and bulletins are received from every
-    /// network.
+    /// The destination name of messages, objects and weather reports, and which
+    /// stations are listed. With APRS, these are the stations that send to a name
+    /// for everybody, such as APRS, BEACON, CQ, GPS, ID, QST, TEST or WX. Altnet
+    /// sends the name of the Altnet Address, which has to be set, and lists only
+    /// stations that send to the same one. Stations in the Mic-E format, messages
+    /// and bulletins are received from every network.
+    #[doc(alias = "UNPROTOCOL")]
     AprsNetwork "APRS Network" APRS_NETWORK_TYPE
         => "591" choice(NETWORKS) default "APRS (APK103)";
 
     /// The destination name used while APRS Network is Altnet.
     AprsAltnetAddress "APRS Altnet Address" APRS_ALTNET_ADDRESS
-        => "591" text(Callsign, 0 ..= 6, "at most 6 letters and digits, with an SSID or without, such as TEST or TEST-1") default "";
+        => "591" text(Callsign, 0 ..= 6, "at most 6 letters and digits, with an SSID or without, such as CLUB or CLUB-1") default "";
 
     /// Sends packets with a tone that tells others this station is in range. RX
     /// Only listens for the tone without sending it. On goes before the tone and
@@ -1503,12 +1584,14 @@ settings! {
     /// station's callsign always are. An asterisk at the end of a code stands for
     /// whatever follows, elsewhere for one character. Give at most five codes:
     /// of six, firmware 1.02 and 1.03 ignore one or two.
+    #[doc(alias = "Group Filtering")]
     AprsMessageGroups "APRS Message Group Code" APRS_MESSAGE_GROUP
         => "594" text(Patterns(9), 0 ..= 59, "at most 6 codes of 9 characters, separated by commas") default "ALL,QST,CQ,KWD";
 
     /// The bulletin groups whose bulletins are received. Without a code, all
     /// bulletins are. With one, those to no group are not. Give at most five
     /// codes: of six, firmware 1.02 and 1.03 ignore one or two.
+    #[doc(alias = "Group Filtering")]
     AprsBulletinGroups "APRS Bulletin Group Code" APRS_BULLETIN_GROUP
         => "595" text(Codes(5), 0 ..= 35, "at most 6 codes of 5 characters, separated by commas") default "";
 
@@ -1554,11 +1637,11 @@ settings! {
     /// changing the settings for later transmissions. It does nothing while Menu
     /// 640 is Off.
     DvDirectReply "DV Direct Reply" DV_DIRECT_REPLY_TX_RX
-        => "612" switch default "On";
+        => "612" switch default "On" kept by_restore;
 
     /// How long the radio waits before the automatic reply of Menu 61A.
     DvAutoReplyTiming "DV Auto Reply Timing" DV_AUTO_REPLY_TIMING_TX_RX
-        => "613" choice(REPLY_TIMES) default "Immediate";
+        => "613" choice(REPLY_TIMES) default "Immediate" kept by_restore;
 
     /// How long the radio waits after fast data before it receives again.
     DvDataTxEndTiming "DV Data TX End Timing" DV_DATA_TX_END_TIMING_TX_RX
@@ -1586,15 +1669,16 @@ settings! {
 
     /// While a band is in DV or DR mode, the radio transmits what a computer
     /// writes to the port of Menu 985. That port takes no commands then, and PTT
-    /// does not transmit. At the radio: F, then FROM, in DV or DR mode.
+    /// does not transmit on such a band. At the radio: F, then FROM, in DV or DR
+    /// mode.
     DvDataMode "DV Data Mode" (own DV_DATA_MODE)
-        => none switch default "Off" needs allow_transmit for "On";
+        => none switch default "Off" needs allow_transmit for "On" kept by_restore;
 
     /// Answers a call to this station by itself: without voice, or with the
     /// voice message of Menu 312.
     DvAutoReply "DV Auto Reply" DV_AUTO_REPLY
         => "61A" choice(DV_AUTO_REPLIES) default "Off"
-        needs allow_transmit for "On" "On (Voice)";
+        needs allow_transmit for "On" "On (Voice)" kept by_restore;
 
     /// Sends this station's position along with voice. If My Position (Menu 401)
     /// is GPS, the latest one goes out again and again while the station talks.
@@ -1631,8 +1715,9 @@ settings! {
         => "631" switch default "Off";
 
     /// Sends the position with voice in the APRS format, with the callsign, icon
-    /// and status text of APRS. Without a callsign for APRS (Menu 500) it has the
-    /// one for D-STAR. No other sentence is sent then.
+    /// and status text of APRS, but without the position comment (Menu 502) and
+    /// the voice frequency (Menu 520). Without a callsign for APRS (Menu 500) it
+    /// has the one for D-STAR. No other sentence is sent then.
     DvGpsSentenceAprs "DV GPS Sentence APRS" DV_SENTENCE_GPS_DATA_TX_APRS
         => "631" switch default "Off";
 
@@ -1643,11 +1728,13 @@ settings! {
     DvGpsAutoTx "DV GPS Auto TX" DV_AUTO_TX_GPS_DATA_TX
         => "632" choice(GPS_AUTO_TIMES) default "Off"
         needs allow_transmit for "0.2 min" "0.5 min" "1 min" "2 min" "3 min" "5 min" "10 min"
-            "20 min" "30 min" "60 min";
+            "20 min" "30 min" "60 min"
+        kept by_restore;
 
     /// For which received calls the caller is shown in a window: none, all,
     /// those that the digital squelch lets through, or those to this station.
     /// With Off, one line shows the callsign.
+    #[doc(alias = "Break-in Display")]
     DvDisplayMethod "DV RX Display Method" DV_DISPLAY_METHOD_RX_NOTIFICATION
         => "640" choice(DISPLAY_METHODS) default "All";
 
@@ -1655,11 +1742,13 @@ settings! {
     DvSingleDisplaySize "DV RX Single Display Size" DV_SINGLE_DISPLAY_SIZE_RX_NOTIFICATION
         => "641" choice(DISPLAY_SIZES) default "Entire Display";
 
-    /// How much of the screen the caller takes while two bands are shown.
+    /// How much of the screen the caller takes while two bands are shown. It is one
+    /// line while the other band scans.
     DvDualDisplaySize "DV RX Dual Display Size" DV_DUAL_DISPLAY_SIZE_RX_NOTIFICATION
         => "642" choice(DISPLAY_SIZES) default "Entire Display";
 
-    /// How long the caller stays on the screen after the call ends.
+    /// How long the caller stays on the screen after the call ends. The answer of a
+    /// repeater stays for five seconds at most.
     DvDisplayHoldTime "DV RX Display Hold Time" DV_DISPLAY_HOLD_TIME_RX_NOTIFICATION
         => "643" choice(HOLD_TIMES) default "10 sec";
 
@@ -1669,20 +1758,23 @@ settings! {
     DvCallsignAnnounce "DV Callsign Announce" DV_CALLSIGN_ANNOUNCE_RX_NOTIFICATION
         => "644" choice(CALLSIGN_ANNOUNCES) default "Off";
 
-    /// Beeps when a received call ends.
+    /// Beeps when a received call ends, as loud as Menu 921 says. It is silent when
+    /// the digital squelch mutes the call.
     DvStandbyBeep "DV Standby Beep" DV_STANDBY_BEEP_RX_NOTIFICATION
         => "645" switch default "Off";
 
     /// Whether D-STAR runs over the internet instead of over the air: by the
     /// radio itself (Direct Mode), or through a computer or a phone (Terminal
     /// Mode, which turns the port of Menu 986 into a modem that takes no
-    /// commands). Both use band A and send the callsign of Menu 651. If the TNC
-    /// uses band A too (Menu 506), the radio turns it off, and it stays off
-    /// afterwards. Direct Mode needs a letter in the eighth place of the callsign,
-    /// the wireless LAN of Menu 710 and the gateway of Menus 660 and 661.
+    /// commands). Both use band A and send the callsign of Menu 651. With one band
+    /// on the display, band A has to be the control band: a radio that starts with
+    /// band B alone reports Terminal Mode, but is no modem. If the TNC uses band A
+    /// too (Menu 506), the radio turns it off, and it stays off afterwards. Direct
+    /// Mode needs a letter in the eighth place of the callsign, the wireless LAN of
+    /// Menu 710 and the gateway of Menus 660 and 661.
     DvGatewayMode "DV Gateway Mode" DV_DV_GATEWAY_MODE_DV_GATEWAY
         => "650" choice(GATEWAY_MODES) default "Off"
-        needs allow_disconnect for "Terminal Mode";
+        needs allow_disconnect for "Terminal Mode" kept by_restore;
 
     /// Which of the six callsigns is sent in Direct Mode and Terminal Mode.
     DvGatewayMyCallsign "DV Gateway My Callsign" DV_MY_CALLSIGN_SELECT_DV_GATEWAY
@@ -1730,7 +1822,7 @@ settings! {
 
     /// The gateway network that Direct Mode uses. Global is right outside Japan.
     DvGatewayType "DV Gateway Type" DV_GATEWAY_TYPE
-        => "662" choice(GATEWAY_TYPES) default "Global";
+        => "662" choice(GATEWAY_TYPES) default "Global" kept by_restore;
 
     /// Lets replies pass a router whose ports cannot be opened. Leave it off
     /// unless Direct Mode does not work without it.
@@ -1763,7 +1855,7 @@ settings! {
     /// Whether Terminal Mode works with a reflector or with a repeater. The
     /// repeater one always uses the USB port of the panel.
     DvGatewayTerminalMode "DV Gateway TERM Mode Select" DV_SELECT_TERMINAL_MODE
-        => "670" choice(TERMINAL_MODES) default "Reflector TERM Mode";
+        => "670" choice(TERMINAL_MODES) default "Reflector TERM Mode" kept by_restore;
 
     /// Meant as the first repeater callsign of the calls in Terminal Mode. It has
     /// no effect with firmware 1.02 and 1.03, which always send DIRECT.
@@ -1813,7 +1905,7 @@ settings! {
     /// Gets the radio's address, subnet mask, gateway and DNS servers from the
     /// network. The five menus that follow count only while it is off.
     IpDhcp "DHCP" IPNET_DHCP
-        => "700" switch default "On";
+        => "700" switch default "On" kept by_restore;
 
     /// The radio's own address while DHCP is off.
     IpAddress "IP Address" IPNET_IP_ADDRESS
@@ -1837,7 +1929,7 @@ settings! {
 
     /// Turns on the wireless LAN.
     Wlan "WLAN" IPNET_WIRELESS_LAN
-        => "710" switch default "Off";
+        => "710" switch default "Off" kept by_restore;
 
     [SdCard]
 
@@ -1884,6 +1976,7 @@ settings! {
 
     /// Raises the brightness by two levels for 5 seconds when a received packet
     /// or D-STAR call is shown.
+    #[doc(alias = "Information Backlight")]
     InfoBacklight "Info Backlight" RADIO_INFO_BACKLIGHT
         => "906" switch default "On";
 
@@ -1958,18 +2051,20 @@ settings! {
 
     /// Turns on Bluetooth. Turning it off over Bluetooth ends the connection.
     Bluetooth "Bluetooth" RADIO_BLUETOOTH_ON_OFF
-        => "930" switch default "Off";
+        => "930" switch default "Off" kept by_restore;
 
     /// The name under which other Bluetooth devices find the radio.
     BluetoothDeviceName "Bluetooth Device Name" RADIO_BLUETOOTH_DEVICE_NAME
-        => "935" text(Ascii, 1 ..= 19, "1 to 19 ASCII characters") default "TM-D750";
+        => "935" text(Ascii, 1 ..= 19, "1 to 19 ASCII characters") default "TM-D750"
+        kept by_restore;
 
     /// Connects to the headset used last when the radio is turned on. It does
     /// not connect to a computer.
     BluetoothAutoConnect "Bluetooth Auto Connect" RADIO_BLUETOOTH_AUTO_CONNECT
-        => "936" switch default "On";
+        => "936" switch default "On" kept by_restore;
 
     /// What the PF1 key of the panel does.
+    #[doc(alias = "Programmable Function")]
     Pf1Key "PF1 Key" RADIO_PF_1_PF_KEY
         => "940" choice(PANEL_KEYS) default "BAND";
 
@@ -1980,7 +2075,7 @@ settings! {
     /// Whether the power key also reads out what the radio shows when it is
     /// pressed.
     PowerKey "Power Key" RADIO_POWER_KEY
-        => "942" choice(POWER_KEYS) default "Power Key + Voice";
+        => "942" choice(POWER_KEYS) default "Power Key + Voice" kept by_restore;
 
     /// What the PF1 key of the microphone does.
     MicPf1Key "PF1 (Mic) Key" (own MIC_PF_1)
@@ -2010,7 +2105,7 @@ settings! {
     /// Transmits a confirmation when another station controls this radio by
     /// DTMF tones. Only on the TM-D750A.
     RemoteAnswerBack "Remote Answer Back" RADIO_REMOTE_ANSWER_BACK
-        => "949" switch default "On" needs allow_transmit for "On";
+        => "949" switch default "On" needs allow_transmit for "On" kept by_restore;
 
     /// The difference between local time and UTC. A new TM-D750A uses UTC-05:00.
     /// The date and the time of this menu are no settings: the command RT sets
@@ -2080,51 +2175,53 @@ settings! {
         => "974" choice(GRID_FORMATS) default "Maidenhead Grid";
 
     /// What the radio is to a computer on USB: a serial port with audio, or a
-    /// drive with the files of the microSD card. As a drive it neither receives
-    /// nor transmits nor takes commands. To go back, turn the radio off, unplug
-    /// the USB cables, turn it on and select COM+AF In/Out in Menu 980.
+    /// drive with the files of the microSD card. For the drive, the manual wants
+    /// Windows and a card that the radio has formatted. A Mac read the files, too.
+    /// As a drive the radio neither receives nor transmits nor takes commands; it
+    /// ends a recording and interrupts a track log. To go back, turn the radio off,
+    /// unplug the USB cables, turn it on and select COM+AF In/Out in Menu 980.
     UsbFunction "USB Function" RADIO_USB_FUNCTION
         => "980" choice(USB_FUNCTIONS) default "COM+AF In/Out"
-        needs allow_disconnect for "Mass Storage";
+        needs allow_disconnect for "Mass Storage" kept by_restore;
 
     /// What the main unit carries as a sound device of the computer: what both
     /// bands receive (AF), or the sound from and to the external data band of Menu
     /// 987 (Ext. Data). The USB port of the panel has no sound.
     UsbAudioInOut "USB Audio In/Out" RADIO_USB_AUDIO_IN_OUT
-        => "981" choice(USB_AUDIO_MODES) default "Off";
+        => "981" choice(USB_AUDIO_MODES) default "Off" kept by_restore;
 
     /// The port on which GPS sentences go to a computer. While DV Gateway Mode is
     /// on, none are sent on the port of Menu 986.
     GpsOutputInterface "PC Output: GPS" RADIO_PC_OUTPUT_INTERFACE_GPS
-        => "982" choice(INTERFACES) default "USB (Main Unit)";
+        => "982" choice(INTERFACES) default "USB (Main Unit)" kept by_restore;
 
     /// The port on which APRS packets and waypoints go to a computer.
     AprsOutputInterface "PC Output: APRS" RADIO_PC_OUTPUT_INTERFACE_APRS
-        => "983" choice(INTERFACES) default "USB (Main Unit)";
+        => "983" choice(INTERFACES) default "USB (Main Unit)" kept by_restore;
 
     /// The port that a computer uses in KISS mode. While the mode is on, that port
     /// carries packets and takes no commands.
     KissInterface "KISS Interface" RADIO_KISS_MODE_INTERFACE
-        => "984" choice(INTERFACES) default "USB (Main Unit)";
+        => "984" choice(INTERFACES) default "USB (Main Unit)" kept by_restore;
 
     /// The port that a computer uses for data in DV and DR mode. Received data
     /// goes there as Menu 618 says. While DV Data Mode is on, the radio transmits
     /// what a computer writes there, commands too.
     DvInterface "DV/DR Interface" RADIO_DIGITAL_MODE_INTERFACE
-        => "985" choice(INTERFACES) default "USB (Main Unit)";
+        => "985" choice(INTERFACES) default "USB (Main Unit)" kept by_restore;
 
     /// The port that a computer or a phone uses in Terminal Mode. While the mode
     /// is on, that port is a modem and takes no commands.
     DvGatewayInterface "DV Gateway Interface" RADIO_DV_GATEWAY_INTERFACE
-        => "986" choice(INTERFACES) default "USB (Panel)";
+        => "986" choice(INTERFACES) default "USB (Panel)" kept by_restore;
 
     /// The band that a device on the DATA connector receives and sends on.
     ExternalDataBand "External Data Band" RADIO_EXTERNAL_DATA_BAND
-        => "987" choice(BANDS) default "B Band";
+        => "987" choice(BANDS) default "B Band" kept by_restore;
 
     /// The packet speed of a device on the DATA connector.
     ExternalDataSpeed "External Data Speed" RADIO_EXTERNAL_DATA_SPEED
-        => "988" choice(DATA_SPEEDS) default "1200 bps";
+        => "988" choice(DATA_SPEEDS) default "1200 bps" kept by_restore;
 
     /// What activates the SQLC pin of the DATA connector. Busy ignores CTCSS and
     /// DCS, SQL waits for a match.
@@ -2150,5 +2247,5 @@ settings! {
     /// Turns the radio off after this time without use, except during a scan. A
     /// tone warns one minute before.
     AutoPowerOff "Auto Power Off" RADIO_AUTO_POWER_OFF
-        => "991" choice(AUTO_OFF_TIMES) default "Off";
+        => "991" choice(AUTO_OFF_TIMES) default "Off" kept by_restore;
 }

@@ -87,6 +87,9 @@ impl<H: ControlHost> TmD750<H> {
     /// [`connect`](Self::connect) and use
     /// [`Radio::read_position`](crate::Radio::read_position).
     ///
+    /// [D-STAR data mode](Self::run_dstar_data) has to be off: the radio would
+    /// transmit the commands for the other port.
+    ///
     /// ```no_run
     /// use kenwood_tmd750::TmD750;
     ///

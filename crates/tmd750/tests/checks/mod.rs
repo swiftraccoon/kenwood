@@ -1,18 +1,29 @@
 //! What a TM-D750 has to do with this library, whatever it is connected with.
 //!
-//! The suite `hardware` runs these checks with a connected radio, and the suite
-//! `radio_firmware` of `tmd750-emu` with the radio's firmware in an emulator. A
-//! check says in its documentation what the radio must hold before. It leaves
-//! the radio changed: the caller puts everything back.
+//! The suite `hardware` runs these checks with a connected radio, and the
+//! suites `radio_firmware_*` of `tmd750-emu` with the radio's firmware in an
+//! emulator. A check says in its documentation what the radio must hold before.
+//! It leaves the radio changed: the caller puts everything back.
 //!
-//! Nothing here transmits, with one exception that says so.
+//! Nothing here transmits.
 
 use std::fmt::{Debug, Display};
 
 pub(crate) mod commands;
+pub(crate) mod dstar;
 pub(crate) mod lists;
 pub(crate) mod losses;
 pub(crate) mod one_call;
+pub(crate) mod person;
+pub(crate) mod person_calls;
+pub(crate) mod person_card;
+pub(crate) mod person_display;
+pub(crate) mod person_keys;
+pub(crate) mod person_modes;
+pub(crate) mod person_parts;
+pub(crate) mod person_steps;
+pub(crate) mod person_voice;
+pub(crate) mod programs;
 pub(crate) mod random;
 pub(crate) mod records;
 pub(crate) mod rounds;

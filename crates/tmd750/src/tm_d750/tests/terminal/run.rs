@@ -90,17 +90,6 @@ fn keep_reading(mut modem: impl Transport + 'static) -> JoinHandle<TransportErro
     })
 }
 
-/// How often the radio went into programming mode.
-fn sessions(radio: &TmD750<Computer>) -> usize {
-    let heard = heard(radio);
-    heard.iter().filter(|line| *line == "0M PROGRAM").count()
-}
-
-/// The error of a run that has to fail.
-fn error_of(result: Result<(), TerminalError>) -> Result<TerminalError, &'static str> {
-    result.err().ok_or("the run has to fail")
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_program_has_the_modem_and_a_radio_that_takes_commands() -> TestResult {
     let folder = Folder::new()?;
@@ -148,7 +137,7 @@ async fn the_settings_are_back_whatever_ends_the_program() -> TestResult {
         (
             1,
             End::Fails,
-            "the link has ended; the radio is set as before",
+            "the link has ended; the old settings of the radio are back",
         ),
         (2, End::IsStopped, "fine"),
         (3, End::IsStoppedInACall, "fine"),
@@ -198,10 +187,10 @@ async fn a_program_can_take_the_stop_itself() -> TestResult {
         Err(format!("{version} in {}", status.gateway()).into())
     });
     let error = error_of(run.await)?;
-    assert!(matches!(error, TerminalError::Program(_)), "{error}");
+    assert!(matches!(error, RunError::Program(_)), "{error}");
     assert_eq!(
         error.to_string(),
-        "TM-D750 RTM1.00 in Terminal; the radio is set as before"
+        "TM-D750 RTM1.00 in Terminal; the old settings of the radio are back"
     );
     Ok(())
 }
@@ -275,7 +264,7 @@ async fn a_radio_that_was_turned_off_and_on_gets_its_settings_back() -> TestResu
         Err("the modem is gone".into())
     });
     let error = error_of(run.await)?;
-    assert!(matches!(error, TerminalError::Program(_)), "{error}");
+    assert!(matches!(error, RunError::Program(_)), "{error}");
     assert!(memory(&radio) == original, "every byte is back");
     Ok(())
 }
@@ -302,7 +291,7 @@ async fn the_old_values_are_told_when_they_are_not_put_back() -> TestResult {
         });
         let error = error_of(run.await)?;
         assert_eq!(error.to_string(), format!("{before}{not_put_back}"));
-        let TerminalError::NotPutBack { error, undo, .. } = error else {
+        let RunError::NotPutBack { error, undo, .. } = error else {
             return Err(error.into());
         };
         assert_eq!(error.written(), Written::Nothing);
@@ -311,6 +300,47 @@ async fn the_old_values_are_told_when_they_are_not_put_back() -> TestResult {
         radio.host().machine().fault = None;
         let _report = radio.change_settings(file("again"), undo).await?;
         assert!(memory(&radio) == original, "every byte is back");
+    }
+    Ok(())
+}
+
+/// A program was stopped while the radio transmitted on band B, or someone
+/// holds PTT there. A call on band A goes to the modem, which needs no `RX`.
+#[tokio::test(start_paused = true)]
+async fn a_transmission_at_the_end_is_ended() -> TestResult {
+    let folder = Folder::new()?;
+    let ends = |radio: &TmD750<Computer>| {
+        let heard = heard(radio);
+        heard.iter().filter(|line| *line == "RX").count()
+    };
+    for (number, fault, bands, ended) in [
+        (0, Fault::Transmits, "BC 0,1", 1),
+        (1, Fault::TransmitsWithPtt, "BC 0,1", 1),
+        (2, Fault::TransmitsWithPtt, "BC 0,0", 0),
+    ] {
+        let mut radio = found(both()?)?;
+        let original = memory(&radio);
+        let backup = folder.file(&format!("{number}.d750"));
+        let run = radio.run_terminal(&backup, async |terminal| {
+            set_fault(terminal.radio, fault);
+            let host = terminal.radio.host();
+            let _before = host.machine().readings.insert("BC", bands);
+            Ok(())
+        });
+        let result = run.await;
+        assert_eq!(ends(&radio), ended, "{fault:?}, {bands}: {result:?}");
+        if number != 1 {
+            result?;
+            assert!(memory(&radio) == original, "{bands}: every byte is back");
+            continue;
+        }
+        let error = error_of(result)?;
+        assert_eq!(
+            error.to_string(),
+            "the old settings of the radio were not put back: the radio goes on transmitting, so \
+             programming mode was not begun; nothing was changed; end the transmission and try \
+             again; set these at the radio: Menu 650 DV Gateway Mode in PM Off: Off"
+        );
     }
     Ok(())
 }
@@ -336,9 +366,9 @@ async fn a_radio_that_is_stuck_is_left_alone() -> TestResult {
     Ok(())
 }
 
-/// The radio is lost while it writes the old settings.
+/// The connection breaks while the old settings are written.
 #[tokio::test(start_paused = true)]
-async fn a_radio_that_is_lost_at_the_end_is_in_doubt() -> TestResult {
+async fn a_break_at_the_end_leaves_a_doubt() -> TestResult {
     let folder = Folder::new()?;
     let mut radio = found(both()?)?;
     let run = radio.run_terminal(folder.file("before.d750"), async |terminal| {
@@ -352,8 +382,7 @@ async fn a_radio_that_is_lost_at_the_end_is_in_doubt() -> TestResult {
         error.to_string(),
         "the link has ended; the old settings of the radio were not put back: the connection to \
          the radio broke before it confirmed the last change; Menu 650 DV Gateway Mode holds its \
-         old or its new value; turn the radio off and on; set these at the radio: Menu 650 DV \
-         Gateway Mode in PM Off: Off"
+         old or its new value; set these at the radio: Menu 650 DV Gateway Mode in PM Off: Off"
     );
     Ok(())
 }
@@ -361,6 +390,32 @@ async fn a_radio_that_is_lost_at_the_end_is_in_doubt() -> TestResult {
 /// A program that must not run.
 async fn no_program(_terminal: Terminal<'_, Computer>) -> Result<(), BoxedError> {
     Err("the program has run".into())
+}
+
+/// The radio leaves programming mode at the port that was to be the modem, so a
+/// second session puts back what the first one has written.
+#[tokio::test(start_paused = true)]
+async fn a_break_at_the_beginning_is_put_right() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = found(both()?)?;
+    // It names the main unit, so that two settings are written.
+    let other_port = [Setting::DvGatewayInterface.to("USB (Main Unit)")?];
+    let _report = radio
+        .change_settings(folder.file("first.d750"), other_port)
+        .await?;
+    let original = memory(&radio);
+    let writes = radio.host().machine().writes();
+    set_fault(&radio, Fault::BreakAfterWrites(writes + 1));
+    let run = radio.run_terminal(folder.file("before.d750"), no_program);
+    let error = error_of(run.await)?;
+    assert_eq!(
+        error.to_string(),
+        "the connection to the radio broke before it confirmed the last change; \
+         the old settings of the radio are back"
+    );
+    assert!(memory(&radio) == original, "every byte is back");
+    assert_eq!(sessions(&radio), 3);
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
@@ -372,8 +427,9 @@ async fn a_radio_that_becomes_no_modem_is_set_as_before() -> TestResult {
     let error = error_of(run.await)?;
     assert_eq!(
         error.to_string(),
-        "no other USB port of the radio was found: Terminal Mode makes one a modem, which takes \
-         no commands; nothing was changed; connect another USB port of the radio"
+        "no other USB port of the radio was found: this needs two ports, one for commands and one \
+         for the modem or the data; nothing was changed; connect another USB port of the radio, \
+         and try again"
     );
     assert!(!was_programmed(&alone), "it is refused before that");
 
@@ -397,10 +453,10 @@ async fn a_radio_that_becomes_no_modem_is_set_as_before() -> TestResult {
         });
         let run = radio.run_terminal(folder.file(&format!("{number}.d750")), no_program);
         let error = error_of(run.await)?;
-        assert!(matches!(error, TerminalError::NotStarted(_)), "{error}");
+        assert!(matches!(error, RunError::NotStarted(_)), "{error}");
         assert_eq!(
             error.to_string(),
-            format!("{reason}; the radio is set as before")
+            format!("{reason}; the old settings of the radio are back")
         );
         assert!(memory(&radio) == original, "{reason}: every byte is back");
     }
@@ -423,11 +479,11 @@ async fn what_fails_at_the_end_is_told() -> TestResult {
         Ok(())
     });
     let error = error_of(run.await)?;
-    assert!(matches!(error, TerminalError::AtTheEnd(_)), "{error}");
+    assert!(matches!(error, RunError::AtTheEnd(_)), "{error}");
     assert_eq!(
         error.to_string(),
-        "the radio is set as before; the port of the radio has not come back after its restart; \
-         check the cable, or turn the radio off and on"
+        "the old settings of the radio are back; the port of the radio has not come back after its \
+         restart; check the cable, or turn the radio off and on"
     );
     assert!(memory(&radio) == original, "every byte is back");
 
@@ -441,8 +497,8 @@ async fn what_fails_at_the_end_is_told() -> TestResult {
     let error = error_of(run.await)?;
     assert_eq!(
         error.to_string(),
-        "the radio is set as before; the connection is closed, but the host did not finish its \
-         work on it: the record was not written"
+        "the old settings of the radio are back; the connection is closed, but the host did not \
+         finish its work on it: the record was not written"
     );
     Ok(())
 }
@@ -473,7 +529,7 @@ async fn a_mode_that_was_on_stays_on() -> TestResult {
     let original = memory(&radio);
     let run = radio.run_terminal(folder.file("before.d750"), async |mut terminal| {
         assert_eq!(terminal.report.changed(), []);
-        assert!(!terminal.lacks_callsign, "no backup tells it");
+        assert!(terminal.lacks_callsign, "it is seen without a backup, too");
         assert_eq!(version(&mut terminal.modem).await?, "TM-D750 RTM1.00");
         Ok(())
     });
@@ -498,7 +554,7 @@ async fn both_names_have_to_be_free() -> TestResult {
         let mut radio = found(both()?)?;
         let run = radio.run_terminal(folder.file(named), async |_terminal| Ok(()));
         let error = error_of(run.await)?;
-        let TerminalError::NotStarted(error) = &error else {
+        let RunError::NotStarted(error) = &error else {
             return Err(error.into());
         };
         assert!(

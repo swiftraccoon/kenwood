@@ -3,8 +3,6 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 
-use tokio::sync::oneshot;
-
 use super::*;
 use crate::radio::readiness::SETTLE_QUIET;
 use crate::tm_d750::simulator::MAIN_UNIT_IS_BACK;
@@ -20,20 +18,6 @@ fn reading(done: usize) -> SessionStep {
 /// The step after `done` of two pages.
 fn writing(done: usize) -> SessionStep {
     SessionStep::Writing(Progress { done, total: 2 })
-}
-
-/// Send a message when a call comes to `step`.
-fn at_step(radio: &mut TmD750<Computer>, step: SessionStep) -> oneshot::Receiver<()> {
-    let (reached, message) = oneshot::channel();
-    let mut reached = Some(reached);
-    radio.on_progress(move |now| {
-        if now == step
-            && let Some(reached) = reached.take()
-        {
-            let _sent = reached.send(());
-        }
-    });
-    message
 }
 
 /// Begin to change two settings, and drop the call when it comes to `step`.
@@ -87,7 +71,7 @@ async fn a_dropped_call_leaves_programming_mode_and_writes_nothing() -> TestResu
         assert_eq!(heard.get(end + 1).map(String::as_str), Some("- main unit"));
         let reads = heard.iter().filter(|line| line.starts_with('R')).count();
         if step == reading(3) {
-            assert!(reads < 6, "it stopped soon: {reads}");
+            assert!(reads < WLAN_PAGES + 6, "it stopped soon: {reads}");
         }
     }
     Ok(())
@@ -372,7 +356,7 @@ async fn a_stop_in_the_last_wait_keeps_the_result() -> TestResult {
 
 #[tokio::test]
 async fn a_signal_stops_one_call() -> TestResult {
-    let mut radio = fresh()?;
+    let mut radio = TmD750::at_with(both()?, PANEL)?;
     let signal = at_step(
         &mut radio,
         SessionStep::Reading(Progress {
@@ -385,7 +369,7 @@ async fn a_signal_stops_one_call() -> TestResult {
     assert!(matches!(error.failure(), Failure::Stopped), "{error}");
     let reads = heard(&radio);
     let reads = reads.iter().filter(|line| line.starts_with('R')).count();
-    assert!(reads < 6, "it stopped soon: {reads}");
+    assert!(reads < WLAN_PAGES + 6, "it stopped soon: {reads}");
     assert!(!radio.host().machine().is_programmed(), "in order");
     let _settings = radio.read_settings().await?;
     Ok(())

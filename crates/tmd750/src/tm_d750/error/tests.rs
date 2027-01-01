@@ -11,6 +11,7 @@ use crate::radio::programming::{McpJournal, SessionExit};
 use crate::radio::readiness::ReadinessError;
 use crate::settings::fixture::{factory, stored};
 use crate::settings::{Setting, Settings};
+use crate::tm_d750::wlan::difference;
 use crate::types::{Address, DvGatewayMode, Page, Profile, ResetKind};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -37,6 +38,11 @@ fn session(
         error: None,
         exit_error: None,
     })
+}
+
+/// The change that turns WLAN on in `profile`.
+fn on(profile: Profile) -> Result<Change, crate::settings::InvalidValue> {
+    Ok(Setting::Wlan.to("On")?.in_profile(profile))
 }
 
 /// The first `count` of six settings that hold another value.
@@ -212,6 +218,92 @@ fn a_text_says_what_cut_the_session_off() -> TestResult {
         text(Failure::CutOff, Written::Everything, Vec::new(), ended),
         "the connection to the radio broke after the last change; the changes were made; \
          the backup is before.d750; turn the radio off and on"
+    );
+    Ok(())
+}
+
+/// Programming mode was ended at another port of the radio.
+#[test]
+fn a_text_says_what_to_do_when_only_the_connection_broke() -> TestResult {
+    for (written, backup, advice) in [
+        (
+            Written::Nothing,
+            None,
+            "; nothing was changed; check the connection, and try again",
+        ),
+        (
+            Written::Partly,
+            Some("before.d750"),
+            "; the backup is before.d750; \
+             check the connection, then read the settings or restore the backup",
+        ),
+        (
+            Written::Partly,
+            None,
+            "; check the connection, then read the settings",
+        ),
+    ] {
+        let broken = TransportError::Read(io::ErrorKind::BrokenPipe.into());
+        let error = TmD750Error::from(Details {
+            backup: backup.map(PathBuf::from),
+            session: Some(SessionReport {
+                error: Some(broken.into()),
+                ..session(SessionExit::Acknowledged, 0)?
+            }),
+            ..Details::new(Failure::CutOff, written)
+        });
+        assert!(!error.needs_power_cycle(), "{error}");
+        assert!(error.to_string().ends_with(advice), "{error}");
+    }
+    Ok(())
+}
+
+/// The call has turned WLAN off for its session, which did not begin.
+#[test]
+fn a_text_says_where_wlan_was_left_off() -> TestResult {
+    let missing = || Failure::PortMissing {
+        port: "COM5".to_owned(),
+    };
+    let reason = missing().to_string();
+    let advice = "; check the cable, and that the radio is on";
+    for (written, profiles, middle) in [
+        (Written::Nothing, vec![], "; nothing was changed"),
+        (
+            Written::Nothing,
+            vec![Profile::PmOff],
+            "; nothing was changed, but WLAN is off in PM Off now (Menu 710 turns it on)",
+        ),
+        (
+            Written::Partly,
+            vec![Profile::PmOff, Profile::Pm2],
+            "; some of the changes may be made; \
+             WLAN is off in PM Off, PM2 now (Menu 710 turns it on)",
+        ),
+    ] {
+        let on_again: Result<Vec<Change>, _> = profiles.iter().copied().map(on).collect();
+        let is_changed = written != Written::Nothing || !profiles.is_empty();
+        let error = TmD750Error::new(missing(), written).with_wlan_off(profiles);
+        assert_eq!(error.to_string(), format!("{reason}{middle}{advice}"));
+        assert_eq!(error.undo(), on_again?);
+        assert_eq!(error.written() != Written::Nothing, is_changed, "{error}");
+        assert_eq!(error.uncertain(), []);
+    }
+    Ok(())
+}
+
+/// The radio did not confirm that WLAN is off, so the text does not say that.
+#[test]
+fn a_wlan_in_doubt_is_named_once() -> TestResult {
+    let error = TmD750Error::from(Details {
+        uncertain: vec![difference(Profile::PmOff, false)],
+        session: Some(session(SessionExit::RecoveryRequired, 0)?),
+        ..Details::new(Failure::CutOff, Written::Partly)
+    });
+    assert_eq!(
+        error.with_wlan_off(vec![Profile::PmOff]).to_string(),
+        "the radio stopped answering before it confirmed the last change; \
+         Menu 710 WLAN in PM Off holds its old or its new value; \
+         turn the radio off and on, then read the settings"
     );
     Ok(())
 }

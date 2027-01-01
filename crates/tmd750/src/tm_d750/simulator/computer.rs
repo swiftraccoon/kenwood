@@ -11,6 +11,7 @@ use std::time::Duration;
 use kenwood_transport::{Transport, TransportError};
 
 use super::{BLUETOOTH_IS_LET_GO, Fault, Machine, Port};
+use crate::protocol::mcp::EXIT;
 use crate::radio::readiness::{CLOSE_BUDGET, CloseFailure, ControlHost, close_within};
 use crate::settings::Settings;
 use crate::status::fixture::READINGS;
@@ -58,7 +59,12 @@ impl Link {
             self.replies.extend(machine.echo(data));
             return;
         }
-        if machine.is_modem(port) {
+        // Programming mode takes what comes at any port.
+        let is_programmed = machine.is_programmed();
+        if !machine.hands_on_from(port) {
+            return;
+        }
+        if !is_programmed && machine.is_modem(port) {
             if data == [0xE0, 3, 0] && machine.fault != Some(Fault::SilentModem) {
                 let version = machine.modem_version();
                 let length = u8::try_from(version.len() + 4).unwrap_or(u8::MAX);
@@ -67,11 +73,15 @@ impl Link {
             }
             return;
         }
-        if machine.is_in_kiss_mode(port) {
+        if !is_programmed && machine.is_in_kiss_mode(port) {
             self.replies.extend(machine.take_frames(data));
             return;
         }
-        let answer = if machine.is_programmed() {
+        if !is_programmed && machine.is_in_data_mode(port) {
+            machine.take_data(data);
+            return;
+        }
+        let answer = if is_programmed {
             machine.answer(data)
         } else {
             self.line.extend(data);
@@ -97,6 +107,25 @@ impl Link {
             self.replies.extend(answer);
             self.broken = self.replies.is_empty();
         }
+    }
+
+    /// Take the D-STAR data that the radio has received, if it has it here. When
+    /// the port has gone away meanwhile, the connection is broken.
+    fn take_received_data(&mut self) {
+        let (port, departures) = self.port;
+        let mut machine = lock(&self.machine);
+        if !machine.is_in_data_mode(port) {
+            return;
+        }
+        let has_gone = machine.departures(port) != departures;
+        let received = if has_gone {
+            Vec::new()
+        } else {
+            std::mem::take(&mut machine.data_received)
+        };
+        drop(machine);
+        self.broken |= has_gone;
+        self.replies.extend(received);
     }
 
     /// Take what fits into `buffer`, at least one byte.
@@ -139,13 +168,25 @@ impl Transport for Link {
     }
 
     fn write(&mut self, data: &[u8]) -> impl Future<Output = Result<(), TransportError>> + Send {
-        self.send(data);
-        ready(Ok(()))
+        let is_exit = data == [EXIT];
+        let fault = lock(&self.machine).fault.filter(|_| is_exit);
+        self.broken |= fault == Some(Fault::BreakOnExit);
+        ready(if self.broken {
+            Err(TransportError::Write(io::ErrorKind::BrokenPipe.into()))
+        } else {
+            if fault == Some(Fault::ExitLost) {
+                self.broken = true;
+            } else {
+                self.send(data);
+            }
+            Ok(())
+        })
     }
 
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
         // The answer takes a moment, so a call can go on beside its session.
         tokio::task::yield_now().await;
+        self.take_received_data();
         let quiet = self.replies.is_empty() && !self.broken;
         if quiet || lock(&self.machine).has_given_up() {
             pending::<()>().await;
@@ -237,31 +278,43 @@ impl Computer {
             firmware: "1.02",
             gateway: 0,
             modem_port: Interface::PanelUsb,
+            data_port: None,
+            hides_band_a: false,
             is_drive: false,
             has_bluetooth: false,
-            // Menu 930 in the memory answers `BT`.
+            // The memory answers these.
             readings: READINGS
                 .into_iter()
-                .filter(|(name, _)| *name != "BT")
+                .filter(|(name, _)| !["BC", "BT", "DL"].contains(name))
                 .chain([
                     ("AE", "AE A1234567,K01"),
+                    ("DC 1", "DC 1,W1AW,D750"),
+                    ("DS", "DS 1"),
                     ("GP", "GP 1,1"),
                     ("GS", "GS 1,0,0,0,1,0"),
+                    ("MD 0", "MD 0,0"),
+                    ("MD 1", "MD 1,1"),
                 ])
                 .collect(),
             tnc: (1, 0),
             kiss_port: Interface::MainUnitUsb,
             gps_port: Interface::MainUnitUsb,
             frame: None,
+            data_sent: Vec::new(),
+            refusals: 0,
+            blocking: None,
+            data_received: Vec::new(),
             panel_serial: "A1234567",
             unread: Vec::new(),
             fault: None,
             heard: Vec::new(),
             opens: 0,
             closes: 0,
+            unreached: 0,
             new_name: None,
             open: Vec::new(),
             bluetooth_ended: None,
+            clock: None,
             programming: None,
             now: Duration::ZERO,
             start: None,
@@ -324,6 +377,7 @@ impl Computer {
             let (time, is_reached) = self.machine().connecting();
             pass(&self.machine, time).await;
             if !is_reached {
+                self.machine().unreached += 1;
                 return Err(match endpoint {
                     Endpoint::Serial(_) => refused(io::ErrorKind::Other),
                     Endpoint::Bluetooth { .. } => {
@@ -334,6 +388,9 @@ impl Computer {
         }
         let mut machine = self.machine();
         machine.opens += 1;
+        if machine.fault == Some(Fault::ReplacedAt(machine.opens)) {
+            machine.replace();
+        }
         machine.heard.push(format!("+ {}", name(interface)));
         machine.open.push(port);
         drop(machine);

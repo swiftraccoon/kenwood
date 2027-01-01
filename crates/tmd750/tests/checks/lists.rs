@@ -18,8 +18,8 @@ use kenwood_tmd750::memory::{
     PairedDeviceList, StoredText,
 };
 use kenwood_tmd750::types::{
-    CatMemoryChannelRecord, DstarCallsign, Frequency, MemoryChannelAddress, Place, Region,
-    TransmitSetting, WeatherChannel,
+    CatMemoryChannelRecord, ChannelTransmit, DstarCallsign, Frequency, MemoryChannelAddress, Place,
+    Region, WeatherChannel,
 };
 use kenwood_tmd750::{Channels, Configuration, Profile, Setting};
 
@@ -107,7 +107,7 @@ fn fill_channels(memory: &mut Configuration) -> TestResult {
         Ok::<_, Failure>(CatMemoryChannelRecord::from_channel(record, false))
     };
     let mut split = plain(440_000_000)?;
-    split.transmit = TransmitSetting::Split(Frequency::new(145_000_000)?);
+    split.set_transmit(ChannelTransmit::Split(Frequency::new(145_000_000)?));
     let (first, last) = (
         MemoryChannelAddress::regular(5)?,
         MemoryChannelAddress::regular(999)?,

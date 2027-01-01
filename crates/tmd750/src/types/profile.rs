@@ -13,6 +13,7 @@ pub const PROFILE_STRIDE: u32 = 8192;
 ///
 /// Its `Display` writes `PM Off` or `PM1`, which [`str::parse`] reads back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[doc(alias = "PM Channel")]
 #[repr(u8)]
 pub enum Profile {
     /// The settings in use while no profile is recalled.

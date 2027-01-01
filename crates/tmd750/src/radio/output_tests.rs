@@ -249,6 +249,8 @@ async fn programming_mode_begins_behind_output() -> TestResult {
     transport.expect(b"ID\r", format!("ID TM-D750\r{RMC}\r").as_bytes());
     transport.expect(b"FV\r", b"\nFV 1.02\r");
     transport.expect(b"TY\r", format!("TY K,2,1\r{GGA}\r").as_bytes());
+    transport.expect(b"SQ 0\r", b"\nSQ 0,7\r");
+    transport.expect(b"SQ 0,7\r", b"SQ 0,7\r");
     transport.expect(b"0M PROGRAM\r", format!("\n{RMC}\r\n\r0M\r").as_bytes());
     transport.expect(b"E", b"\x06");
     let mut radio = Radio::new(transport);

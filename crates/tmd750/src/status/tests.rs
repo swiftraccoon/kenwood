@@ -43,7 +43,7 @@ async fn the_status_holds_every_reading() -> TestResult {
     let a = status.band(Band::A);
     assert_eq!(a.frequency().to_string(), "145.190000 MHz");
     assert_eq!(a.mode(), OperatingMode::Fm);
-    assert_eq!(a.details().shift.to_string(), "-");
+    assert_eq!(a.details().shift().to_string(), "-");
     assert_eq!((a.tuning(), a.channel()), (TuningMode::Vfo, None));
     assert_eq!((a.busy(), a.signal().as_raw()), (false, 0));
     assert_eq!((a.squelch().as_raw(), a.volume().as_raw()), (7, 40));
@@ -78,6 +78,7 @@ async fn the_status_holds_every_reading() -> TestResult {
         (true, false)
     );
     assert!(status.bluetooth(), "Bluetooth is on");
+    assert!(status.memory_card_ready(), "it has a card");
 
     // It asks for the channel only where there is one, and sends nothing that
     // could change the radio.
@@ -85,7 +86,7 @@ async fn the_status_holds_every_reading() -> TestResult {
         bench.heard().join(", "),
         "VM 0, FO 0, BY 0, SM 0, PC 0, SQ 0, AG 0, RA 0, \
          VM 1, MR 1, FO 1, BY 1, SM 1, PC 1, SQ 1, AG 1, RA 1, \
-         BC, DL, TN, PT, VX, GW, GP, BT"
+         BC, DL, TN, PT, VX, GW, GP, BT, SD 0"
     );
     Ok(())
 }
@@ -109,7 +110,8 @@ async fn the_status_is_a_few_lines_of_text() -> TestResult {
          VOX: off\n\
          DV Gateway: Off\n\
          GPS: on, PC output off\n\
-         Bluetooth: on"
+         Bluetooth: on\n\
+         microSD card: ready"
     );
     Ok(())
 }
@@ -123,7 +125,7 @@ const RETUNED: &str = "FO 0,0147000000,0000600000,6,2,0,1,0,0,0,0,1,08,08,000,0,
 
 /// Everything an operator can change, one after the other: the command, its new
 /// reply and the events.
-const CHANGES: [(&str, &str, &[&str]); 25] = [
+const CHANGES: [(&str, &str, &[&str]); 26] = [
     ("FO 0", TUNED, &[TUNED_EVENT]),
     (
         "FO 1",
@@ -168,6 +170,7 @@ const CHANGES: [(&str, &str, &[&str]); 25] = [
         &["GPS: on, PC output off -> off, PC output on"],
     ),
     ("BT", "BT 0", &["Bluetooth: on -> off"]),
+    ("SD 0", "SD 0,0", &["microSD card: ready -> not ready"]),
 ];
 
 #[tokio::test(start_paused = true)]
@@ -407,19 +410,22 @@ async fn every_value_has_its_turn() -> TestResult {
     let bench = Bench::new();
     let mut live = bench.watch().await?;
     let mut heard = Vec::new();
-    // Eight rounds of the eight frequent readings, with two of the others in each;
-    // band B asks for its channel too.
-    while heard.len() < 8 * 11 {
+    // A round has the eight frequent readings and two of the seventeen others, and
+    // band B asks for its channel too. After seventeen rounds, each of the others
+    // had its turn twice.
+    let commands = 17 * 11;
+    while heard.len() < commands {
         let _busy = timeout(Duration::from_micros(1500), live.next()).await;
         let _radio = live.radio().await;
         heard.extend(bench.heard());
     }
+    heard.truncate(commands);
     for (command, _reply) in READINGS {
         let times = heard.iter().filter(|heard| *heard == command).count();
         let expected = match command {
             "ID" | "FV" | "TY" | "MR 0" => 0,
-            "FO 0" | "VM 0" | "BY 0" | "SM 0" | "FO 1" | "VM 1" | "MR 1" | "BY 1" | "SM 1" => 8,
-            _ => 1,
+            "FO 0" | "VM 0" | "BY 0" | "SM 0" | "FO 1" | "VM 1" | "MR 1" | "BY 1" | "SM 1" => 17,
+            _ => 2,
         };
         assert_eq!(times, expected, "{command} in {heard:?}");
     }
@@ -469,6 +475,26 @@ async fn a_reading_that_could_end_a_transfer_follows_an_answer() -> TestResult {
         last = Some(*time);
     }
     assert!(checked > 30, "{checked} in {}", heard.len());
+    Ok(())
+}
+
+/// The radio refuses the command before such a reading. That is an answer, too,
+/// and comes only in normal operation.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_before_a_reading_does_not_hide_it() -> TestResult {
+    let bench = Bench::new();
+    let mut live = bench.watch().await?;
+    // It returns before the frequency of band A.
+    bench.show("VM 0", ["VM 0,2"]);
+    let _tuning = live.next().await.ok_or("it ended")??;
+    sleep(Duration::from_secs(1)).await;
+    bench.show("BY 0", ["N", "BY 0,0"]);
+    bench.show("FO 0", [RETUNED]);
+    let event = live.next().await.ok_or("it ended")??;
+    assert_eq!(
+        event.to_string(),
+        "Band A frequency: 145.190000 MHz -> 147.000000 MHz"
+    );
     Ok(())
 }
 

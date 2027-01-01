@@ -3,19 +3,21 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use super::wlan;
 use crate::error::{Error, McpError, debug_is_message};
 use crate::radio::session::SessionReport;
-use crate::settings::{Change, ChangeReport, Difference};
+use crate::settings::{Change, ChangeReport, Difference, Setting};
+use crate::types::Profile;
 
 pub use failure::Failure;
 pub(super) use failure::cause_of;
 use failure::with_causes;
 pub use find::FindError;
-pub use terminal::TerminalError;
+pub use run::RunError;
 
 mod failure;
 mod find;
-mod terminal;
+mod run;
 #[cfg(test)]
 mod tests;
 
@@ -58,6 +60,9 @@ pub(super) struct Details {
     pub(super) session: Option<SessionReport>,
     /// Whether the call was to reset the radio, and not to write anything.
     pub(super) is_reset: bool,
+    /// The profiles in which the call has turned WLAN off in an earlier session,
+    /// and not on again.
+    pub(super) wlan_off: Vec<Profile>,
 }
 
 impl Details {
@@ -71,6 +76,7 @@ impl Details {
             undo: Vec::new(),
             session: None,
             is_reset: false,
+            wlan_off: Vec::new(),
         }
     }
 }
@@ -101,6 +107,12 @@ impl TmD750Error {
         self
     }
 
+    /// The same error of a call that has left WLAN off in `profiles`.
+    pub(super) fn with_wlan_off(mut self, profiles: Vec<Profile>) -> Self {
+        self.0.wlan_off = profiles;
+        self
+    }
+
     /// What failed.
     #[must_use]
     pub const fn failure(&self) -> &Failure {
@@ -114,10 +126,15 @@ impl TmD750Error {
         self.0.failure
     }
 
-    /// Whether anything was written.
+    /// Whether anything was written. That includes WLAN, when a long call has
+    /// turned it [off for itself](crate::tm_d750#wlan) and did not come to turn it
+    /// on again.
     #[must_use]
     pub const fn written(&self) -> Written {
-        self.0.written
+        match self.0.written {
+            Written::Nothing if !self.0.wlan_off.is_empty() => Written::Partly,
+            written => written,
+        }
     }
 
     /// The settings that hold either their old or their new value
@@ -141,16 +158,19 @@ impl TmD750Error {
     }
 
     /// The changes that put the old values of settings back. Empty when nothing was
-    /// written, and for [`TmD750::restore`](crate::TmD750::restore) and
-    /// [`TmD750::change_memory`](crate::TmD750::change_memory), which only the
-    /// backup takes back.
+    /// written. [`TmD750::restore`](crate::TmD750::restore) and
+    /// [`TmD750::change_memory`](crate::TmD750::change_memory) have none for what
+    /// they were to write, because only the backup takes that back.
     ///
     /// As with [`ChangeReport::undo`], an old value that
     /// [needs a permission](crate::settings#values-that-need-a-permission) needs it
-    /// here, too, and one that is not recognized is left out.
+    /// here, too, one that is not recognized is left out, and an old PTT band that
+    /// the display hides by then is not used.
     #[must_use]
     pub fn undo(&self) -> Vec<Change> {
-        self.0.undo.clone()
+        let off = self.0.wlan_off.iter();
+        let on_again = off.map(|profile| wlan::to(*profile, true));
+        on_again.chain(self.0.undo.iter().cloned()).collect()
     }
 
     /// Whether the radio may still be in programming mode, where it answers
@@ -193,7 +213,7 @@ impl TmD750Error {
         let is_confirmed = session.is_some_and(|session| {
             session.journal.verified.len() == session.journal.possibly_written.len()
         });
-        formatter.write_str(match self.written() {
+        formatter.write_str(match self.0.written {
             Written::Nothing => " while its memory was read",
             Written::Partly if is_confirmed => " while its memory was written",
             Written::Partly => " before it confirmed the last change",
@@ -204,7 +224,7 @@ impl TmD750Error {
     /// What was changed, and what may have been.
     fn write_changes(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let pages = self.session().map(|session| &session.journal);
-        formatter.write_str(match self.written() {
+        formatter.write_str(match self.0.written {
             Written::Nothing => "; nothing was changed",
             Written::Everything if self.0.is_reset => "; the radio was reset",
             Written::Partly if self.0.is_reset => "; the radio may have been reset",
@@ -217,27 +237,61 @@ impl TmD750Error {
                 _ => "; some of the changes may be made",
             },
         })?;
-        write_uncertain(self.uncertain(), formatter)
+        write_uncertain(self.uncertain(), formatter)?;
+        self.write_wlan(formatter)
+    }
+
+    /// Where the call has left WLAN off, without the profile in which that is in
+    /// doubt.
+    fn write_wlan(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let is_in_doubt = |profile: Profile| {
+            let mut uncertain = self.uncertain().iter();
+            uncertain.any(|changed| {
+                changed.setting() == Setting::Wlan && changed.profile() == Some(profile)
+            })
+        };
+        let mut profiles = self.0.wlan_off.clone();
+        profiles.retain(|profile| !is_in_doubt(*profile));
+        if profiles.is_empty() {
+            return Ok(());
+        }
+        let joint = match self.0.written {
+            Written::Nothing => ", but",
+            Written::Partly | Written::Everything => ";",
+        };
+        let profiles: Vec<String> = profiles.iter().map(Profile::to_string).collect();
+        let whose = match self.failure() {
+            Failure::AnotherRadio { .. } => " of the first one",
+            _ => "",
+        };
+        write!(
+            formatter,
+            "{joint} WLAN is off in {}{whose} now (Menu 710 turns it on)",
+            profiles.join(", ")
+        )
     }
 
     /// What to do now.
     fn write_advice(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.needs_power_cycle() {
-            let is_in_doubt = self.written() == Written::Partly && self.backup_file().is_some();
+        let first = if self.needs_power_cycle() {
+            "turn the radio off and on"
+        } else if matches!(self.failure(), Failure::CutOff) {
+            "check the connection"
+        } else {
+            let is_in_doubt = self.0.written == Written::Partly && self.backup_file().is_some();
             let find_out = "read the settings to see what the radio holds, or restore the backup";
             let advice = self.failure().advice();
             return advice
                 .or_else(|| is_in_doubt.then_some(find_out))
                 .map_or(Ok(()), |advice| write!(formatter, "; {advice}"));
-        }
-        formatter.write_str(match (self.written(), self.backup_file()) {
-            (Written::Nothing, _) => "; turn the radio off and on, and try again",
-            (Written::Partly, Some(_)) => {
-                "; turn the radio off and on, then read the settings or restore the backup"
-            }
-            (Written::Partly, None) => "; turn the radio off and on, then read the settings",
-            (Written::Everything, _) => "; turn the radio off and on",
-        })
+        };
+        let then = match (self.0.written, self.backup_file()) {
+            (Written::Nothing, _) => ", and try again",
+            (Written::Partly, Some(_)) => ", then read the settings or restore the backup",
+            (Written::Partly, None) => ", then read the settings",
+            (Written::Everything, _) => "",
+        };
+        write!(formatter, "; {first}{then}")
     }
 }
 

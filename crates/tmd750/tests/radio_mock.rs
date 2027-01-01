@@ -2,6 +2,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_gateway_core as _;
 use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
@@ -39,6 +40,13 @@ fn scripted_live_identity(mock: &mut MockTransport) {
     mock.expect(b"ID\r", b"ID TM-D750\r");
     mock.expect(b"FV\r", b"FV 1.02\r");
     mock.expect(b"TY\r", b"TY K,2,1\r");
+}
+
+/// Expect the two commands which show that the radio does not transmit. They
+/// come before the request to enter programming mode.
+fn receives(mock: &mut MockTransport) {
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
 }
 
 /// Another answer to `line` than one that confirms it. An `ID` finds out
@@ -287,7 +295,16 @@ async fn verified_setters_apply_the_gate_then_echo_then_readback() -> TestResult
     mock.expect(b"SQ 0\r", b"SQ 0,31\r");
     mock.expect(b"SF 0,C\r", b"SF 0,C\r");
     mock.expect(b"SF 0\r", b"SF 0,C\r");
+    // Two bands have the roles only while both are shown.
+    mock.expect(b"DL\r", b"DL 0\r");
+    mock.expect(b"BC\r", b"BC 0,0\r");
     mock.expect(b"BC 1,0\r", b"BC 1,0\r");
+    mock.expect(b"BC\r", b"BC 1,0\r");
+    // One band is shown when the radio sends no packet and does not transmit, and
+    // is sure to take the PTT band along.
+    mock.expect(b"DL\r", b"DL 0\r");
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    takes_changes(&mut mock);
     mock.expect(b"BC\r", b"BC 1,0\r");
     mock.expect(b"DL 1\r", b"DL 1\r");
     mock.expect(b"DL\r", b"DL 1\r");
@@ -321,8 +338,8 @@ async fn dstar_callsign_write_echoes_reads_back_and_clears() -> TestResult {
 
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
-    mock.expect(b"DC 6,KQ4NIT,RIG\r", b"DC 6,KQ4NIT,RIG\r");
-    mock.expect(b"DC 6\r", b"DC 6,KQ4NIT,RIG\r");
+    mock.expect(b"DC 6,AB1CDE,RIG\r", b"DC 6,AB1CDE,RIG\r");
+    mock.expect(b"DC 6\r", b"DC 6,AB1CDE,RIG\r");
     mock.expect(b"DC 6,,\r", b"DC 6,,\r");
     mock.expect(b"DC 6\r", b"DC 6,,\r");
     let mut radio = Radio::new(mock);
@@ -331,7 +348,7 @@ async fn dstar_callsign_write_echoes_reads_back_and_clears() -> TestResult {
         .set_dstar_callsign(&DstarCallsignEntry::new(
             slot,
             DstarCallsignText {
-                callsign: "KQ4NIT".into(),
+                callsign: "AB1CDE".into(),
                 memo: "RIG".into(),
             },
         )?)
@@ -350,14 +367,14 @@ async fn dstar_callsign_write_refuses_a_mismatched_echo() -> TestResult {
     // A truncated memo echo is not the requested entry, so the write is a
     // protocol error and no readback follows.
     for _ in 0..2 {
-        answered_otherwise(&mut mock, "DC 6,KQ4NIT,RIG", "DC 6,KQ4NIT,RI");
+        answered_otherwise(&mut mock, "DC 6,AB1CDE,RIG", "DC 6,AB1CDE,RI");
     }
     let mut radio = Radio::new(mock);
     let result = radio
         .set_dstar_callsign(&DstarCallsignEntry::new(
             DstarSlot::new(6)?,
             DstarCallsignText {
-                callsign: "KQ4NIT".into(),
+                callsign: "AB1CDE".into(),
                 memo: "RIG".into(),
             },
         )?)
@@ -383,15 +400,15 @@ async fn aprs_callsign_reads_writes_and_reads_back() -> TestResult {
     let mut mock = MockTransport::new();
     mock.expect(b"CS\r", b"CS NOCALL\r");
     scripted_live_identity(&mut mock);
-    mock.expect(b"CS KQ4NIT-9\r", b"CS KQ4NIT-9\r");
-    mock.expect(b"CS\r", b"CS KQ4NIT-9\r");
+    mock.expect(b"CS AB1CDE-9\r", b"CS AB1CDE-9\r");
+    mock.expect(b"CS\r", b"CS AB1CDE-9\r");
     let mut radio = Radio::new(mock);
     assert_eq!(
         radio.get_aprs_callsign().await?,
         AprsCallsign::new("NOCALL")?
     );
     radio
-        .set_aprs_callsign(&AprsCallsign::new("KQ4NIT-9")?)
+        .set_aprs_callsign(&AprsCallsign::new("AB1CDE-9")?)
         .await?;
     radio.into_transport().assert_complete();
     Ok(())
@@ -406,11 +423,11 @@ async fn aprs_callsign_write_refuses_a_mismatched_echo() -> TestResult {
     // The radio echoes the callsign without the SSID, so the write is not the
     // requested identity and no readback follows.
     for _ in 0..2 {
-        answered_otherwise(&mut mock, "CS KQ4NIT-9", "CS KQ4NIT");
+        answered_otherwise(&mut mock, "CS AB1CDE-9", "CS AB1CDE");
     }
     let mut radio = Radio::new(mock);
     let result = radio
-        .set_aprs_callsign(&AprsCallsign::new("KQ4NIT-9")?)
+        .set_aprs_callsign(&AprsCallsign::new("AB1CDE-9")?)
         .await;
     assert!(
         matches!(
@@ -419,7 +436,7 @@ async fn aprs_callsign_write_refuses_a_mismatched_echo() -> TestResult {
                 command: CommandName::Cs,
                 ref requested,
                 ref echoed,
-            })) if requested == "KQ4NIT-9" && echoed == "KQ4NIT"
+            })) if requested == "AB1CDE-9" && echoed == "AB1CDE"
         ),
         "{result:?}"
     );
@@ -536,6 +553,7 @@ async fn read_regions_handles_data_and_fill_replies() -> TestResult {
     let second = Page::new(Address::new(256)?, 160)?;
     let mut mock = MockTransport::new();
     scripted_identity(&mut mock);
+    receives(&mut mock);
     mock.expect(ENTER, b"0M\r");
     mock.expect(
         &Header::read_request(first),
@@ -568,10 +586,52 @@ async fn read_regions_handles_data_and_fill_replies() -> TestResult {
     Ok(())
 }
 
+/// The regions can come in any order, more than once, and with a page in
+/// common.
+#[tokio::test]
+async fn read_regions_reads_each_page_once_and_in_address_order() -> TestResult {
+    let first = Page::new(Address::new(8)?, 40)?;
+    let second = Page::new(Address::new(512)?, 256)?;
+    let mut mock = MockTransport::new();
+    scripted_identity(&mut mock);
+    receives(&mut mock);
+    mock.expect(ENTER, b"0M\r");
+    for (page, data) in [(first, [0x11; 40].as_slice()), (second, &[0x22; 256])] {
+        mock.expect(&Header::read_request(page), read_reply(page, data));
+        mock.expect(&[ACK], &[ACK]);
+    }
+    mock.expect(&[EXIT], &[ACK]);
+    let mut radio = Radio::new(mock);
+    let mut session = radio.enter_mcp().await?;
+    let nothing = session.read_regions(&[], |_| async {}).await?;
+    assert_eq!(nothing.pages().len(), 0, "no region has no page");
+
+    let regions = [
+        Region::new(520, 530)?,
+        Region::new(8, 48)?,
+        Region::new(512, 514)?,
+        Region::new(8, 48)?,
+    ];
+    let mut seen = Vec::new();
+    let memory = session
+        .read_regions(&regions, |progress| {
+            seen.push((progress.done, progress.total));
+            std::future::ready(())
+        })
+        .await?;
+    assert_eq!(seen, [(1, 2), (2, 2)], "pages are counted, not regions");
+    let pages: Vec<Page> = memory.pages().map(|(page, _)| page).collect();
+    assert_eq!(pages, [first, second]);
+    session.exit().await?;
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_page_the_radio_refuses_is_never_requested() -> TestResult {
     let mut mock = MockTransport::new();
     scripted_identity(&mut mock);
+    receives(&mut mock);
     mock.expect(ENTER, b"0M\r");
     mock.expect(&[EXIT], &[ACK]);
     let mut radio = Radio::new(mock);
@@ -600,21 +660,37 @@ async fn a_page_the_radio_refuses_is_never_requested() -> TestResult {
     Ok(())
 }
 
+/// The radio takes a change, so it does not transmit.
+fn takes_changes(mock: &mut MockTransport) {
+    mock.expect(b"VD\r", b"VD 1\r");
+    mock.expect(b"VD 1\r", b"VD 1\r");
+}
+
+/// APRS mode begins after the TNC was off, when nobody tunes the radio and no
+/// transmission has just ended. The second time it is on already.
 #[tokio::test]
 async fn tnc_mode_writes_echo_and_read_back() -> TestResult {
     use kenwood_tmd750::types::{SelectableTncMode, TncMode};
 
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
-    // APRS mode begins when nobody tunes the radio.
-    mock.expect(b"BC\r", b"BC 0,0\r");
-    mock.expect(b"FQ 0\r", b"FQ 0,0145000000\r");
-    mock.expect(b"FQ 0\r", b"FQ 0,0145000000\r");
+    mock.expect(b"TN\r", b"TN 1,0\r");
+    mock.expect(b"TN 0,1\r", b"TN 0,1\r");
+    mock.expect(b"TN\r", b"TN 0,1\r");
+    for look in 0..3 {
+        if look == 2 {
+            takes_changes(&mut mock);
+        }
+        mock.expect(b"BC\r", b"BC 0,0\r");
+        mock.expect(b"FQ 0\r", b"FQ 0,0145000000\r");
+    }
     mock.expect(b"TN 1,1\r", b"TN 1,1\r");
+    mock.expect(b"TN\r", b"TN 1,1\r");
     mock.expect(b"TN\r", b"TN 1,1\r");
     mock.expect(b"TN 0,0\r", b"TN 0,0\r");
     mock.expect(b"TN\r", b"TN 0,0\r");
     let mut radio = Radio::new(mock);
+    radio.set_tnc_mode(SelectableTncMode::Aprs, Band::B).await?;
     radio.set_tnc_mode(SelectableTncMode::Aprs, Band::B).await?;
     radio.set_tnc_mode(SelectableTncMode::Off, Band::A).await?;
     radio.into_transport().assert_complete();
@@ -668,6 +744,18 @@ async fn vox_writes_echo_read_back_and_settle_before_returning() -> TestResult {
     Ok(())
 }
 
+/// The beacon is on the air when the library looks for it, and is over then.
+fn a_beacon_goes_out(mock: &mut MockTransport) {
+    mock.expect(b"TN\r", b"TN 1,0\r");
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    answered_otherwise(mock, "SQ 0,7", "N");
+    mock.expect(b"VD\r", b"VD 1\r");
+    answered_otherwise(mock, "VD 1", "N");
+    mock.expect(b"BC\r", b"BC 0,0\r");
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
+}
+
 #[tokio::test]
 async fn one_beacon_is_sent_with_the_method_manual_alone() -> TestResult {
     use kenwood_tmd750::types::BeaconMethod;
@@ -678,6 +766,7 @@ async fn one_beacon_is_sent_with_the_method_manual_alone() -> TestResult {
     // twice.
     mock.expect(b"PT\r", b"PT 0\rPT 0\r");
     mock.expect(b"BE\r", b"BE\r");
+    a_beacon_goes_out(&mut mock);
     mock.expect(b"PT\r", b"PT 0\r");
     answered_otherwise(&mut mock, "BE", "N");
     // The same command would turn the beacons on here.
@@ -708,8 +797,12 @@ async fn one_beacon_is_sent_with_the_method_manual_alone() -> TestResult {
 async fn the_beacons_are_turned_on_or_off_with_every_method_but_manual() -> TestResult {
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
-    for reply in [b"PT 1\r", b"PT 2\r", b"PT 3\r"] {
+    // The first beacon can follow at once, so the next change waits for it.
+    mock.expect(b"PT\r", b"PT 1\r");
+    mock.expect(b"BE\r", b"BE\r");
+    for reply in [b"PT 2\r", b"PT 3\r"] {
         mock.expect(b"PT\r", reply);
+        a_beacon_goes_out(&mut mock);
         mock.expect(b"BE\r", b"BE\r");
     }
     // The same command would send a beacon here.
@@ -985,6 +1078,7 @@ async fn receive_is_refused_while_programming_mode_is_uncertain() -> TestResult 
     let mut mock = MockTransport::new();
     mock.pend_when_empty();
     scripted_live_identity(&mut mock);
+    receives(&mut mock);
     mock.expect(ENTER, b"0");
     mock.expect_reads(b"ID\r", []);
     for zeros in [0, 239, 0] {

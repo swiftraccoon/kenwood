@@ -89,6 +89,22 @@ fn a_call_gives_its_route_its_time_and_its_frequencies() -> TestResult {
 }
 
 #[test]
+fn the_newest_call_is_one_with_a_time() -> TestResult {
+    let mut unset = record(DIRECT)?;
+    unset.get_mut(40..46).ok_or("the time")?.fill(0xFF);
+    let [older, newer] = [record(REPEATER)?, record(HOTSPOT)?];
+    let history = TxHistory::read(&memory(&[(0, older), (1, unset), (2, newer)])?)?;
+    let first = history.get(0).map(SentCall::to_bytes);
+    assert_eq!(first, Some(unset), "the radio lists it first");
+    assert_eq!(history.newest().map(SentCall::to_bytes), Some(newer));
+
+    let history = TxHistory::read(&memory(&[(1, unset)])?)?;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history.newest(), None, "nothing tells when it was");
+    Ok(())
+}
+
+#[test]
 fn removed_calls_leave_the_table_as_the_radio_does() -> TestResult {
     let [direct, repeater, hotspot] = [record(DIRECT)?, record(REPEATER)?, record(HOTSPOT)?];
     let mut stored = memory(&[(0, repeater), (1, direct), (2, hotspot)])?;

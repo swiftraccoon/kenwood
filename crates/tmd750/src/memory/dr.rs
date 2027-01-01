@@ -37,6 +37,8 @@
 //! | To call | Destination | Route |
 //! |---|---|---|
 //! | everybody who hears the repeater | [`StoredCallsign::CQCQCQ`] | [`DrRoute::Repeater`] |
+//! | those who hear another repeater of the same zone | [`StoredCallsign::CQCQCQ`], or the callsign of a station | [`DrRoute::IntraZone`] |
+//! | everybody who hears a repeater elsewhere | [`StoredCallsign::gateway_cq`] | [`DrRoute::InterZone`] |
 //! | everybody on the reflector to which the repeater is linked | [`StoredCallsign::CQCQCQ`] | [`DrRoute::InterZone`] |
 //! | one station, wherever it was heard last | its callsign | [`DrRoute::InterZone`] |
 //! | a reflector, to link the repeater to it | its name, its module and `L`, such as `REF030CL` | [`DrRoute::InterZone`] |
@@ -45,7 +47,9 @@
 //! | the repeater, to hear what it is linked to | [`StoredCallsign::REFLECTOR_INFO`] | [`DrRoute::InterZone`] |
 //!
 //! [`DrSelection::new`] makes the first of them, and
-//! [`DrSelection::through_gateway`] each of the others.
+//! [`DrSelection::through_gateway`] each one with [`DrRoute::InterZone`].
+//! [`DrSelection::reply_to`] calls the station of a received call, and
+//! [`DrSelection::from_sent_call`] makes a sent call again.
 //!
 //! The radio shows a call to a reflector and the commands to the repeater in
 //! the words of its Reflector menu, such as `Link to Reflector`. When PTT asks
@@ -79,12 +83,15 @@ use super::gateway_destination::set_kind_of_destination;
 use super::repeater_list::{
     RepeaterList, RepeaterListKind, RepeaterMode, RepeaterRecord, RepeaterShift, RepeaterSlot,
 };
+use super::rx_history::ReceivedCall;
+use super::tx_history::SentCall;
 use super::vfo::{DR_MODE, at, record_in_use, tuning};
 use super::{Configuration, NotRead};
 use crate::error::ValidationError;
 use crate::types::{
-    Band, DstarCallsign, Frequency, OffsetFrequency, OperatingMode, Profile, Region, RepeaterRoute,
-    ShiftDirection, StoredCallsign, StoredChannel, StoredMode, StoredTone, TransmitSetting,
+    Band, ChannelTransmit, DigitalCode, DigitalSquelch, DstarCallsign, Frequency, OffsetFrequency,
+    OperatingMode, Profile, Region, RepeaterRoute, ShiftDirection, StoredCallsign, StoredChannel,
+    StoredMode, StoredTone,
 };
 
 #[cfg(test)]
@@ -97,11 +104,13 @@ const NEW_RECORD: [u8; 40] = *b"\x00\x44\x95\x08\xC0\x27\x09\x00\x22\x41\x00\xF5
 /// The way of a transmission after the repeater has received it, as in the menu
 /// `ROUTE` of the radio. It decides which repeater callsign is RPT2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[doc(alias = "Route Repeater")]
 pub enum DrRoute {
     /// The repeater sends it out itself (`Repeater Communication`).
     Repeater,
     /// This other repeater of the same zone sends it out (`Intra-zone
     /// Communication`).
+    #[doc(alias = "Call within Zone")]
     IntraZone(StoredCallsign),
     /// The gateway of the repeater takes it to a reflector or to a repeater
     /// elsewhere (`Inter-zone Communication`). The entry of the list has the
@@ -116,8 +125,17 @@ pub enum DrRoute {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DrSelection {
     /// The repeater or hotspot: where its record is in its list.
+    ///
+    /// This library chooses an entry of a list only. By the user manual, the radio
+    /// also takes the callsign of a repeater that somebody enters there (`Direct
+    /// Input(RPT1)`). Add a repeater that no list has to a list first
+    /// ([`RepeaterList::push`]), or give its callsign to a memory channel
+    /// ([`ChannelEdit::repeater`](super::ChannelEdit::repeater)).
+    #[doc(alias = "FROM")]
+    #[doc(alias = "Access Repeater")]
     pub entry: RepeaterSlot,
     /// Whom the band calls (URCALL).
+    #[doc(alias = "TO")]
     pub destination: StoredCallsign,
     /// The way there.
     pub route: DrRoute,
@@ -130,6 +148,8 @@ impl DrSelection {
     /// [`RepeaterList::iter`] gives each repeater with its slot, and
     /// [`RepeaterList::nearest_to`] those around a place.
     #[must_use]
+    #[doc(alias = "Local CQ")]
+    #[doc(alias = "Local Area Call")]
     pub const fn new(entry: RepeaterSlot) -> Self {
         Self {
             entry,
@@ -151,33 +171,136 @@ impl DrSelection {
         kind: RepeaterListKind,
         callsign: DstarCallsign,
     ) -> Result<Self, DrError> {
+        Self::find_on(memory, kind, callsign, None)
+    }
+
+    /// The same as [`Self::find`]. When several entries have the callsign, those on
+    /// `frequency` count, if there are any.
+    fn find_on(
+        memory: &Configuration,
+        kind: RepeaterListKind,
+        callsign: DstarCallsign,
+        frequency: Option<Frequency>,
+    ) -> Result<Self, DrError> {
         let list = RepeaterList::read(memory, kind)?;
-        let mut entries = list
+        let named = list
             .iter()
-            .filter(|(_, record)| is_digital(record) && record.callsign() == callsign)
-            .map(|(entry, _)| entry);
-        let first = entries
-            .next()
-            .ok_or(DrError::NotListed { kind, callsign })?;
-        if let Some(second) = entries.next() {
-            return Err(DrError::ListedTwice {
+            .filter(|(_, record)| is_digital(record) && record.callsign() == callsign);
+        let is_there = |record: &RepeaterRecord| {
+            frequency.is_some_and(|there| there.as_hz() == record.frequency().as_hz())
+        };
+        let (there, elsewhere): (Vec<_>, Vec<_>) = named.partition(|(_, record)| is_there(record));
+        let entries = if there.is_empty() { elsewhere } else { there };
+        match entries.as_slice() {
+            [] => Err(DrError::NotListed { kind, callsign }),
+            [(entry, _)] => Ok(Self::new(*entry)),
+            [(first, _), (second, _), ..] => Err(DrError::ListedTwice {
                 callsign,
-                first,
-                second,
-            });
+                first: *first,
+                second: *second,
+            }),
         }
-        Ok(Self::new(first))
     }
 
     /// The same repeater, calling `destination` by its gateway
     /// ([`DrRoute::InterZone`]).
     #[must_use]
+    #[doc(alias = "Gateway Call")]
+    #[doc(alias = "Callsign Designation")]
     pub const fn through_gateway(self, destination: StoredCallsign) -> Self {
         Self {
             entry: self.entry,
             destination,
             route: DrRoute::InterZone,
         }
+    }
+
+    /// The same repeater, calling back the station of a received call by its
+    /// gateway.
+    ///
+    /// The gateways find the station by its callsign, so the repeater need not be
+    /// the one on which the call came in. This prepares band A to answer the last
+    /// call:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::memory::dr::DrSelection;
+    /// use kenwood_tmd750::memory::rx_history::RxHistory;
+    /// use kenwood_tmd750::types::Band;
+    /// use kenwood_tmd750::{MemoryPart, TmD750};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut radio = TmD750::find()?;
+    /// let report = radio
+    ///     .change_memory_with("before.d750", &[MemoryPart::ReceivedLists], |memory| {
+    ///         let history = RxHistory::read(memory)?;
+    ///         let last = history.newest().ok_or("no call was received")?;
+    ///         let profile = memory.active_profile()?;
+    ///         let in_use = DrSelection::read(memory, profile, Band::A)?.ok_or("no repeater")?;
+    ///         in_use.reply_to(last).store(memory, profile, Band::A)?;
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    /// println!("{report}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn reply_to(self, call: &ReceivedCall) -> Self {
+        self.through_gateway(call.my_callsign())
+    }
+
+    /// A call that the radio sent in DR mode, to make it again: the same repeater,
+    /// destination and RPT2. At the radio this is `[APPLY]` in the TX history.
+    ///
+    /// The repeater is found by its callsign. When several entries of the list have
+    /// it, such as hotspots with [`DstarCallsign::DIRECT`], it is the one on the
+    /// frequency on which the radio received then.
+    ///
+    /// ```
+    /// use kenwood_tmd750::memory::Configuration;
+    /// use kenwood_tmd750::memory::dr::DrSelection;
+    /// use kenwood_tmd750::memory::tx_history::TxHistory;
+    /// use kenwood_tmd750::types::Band;
+    ///
+    /// fn repeat_last_call(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let history = TxHistory::read(memory)?;
+    ///     let last = history.newest().ok_or("no call was sent")?;
+    ///     let profile = memory.active_profile()?;
+    ///     DrSelection::from_sent_call(memory, last)?.activate(memory, profile, Band::A)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DrError::NotInDrMode`] for a call that was sent in DV mode,
+    /// [`DrError::NoRepeater`] for one whose RPT1 is no callsign, and the errors of
+    /// [`Self::find`] for a repeater that is no longer in its list, or is there
+    /// twice on the same frequency.
+    #[doc(alias = "APPLY")]
+    pub fn from_sent_call(memory: &Configuration, call: &SentCall) -> Result<Self, DrError> {
+        if call.mode() != OperatingMode::Dr {
+            return Err(DrError::NotInDrMode);
+        }
+        let (rpt1, rpt2) = (call.rpt1_callsign(), call.rpt2_callsign());
+        let repeater =
+            DstarCallsign::try_from(rpt1).map_err(|source| DrError::NoRepeater { source })?;
+        // Any other number there stands for the repeater list, as in the DR record.
+        let list = call.repeater_list().unwrap_or(RepeaterListKind::Repeater);
+        let found = Self::find_on(memory, list, repeater, call.receive_frequency())?;
+        // The gateway comes first, because a hotspot can have `DIRECT` for both.
+        let route = if found.listed(memory)?.gateway == Some(rpt2) {
+            DrRoute::InterZone
+        } else if rpt2 == rpt1 {
+            DrRoute::Repeater
+        } else {
+            DrRoute::DirectInput(rpt2)
+        };
+        Ok(Self {
+            destination: call.ur_callsign(),
+            route,
+            ..found
+        })
     }
 
     /// Where the selection of `profile` and the two lists are in the memory.
@@ -216,8 +339,7 @@ impl DrSelection {
         profile: Profile,
         band: Band,
     ) -> Result<Option<Self>, DrError> {
-        let record = StoredChannel::from_bytes(&memory.array(current(memory, profile, band)?)?)
-            .map_err(|source| DrError::Record { band, source })?;
+        let record = current_record(memory, profile, band)?;
         let kind = list_of(&record);
         let slot = u16::from_le_bytes(memory.array(slot_word(profile, band, kind))?);
         let list = RepeaterList::read(memory, kind)?;
@@ -396,8 +518,9 @@ impl DrSelection {
             DrRoute::DirectInput(other) => (RepeaterRoute::DirectInput, given(other)?),
         };
         record.receive_frequency = frequency;
-        record.transmit = TransmitSetting::Offset(offset);
-        record.shift = listed.shift;
+        record.set_transmit(ChannelTransmit::Plus(offset));
+        // This keeps the offset of a repeater that does not use it.
+        record.duplex.set_shift(listed.shift);
         record.mode = StoredMode::new(OperatingMode::Dr)
             .unwrap_or_else(|_| unreachable!("DR has a small number"));
         if list_of(record) != entry.kind() {
@@ -408,6 +531,81 @@ impl DrSelection {
             (record.ur_call, record.route) = (self.destination, route);
             set_kind_of_destination(record);
         }
+        Ok(())
+    }
+}
+
+/// The digital squelch of a band in DR mode (Menus 620 and 621): which calls
+/// open the squelch.
+///
+/// ```no_run
+/// use kenwood_tmd750::TmD750;
+/// use kenwood_tmd750::memory::dr::DrSquelch;
+/// use kenwood_tmd750::types::{Band, DigitalCode, DigitalSquelch};
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// // In DR mode, band A plays only calls with the code 42.
+/// let squelch = DrSquelch {
+///     kind: DigitalSquelch::Code,
+///     code: DigitalCode::new(42)?,
+/// };
+/// let report = TmD750::find()?
+///     .change_memory("before.d750", move |memory| {
+///         let profile = memory.active_profile()?;
+///         squelch.store(memory, profile, Band::A)?;
+///         Ok(())
+///     })
+///     .await?;
+/// println!("{report}");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`DrSelection::regions`] says where it is in the memory. The VFO has a
+/// digital squelch of its own, which
+/// [`Radio::set_channel_record`](crate::Radio::set_channel_record) changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[doc(alias = "Callsign Squelch")]
+#[doc(alias = "Code Squelch")]
+pub struct DrSquelch {
+    /// Which calls open it.
+    pub kind: DigitalSquelch,
+    /// The code for [`DigitalSquelch::Code`].
+    pub code: DigitalCode,
+}
+
+impl DrSquelch {
+    /// The digital squelch that `band` has in DR mode, whatever mode it is in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DrError::NotRead`] when the memory was not read, and
+    /// [`DrError::Record`] for a DR record that [`StoredChannel::from_bytes`]
+    /// refuses.
+    pub fn read(memory: &Configuration, profile: Profile, band: Band) -> Result<Self, DrError> {
+        let record = current_record(memory, profile, band)?;
+        Ok(Self {
+            kind: record.digital_squelch,
+            code: record.digital_code,
+        })
+    }
+
+    /// Give `band` this digital squelch in DR mode. Its repeater, destination and
+    /// route stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::read`], and leaves `memory` as it was then.
+    pub fn store(
+        self,
+        memory: &mut Configuration,
+        profile: Profile,
+        band: Band,
+    ) -> Result<(), DrError> {
+        let mut record = current_record(memory, profile, band)?;
+        (record.digital_squelch, record.digital_code) = (self.kind, self.code);
+        let place = current(memory, profile, band)?;
+        memory.bytes_mut(place)?.copy_from_slice(&record.to_bytes());
         Ok(())
     }
 }
@@ -458,8 +656,8 @@ fn new_record() -> StoredChannel {
         .unwrap_or_else(|_| unreachable!("the record of a new radio is one"))
 }
 
-/// The record that has the destination and the route of `band`: the one in use
-/// while it is in DR mode, else the DR record.
+/// The record that has the destination, the route and the squelch of `band`:
+/// the one in use while it is in DR mode, else the DR record.
 fn current(memory: &Configuration, profile: Profile, band: Band) -> Result<Region, NotRead> {
     let in_dr_mode = memory.array(tuning(profile, band))? == [0, DR_MODE];
     Ok(if in_dr_mode {
@@ -467,6 +665,16 @@ fn current(memory: &Configuration, profile: Profile, band: Band) -> Result<Regio
     } else {
         dr_record(profile, band)
     })
+}
+
+/// What that record holds.
+fn current_record(
+    memory: &Configuration,
+    profile: Profile,
+    band: Band,
+) -> Result<StoredChannel, DrError> {
+    StoredChannel::from_bytes(&memory.array(current(memory, profile, band)?)?)
+        .map_err(|source| DrError::Record { band, source })
 }
 
 /// The DR record of `band`.
@@ -566,4 +774,20 @@ pub enum DrError {
     /// would use [`DrRoute::Repeater`].
     #[error("the route needs the callsign of another repeater")]
     NoCallsign,
+    /// The call was sent in DV mode, which uses no repeater.
+    ///
+    /// To make it again, give the VFO its frequency, DV mode and its URCALL with
+    /// [`Radio::set_channel_record`](crate::Radio::set_channel_record). A call
+    /// without a frequency went through the DV Gateway, where
+    /// [`GatewayDestinations`](super::gateway_destination::GatewayDestinations)
+    /// has whom PTT calls.
+    #[error("the call was sent in DV mode, without a repeater")]
+    NotInDrMode,
+    /// The call was sent in DR mode, but its RPT1 is empty or no callsign, so its
+    /// repeater is not known.
+    #[error("the call does not name its repeater: {source}")]
+    NoRepeater {
+        /// What is wrong with RPT1.
+        source: ValidationError,
+    },
 }

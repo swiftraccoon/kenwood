@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use kenwood_schema::{
     BooleanDecoding, ByteClaims, CodecError, CodecSpec, DecodeOptions, DecodedFieldValue,
-    FieldCodec, FieldValue, MaskedByte, TextPolicy, ValueDomain,
+    FieldCodec, FieldValue, MaskedByte, TextPolicy, ValueDomain, validate_choices,
 };
 
 use super::stored_text::{decode_start, encode_text};
@@ -12,7 +12,7 @@ use super::{Configuration, NotRead};
 use crate::error::SchemaError;
 use crate::protocol::mcp::regions::writable_page_for;
 use crate::protocol::mcp::{BytePatch, PagePatch};
-use crate::types::{Address, IMAGE_LENGTH, Profile, Region};
+use crate::types::{Address, AprsCallsign, IMAGE_LENGTH, Profile, Region};
 
 #[cfg(test)]
 #[path = "schema_regression_tests.rs"]
@@ -50,8 +50,7 @@ const BASE_LENGTH: usize = 6;
 /// configuration.
 ///
 /// The descriptor says which values the field can hold, not what they make the
-/// radio do: [`Settings::plan`](crate::Settings::plan) and
-/// [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) check that, too.
+/// radio do: [`Settings::plan`](crate::Settings::plan) checks that, too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldDescriptor {
     /// Its name in the registry, such as `radio.Beep`.
@@ -101,16 +100,6 @@ impl FieldDescriptor {
     #[must_use]
     pub const fn is_per_profile(&self) -> bool {
         self.stride.is_some()
-    }
-
-    /// Refuse a profile for a field that all profiles share, and none for a
-    /// field with a value for each.
-    pub(crate) const fn check_profile(&self, profile: Option<Profile>) -> Result<(), SchemaError> {
-        match (self.stride, profile) {
-            (None, Some(_)) => Err(SchemaError::UnexpectedProfile { field: self.name }),
-            (Some(_), None) => Err(SchemaError::ProfileRequired { field: self.name }),
-            (None, None) | (Some(_), Some(_)) => Ok(()),
-        }
     }
 
     fn validate(&self) -> Result<(), SchemaError> {
@@ -238,9 +227,7 @@ impl FieldDescriptor {
     /// [`SchemaError::CatalogDescriptorMismatch`].
     pub fn encode(&self, value: FieldValue<'_>) -> Result<Vec<MaskedByte>, SchemaError> {
         self.validate()?;
-        if let Some(registered) = super::menu_field(self.name) {
-            registered.validate_value_domain(value)?;
-        }
+        self.check_offered(value)?;
         let encoded = match (self.codec.spec(), value) {
             (CodecSpec::FixedString { len, .. }, FieldValue::Text(text)) => {
                 let stored = self.stored_text(text, len)?;
@@ -252,6 +239,27 @@ impl FieldDescriptor {
             split_callsign(encoded)
         } else {
             encoded
+        })
+    }
+
+    /// Refuse a number that the menu does not offer for a registered field, and an
+    /// APRS callsign that is none.
+    fn check_offered(&self, value: FieldValue<'_>) -> Result<(), SchemaError> {
+        let Some(registered) = super::menu_field(self.name) else {
+            return Ok(());
+        };
+        if self.name == APRS_CALLSIGN
+            && let FieldValue::Text(text) = value
+            && AprsCallsign::new(text).is_err()
+        {
+            return Err(SchemaError::InvalidCallsign { field: self.name });
+        }
+        let options = registered.options.iter().map(|option| option.raw);
+        validate_choices(value, options, registered.allowed_values).map_err(|source| {
+            SchemaError::Choice {
+                field: self.name,
+                source,
+            }
         })
     }
 
@@ -350,8 +358,8 @@ impl PatchPlanner {
         value: FieldValue<'_>,
     ) -> Result<&mut Self, SchemaError> {
         let start = field.address(profile)?;
-        if let Some(registered) = super::menu_field(field.name) {
-            registered.validate_patch_value(value)?;
+        if super::menu_field(field.name).is_some_and(|registered| registered.is_blob) {
+            return Err(SchemaError::BlobNotPatchable { field: field.name });
         }
         let mut pending = Vec::new();
         for byte in field.encode(value)? {

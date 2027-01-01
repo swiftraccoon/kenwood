@@ -32,13 +32,15 @@
 //! changed DV Gateway Mode (Menu 650).
 //!
 //! - The main unit's USB port goes away and is back at about that time.
-//! - The panel's USB port can be back within a few seconds. It then gives no
-//!   answers until the radio is ready, and can go away once more a few seconds
-//!   after the first answer. A programming session on a connection from before
-//!   that fails with the error `ENXIO` of the operating system.
-//! - Over Bluetooth, a connection can take until about 27 seconds after the end
-//!   of the session, and the radio can hold the first answer back for some
-//!   seconds more.
+//! - The panel's USB port can be back within a few seconds, while the panel is
+//!   still starting. It then gives no answers until the radio is ready, and
+//!   sends back what it gets. So it is left alone for [`PANEL_START`].
+//! - The same port can go away once more a few seconds after the first answer.
+//!   A programming session on a connection from before that fails with the
+//!   error `ENXIO` of the operating system.
+//! - Over Bluetooth, the radio takes a new connection 17 to 23 seconds after
+//!   the end of the session, and answers after 20 to 24. For the first 5
+//!   seconds, macOS takes the old connection for one that still stands.
 //!
 //! The times of this module are chosen for this.
 
@@ -51,7 +53,7 @@ use kenwood_transport::Transport;
 
 use super::{Identity, Radio, bluetooth_first_reply_timeout_after_exit};
 use crate::transport::reenumeration::{Reenumeration, select_pinned};
-use crate::transport::{Endpoint, SerialCandidate};
+use crate::transport::{Endpoint, SerialCandidate, UsbRole};
 use crate::types::DvGatewayMode;
 
 pub use host::{CloseFailure, ControlHost, ControlStage, SystemControlHost, close_within};
@@ -69,10 +71,14 @@ mod tests;
 
 /// How long [`verify_readiness`] waits before it looks for the port.
 pub const SETTLE: Duration = Duration::from_secs(2);
-/// How long [`verify_readiness`] waits before it connects over Bluetooth.
-pub const BLUETOOTH_SETTLE: Duration = Duration::from_secs(5);
+/// How long [`verify_readiness`] waits before it connects over Bluetooth. The
+/// radio cannot be reached sooner.
+pub const BLUETOOTH_SETTLE: Duration = Duration::from_secs(15);
 /// How often [`verify_readiness`] looks for the port while that is away.
 pub const ENUMERATION_INTERVAL: Duration = Duration::from_millis(250);
+/// How long [`verify_readiness`] leaves the panel's USB port alone when that is
+/// back after it was away. The panel is still starting then.
+pub const PANEL_START: Duration = Duration::from_secs(8);
 /// How long [`verify_readiness`] tries after the first wait. Over Bluetooth,
 /// its last attempt begins within this time and can end about 40 seconds later.
 pub const READINESS_BUDGET: Duration = Duration::from_secs(60);
@@ -118,10 +124,11 @@ pub(crate) const fn settle_time(endpoint: &Endpoint) -> Duration {
 ///
 /// Call this when the radio has acknowledged the end of the session and the
 /// connection is closed. It waits until the port at `endpoint` is back, opens
-/// it and asks which radio it is; over Bluetooth it connects anew. With a
-/// `gateway`, the radio also has to report that DV Gateway Mode.
-/// [`ReadinessReport::endpoint`] is where the radio answered, because the path
-/// of a port can be another one than before.
+/// it and asks which radio it is; over Bluetooth it connects anew. The panel's
+/// USB port gets another [`PANEL_START`] before that. With a `gateway`, the
+/// radio also has to report that DV Gateway Mode. [`ReadinessReport::endpoint`]
+/// is where the radio answered, because the path of a port can be another one
+/// than before.
 ///
 /// While the radio starts, the port can be there and not open, give no answer,
 /// or go away again. After every such failure it closes the connection and
@@ -141,6 +148,7 @@ pub async fn verify_readiness<C: ControlHost>(
     cancelled: &AtomicBool,
 ) -> ReadinessReport {
     let answer = Answer {
+        since: host.now(),
         first_wait: settle_time(endpoint),
         budget: READINESS_BUDGET,
         expected: Expectation {
@@ -154,7 +162,9 @@ pub async fn verify_readiness<C: ControlHost>(
 /// The answer that [`await_answer`] waits for.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Answer<'a> {
-    /// How long it waits before it looks for the port.
+    /// When the radio began to start, on the clock of the host.
+    pub(crate) since: Duration,
+    /// How long after that it looks for the port.
     pub(crate) first_wait: Duration,
     /// How long it tries after that.
     pub(crate) budget: Duration,
@@ -180,6 +190,7 @@ pub(crate) async fn await_answer<C: ControlHost>(
     cancelled: &AtomicBool,
 ) -> ReadinessReport {
     let Answer {
+        since,
         first_wait,
         budget,
         expected,
@@ -192,15 +203,15 @@ pub(crate) async fn await_answer<C: ControlHost>(
     if cancelled.load(Ordering::Relaxed) {
         return report;
     }
-    let began = host.now();
-    if !first_wait.is_zero() {
-        host.wait(first_wait).await;
+    let left = since.saturating_add(first_wait).saturating_sub(host.now());
+    if !left.is_zero() {
+        pause(host, left, cancelled).await;
     }
     let started = host.now();
     let deadline = started.saturating_add(budget);
     let query = Query {
         expected,
-        began,
+        since,
         deadline,
     };
     let allowance = query.allowance(endpoint);
@@ -209,7 +220,11 @@ pub(crate) async fn await_answer<C: ControlHost>(
             break ReadinessEnding::Cancelled;
         }
         let mut attempt = ReadinessAttempt::pending();
-        let limits = (started, budget);
+        let limits = Limits {
+            started,
+            budget,
+            allowance,
+        };
         if let Some(selected) =
             await_endpoint(host, endpoint, &mut attempt, cancelled, limits).await
         {
@@ -238,7 +253,7 @@ pub(crate) async fn await_answer<C: ControlHost>(
         if deadline.saturating_sub(host.now()) < RETRY_INTERVAL.saturating_add(allowance) {
             break ReadinessEnding::BudgetExhausted;
         }
-        host.wait(RETRY_INTERVAL).await;
+        pause(host, RETRY_INTERVAL, cancelled).await;
     };
     report.elapsed = host.now().saturating_sub(started);
     report
@@ -249,26 +264,47 @@ const fn can_dispatch(now: Duration, deadline: Duration, allowance: Duration) ->
     deadline.saturating_sub(now).as_nanos() >= allowance.as_nanos()
 }
 
-/// Wait until the port is back, from `started` for at most `budget`. `None`
-/// when it is not; `attempt` then has the reason. A paired radio has no port to
-/// wait for.
+/// The time that all attempts have together.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// When it began.
+    started: Duration,
+    /// How long it is.
+    budget: Duration,
+    /// How much of it one attempt needs.
+    allowance: Duration,
+}
+
+/// Wait until the port is back, and the panel's one for [`PANEL_START`] more,
+/// or until the last moment at which an attempt can begin. `None` when the port
+/// is not back in time; `attempt` then has the reason. A paired radio has no
+/// port to wait for.
 async fn await_endpoint<C: ControlHost>(
     host: &mut C,
     endpoint: &Endpoint,
     attempt: &mut ReadinessAttempt,
     cancelled: &AtomicBool,
-    (started, budget): (Duration, Duration),
+    limits: Limits,
 ) -> Option<Endpoint> {
     let Some(original) = endpoint.serial() else {
         return Some(endpoint.clone());
     };
+    let Limits {
+        started,
+        budget,
+        allowance,
+    } = limits;
+    let last_moment = started.saturating_add(budget.saturating_sub(allowance));
+    let mut was_away = false;
+    let mut back_since = None;
     let mut several = None;
     loop {
         if cancelled.load(Ordering::Relaxed) {
             attempt.outcome = ReadinessOutcome::Cancelled;
             return None;
         }
-        let elapsed = host.now().saturating_sub(started);
+        let now = host.now();
+        let elapsed = now.saturating_sub(started);
         if elapsed >= budget {
             let absent = ReadinessError::EndpointAbsent { budget };
             attempt.outcome = ReadinessOutcome::Failed(
@@ -287,13 +323,26 @@ async fn await_endpoint<C: ControlHost>(
             elapsed,
             candidates: relevant_candidates(original, &candidates),
         });
-        several = match select_pinned(original, &candidates) {
-            Reenumeration::Ready(selected) => return Some(selected.into()),
-            Reenumeration::Absent => None,
-            Reenumeration::Ambiguous { paths } => Some(paths),
-        };
+        several = None;
+        let mut pause = ENUMERATION_INTERVAL;
+        match select_pinned(original, &candidates) {
+            Reenumeration::Ready(port) => {
+                let is_starting = was_away && port.usb_role() == Some(UsbRole::OperationPanel);
+                let has_started = back_since.get_or_insert(now).saturating_add(PANEL_START);
+                let left = has_started.min(last_moment).saturating_sub(now);
+                if !is_starting || left.is_zero() {
+                    return Some(port.into());
+                }
+                pause = SETTLE_POLL_INTERVAL.min(left);
+            }
+            Reenumeration::Absent => (was_away, back_since) = (true, None),
+            Reenumeration::Ambiguous { paths } => {
+                back_since = None;
+                several = Some(paths);
+            }
+        }
         let remaining = budget.saturating_sub(host.now().saturating_sub(started));
-        host.wait(ENUMERATION_INTERVAL.min(remaining)).await;
+        host.wait(pause.min(remaining)).await;
     }
 }
 
@@ -313,9 +362,9 @@ fn relevant_candidates(
 #[derive(Clone, Copy)]
 struct Query<'a> {
     expected: Expectation<'a>,
-    /// When the wait began.
-    began: Duration,
-    /// When it ends.
+    /// When the radio began to start.
+    since: Duration,
+    /// When the wait ends.
     deadline: Duration,
 }
 
@@ -349,6 +398,11 @@ pub(crate) async fn unless_cancelled<T>(
     }
 }
 
+/// Let `host` wait for `time`, or until `cancelled` is set.
+pub(crate) async fn pause<C: ControlHost>(host: &mut C, time: Duration, cancelled: &AtomicBool) {
+    let _stopped = unless_cancelled(host.wait(time), cancelled).await;
+}
+
 /// Open a connection, ask, and close it.
 async fn run_connection<C: ControlHost>(
     host: &mut C,
@@ -369,7 +423,7 @@ async fn run_connection<C: ControlHost>(
     connection.opened = true;
     let mut radio = Radio::new(transport);
     if endpoint.uses_bluetooth() {
-        let since_exit = host.now().saturating_sub(query.began);
+        let since_exit = host.now().saturating_sub(query.since);
         radio.set_next_reply_timeout(bluetooth_first_reply_timeout_after_exit(since_exit));
     } else {
         radio.set_timeout(EXCHANGE_TIMEOUT);

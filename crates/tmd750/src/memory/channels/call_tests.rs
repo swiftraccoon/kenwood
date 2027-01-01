@@ -3,7 +3,7 @@ use crate::error::ValidationError;
 use crate::memory::Configuration;
 use crate::memory::channels::{flag_region, name_region, record_region};
 use crate::memory::configuration::fixture;
-use crate::types::{CHANNEL_NAME_SIZE, OffsetFrequency, TransmitSetting};
+use crate::types::{CHANNEL_NAME_SIZE, ChannelTransmit, OffsetFrequency};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -204,7 +204,7 @@ fn a_changed_call_channel_changes_only_its_record() -> TestResult {
     let channel = CallChannel::new(CallBand::Uhf, CallMode::Fm);
     let mut edited = stored_record(&channels, channel)?;
     edited.receive_frequency = Frequency::new(446_100_000)?;
-    edited.transmit = TransmitSetting::Offset(OffsetFrequency::new(0)?);
+    edited.set_transmit(ChannelTransmit::Plus(OffsetFrequency::new(0)?));
     channels.set_call_channel(channel, &edited)?;
     let (after, pages) = stored(&before, &channels)?;
     let mut expected = before;
@@ -239,14 +239,22 @@ fn a_call_channel_with_two_frequencies_has_no_reverse() -> TestResult {
     let mut channels = Channels::read(&stored_channels()?)?;
     let channel = CallChannel::new(CallBand::Vhf, CallMode::Fm);
     let mut record = stored_record(&channels, channel)?;
-    record.reverse = true;
-    channels.set_call_channel(channel, &record)?;
-    assert!(stored_record(&channels, channel)?.reverse, "with an offset");
-    record.transmit = TransmitSetting::Split(Frequency::new(147_000_000)?);
+    record.set_reverse(true)?;
     channels.set_call_channel(channel, &record)?;
     let stored = stored_record(&channels, channel)?;
-    assert!(!stored.reverse, "with a frequency of its own");
-    assert_eq!(stored.transmit, record.transmit);
+    assert!(stored.reverse(), "with an offset");
+
+    // Another program can store both.
+    let mut bytes = record.to_bytes();
+    bytes[4..8].copy_from_slice(&147_000_000_u32.to_le_bytes());
+    bytes[10] |= 1 << 2;
+    let split = StoredChannel::from_bytes(&bytes)?;
+    assert!(split.split() && split.reverse(), "{split:?}");
+    channels.set_call_channel(channel, &split)?;
+    let stored = stored_record(&channels, channel)?;
+    assert!(!stored.reverse(), "with a frequency of its own");
+    assert_eq!(stored.transmit(), split.transmit());
+    assert_eq!(stored.receive_frequency, split.receive_frequency);
     Ok(())
 }
 

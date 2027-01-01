@@ -3,21 +3,23 @@
 use std::time::Duration;
 
 use crate::error::{CommandName, Error, ProtocolError, SettingName, ValidationError};
+use crate::memory::vfo::VfoBand;
 use crate::protocol::cat::{Command, Response};
 use crate::protocol::line::CatLine;
 use crate::types::{
-    AmHighCut, AprsCallsign, BacklightControl, Band, BandControl, BandDisplay, BeaconMethod,
-    CatChannelRecord, CatMemoryChannelRecord, ChannelSelector, ChannelTone, ChannelTransmit,
-    CurrentMemorySelector, DigitalSquelch, DstarCallsignEntry, DstarSlot, Frequency, GpsSettings,
-    MemoryChannelAddress, MyPositionSelection, NmeaSentences, PacketDataRate, PowerLevel,
-    RealTimeClock, SMeterReading, SerialInformation, SquelchLevel, StepCount, StepDirection,
-    StepSize, Stepped, TncState, TransmitSetting, Tuning, TuningMode, UrCallsign, VolumeLevel,
-    VoxDelay, VoxGain, VoxMode,
+    AmHighCut, AprsCallsign, BacklightControl, Band, BandDisplay, BeaconMethod, CatChannelRecord,
+    CatMemoryChannelRecord, ChannelSelector, ChannelTone, ChannelTransmit, CurrentMemorySelector,
+    DigitalSquelch, DstarCallsignEntry, DstarSlot, Frequency, GpsSettings, MemoryChannelAddress,
+    MyPositionSelection, NmeaSentences, PacketDataRate, PowerLevel, RealTimeClock, SMeterReading,
+    SerialInformation, SquelchLevel, StepCount, StepDirection, StepSize, Stepped, TncState,
+    TransmitSetting, Tuning, TuningMode, UrCallsign, VolumeLevel, VoxDelay, VoxGain, VoxMode,
 };
 use kenwood_transport::Transport;
 
 use super::Radio;
 use super::exchange::SCAN_END;
+use super::roles::BeaconByPtt;
+use super::transmit::beacon_method_reply;
 
 /// The time from one command for steps to the next.
 ///
@@ -207,7 +209,9 @@ impl<T: Transport> Radio<T> {
     /// [`Self::get_channel_record`] cannot read, which another program can have
     /// caused.
     ///
-    /// DV and AM [turn the TNC off](Self::get_tnc_mode) if it uses `band`.
+    /// DV and AM [turn the TNC off](Self::get_tnc_mode) if it uses `band`. The
+    /// radio can stop answering when this comes
+    /// [as a transmission begins](Self#as-a-transmission-begins).
     ///
     /// # Errors
     ///
@@ -246,7 +250,6 @@ impl<T: Transport> Radio<T> {
             record.receive_step = step;
         }
         record.mode = tuning.mode.into();
-        record.reverse = false;
         record.set_transmit(tuning.transmit);
         record.set_tone(tuning.tone);
         record.ur_call = UrCallsign::default();
@@ -261,11 +264,23 @@ impl<T: Transport> Radio<T> {
     /// such as the air band or 144 MHz, it has a step, a mode, an offset and tones
     /// of its own. It gets those of the range of `frequency`, and band B the step
     /// and the mode of its [`StepSegment`](crate::memory::vfo::StepSegment). DV and
-    /// AM [turn the TNC off](Self::get_tnc_mode) if it uses `band`. With automatic
-    /// repeater offset (Menu 141) the radio also sets the offset.
+    /// AM [turn the TNC off](Self::get_tnc_mode) if it uses `band`.
+    ///
+    /// With automatic repeater offset (Menu 141) the radio also sets the offset. It
+    /// turns no tone on, although the user manual says so: [`Self::set_tone`] does
+    /// that.
+    ///
+    /// Within a range of frequencies reverse stays on if it is on, and the radio
+    /// sets no offset then. The band transmits on the other side of `frequency`:
+    /// with an offset of +0.6 MHz, 0.6 MHz below it.
+    /// [`CatChannelRecord::transmit_frequency`] says where, and [`Self::tune`]
+    /// switches reverse off.
     ///
     /// On band B, narrow FM from [`Self::set_operating_mode`] becomes FM with the
     /// next frequency. Narrow FM from [`Self::tune`] stays.
+    ///
+    /// The radio can stop answering when this comes
+    /// [as a transmission begins](Self#as-a-transmission-begins).
     ///
     /// # Errors
     ///
@@ -309,23 +324,30 @@ impl<T: Transport> Radio<T> {
     /// Set where `band` transmits: on its frequency, or at an offset (Menu 140 and
     /// the shift). Returns the record that the band has now.
     ///
-    /// The band has to be in VFO mode, otherwise the radio refuses it
-    /// ([`ProtocolError::NotAvailable`]). A stored channel is changed with
-    /// [`Self::write_memory_channel`].
+    /// The band goes on receiving where it does, and reverse goes off, so that it
+    /// transmits there. [`Self::write_memory_channel`] changes a stored channel.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::SplitNeedsChannel`] for [`ChannelTransmit::Split`], and the
-    /// [errors of every command](Self#errors).
+    /// The band stays as it was, and the error is
+    ///
+    /// - [`Error::SplitNeedsChannel`] for [`ChannelTransmit::Split`],
+    /// - [`Error::NotInVfoMode`], when the band is in another mode,
+    /// - [`Error::StepDoesNotFit`], when it is on a frequency between its steps.
+    ///   The keys `[REV]` and `[M>V]` can leave it there, and the radio would move
+    ///   it to a multiple of the step. [`Self::tune`] finds a step that leads to a
+    ///   frequency.
+    ///
+    /// See also the [errors of every command](Self#errors).
     pub async fn set_transmit(
         &mut self,
         band: Band,
         transmit: ChannelTransmit,
     ) -> Result<CatChannelRecord, Error> {
         require_offset(band, transmit)?;
-        let mut record = self.get_channel_record(band).await?;
+        let mut record = self.vfo_record(band).await?;
         record.set_transmit(transmit);
-        self.write_channel_record(band, record).await
+        self.set_channel_record(band, &record).await
     }
 
     /// Set the tone or the code that `band` sends, and the one that opens its
@@ -343,38 +365,90 @@ impl<T: Transport> Radio<T> {
     /// }
     /// ```
     ///
-    /// The band has to be in VFO mode, as for [`Self::set_transmit`].
-    ///
     /// # Errors
     ///
-    /// Returns the [errors of every command](Self#errors).
+    /// The band stays as it was, and the error is [`Error::NotInVfoMode`] or
+    /// [`Error::StepDoesNotFit`], as for [`Self::set_transmit`].
+    ///
+    /// See also the [errors of every command](Self#errors).
     pub async fn set_tone(
         &mut self,
         band: Band,
         tone: ChannelTone,
     ) -> Result<CatChannelRecord, Error> {
-        let mut record = self.get_channel_record(band).await?;
+        let mut record = self.vfo_record(band).await?;
         record.set_tone(tone);
-        self.write_channel_record(band, record).await
+        self.set_channel_record(band, &record).await
     }
 
-    /// Switch reverse on or off: `band` then receives where it transmitted, and the
-    /// other way round. Returns the record that the band has now.
+    /// Switch reverse on or off, as the key `[REV]` does: `band` then receives
+    /// where it transmitted, and transmits where it received. Returns the record
+    /// that the band has now.
     ///
-    /// The frequencies that the radio reports stay as they are. The band has to be
-    /// in VFO mode, as for [`Self::set_transmit`].
+    /// So the frequency that the radio reports changes, too. The shift and the
+    /// offset stay, and count from the other side while reverse is on. This listens
+    /// to the input of a repeater, where its users transmit:
+    ///
+    /// ```rust,no_run
+    /// use kenwood_tmd750::types::Band;
+    /// use kenwood_tmd750::{Error, Radio};
+    /// use kenwood_transport::Transport;
+    ///
+    /// async fn listen_on_input<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
+    ///     let record = radio.set_reverse(Band::A, true).await?;
+    ///     println!("listens on {}", record.receive_frequency);
+    ///     println!("transmits on {}", record.transmit_frequency()?);
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// Nothing is sent when reverse is so already. [`Self::tune`] and
+    /// [`Self::set_transmit`] switch it off.
     ///
     /// # Errors
     ///
-    /// Returns the [errors of every command](Self#errors).
+    /// The band stays as it was, and the error is
+    ///
+    /// - [`Error::NotInVfoMode`], when the band is in another mode,
+    /// - [`Error::Validation`], when the offset leads out of the range of
+    ///   [`Frequency`],
+    /// - [`Error::NotReceived`], when the band does not receive where it transmits,
+    /// - [`Error::ReverseLeavesRange`], when that is in another of its ranges,
+    /// - [`Error::StepDoesNotFit`], when it is between the steps of the band. The
+    ///   key goes there. After a command the radio would be on a multiple of the
+    ///   step, and transmit beside the frequency that it received on.
+    ///
+    /// Where the second, the third or the fourth is returned, the key does nothing
+    /// either.
+    ///
+    /// See also the [errors of every command](Self#errors).
     pub async fn set_reverse(
         &mut self,
         band: Band,
         reverse: bool,
     ) -> Result<CatChannelRecord, Error> {
-        let mut record = self.get_channel_record(band).await?;
-        record.reverse = reverse;
-        self.write_channel_record(band, record).await
+        let mut record = self.vfo_record(band).await?;
+        if record.reverse() == reverse {
+            return Ok(record);
+        }
+        let range = VfoBand::for_frequency(band, record.receive_frequency);
+        record.set_reverse(reverse)?;
+        let frequency = record.receive_frequency;
+        require_received(band, frequency)?;
+        if VfoBand::for_frequency(band, frequency) != range {
+            return Err(Error::ReverseLeavesRange { band, frequency });
+        }
+        self.set_channel_record(band, &record).await
+    }
+
+    /// Read the record of the VFO of `band`, to change a part of it. In another
+    /// mode a band has the record of its channel or repeater, and takes no changed
+    /// one.
+    async fn vfo_record(&mut self, band: Band) -> Result<CatChannelRecord, Error> {
+        match self.get_tuning_mode(band).await? {
+            TuningMode::Vfo => self.get_channel_record(band).await,
+            mode => Err(Error::NotInVfoMode { band, mode }),
+        }
     }
 
     /// Read what `band` is tuned to, with all that belongs to it (`FO`): frequency,
@@ -426,7 +500,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// async fn to_vfo<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
     ///     let mut record = radio.get_channel_record(Band::A).await?;
-    ///     if matches!(record.transmit, TransmitSetting::Split(_)) {
+    ///     if matches!(record.transmit(), TransmitSetting::Split(_)) {
     ///         // Only a channel can transmit on a frequency of its own.
     ///         record.set_transmit(ChannelTransmit::Simplex);
     ///     }
@@ -435,6 +509,10 @@ impl<T: Transport> Radio<T> {
     ///     Ok(())
     /// }
     /// ```
+    ///
+    /// Reverse is copied, too, so the VFO transmits where the channel does. The key
+    /// switches it off, and the VFO then transmits on the other side of the
+    /// frequency.
     ///
     /// The radio keeps an empty URCALL as `CQCQCQ`. It refuses the record
     /// ([`ProtocolError::NotAvailable`]) while the band is not in VFO mode, for a
@@ -457,13 +535,14 @@ impl<T: Transport> Radio<T> {
     ///   frequency](CatChannelRecord::transmit) of its own.
     ///
     /// See also the [errors of every command](Self#errors).
+    #[doc(alias = "Memory Shift")]
     pub async fn set_channel_record(
         &mut self,
         band: Band,
         record: &CatChannelRecord,
     ) -> Result<CatChannelRecord, Error> {
         require_tunable(band, record.receive_frequency, record.receive_step)?;
-        if let TransmitSetting::Split(transmit) = record.transmit {
+        if let TransmitSetting::Split(transmit) = record.transmit() {
             return Err(Error::SplitNeedsChannel { band, transmit });
         }
         self.write_channel_record(band, record.clone()).await
@@ -565,7 +644,8 @@ impl<T: Transport> Radio<T> {
     /// - CALL mode in a range of frequencies without a CALL channel, such as the
     ///   air band. There is one for 144, one for 220 and one for 430 MHz.
     /// - DR mode while its repeater list is empty.
-    ///   [`RepeaterList`](crate::memory::repeater_list::RepeaterList) writes one.
+    ///   [`RepeaterList`](crate::memory::repeater_list::RepeaterList) writes one,
+    ///   and [`DrSelection`](crate::memory::dr::DrSelection) chooses the repeater.
     /// - Memory mode with Menu 202 on Current Band, in a range without a channel.
     ///
     /// Back in VFO mode a band is where it was before. After CALL mode, and with
@@ -698,6 +778,12 @@ impl<T: Transport> Radio<T> {
     }
 
     /// Read whether the squelch of `band` is open (`BY`).
+    ///
+    /// On some frequencies the radio receives a signal of its own, and this can
+    /// always be `true` there. The user manual lists them as "Unusable Receive
+    /// Frequencies": 144.385, 147.465 and 442.385 MHz, about 224.25 MHz, multiples
+    /// of 11.0592, 19.2 and 55.95 MHz, and others that depend on the frequencies of
+    /// both bands.
     ///
     /// # Errors
     ///
@@ -846,6 +932,9 @@ impl<T: Transport> Radio<T> {
     /// and stays where it is. [`Self::set_frequency`] and
     /// [`Self::recall_channel`] work then.
     ///
+    /// The radio can stop answering when this comes
+    /// [as a transmission begins](Self#as-a-transmission-begins).
+    ///
     /// # Errors
     ///
     /// Returns [`Error::NotControlBand`] for the other band, and
@@ -856,6 +945,7 @@ impl<T: Transport> Radio<T> {
     /// While the radio scans it refuses the step ([`ProtocolError::NotAvailable`])
     /// and ends the scan. That step is not sent again, because the band is then
     /// somewhere else. See also the [errors of every command](Self#errors).
+    #[doc(alias("CALL Scan", "MHz Mode", "MHz Scan"))]
     pub async fn step(
         &mut self,
         band: Band,
@@ -1036,7 +1126,9 @@ impl<T: Transport> Radio<T> {
     /// Menu 202 on Current Band the radio may refuse Memory mode, and this then
     /// tunes the VFO to the frequency of the channel first.
     ///
-    /// DV and AM [turn the TNC off](Self::get_tnc_mode) if it uses `band`.
+    /// DV and AM [turn the TNC off](Self::get_tnc_mode) if it uses `band`. The
+    /// radio can stop answering when this comes
+    /// [as a transmission begins](Self#as-a-transmission-begins).
     ///
     /// # Errors
     ///
@@ -1157,6 +1249,10 @@ impl<T: Transport> Radio<T> {
     ///
     /// - The channel keeps its name, and goes to the group of its number: 0 to 99
     ///   to group 0, 100 to 199 to group 1, and so on.
+    /// - The command has no repeaters. A D-STAR channel gets `DIRECT` as RPT1 and
+    ///   RPT2, also when it had others before.
+    ///   [`Channels::edit`](crate::memory::Channels::edit) keeps them, and
+    ///   [`Channels::set_record`](crate::memory::Channels::set_record) stores them.
     /// - An empty URCALL is kept as `CQCQCQ`.
     /// - A channel with a transmit frequency of its own is kept with reverse off.
     /// - The limits of a program scan are kept without a lockout.
@@ -1396,90 +1492,6 @@ impl<T: Transport> Radio<T> {
             .await
     }
 
-    /// Read which band is the control band, and on which one the radio transmits
-    /// (`BC`).
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of every command](Self#errors).
-    pub async fn get_band_control(&mut self) -> Result<BandControl, Error> {
-        self.query(Command::GetBandControl, |response| match response {
-            Response::BandControl(roles) => Some(*roles),
-            _ => None,
-        })
-        .await
-    }
-
-    /// Set the control band, and the band on which the radio transmits (`BC`).
-    ///
-    /// With one band shown ([`Self::set_band_display`]), this shows the control
-    /// band in place of the other one. The radio also takes the hidden band for
-    /// transmitting. [`Self::transmit`] and the methods like it then return
-    /// [`Error::PttBandHidden`].
-    ///
-    /// In [Direct and Terminal Mode](crate::types::DvGatewayMode), do not go from
-    /// band A to band B while one band is shown. The radio refuses the way back,
-    /// and to show both, until it is switched off and on. After that, make band A
-    /// the control band again, and then show both. This was tried with firmware
-    /// 1.02 and 1.03 in an emulator.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of every command](Self#errors).
-    pub async fn set_band_control(&mut self, roles: BandControl) -> Result<(), Error> {
-        self.apply(
-            Command::SetBandControl { roles },
-            Command::GetBandControl,
-            roles,
-            |response| match response {
-                Response::BandControl(roles) => Some(*roles),
-                _ => None,
-            },
-        )
-        .await
-    }
-
-    /// Read whether the panel shows both bands or one (`DL`).
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of every command](Self#errors).
-    pub async fn get_band_display(&mut self) -> Result<BandDisplay, Error> {
-        self.query(Command::GetBandDisplay, |response| match response {
-            Response::BandDisplay(display) => Some(*display),
-            _ => None,
-        })
-        .await
-    }
-
-    /// Let the panel show both bands or one (`DL`).
-    ///
-    /// [`BandDisplay::Single`] shows the control band, which also becomes the PTT
-    /// band, and switches the other one off. That band receives nothing, so that
-    /// [`Self::get_busy`] and [`Self::get_smeter`] report nothing for it. The radio
-    /// still reads its settings and takes its volume, squelch level and power, but
-    /// refuses every other change of it ([`ProtocolError::NotAvailable`]). APRS and
-    /// KISS mode on that band pause until both are shown.
-    ///
-    /// In [Direct and Terminal Mode](crate::types::DvGatewayMode) the radio shows
-    /// band A alone, and refuses to show band B alone.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of every command](Self#errors).
-    pub async fn set_band_display(&mut self, display: BandDisplay) -> Result<(), Error> {
-        self.apply(
-            Command::SetBandDisplay { display },
-            Command::GetBandDisplay,
-            display,
-            |response| match response {
-                Response::BandDisplay(display) => Some(*display),
-                _ => None,
-            },
-        )
-        .await
-    }
-
     /// Read which of the six callsigns MY for D-STAR is selected (`DS`).
     ///
     /// # Errors
@@ -1681,11 +1693,12 @@ impl<T: Transport> Radio<T> {
     ///
     /// Returns the [errors of every command](Self#errors).
     pub async fn get_beacon_method(&mut self) -> Result<BeaconMethod, Error> {
-        self.query(Command::GetBeaconMethod, |response| match response {
-            Response::BeaconMethod(method) => Some(*method),
-            _ => None,
-        })
-        .await
+        let method = self.query(Command::GetBeaconMethod, beacon_method_reply);
+        let method = method.await?;
+        if method == BeaconMethod::Ptt {
+            self.beacon_by_ptt = BeaconByPtt::MayBeDue;
+        }
+        Ok(method)
     }
 
     /// Set when the radio transmits an APRS beacon (Menu 510, `PT`).
@@ -1694,18 +1707,24 @@ impl<T: Transport> Radio<T> {
     /// APRS mode and the beacons are on, which [`Self::toggle_aprs_beacons`]
     /// changes. With Manual it does on [`Self::send_aprs_beacon`].
     ///
+    /// This reads the method from before, too: a beacon by PTT can stay due after
+    /// the change until the radio starts again, and [`Self::transmit`] has to know
+    /// of it. It does on this connection only, and says what to do on a later one.
+    ///
     /// # Errors
     ///
     /// Returns the [errors of every command](Self#errors).
     pub async fn set_beacon_method(&mut self, method: BeaconMethod) -> Result<(), Error> {
+        if method == BeaconMethod::Ptt {
+            self.beacon_by_ptt = BeaconByPtt::MayBeDue;
+        } else {
+            let _before = self.get_beacon_method().await?;
+        }
         self.apply(
             Command::SetBeaconMethod { method },
             Command::GetBeaconMethod,
             method,
-            |response| match response {
-                Response::BeaconMethod(method) => Some(*method),
-                _ => None,
-            },
+            beacon_method_reply,
         )
         .await
     }
@@ -2033,7 +2052,7 @@ fn channel_change(line: &CatLine) -> Option<(MemoryChannelAddress, ChannelChange
 }
 
 /// The frequency in a reply to `FQ`.
-const fn frequency_reply(response: &Response) -> Option<Frequency> {
+pub(super) const fn frequency_reply(response: &Response) -> Option<Frequency> {
     match response {
         Response::Frequency { frequency, .. } => Some(*frequency),
         _ => None,

@@ -17,7 +17,9 @@ pub const WIRE_DIGITS: usize = 10;
 /// | B | 108 to 524 MHz |
 ///
 /// The last frequency of each range is not received any more.
-/// [`Band::receives`](crate::types::Band::receives) tells it for one frequency.
+/// [`Band::receives`](crate::types::Band::receives) tells it for one frequency,
+/// and [`Band::transmits`](crate::types::Band::transmits) whether the radio can
+/// transmit there.
 ///
 /// A band is tuned in [steps](StepSize), so it takes only a frequency that is a
 /// multiple of its step.
@@ -178,6 +180,9 @@ impl fmt::Display for Frequency {
 }
 
 /// A repeater offset in hertz, 0 to 29.95 MHz (Menu 140).
+///
+/// The menu of the radio goes through it in steps of 50 kHz. A command and
+/// programming mode set any other number, too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OffsetFrequency(u32);
 
@@ -215,6 +220,12 @@ impl OffsetFrequency {
         } else {
             Ok(Self(hz))
         }
+    }
+
+    /// An offset made of a constant, which is checked when it is compiled.
+    pub(crate) const fn const_new(hz: u32) -> Self {
+        assert!(hz <= Self::MAX_HZ, "an offset is at most 29.95 MHz");
+        Self(hz)
     }
 
     /// The offset in hertz.

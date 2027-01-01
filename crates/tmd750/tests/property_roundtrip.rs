@@ -6,6 +6,7 @@
 
 use ax25_codec as _;
 use checked_newtype as _;
+use dstar_gateway_core as _;
 use dstar_station as _;
 use durable_file as _;
 use encoding_rs as _;
@@ -32,8 +33,7 @@ use kenwood_tmd750::error::SchemaError;
 use kenwood_tmd750::file::{D750File, D750Header, D750Layout};
 use kenwood_tmd750::memory::repeater_list::{REPEATER_TEXT_SIZE, RepeaterListKind};
 use kenwood_tmd750::memory::{
-    Configuration, ConfigurationError, MCP_D750_MENU_FIELDS, MenuField, MenuWritePolicy,
-    PatchPlanner, StoredText, TextSetting,
+    Configuration, ConfigurationError, MCP_D750_MENU_FIELDS, MenuField, PatchPlanner, StoredText,
 };
 
 /// The stored text of one repeater-list name.
@@ -42,7 +42,6 @@ use kenwood_tmd750::Identity;
 use kenwood_tmd750::protocol::cat::{Command, Response};
 use kenwood_tmd750::protocol::mcp::regions::{menu_regions, writable_page_for};
 use kenwood_tmd750::protocol::mcp::{BytePatch, Header, HeaderCommand, PagePatch};
-use kenwood_tmd750::radio::menu::{MenuAssignment, MenuUpdateError, MenuUpdatePlan};
 use kenwood_tmd750::types::{
     Address, AmHighCut, AprsCallsign, BacklightControl, Band, BandControl, BandDisplay,
     BeaconMethod, CHANNEL_NAME_SIZE, CatChannelRecord, CatMemoryChannelRecord, ChannelModeBits,
@@ -212,7 +211,8 @@ fn arb_stored_channel() -> impl Strategy<Value = StoredChannel> {
         (0..=DigitalCode::MAX)
             .prop_filter_map("digital code", |value| DigitalCode::new(value).ok()),
     );
-    (tuning, signaling).prop_map(
+    (tuning, signaling).prop_filter_map(
+        "stored frequencies",
         |(
             (
                 receive_frequency,
@@ -238,27 +238,35 @@ fn arb_stored_channel() -> impl Strategy<Value = StoredChannel> {
                 digital_squelch,
                 digital_code,
             ),
-        )| StoredChannel {
-            receive_frequency,
-            transmit,
-            receive_step,
-            transmit_step,
-            mode: mode_nibble,
-            narrow_fm,
-            mode_low_bits,
-            tone_mode,
-            reverse,
-            shift,
-            tone,
-            ctcss_code,
-            dcs_code,
-            cross_tone,
-            route,
-            ur_call,
-            rpt1,
-            rpt2,
-            digital_squelch,
-            digital_code,
+        )| {
+            // Only stored bytes can combine the shift, reverse and a transmit
+            // frequency at will.
+            let (transmit_hz, split) = match transmit {
+                TransmitSetting::Offset(offset) => (offset.as_hz(), 0),
+                TransmitSetting::Split(frequency) => (frequency.as_hz(), 1),
+            };
+            let mut bytes = [0; 40];
+            bytes[..4].copy_from_slice(&receive_frequency.as_hz().to_le_bytes());
+            bytes[4..8].copy_from_slice(&transmit_hz.to_le_bytes());
+            bytes[10] = u8::from(reverse) << 3 | split << 2 | shift.as_raw();
+            let mut channel = StoredChannel::from_bytes(&bytes).ok()?;
+            channel.receive_step = receive_step;
+            channel.transmit_step = transmit_step;
+            channel.mode = mode_nibble;
+            channel.narrow_fm = narrow_fm;
+            channel.mode_low_bits = mode_low_bits;
+            channel.tone_mode = tone_mode;
+            channel.tone = tone;
+            channel.ctcss_code = ctcss_code;
+            channel.dcs_code = dcs_code;
+            channel.cross_tone = cross_tone;
+            channel.route = route;
+            channel.ur_call = ur_call;
+            channel.rpt1 = rpt1;
+            channel.rpt2 = rpt2;
+            channel.digital_squelch = digital_squelch;
+            channel.digital_code = digital_code;
+            Some(channel)
         },
     )
 }
@@ -648,92 +656,7 @@ fn arb_registry_write()
         })
 }
 
-/// One supported text setting, a profile when each has its own text, and text
-/// inside its storage width made of uppercase letters, digits and spaces.
-fn arb_text_setting_write() -> impl Strategy<Value = (TextSetting, Option<Profile>, String)> {
-    (0..TextSetting::all().len(), arb_profile())
-        .prop_filter_map("a registered text setting", |(index, profile)| {
-            let setting = *TextSetting::all().get(index)?;
-            let metadata = setting.metadata().ok()?;
-            let profile = metadata.per_profile.then_some(profile);
-            Some((setting, profile, metadata.max_bytes))
-        })
-        .prop_flat_map(|(setting, profile, max_bytes)| {
-            vec(
-                prop_oneof![
-                    proptest::char::range('A', 'Z'),
-                    proptest::char::range('0', '9'),
-                    Just(' '),
-                ],
-                1..=max_bytes,
-            )
-            .prop_map(move |text| (setting, profile, text.into_iter().collect()))
-        })
-}
-
-/// One value inside `field`'s ordinary domain: the supplemental selector
-/// domains and the MY callsign text policy narrow the codec's range.
-fn arb_ordinary_value(field: &'static MenuField) -> BoxedStrategy<DecodedFieldValue> {
-    let name = field.descriptor.name;
-    if name == "dv.MyCallsignSelectDvGateway" || name == "dv.MyDvMessageSelect" {
-        return (0_u64..=5).prop_map(DecodedFieldValue::Unsigned).boxed();
-    }
-    if name.starts_with("radio.GroupLink") {
-        let links: Vec<u64> = (0_u64..=29).chain(std::iter::once(255)).collect();
-        return proptest::sample::select(links)
-            .prop_map(DecodedFieldValue::Unsigned)
-            .boxed();
-    }
-    if name.starts_with("dv.MyCallsignDvGatewayList[") && name.ends_with("].MyCallsignDvGateway") {
-        return vec(
-            prop_oneof![
-                proptest::char::range('A', 'Z'),
-                proptest::char::range('0', '9'),
-            ],
-            1..=6,
-        )
-        .prop_map(|text| DecodedFieldValue::Text(text.into_iter().collect()))
-        .boxed();
-    }
-    arb_field_value(field)
-}
-
-/// An ordinary, untransformed registry field, a profile when each has its own
-/// value, one value inside its ordinary domain, and that value as the text a
-/// `MenuAssignment` parses.
-fn arb_ordinary_assignment() -> impl Strategy<
-    Value = (
-        &'static MenuField,
-        Option<Profile>,
-        DecodedFieldValue,
-        String,
-    ),
-> {
-    (0..MCP_D750_MENU_FIELDS.len(), arb_profile())
-        .prop_filter_map("an ordinary registry field", |(index, profile)| {
-            let field = MCP_D750_MENU_FIELDS.get(index)?;
-            if field.write_policy() != MenuWritePolicy::Ordinary
-                || field.storage_transform.is_some()
-            {
-                return None;
-            }
-            Some((field, field.descriptor.is_per_profile().then_some(profile)))
-        })
-        .prop_flat_map(|(field, profile)| {
-            arb_ordinary_value(field).prop_filter_map("a scalar value", move |value| {
-                let text = match &value {
-                    DecodedFieldValue::Unsigned(raw) => raw.to_string(),
-                    DecodedFieldValue::Signed(raw) => raw.to_string(),
-                    DecodedFieldValue::Bool(flag) => flag.to_string(),
-                    DecodedFieldValue::Text(text) => text.clone(),
-                    DecodedFieldValue::Bytes(_) => return None,
-                };
-                Some((field, profile, value, text))
-            })
-        })
-}
-
-/// The identity every menu plan is pinned to.
+/// The radio of which the memory is.
 fn pinned_identity() -> Result<Identity, TestCaseError> {
     Ok(Identity {
         model: RadioModel::TmD750,
@@ -748,27 +671,26 @@ fn filled(pages: &[Page], fill: u8) -> Result<Configuration, TestCaseError> {
     Configuration::from_pages(pinned_identity()?, pages).map_err(to_test_err)
 }
 
-/// The page with the format of the memory and `target`, with every byte set to
-/// `seed` but the format, which is 0.
-fn plan_pages(target: Page, seed: u8) -> Result<Vec<(Page, Vec<u8>)>, TestCaseError> {
-    let format = Page::new(Address::new(8).map_err(to_test_err)?, 40).map_err(to_test_err)?;
-    let mut pages = vec![(format, vec![seed; format.len()])];
-    set_format(&mut pages, 0)?;
-    if target != format {
-        pages.push((target, vec![seed; target.len()]));
-    }
-    pages.sort_by_key(|(page, _)| page.address());
-    Ok(pages)
+/// The two bytes that are never written.
+const FIXED: [u32; 2] = [0x4_F002, 0x4_F0F0];
+
+/// The key lock of each profile, which is written as off or on only.
+const KEY_LOCKS: [u32; 6] = [0x5_0000, 0x5_2000, 0x5_4000, 0x5_6000, 0x5_8000, 0x5_A000];
+
+/// Whether `value` is never written to `address`.
+fn is_refused(address: u32, value: u8) -> bool {
+    FIXED.contains(&address) || (KEY_LOCKS.contains(&address) && value > 1)
 }
 
-/// Store the number of the memory format.
-fn set_format(pages: &mut [(Page, Vec<u8>)], format: u8) -> Result<(), TestCaseError> {
-    let (_, bytes) = pages
-        .iter_mut()
-        .find(|(page, _)| page.address().as_u32() == 8)
-        .ok_or_else(|| to_test_err("format page"))?;
-    *bytes.get_mut(2).ok_or_else(|| to_test_err("format byte"))? = format;
-    Ok(())
+/// The address of a byte that a backup holds. One in eight is protected.
+fn arb_backup_address() -> impl Strategy<Value = u32> {
+    let pages: Vec<Page> = menu_regions().into_iter().flat_map(Region::pages).collect();
+    let any_byte = (proptest::sample::select(pages), any::<u8>()).prop_map(|(page, place)| {
+        let start = page.address().as_u32();
+        start + u32::from(place) % (page.end() - start)
+    });
+    let protected = proptest::sample::select([&FIXED[..], &KEY_LOCKS].concat());
+    prop_oneof![7 => any_byte, 1 => protected]
 }
 
 // ============================================================================
@@ -967,103 +889,21 @@ proptest! {
     }
 
     #[test]
-    fn text_previews_plan_exactly_the_text_that_reads_back(
-        (setting, profile, text) in arb_text_setting_write(),
-    ) {
-        let pages: Vec<Page> = menu_regions().into_iter().flat_map(Region::pages).collect();
-        let mut memory = filled(&pages, 0)?;
-        prop_assert_eq!(setting.read(&memory, profile).map_err(to_test_err)?, "");
-        let preview = setting.preview(&memory, profile, &text).map_err(to_test_err)?;
-        prop_assert_eq!(preview.setting(), setting);
-        prop_assert_eq!(preview.profile(), profile);
-        prop_assert_eq!(preview.before(), "");
-        prop_assert_eq!(preview.after(), text.as_str());
-        prop_assert_eq!(preview.patches().len(), 1, "one text field lies on one page");
-        let other = profile.is_none().then_some(Profile::PmOff);
-        prop_assert!(
-            setting.preview(&memory, other, &text).is_err(),
-            "a profile too many or too few is rejected"
-        );
-        preview.patches().apply(&mut memory).map_err(to_test_err)?;
-        prop_assert_eq!(setting.read(&memory, profile).map_err(to_test_err)?, text);
-    }
-
-    #[test]
-    fn menu_plans_change_only_the_assigned_bytes_and_refuse_another_format(
-        (field, profile, value, text) in arb_ordinary_assignment(),
-        seed in any::<u8>(),
-    ) {
-        let descriptor = &field.descriptor;
-        let start = descriptor.address(profile).map_err(to_test_err)?;
-        let target = writable_page_for(start).ok_or_else(|| to_test_err("target page"))?;
-        let pages = plan_pages(target, seed)?;
-        let identity = pinned_identity()?;
-        let memory =
-            Configuration::from_pages(identity.clone(), pages.clone()).map_err(to_test_err)?;
-        let assignment = MenuAssignment::new(descriptor.name, profile, &text).map_err(to_test_err)?;
-        let plan = MenuUpdatePlan::new(&memory, vec![assignment]).map_err(to_test_err)?;
-        let planned: Vec<u32> = plan
-            .replacements()
-            .iter()
-            .map(|replacement| replacement.page().address().as_u32())
-            .collect();
-        let captured: Vec<u32> = pages.iter().map(|(page, _)| page.address().as_u32()).collect();
-        prop_assert_eq!(planned, captured, "the plan covers the format and the target, in address order");
-        let claims = descriptor.encode(value.as_field_value()).map_err(to_test_err)?;
-        let base = start.as_usize() - target.address().as_usize();
-        for replacement in plan.replacements() {
-            let page = replacement.page();
-            let before = pages
-                .iter()
-                .find(|(candidate, _)| *candidate == page)
-                .map(|(_, bytes)| bytes.as_slice())
-                .ok_or_else(|| to_test_err("captured page"))?;
-            prop_assert_eq!(replacement.expected(), before, "the expected image is the captured page");
-            if page != target {
-                prop_assert!(replacement.is_noop(), "the format is compared, not written");
-                continue;
-            }
-            for (offset, (old, new)) in before.iter().zip(replacement.replacement()).enumerate() {
-                let mask = claims
-                    .iter()
-                    .filter(|claim| base + claim.offset() == offset)
-                    .fold(0_u8, |mask, claim| mask | claim.mask());
-                prop_assert_eq!(new & !mask, old & !mask, "byte {} outside the field changed", offset);
-            }
-            prop_assert_eq!(replacement.is_noop(), before == replacement.replacement());
-            let written = [(target, replacement.replacement().to_vec())];
-            let written =
-                Configuration::from_pages(identity.clone(), written).map_err(to_test_err)?;
-            prop_assert_eq!(&written.field(descriptor, profile).map_err(to_test_err)?, &value);
-        }
-        let mut pages = pages;
-        set_format(&mut pages, 1)?;
-        let memory = Configuration::from_pages(identity, pages).map_err(to_test_err)?;
-        let assignment = MenuAssignment::new(descriptor.name, profile, &text).map_err(to_test_err)?;
-        let refused = MenuUpdatePlan::new(&memory, vec![assignment]);
-        prop_assert!(
-            matches!(refused, Err(MenuUpdateError::MemoryFormat { actual: 1 })),
-            "{refused:?}"
-        );
-    }
-
-    #[test]
     fn configuration_diffs_report_exactly_the_changed_bytes(
         seed in any::<u8>(),
-        mutations in vec((any::<u16>(), any::<u8>(), 1_u8..=u8::MAX), 0..8),
+        mutations in vec((arb_backup_address(), 1_u8..=u8::MAX), 0..8),
     ) {
         let schedule: Vec<Page> = menu_regions().into_iter().flat_map(Region::pages).collect();
         prop_assert_eq!(schedule.len(), 1_138, "the standard schedule has 1,138 pages");
         let before: Vec<Vec<u8>> = schedule.iter().map(|page| vec![seed; page.len()]).collect();
         let mut after = before.clone();
-        for (index, offset, flip) in &mutations {
-            let index = usize::from(*index) % schedule.len();
-            let page = schedule.get(index).ok_or_else(|| to_test_err("schedule page"))?;
-            let offset = usize::from(*offset) % page.len();
-            let byte = after
-                .get_mut(index)
-                .and_then(|bytes| bytes.get_mut(offset))
-                .ok_or_else(|| to_test_err("page byte"))?;
+        for (address, flip) in &mutations {
+            let byte = schedule
+                .iter()
+                .zip(&mut after)
+                .flat_map(|(page, bytes)| (page.address().as_u32()..).zip(bytes))
+                .find_map(|(place, byte)| (place == *address).then_some(byte))
+                .ok_or_else(|| to_test_err("a byte of the schedule"))?;
             *byte ^= flip;
         }
         let mut expected = Vec::new();
@@ -1097,21 +937,34 @@ proptest! {
         prop_assert_eq!(&actual, &expected, "every changed byte and nothing else, in address order");
         prop_assert_eq!(diff.changed_bytes(), diff.pages().iter().map(|page| page.changes().len()).sum::<usize>());
         prop_assert!(diff.pages().iter().all(|page| !page.changes().is_empty()), "an equal page is not listed");
-        let mut written: Vec<(u32, u8, u8)> = earlier
-            .replacements(&later)
-            .map_err(to_test_err)?
-            .iter()
-            .flat_map(|replacement| {
-                let values = replacement.expected().iter().zip(replacement.replacement());
-                (replacement.page().address().as_u32()..)
-                    .zip(values)
-                    .filter(|(_, (old, new))| old != new)
-                    .map(|(address, (old, new))| (address, *old, *new))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        written.sort_unstable();
-        prop_assert_eq!(&written, &expected, "the pages to write change the same bytes");
+        let replacements = earlier.replacements(&later);
+        let refused = expected.iter().find(|(address, _, new)| is_refused(*address, *new));
+        if let Some((refused, ..)) = refused {
+            prop_assert!(
+                matches!(
+                    replacements,
+                    Err(ConfigurationError::NotWritable { address }) if address == *refused
+                ),
+                "a change of {:#x} is refused: {:?}",
+                refused,
+                replacements
+            );
+        } else {
+            let mut written: Vec<(u32, u8, u8)> = replacements
+                .map_err(to_test_err)?
+                .iter()
+                .flat_map(|replacement| {
+                    let values = replacement.expected().iter().zip(replacement.replacement());
+                    (replacement.page().address().as_u32()..)
+                        .zip(values)
+                        .filter(|(_, (old, new))| old != new)
+                        .map(|(address, (old, new))| (address, *old, *new))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            written.sort_unstable();
+            prop_assert_eq!(&written, &expected, "the pages to write change the same bytes");
+        }
         let unchanged = earlier.diff(&earlier).map_err(to_test_err)?;
         prop_assert_eq!(unchanged.changed_bytes(), 0);
         prop_assert!(unchanged.pages().is_empty());

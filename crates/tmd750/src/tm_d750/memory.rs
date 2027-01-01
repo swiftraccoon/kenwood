@@ -111,8 +111,8 @@ impl<H: ControlHost> TmD750<H> {
     ///
     /// # Errors
     ///
-    /// Returns [`TmD750Error`]; reading changes nothing. The radio is not even
-    /// asked for a region that it
+    /// Returns [`TmD750Error`]; reading changes nothing, but [WLAN](super#wlan)
+    /// can stay off. The radio is not even asked for a region that it
     /// [is known to refuse](crate::protocol::mcp::regions::REFUSED). If it refuses
     /// another one, this is [`McpError::Refused`](crate::error::McpError::Refused).
     pub async fn read_memory(&mut self, regions: &[Region]) -> Result<Configuration, TmD750Error> {
@@ -278,10 +278,5 @@ fn changed_by<T>(
         backup: None,
     };
     let writes = writes(path, held, &replacements)?;
-    let planned = Planned {
-        before: Some(before),
-        undo: Vec::new(),
-        value: report,
-    };
-    Ok((writes, planned))
+    Ok((writes, Planned::writing(Vec::new(), report, before)))
 }

@@ -36,7 +36,6 @@ pub(crate) async fn check_tune<T: Transport>(
     let mut wanted = tuned.clone();
     wanted.receive_frequency = tuning.frequency;
     wanted.mode = tuning.mode.into();
-    wanted.reverse = false;
     wanted.set_transmit(tuning.transmit);
     wanted.set_tone(tuning.tone);
     findings.holds(tuned == wanted, format!("{what}: {tuned}"));
@@ -171,7 +170,7 @@ fn tones() -> Result<[ChannelTone; 8], Failure> {
 }
 
 /// Each of them changes its part of the record in VFO mode, and nothing else.
-/// In Memory and CALL mode the radio refuses them.
+/// In the other modes the radio refuses the record, so they send none.
 pub(crate) async fn offset_tone_and_reverse_are_set_in_vfo_mode<T: Transport>(
     radio: &mut Radio<T>,
     findings: &mut Findings,
@@ -182,25 +181,34 @@ pub(crate) async fn offset_tone_and_reverse_are_set_in_vfo_mode<T: Transport>(
         ChannelTransmit::Simplex,
     ];
     for band in BANDS {
-        let mut wanted = radio.tune(band, &fm(146_940_000)?).await?;
-        for reverse in [true, false] {
-            wanted.reverse = reverse;
-            let what = format!("band {band}, reverse {reverse}");
-            findings.equal(what, radio.set_reverse(band, reverse).await, &wanted);
-            for transmit in offsets {
-                wanted.set_transmit(transmit);
-                let what = format!("band {band}, {transmit:?}");
-                findings.equal(what, radio.set_transmit(band, transmit).await, &wanted);
+        // It leads to every frequency here, also with reverse on.
+        let start = fm(146_940_000)?.step(StepSize::Hz5000);
+        let mut wanted = radio.tune(band, &start).await?;
+        for transmit in offsets {
+            wanted.set_transmit(transmit);
+            let what = format!("band {band}, {transmit:?}");
+            findings.equal(what, radio.set_transmit(band, transmit).await, &wanted);
+            for reverse in [true, false] {
+                wanted.set_reverse(reverse)?;
+                let what = format!("band {band}, {transmit:?}, reverse {reverse}");
+                findings.equal(what, radio.set_reverse(band, reverse).await, &wanted);
                 for tone in tones()? {
                     wanted.set_tone(tone);
-                    let what = format!("band {band}, {tone:?}");
+                    let what = format!("band {band}, reverse {reverse}, {tone:?}");
                     findings.equal(&what, radio.set_tone(band, tone).await, &wanted);
                     findings.equal(&what, radio.get_channel_record(band).await, &wanted);
                 }
             }
         }
+        reverse_exchanges_the_frequencies(radio, band, findings).await?;
         for mode in [TuningMode::Memory, TuningMode::Call] {
             radio.set_tuning_mode(band, mode).await?;
+            let record = radio.set_channel_record(band, &wanted).await;
+            let is_refused = matches!(
+                record,
+                Err(Error::Protocol(ProtocolError::NotAvailable { .. }))
+            );
+            findings.holds(is_refused, format!("{mode} mode: {record:?}"));
             let simplex = ChannelTransmit::Simplex;
             for refused in [
                 radio.set_transmit(band, simplex).await,
@@ -209,7 +217,7 @@ pub(crate) async fn offset_tone_and_reverse_are_set_in_vfo_mode<T: Transport>(
             ] {
                 let is_refused = matches!(
                     refused,
-                    Err(Error::Protocol(ProtocolError::NotAvailable { .. }))
+                    Err(Error::NotInVfoMode { band: named, mode: is }) if named == band && is == mode
                 );
                 findings.holds(is_refused, format!("{mode} mode: {refused:?}"));
             }
@@ -217,6 +225,70 @@ pub(crate) async fn offset_tone_and_reverse_are_set_in_vfo_mode<T: Transport>(
         radio.set_tuning_mode(band, TuningMode::Vfo).await?;
     }
     Ok(())
+}
+
+/// The frequency that the radio reports is the one that it receives on, so
+/// reverse changes it. The record says where it transmits, and nothing here
+/// does.
+async fn reverse_exchanges_the_frequencies<T: Transport>(
+    radio: &mut Radio<T>,
+    band: Band,
+    findings: &mut Findings,
+) -> TestResult {
+    let normal = Frequency::new(145_000_000)?;
+    let offset = OffsetFrequency::new(600_000)?;
+    let (plus, minus) = (
+        ChannelTransmit::Plus(offset),
+        ChannelTransmit::Minus(offset),
+    );
+    for (transmit, other_hz) in [
+        (plus, 145_600_000),
+        (minus, 144_400_000),
+        (ChannelTransmit::Simplex, 145_000_000),
+    ] {
+        let other = Frequency::new(other_hz)?;
+        let tuning = fm(145_000_000)?.transmit(transmit);
+        let _tuned = radio.tune(band, &tuning).await?;
+        for (reverse, places) in [
+            (false, (normal, other)),
+            (true, (other, normal)),
+            (true, (other, normal)),
+            (false, (normal, other)),
+        ] {
+            let what = format!("band {band}, {transmit:?}, reverse {reverse}");
+            let set = radio.set_reverse(band, reverse).await;
+            findings.equal(&what, set.and_then(|record| places_of(&record)), &places);
+            findings.equal(&what, radio.get_frequency(band).await, &places.0);
+        }
+    }
+
+    // With reverse on, whoever says where to transmit switches it off.
+    let _tuned = radio.tune(band, &fm(145_000_000)?.transmit(plus)).await?;
+    let _reversed = radio.set_reverse(band, true).await?;
+    let set = radio.set_transmit(band, minus).await;
+    let places = (Frequency::new(145_600_000)?, normal);
+    let what = format!("band {band}, another offset with reverse on");
+    findings.equal(what, set.and_then(|record| places_of(&record)), &places);
+    let _reversed = radio.set_reverse(band, true).await?;
+    let set = radio.tune(band, &fm(146_940_000)?.transmit(minus)).await;
+    let places = (Frequency::new(146_940_000)?, Frequency::new(146_340_000)?);
+    let what = format!("band {band}, a repeater with reverse on");
+    findings.equal(what, set.and_then(|record| places_of(&record)), &places);
+
+    // A new frequency alone keeps it.
+    let _reversed = radio.set_reverse(band, true).await?;
+    radio.set_frequency(band, normal).await?;
+    let set = radio.get_channel_record(band).await;
+    let places = (normal, Frequency::new(145_600_000)?);
+    let what = format!("band {band}, another frequency with reverse on");
+    findings.equal(what, set.and_then(|record| places_of(&record)), &places);
+    let _normal = radio.tune(band, &fm(146_940_000)?).await?;
+    Ok(())
+}
+
+/// Where a band with this record receives and transmits.
+fn places_of(record: &CatChannelRecord) -> Result<(Frequency, Frequency), Error> {
+    Ok((record.receive_frequency, record.transmit_frequency()?))
 }
 
 /// What `[M>V]` does at the radio: the record of a channel goes to the VFO.
@@ -412,10 +484,9 @@ pub(crate) async fn a_band_receives_what_the_library_says<T: Transport>(
     }
     records.push(plain(Frequency::MAX_HZ)?);
     for hz in [135_975_000, 136_000_000] {
-        records.push(CatChannelRecord {
-            receive_step: StepSize::Hz8330,
-            ..plain(hz)?
-        });
+        let mut record = plain(hz)?;
+        record.receive_step = StepSize::Hz8330;
+        records.push(record);
     }
     for band in BANDS {
         for record in &records {

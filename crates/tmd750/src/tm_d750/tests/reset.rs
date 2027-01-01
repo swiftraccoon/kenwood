@@ -59,7 +59,7 @@ async fn a_reset_that_the_radio_refuses_changes_nothing() -> TestResult {
     let folder = Folder::new()?;
     let backup = folder.file("before.d750");
     let mut radio = fresh()?;
-    set_fault(&radio, Fault::Transmits);
+    set_fault(&radio, Fault::RefusesReset);
     let error = failed(radio.reset(&backup, ResetKind::Vfo).await)?;
     assert!(
         matches!(
@@ -77,12 +77,49 @@ async fn a_reset_that_the_radio_refuses_changes_nothing() -> TestResult {
     Ok(())
 }
 
+/// The main unit does so when it has just started.
+#[tokio::test(start_paused = true)]
+async fn a_reset_that_the_radio_ignores_once_is_repeated() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = fresh()?;
+    set_fault(&radio, Fault::IgnoresResets(1));
+    let _held = radio
+        .reset(folder.file("before.d750"), ResetKind::Vfo)
+        .await?;
+    let sent = commands(&radio)
+        .into_iter()
+        .filter(|line| line == "SR 0")
+        .count();
+    assert_eq!(sent, 2);
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reset_that_the_radio_always_ignores_changes_nothing() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = fresh()?;
+    set_fault(&radio, Fault::IgnoresResets(usize::MAX));
+    let backup = folder.file("before.d750");
+    let error = failed(radio.reset(&backup, ResetKind::Vfo).await)?;
+    assert!(
+        matches!(error.failure(), Failure::Radio(Error::ResetIgnored)),
+        "{error:?}"
+    );
+    assert_eq!(error.written(), Written::Nothing, "{error}");
+    assert_eq!(opens_and_closes(&radio), (3, 3), "all closed");
+    let now = radio.host().now();
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+    assert_eq!(radio.host().now(), now, "there is no start to wait for");
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_reset_without_an_answer_is_in_doubt() -> TestResult {
     let folder = Folder::new()?;
     let backup = folder.file("before.d750");
     let mut radio = fresh()?;
-    set_fault(&radio, Fault::IgnoresReset);
+    set_fault(&radio, Fault::SilentAfterReset(false));
     let error = failed(radio.reset(&backup, ResetKind::Vfo).await)?;
     assert!(
         matches!(error.failure(), Failure::Radio(Error::Timeout { .. })),

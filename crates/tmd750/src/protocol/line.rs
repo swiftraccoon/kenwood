@@ -7,7 +7,7 @@ use checked_newtype::checked_string_traits;
 use crate::error::ValidationError;
 
 /// How the lines begin that [`CatLine`] refuses.
-const RESERVED: [&str; 8] = ["0G", "0M", "BE", "GE", "SR", "TN 2", "TX", "US"];
+const RESERVED: [&str; 9] = ["0G", "0M", "BE", "GE", "SR", "TN 1", "TN 2", "TX", "US"];
 
 /// One command that the caller writes, without its carriage return.
 ///
@@ -32,6 +32,7 @@ const RESERVED: [&str; 8] = ["0G", "0M", "BE", "GE", "SR", "TN 2", "TX", "US"];
 /// | `0M` | begins programming mode | [`Radio::enter_mcp`](crate::Radio::enter_mcp) |
 /// | `BE` | transmits an APRS beacon, or turns the beacons on or off | [`Radio::send_aprs_beacon`](crate::Radio::send_aprs_beacon), [`Radio::toggle_aprs_beacons`](crate::Radio::toggle_aprs_beacons) |
 /// | `SR` | resets the radio, which then starts again | [`Radio::reset`](crate::Radio::reset) |
+/// | `TN 1` | begins APRS mode, in which the radio can transmit by itself | [`Radio::set_tnc_mode`](crate::Radio::set_tnc_mode) |
 /// | `TN 2` | begins KISS mode, in which one port carries packets | [`Radio::enter_kiss`](crate::Radio::enter_kiss), [`Radio::start_kiss_on_other_port`](crate::Radio::start_kiss_on_other_port) |
 /// | `TX` | begins to transmit | [`Radio::transmit_for`](crate::Radio::transmit_for), [`Radio::transmit_until`](crate::Radio::transmit_until) |
 /// | `0G` | leaves normal operation | nothing |
@@ -142,7 +143,7 @@ mod tests {
             ("DC 1,W1AW,D750", "DC"),
             ("8V", "8V"),
             ("TN", "TN"),
-            ("TN 1,0", "TN"),
+            ("TN 0,1", "TN"),
         ] {
             let line = CatLine::new(text)?;
             assert_eq!(line.as_str(), text);
@@ -190,6 +191,7 @@ mod tests {
             ("GE", "GE"),
             ("SR 0", "SR"),
             ("SR0", "SR"),
+            ("TN 1,0", "TN 1"),
             ("TN 2,0", "TN 2"),
             ("TN 2,1", "TN 2"),
             ("TX", "TX"),

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::LazyLock;
 
-use kenwood_schema::DecodedFieldValue;
+use kenwood_schema::{CodecSpec, DecodedFieldValue};
 
 use super::Setting;
 use super::change::{Change, InvalidValue};
@@ -14,6 +14,7 @@ use super::value::Value;
 use crate::error::{FileError, debug_is_message};
 use crate::file::D750File;
 use crate::memory::channels::flag_region;
+use crate::memory::restore::OperatingModes;
 use crate::memory::{Configuration, ConfigurationError, NotRead, decode_lossy};
 use crate::protocol::mcp::regions::pages_holding;
 use crate::radio::Identity;
@@ -47,6 +48,26 @@ static PAGES: LazyLock<Vec<Page>> = LazyLock::new(|| {
     pages_holding(&regions)
 });
 
+/// The pages that hold `settings` in every profile, and what [`check_layout`]
+/// needs.
+pub(crate) fn pages_of(settings: &[Setting]) -> Vec<Page> {
+    let mut regions = vec![MEMORY_FORMAT];
+    for setting in settings {
+        for profile in Profile::ALL {
+            regions.extend(places(*setting, profile).map(|(region, _)| region));
+        }
+    }
+    pages_holding(&regions)
+}
+
+/// Fail for memory that is not laid out as this crate knows it.
+pub(crate) fn check_layout(memory: &Configuration) -> Result<(), SettingsError> {
+    match memory.array(MEMORY_FORMAT)? {
+        [0] => Ok(()),
+        [stored] => Err(SettingsError::MemoryFormat { stored }),
+    }
+}
+
 /// The bytes in which `profile` stores `setting`, each run with the bits of its
 /// bytes that belong to the setting.
 pub(super) fn places(setting: Setting, profile: Profile) -> impl Iterator<Item = (Region, u8)> {
@@ -64,6 +85,13 @@ fn scopes(setting: Setting) -> impl Iterator<Item = Option<Profile>> {
 /// The bytes that say whether the channel that Priority Scan watches is stored.
 pub(super) const fn priority_flag() -> Region {
     flag_region(PhysicalChannel::PRIORITY.index())
+}
+
+/// The byte that is 0 while the display shows both bands in `profile`. It lies
+/// beside that of [`Setting::ControlBand`].
+pub(super) const fn one_band_shown(profile: Profile) -> Region {
+    let start = 0x5_0196 + profile.offset();
+    Region::const_new(start, start + 1)
 }
 
 /// The byte that holds the number of the profile in use.
@@ -165,10 +193,7 @@ impl Settings {
         for page in Self::pages() {
             let _read = configuration.bytes(page.region())?;
         }
-        let [format] = configuration.array(MEMORY_FORMAT)?;
-        if format != 0 {
-            return Err(SettingsError::MemoryFormat { stored: format });
-        }
+        check_layout(&configuration)?;
         let active = configuration.active_profile()?;
         Ok(Self {
             configuration,
@@ -397,41 +422,78 @@ impl Settings {
 
     /// The settings after `replacements` were written.
     pub(crate) fn with_pages(&self, replacements: &[PageReplacement]) -> Self {
-        let mut configuration = self.configuration.clone();
-        for written in replacements {
-            if let Ok(page) = configuration.bytes_mut(written.page().region()) {
-                page.copy_from_slice(written.replacement());
-            }
-        }
-        Self::new(configuration)
+        Self::new(self.configuration.with_pages(replacements))
             .unwrap_or_else(|_| unreachable!("the pages, the layout and the profile stay"))
     }
 
-    /// The memory of `wanted`, with the values of these settings wherever a
-    /// [`Change`] to the value of `wanted` needs permission.
+    /// Whether the radio can have stored the bytes of `setting`. It stores more
+    /// texts than [`Value::is_recognized`] knows, but no other numbers, and only 0
+    /// or 1 for a switch.
+    fn holds_a_value(&self, setting: Setting, profile: Profile) -> bool {
+        let kind = &setting.spec().kind;
+        if matches!(kind, Kind::Text(..)) {
+            return true;
+        }
+        let mut switches = kind
+            .fields()
+            .iter()
+            .filter(|field| matches!(field.codec.spec(), CodecSpec::Bool));
+        self.get_in(setting, profile).is_recognized()
+            && switches.all(|field| matches!(self.bytes(place(field, profile)), [0 | 1]))
+    }
+
+    /// The memory of `wanted`, with the values of these settings wherever that of
+    /// `wanted` [is none](Self::holds_a_value). Unless `modes` asks for them, it
+    /// also has them for each setting that a restore
+    /// [keeps](Setting::is_kept_by_restore), and wherever a [`Change`] to the value
+    /// of `wanted` needs permission, or can need it because nobody knows what the
+    /// value does.
     ///
-    /// Menus 984 to 986 are not held back here, although a change of them can
-    /// need it to move a mode that is on. A restore keeps them in any case, as
-    /// fields of the operating modes.
-    pub(crate) fn hold_back(&self, wanted: &Self) -> Configuration {
-        let mut target = wanted.configuration.clone();
-        for setting in Setting::ALL {
-            if setting.spec().gate.is_none() {
-                continue;
+    /// The control band, the PTT band and the display of a profile come from the
+    /// same memory. That is this one when `wanted` has no value for one of the
+    /// three or [hides the PTT band](Self::hides_ptt_band), and when a gateway mode
+    /// stays on here, which needs band A.
+    pub(crate) fn hold_back(&self, wanted: &Self, modes: OperatingModes) -> Configuration {
+        let all = modes == OperatingModes::Restore;
+        let mut held_back: Vec<(Region, u8)> = Vec::new();
+        for profile in Profile::ALL {
+            let bands = [
+                only_field(Setting::ControlBand, profile),
+                only_field(Setting::PttBand, profile),
+                one_band_shown(profile),
+            ];
+            let is_damaged = bands
+                .iter()
+                .any(|place| !matches!(wanted.bytes(*place), [0 | 1]));
+            let gateway = Setting::DvGatewayMode;
+            let gateway_stays = !(all && wanted.holds_a_value(gateway, profile));
+            let gateway_needs_band_a = gateway_stays && !self.get_in(gateway, profile).is_off();
+            if is_damaged || wanted.hides_ptt_band(profile) || gateway_needs_band_a {
+                held_back.extend(bands.map(|place| (place, u8::MAX)));
             }
+        }
+        for setting in Setting::ALL {
+            let is_kept = !all && setting.is_kept_by_restore();
+            let is_free = all || setting.spec().gate.is_none();
+            let is_allowed = |value: &Value| {
+                is_free || (value.is_recognized() && setting.spec().effect(value).is_none())
+            };
             for profile in Profile::ALL {
-                let value = wanted.get_in(*setting, profile);
-                if setting.spec().effect(&value).is_none() {
-                    continue;
+                if is_kept
+                    || !wanted.holds_a_value(*setting, profile)
+                    || !is_allowed(&wanted.get_in(*setting, profile))
+                {
+                    held_back.extend(places(*setting, profile));
                 }
-                for (region, mask) in places(*setting, profile) {
-                    let bytes = target
-                        .bytes_mut(region)
-                        .unwrap_or_else(|_| unreachable!("the pages of all settings were read"));
-                    for (byte, held) in bytes.iter_mut().zip(self.bytes(region)) {
-                        *byte = (*byte & !mask) | (held & mask);
-                    }
-                }
+            }
+        }
+        let mut target = wanted.configuration.clone();
+        for (region, mask) in held_back {
+            let bytes = target
+                .bytes_mut(region)
+                .unwrap_or_else(|_| unreachable!("the pages of all settings were read"));
+            for (byte, held) in bytes.iter_mut().zip(self.bytes(region)) {
+                *byte = (*byte & !mask) | (held & mask);
             }
         }
         target
@@ -458,6 +520,34 @@ impl Settings {
                     (before ^ after) & !mask != 0
                 })
         })
+    }
+
+    /// The profiles in which the display shows another number of bands than in
+    /// `other`.
+    pub(crate) fn other_displays(&self, other: &Self) -> Vec<Profile> {
+        let differs = |profile: &Profile| {
+            let place = one_band_shown(*profile);
+            self.bytes(place) != other.bytes(place)
+        };
+        Profile::ALL.into_iter().filter(differs).collect()
+    }
+
+    /// Whether the display shows only the control band in `profile`.
+    pub(super) fn shows_one_band(&self, profile: Profile) -> bool {
+        self.bytes(one_band_shown(profile)) != [0]
+    }
+
+    /// Whether the display shows band A in `profile`: with band B, or alone as the
+    /// control band.
+    pub(super) fn shows_band_a(&self, profile: Profile) -> bool {
+        !self.shows_one_band(profile) || self.get_in(Setting::ControlBand, profile) == "A Band"
+    }
+
+    /// Whether the display does not show the PTT band in `profile`. The radio stops
+    /// answering when it is to transmit there.
+    pub(super) fn hides_ptt_band(&self, profile: Profile) -> bool {
+        self.shows_one_band(profile)
+            && self.get_in(Setting::PttBand, profile) != self.get_in(Setting::ControlBand, profile)
     }
 
     /// Whether the channel that Priority Scan watches is stored.
@@ -488,6 +578,21 @@ impl Difference {
         Self {
             setting,
             profile: None,
+            before,
+            after,
+        }
+    }
+
+    /// The difference in `profile`, which this names also when it is in use.
+    pub(crate) const fn in_profile(
+        profile: Profile,
+        setting: Setting,
+        before: Value,
+        after: Value,
+    ) -> Self {
+        Self {
+            setting,
+            profile: Some(profile),
             before,
             after,
         }
@@ -548,7 +653,7 @@ impl Difference {
         let change = if let Kind::Text(..) = self.setting.spec().kind {
             // As it is stored, without tidying it up like what a user types.
             let text = DecodedFieldValue::Text(self.after.as_str().to_owned());
-            Change::restoring(self.setting, None, vec![text]).ok_or(refused)?
+            Change::from_stored(self.setting, None, vec![text]).ok_or(refused)?
         } else if self.after.is_recognized() {
             self.setting.to(&self.after)?
         } else {

@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 
+use kenwood_tmd750::protocol::cat::Response;
 use kenwood_tmd750::types::{
-    Band, CatChannelRecord, CatMemoryChannelRecord, CrossToneField, DcsCode, DigitalCode,
-    DigitalSquelch, Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode,
-    ShiftDirection, StepSize, ToneCode, ToneMode, TransmitSetting, TuningMode, UrCallsign,
+    Band, CatChannelRecord, CatMemoryChannelRecord, ChannelTransmit, CrossToneField, DcsCode,
+    DigitalCode, DigitalSquelch, Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode,
+    SelectableMode, ShiftDirection, StepSize, ToneCode, ToneMode, TransmitSetting, Tuning,
+    TuningMode, UrCallsign,
 };
 use kenwood_tmd750::{Channels, Configuration, Radio};
 use kenwood_transport::Transport;
@@ -34,25 +36,39 @@ const DESTINATIONS: [&str; 9] = [
     "", "CQCQCQ", "W1AW", "W1AW   A", "/W1AW  G", " ABC", "ABCDEFGH", "       U", "/W1AW Z",
 ];
 
-/// A simplex FM record without a tone.
+/// A simplex FM record without a tone. It has an offset of 0.6 MHz, which is
+/// not in use.
 pub(crate) fn plain(hz: u32) -> Result<CatChannelRecord, Failure> {
-    Ok(CatChannelRecord {
-        receive_frequency: Frequency::new(hz)?,
-        transmit: TransmitSetting::Offset(OffsetFrequency::new(600_000)?),
-        receive_step: StepSize::Hz5000,
-        transmit_step: StepSize::Hz5000,
-        mode: OperatingMode::Fm,
-        tone_mode: ToneMode::Off,
-        reverse: false,
-        shift: ShiftDirection::Simplex,
-        tone_code: ToneCode::new(8)?,
-        ctcss_code: ToneCode::new(8)?,
-        dcs_code: DcsCode::new(0)?,
-        cross_tone: CrossToneField::new(0)?,
-        ur_call: UrCallsign::new("CQCQCQ")?,
-        digital_squelch: DigitalSquelch::Off,
-        digital_code: DigitalCode::new(0)?,
-    })
+    let tuning = Tuning::new(Frequency::new(hz)?, SelectableMode::Fm).step(StepSize::Hz5000);
+    let mut record = CatChannelRecord::from(tuning);
+    set_unused_offset(&mut record, OffsetFrequency::new(600_000)?);
+    Ok(record)
+}
+
+/// Let `record` be simplex with this offset.
+const fn set_unused_offset(record: &mut CatChannelRecord, offset: OffsetFrequency) {
+    record.set_transmit(ChannelTransmit::Plus(offset));
+    record.set_transmit(ChannelTransmit::Simplex);
+}
+
+/// `record` with these three fields as a command has them, also a combination
+/// that no method of the library makes, such as a flag for reverse without an
+/// exchange.
+pub(crate) fn with_fields(
+    record: &CatChannelRecord,
+    transmit: TransmitSetting,
+    shift: ShiftDirection,
+    reverse: bool,
+) -> Result<CatChannelRecord, Failure> {
+    let mut fields = record.wire_fields();
+    fields[1] = transmit.to_wire_string();
+    fields[9] = u8::from(reverse).to_string();
+    fields[10] = shift.as_raw().to_string();
+    let line = format!("FO 0,{}", fields.join(","));
+    match Response::from_bytes(line.as_bytes())? {
+        Response::ChannelRecord { record, .. } => Ok(record),
+        other => Err(format!("{line} is {other:?}").into()),
+    }
 }
 
 /// The plain record with one field after the other over its whole range.
@@ -64,7 +80,7 @@ fn variants(hz: u32) -> Result<Vec<CatChannelRecord>, Failure> {
         change(&mut record);
         records.push(record);
     };
-    add_frequency_fields(&mut add)?;
+    add_frequency_fields(&plain, &mut add)?;
     add_tone_fields(&mut add)?;
     add_digital_fields(&mut add)?;
     Ok(records)
@@ -73,10 +89,13 @@ fn variants(hz: u32) -> Result<Vec<CatChannelRecord>, Failure> {
 /// Takes a change to the plain record.
 type Add<'a> = dyn FnMut(&dyn Fn(&mut CatChannelRecord)) + 'a;
 
-fn add_frequency_fields(add: &mut Add<'_>) -> TestResult {
-    for hz in [0, 50_000, 1_600_000, 5_000_000, 7_600_000, 29_950_000] {
-        let offset = TransmitSetting::Offset(OffsetFrequency::new(hz)?);
-        add(&|record| record.transmit = offset);
+fn add_frequency_fields(plain: &CatChannelRecord, add: &mut Add<'_>) -> TestResult {
+    // The menu of the radio has steps of 50 kHz.
+    for hz in [
+        0, 1, 50_000, 612_345, 1_600_000, 5_000_000, 7_600_000, 29_950_000,
+    ] {
+        let offset = OffsetFrequency::new(hz)?;
+        add(&|record| set_unused_offset(record, offset));
     }
     for step in StepSize::ALL {
         add(&|record| record.receive_step = step);
@@ -88,7 +107,8 @@ fn add_frequency_fields(add: &mut Add<'_>) -> TestResult {
         ShiftDirection::Minus7Point6MHz,
     ] {
         for reverse in [false, true] {
-            add(&|record| (record.shift, record.reverse) = (shift, reverse));
+            let shifted = with_fields(plain, plain.transmit(), shift, reverse)?;
+            add(&|record| record.clone_from(&shifted));
         }
     }
     Ok(())
@@ -152,7 +172,7 @@ fn add_digital_fields(add: &mut Add<'_>) -> TestResult {
 fn fits_a_vfo(record: &CatChannelRecord) -> bool {
     let is_air_band = record.receive_frequency.as_hz() < 136_000_000;
     (is_air_band || record.receive_step != StepSize::Hz8330)
-        && record.shift != ShiftDirection::Minus7Point6MHz
+        && record.shift() != ShiftDirection::Minus7Point6MHz
         && record.cross_tone.as_raw() <= 3
 }
 
@@ -204,11 +224,8 @@ pub(crate) async fn a_record_is_exact_after_every_other_range<T: Transport>(
         for before in ON_EVERY_STEP {
             for hz in ON_EVERY_STEP {
                 for step in StepSize::ALL {
-                    let record = CatChannelRecord {
-                        receive_step: step,
-                        transmit_step: step,
-                        ..plain(hz)?
-                    };
+                    let mut record = plain(hz)?;
+                    (record.receive_step, record.transmit_step) = (step, step);
                     if !fits_a_vfo(&record) {
                         continue;
                     }
@@ -247,10 +264,11 @@ fn channel_records() -> Result<Vec<CatMemoryChannelRecord>, Failure> {
         (162_550_000, 145_000_000),
         (300_000_000, 146_000_000),
     ] {
-        records.push(CatChannelRecord {
-            transmit: TransmitSetting::Split(Frequency::new(transmit)?),
-            ..plain(receive)?
-        });
+        let own = TransmitSetting::Split(Frequency::new(transmit)?);
+        for reverse in [false, true] {
+            let simplex = ShiftDirection::Simplex;
+            records.push(with_fields(&plain(receive)?, own, simplex, reverse)?);
+        }
     }
     for hz in ON_EVERY_STEP {
         records.extend(variants(hz)?);

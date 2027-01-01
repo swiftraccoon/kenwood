@@ -1,5 +1,10 @@
 //! The two USB ports of the radio, and the modes that take one.
 
+use super::display::Run;
+use super::dstar_data::set_to_dv;
+use super::settings::{gateway, on};
+use super::terminal::version;
+use super::wlan::reached;
 use super::*;
 use crate::radio::readiness::SETTLE_QUIET;
 use crate::types::DvGatewayMode;
@@ -85,15 +90,14 @@ async fn the_port_of_another_radio_is_left_alone() -> TestResult {
 const OTHER_MAIN_UNIT: &str = "/dev/cu.usbmodem201";
 
 /// A second radio, connected by both of its ports, with VOX Gain 7.
-fn another() -> Result<Computer, Box<dyn std::error::Error>> {
+pub(super) fn another() -> Result<Computer, Box<dyn std::error::Error>> {
     let mut other = Computer::with(&factory()?);
     other.ports = vec![
         port(OTHER_MAIN_UNIT, false),
         port("/dev/cu.usbmodem0x002", true),
     ];
     let mut machine = other.machine();
-    machine.panel_serial = "B7654321";
-    let _before = machine.readings.insert("AE", "AE B7654321,K01");
+    machine.replace();
     *machine.memory.get_mut(0x5_0516).ok_or("VOX Gain")? = 7;
     drop(machine);
     Ok(other)
@@ -101,9 +105,23 @@ fn another() -> Result<Computer, Box<dyn std::error::Error>> {
 
 /// A computer with two radios, each connected by both of its ports, and the
 /// second radio alone.
-fn two_radios() -> Result<(Computer, Computer), Box<dyn std::error::Error>> {
+pub(super) fn two_radios() -> Result<(Computer, Computer), Box<dyn std::error::Error>> {
     let other = another()?;
     let mut computer = both()?;
+    computer.others.push(other.clone());
+    Ok((computer, other))
+}
+
+/// Like [`two_radios`], but with one cable each: the first radio by its port
+/// `own`, and the second one by the other kind of port. They look like one
+/// radio with two cables.
+pub(super) fn two_radios_with_one_cable_each(
+    own: Interface,
+) -> Result<(Computer, Computer), Box<dyn std::error::Error>> {
+    let mut other = another()?;
+    other.ports.retain(|port| port.interface() != Some(own));
+    let mut computer = both()?;
+    computer.ports.retain(|port| port.interface() == Some(own));
     computer.others.push(other.clone());
     Ok((computer, other))
 }
@@ -157,6 +175,90 @@ async fn no_other_radio_is_taken_for_one_that_has_not_answered_yet() -> TestResu
     Ok(())
 }
 
+/// The port of this radio's panel goes away for a moment after a start, and
+/// that of the other one stays. A port that is a modem tells no serial number.
+#[tokio::test(start_paused = true)]
+async fn the_panel_of_another_radio_becomes_no_modem() -> TestResult {
+    let folder = Folder::new()?;
+    for gateway in [0, 2] {
+        let (computer, other) = two_radios()?;
+        for radio in [&computer, &other] {
+            radio.machine().set_gateway(gateway);
+        }
+        let mut radio = TmD750::at_with(computer, MAIN_UNIT)?;
+        radio.host().machine().restart();
+        let _identity = radio.wait_until_ready(Duration::from_secs(60)).await?;
+        let ready = radio.host().now();
+        let error = failed(radio.start_terminal(folder.file("a.d750")).await)?;
+        assert!(
+            matches!(error.failure(), Failure::OtherPortMissing),
+            "{gateway}: {error}"
+        );
+        assert_eq!(radio.host().now(), ready, "{gateway}: at once");
+        assert_eq!(other.machine().heard, Vec::<String>::new(), "{gateway}");
+    }
+    Ok(())
+}
+
+/// Both ports of this radio go away when it starts again, so the ones that stay
+/// are those of the other one.
+#[tokio::test(start_paused = true)]
+async fn a_session_shows_which_panel_belongs_to_the_radio() -> TestResult {
+    let folder = Folder::new()?;
+    for gateway in [0, 2] {
+        let (computer, other) = two_radios()?;
+        computer.machine().set_gateway(gateway);
+        let mut radio = TmD750::at_with(computer, MAIN_UNIT)?;
+        let _settings = radio.read_settings().await?;
+        let file = folder.file(&format!("{gateway}.d750"));
+        let (mut modem, _report) = radio.start_terminal(file).await?;
+        assert_eq!(version(&mut modem).await?, "TM-D750 RTM1.00", "{gateway}");
+        assert_eq!(other.machine().heard, Vec::<String>::new(), "{gateway}");
+    }
+    Ok(())
+}
+
+/// The computer was busy, and looks when the panel's port is back already. That
+/// one stays a port of this radio.
+#[tokio::test(start_paused = true)]
+async fn a_port_that_is_back_early_is_not_taken_for_one_of_another_radio() -> TestResult {
+    let mut radio = TmD750::at_with(both()?, MAIN_UNIT)?;
+    let computer = radio.host().clone();
+    radio.on_progress(move |step| {
+        if step == SessionStep::Restarting {
+            computer.machine().pass(Duration::from_millis(3_500));
+        }
+    });
+    let _settings = radio.read_settings().await?;
+    let _settings = radio.read_settings().await?;
+    let mut held = connections(&radio);
+    held.retain(|line| line == "+ panel");
+    assert_eq!(held.len(), 2, "it is held in both sessions");
+    Ok(())
+}
+
+/// So nothing says whether the other port belongs to this radio.
+#[tokio::test(start_paused = true)]
+async fn ports_that_do_not_go_away_stay_those_of_the_radio() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = TmD750::at_with(both()?, MAIN_UNIT)?;
+    set_fault(&radio, Fault::PortsStayListed);
+    let original = memory(&radio);
+    let _settings = radio.read_settings().await?;
+    assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
+    let run = radio.run_dstar_data(folder.file("before.d750"), async |_data| {
+        Err("the program has run".into())
+    });
+    let error = error_of(run.await)?;
+    assert!(
+        matches!(&error, RunError::NotStarted(error)
+            if matches!(error.failure(), Failure::OtherPortMissing)),
+        "{error}"
+    );
+    assert!(memory(&radio) == original, "every byte is back");
+    Ok(())
+}
+
 /// Nobody knows yet that its port is one of another radio. Its answer shows it,
 /// and the call goes on waiting.
 #[tokio::test(start_paused = true)]
@@ -202,7 +304,7 @@ async fn two_radios_that_have_changed_places_are_told_apart() -> TestResult {
         assert_eq!(
             error.to_string(),
             "another TM-D750 than before answers at /dev/cu.usbmodem101; nothing was changed; \
-             name the port of the radio with TmD750::at"
+             connect the first one again, or name its port with TmD750::at"
         );
     }
     assert!(!other.machine().heard.contains(&"0M PROGRAM".to_owned()));
@@ -216,10 +318,167 @@ async fn two_radios_that_have_changed_places_are_told_apart() -> TestResult {
 async fn the_only_radio_is_the_right_one() -> TestResult {
     let mut radio = fresh()?;
     assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
-    let serial = "AE B7654321,K01";
-    let _before = radio.host().machine().readings.insert("AE", serial);
+    radio.host().machine().replace();
     assert_eq!(radio.read_setting(Setting::VoxGain).await?, "4");
     let _settings = radio.read_settings().await?;
+    Ok(())
+}
+
+/// Calls that connect to the radio more than once.
+#[derive(Debug, Clone, Copy)]
+enum Call {
+    Read,
+    Change,
+    /// The first connection finds out that the command does not do here.
+    ChangeByCommand,
+    Reset,
+    WlanOff,
+    StartTerminal,
+    Terminal,
+    DstarData,
+}
+
+impl Call {
+    async fn make(self, radio: &mut TmD750<Computer>, backup: PathBuf) -> TestResult {
+        match self {
+            Self::Read => {
+                let _settings = radio.read_settings().await?;
+            }
+            Self::Change => {
+                let _report = radio.change_settings(backup, two_pages()?).await?;
+            }
+            Self::ChangeByCommand => {
+                let changes = on("B Band")?;
+                let _report = radio.change_settings(backup, changes).await?;
+            }
+            Self::Reset => {
+                let _held = radio.reset(backup, ResetKind::Vfo).await?;
+            }
+            Self::WlanOff => {
+                let _profiles = radio.turn_wlan_off().await?;
+            }
+            Self::StartTerminal => {
+                let _modem = radio.start_terminal(backup).await?;
+            }
+            Self::Terminal => Run::Terminal.start(radio, backup, || {}).await?,
+            Self::DstarData => Run::DstarData.start(radio, backup, || {}).await?,
+        }
+        Ok(())
+    }
+
+    /// A radio with WLAN on where that means more connections.
+    fn radio(self) -> Result<TmD750<Computer>, Box<dyn std::error::Error>> {
+        let with_wlan: &[Profile] = match self {
+            Self::ChangeByCommand => {
+                let settings = gateway("Terminal Mode", "A Band", true)?;
+                return Ok(found(Computer::with(&settings))?);
+            }
+            Self::Read | Self::Change | Self::WlanOff => &[Profile::PmOff, Profile::Pm3],
+            Self::Reset | Self::StartTerminal | Self::Terminal | Self::DstarData => &[],
+        };
+        let radio = reached(Interface::PanelUsb, with_wlan)?;
+        set_to_dv(&radio);
+        Ok(radio)
+    }
+}
+
+/// Somebody changes the cable over to another radio during a call. The other
+/// one is asked who it is, and is left alone then.
+#[tokio::test(start_paused = true)]
+async fn a_call_works_with_the_radio_that_answered_first() -> TestResult {
+    let folder = Folder::new()?;
+    for call in [
+        Call::Read,
+        Call::Change,
+        Call::ChangeByCommand,
+        Call::Reset,
+        Call::WlanOff,
+        Call::StartTerminal,
+        Call::Terminal,
+        Call::DstarData,
+    ] {
+        let file = |number: usize| folder.file(&format!("{call:?}{number}.d750"));
+        let mut radio = call.radio()?;
+        call.make(&mut radio, file(0)).await?;
+        let connections = when_none_was_open(&connections(&radio));
+        let mut refused = 0;
+        for &number in connections.iter().skip(1) {
+            let mut radio = call.radio()?;
+            set_fault(&radio, Fault::ReplacedAt(number));
+            let ended = call.make(&mut radio, file(number)).await;
+            let mut opens = 0;
+            let heard = heard(&radio);
+            let asked = heard.iter().filter(|line| {
+                opens += usize::from(line.starts_with('+'));
+                opens >= number && !line.starts_with(['+', '-'])
+            });
+            for line in asked {
+                assert!(
+                    ["ID", "TY", "AE", "FV", "GW"].contains(&line.as_str()),
+                    "{call:?}: it got {line} on connection {number} of {connections:?}"
+                );
+            }
+            if let Err(error) = ended {
+                let text = error.to_string();
+                assert!(text.contains("another TM-D750 than before"), "{text}");
+                refused += 1;
+            }
+        }
+        assert!(refused > 0, "{call:?}: {connections:?}");
+    }
+    Ok(())
+}
+
+/// The numbers of the connections, counted from 1, that were opened while no
+/// other one was open. Only then can somebody change the cable over.
+fn when_none_was_open(connections: &[String]) -> Vec<usize> {
+    let (mut opens, mut closes) = (0, 0);
+    let mut numbers = Vec::new();
+    for connection in connections {
+        if connection.starts_with('+') {
+            if opens == closes {
+                numbers.push(opens + 1);
+            }
+            opens += 1;
+        } else {
+            closes += 1;
+        }
+    }
+    numbers
+}
+
+/// The first radio comes back, and the next call turns WLAN on again there.
+#[tokio::test(start_paused = true)]
+async fn an_error_names_the_radio_in_which_wlan_is_off() -> TestResult {
+    let folder = Folder::new()?;
+    let mut radio = reached(Interface::MainUnitUsb, &[Profile::PmOff])?;
+    let before = memory(&radio);
+    let computer = radio.host().clone();
+    radio.on_progress(move |step| {
+        if step == SessionStep::Restarting {
+            computer.machine().replace();
+        }
+    });
+    let changes = radio.change_settings(folder.file("a.d750"), two_pages()?);
+    let error = failed(changes.await)?;
+    assert_eq!(
+        error.to_string(),
+        "another TM-D750 than before answers at /dev/cu.usbmodem101; nothing was changed, \
+         but WLAN is off in PM Off of the first one now (Menu 710 turns it on); \
+         connect the first one again, or name its port with TmD750::at"
+    );
+    assert_eq!(error.written(), Written::Partly);
+    let undo: Vec<String> = error.undo().iter().map(Change::to_string).collect();
+    assert_eq!(undo, ["Menu 710 WLAN in PM Off: On"]);
+
+    radio.on_progress(|_step| {});
+    {
+        let mut machine = radio.host().machine();
+        machine.panel_serial = "A1234567";
+        let _other = machine.readings.insert("AE", "AE A1234567,K01");
+    }
+    let _settings = radio.read_settings().await?;
+    assert!(memory(&radio) == before, "every byte is back");
     Ok(())
 }
 

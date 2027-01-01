@@ -1,9 +1,13 @@
 //! Tests of a reset, with a scripted radio.
 
+use std::time::Duration;
+
 use kenwood_transport::MockTransport;
+use tokio::time::Instant;
 
 use super::*;
 use crate::error::{McpError, ProtocolError};
+use crate::radio::RESET_TIMEOUT;
 use crate::transport::fixture::Rfcomm;
 use crate::types::{Band, OperatingMode};
 
@@ -100,6 +104,7 @@ async fn a_refused_one_leaves_the_connection_usable() -> TestResult {
 async fn one_without_an_outcome_is_an_error_and_blocks_the_connection() -> TestResult {
     let mut silence = script();
     silence.expect_hang(b"SR 0\r");
+    silence.expect_hang(b"ID\r");
     let mut silent = Radio::new(silence);
     let timed_out = silent.reset(ResetKind::Vfo).await;
     assert!(is_timeout(&timed_out), "{timed_out:?}");
@@ -122,6 +127,56 @@ async fn one_without_an_outcome_is_an_error_and_blocks_the_connection() -> TestR
     Ok(())
 }
 
+/// As at the port of the main unit just after a start. The radio answers the
+/// next command twice then.
+#[tokio::test(start_paused = true)]
+async fn one_that_the_radio_ignores_is_sent_again() -> TestResult {
+    let mut ignored = script();
+    for _ in 1..TRIES {
+        ignored.expect_hang(b"SR 0\r");
+        ignored.expect(b"ID\r", b"ID TM-D750\rID TM-D750\r");
+    }
+    ignored.expect_eof(b"SR 0\r");
+    let mut radio = Radio::new(ignored);
+    radio.reset(ResetKind::Vfo).await?;
+    assert_retired(&mut radio).await;
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_the_radio_always_ignores_changes_nothing() -> TestResult {
+    let mut always = script();
+    for _ in 0..TRIES {
+        always.expect_hang(b"SR 0\r");
+        always.expect(b"ID\r", b"ID TM-D750\rID TM-D750\r");
+    }
+    always.expect(b"MD 0\r", b"MD 0,0\r");
+    let mut radio = Radio::new(Rfcomm(always));
+    let ignored = radio.reset(ResetKind::Vfo).await;
+    assert!(matches!(ignored, Err(Error::ResetIgnored)), "{ignored:?}");
+    let mode = radio.get_operating_mode(Band::A).await?;
+    assert_eq!(mode, OperatingMode::Fm, "the connection goes on");
+    radio.into_transport().0.assert_complete();
+    Ok(())
+}
+
+/// A radio that is about to start again can still answer, so a short time limit
+/// does not make it one that ignores the reset.
+#[tokio::test(start_paused = true)]
+async fn the_radio_has_time_to_go_away() -> TestResult {
+    let mut silence = script();
+    silence.expect_hang(b"SR 0\r");
+    silence.expect_eof(b"ID\r");
+    let mut radio = Radio::new(silence);
+    radio.set_timeout(Duration::from_millis(100));
+    let sent = Instant::now();
+    radio.reset(ResetKind::Vfo).await?;
+    assert_eq!(sent.elapsed(), RESET_TIMEOUT);
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
 /// The computer keeps the connection for some time after the radio has left it.
 #[tokio::test(start_paused = true)]
 async fn over_bluetooth_silence_is_the_end_of_the_connection() -> TestResult {
@@ -139,21 +194,6 @@ async fn over_bluetooth_silence_is_the_end_of_the_connection() -> TestResult {
     let mut radio = Radio::new(Rfcomm(noticed_late));
     radio.reset(ResetKind::Vfo).await?;
     assert_retired(&mut radio).await;
-    radio.into_transport().0.assert_complete();
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_radio_that_answers_over_bluetooth_was_not_reset() -> TestResult {
-    let mut script = script();
-    script.expect_hang(b"SR 0\r");
-    script.expect(b"ID\r", b"ID TM-D750\r");
-    script.expect(b"MD 0\r", b"MD 0,0\r");
-    let mut radio = Radio::new(Rfcomm(script));
-    let ignored = radio.reset(ResetKind::Vfo).await;
-    assert!(is_timeout(&ignored), "{ignored:?}");
-    let mode = radio.get_operating_mode(Band::A).await?;
-    assert_eq!(mode, OperatingMode::Fm, "the connection goes on");
     radio.into_transport().0.assert_complete();
     Ok(())
 }

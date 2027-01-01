@@ -17,9 +17,10 @@ pub enum ControlStage {
     Commands,
     /// A programming session, with the wait for a steady port before it.
     Programming,
-    /// Keeping another USB port of the radio open during that session. Nothing is
-    /// sent on it. All these connections are open at the same time, and those of
-    /// this stage are closed last.
+    /// Keeping another USB port of the radio open during that session. Only the end
+    /// of the session is sent on it, when the connection of the session breaks.
+    /// All these connections are open at the same time, and those of this stage
+    /// are closed last.
     OtherPort,
     /// Waiting until the radio answers after that session, or after another
     /// restart.
@@ -27,6 +28,12 @@ pub enum ControlStage {
     /// The modem of Terminal Mode at another USB port of the radio, for
     /// [`TmD750::start_terminal`](crate::TmD750::start_terminal).
     Modem,
+    /// The data of D-STAR data mode at another USB port of the radio, for
+    /// [`TmD750::run_dstar_data`](crate::TmD750::run_dstar_data). **The radio
+    /// transmits every byte that is written there**, so a host that adds something
+    /// of its own must not do that here. This connection and the one for commands
+    /// are open at the same time.
+    DstarData,
 }
 
 /// Why a connection was not closed properly.
@@ -93,7 +100,8 @@ pub trait ControlHost {
     /// The time since a fixed moment, from a clock that is never set back.
     fn now(&self) -> Duration;
 
-    /// Wait for `duration`. Send nothing meanwhile.
+    /// Wait for `duration`. Send nothing meanwhile. The future is dropped when a
+    /// stop ends the wait early.
     fn wait(&mut self, duration: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(duration)
     }

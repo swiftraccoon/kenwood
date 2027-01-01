@@ -238,6 +238,58 @@ impl<const N: usize> DtmfEntry<N> {
     }
 }
 
+impl DtmfMemoryEntry {
+    /// A channel that asks an `EchoLink` node how a station is doing: whether it is
+    /// logged on, and its node number (Query by Call).
+    ///
+    /// ```
+    /// use kenwood_tmd750::memory::dtmf::DtmfMemoryEntry;
+    ///
+    /// let query = DtmfMemoryEntry::query_by_call("W1AW")?;
+    /// assert_eq!(query.name().to_string(), "W1AW");
+    /// assert_eq!(query.code(), "0791102191#");
+    /// # Ok::<(), kenwood_tmd750::memory::dtmf::DtmfMemoryError>(())
+    /// ```
+    ///
+    /// The name is the callsign. The code is `07`, two digits for each character,
+    /// and `#`. A letter is the key that has it and its place there, with Q and Z
+    /// on `1`, and a digit has `0` after it. `07` is what a node has until its
+    /// owner changes the command.
+    ///
+    /// The code has room for six characters. Take the first six of a longer
+    /// callsign: a node then looks for the first station that fits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DtmfMemoryError::InvalidCallsign`] for anything but one to six
+    /// letters and digits. Leave out the end of a callsign such as `W1AW-L`.
+    #[doc(alias = "EchoLink")]
+    pub fn query_by_call(callsign: &str) -> Result<Self, DtmfMemoryError> {
+        let callsign = callsign.to_ascii_uppercase();
+        let digits: Option<String> = callsign.chars().map(echolink_digits).collect();
+        match digits {
+            Some(digits) if matches!(digits.len(), 2..=12) => {
+                Self::new(&callsign, &format!("07{digits}#"))
+            }
+            _ => Err(DtmfMemoryError::InvalidCallsign { callsign }),
+        }
+    }
+}
+
+/// The letters on the keys 1 to 9, as `EchoLink` counts them.
+const LETTERS: [&str; 9] = ["QZ", "ABC", "DEF", "GHI", "JKL", "MNO", "PRS", "TUV", "WXY"];
+
+/// The two digits for a capital letter or a digit of a callsign.
+fn echolink_digits(character: char) -> Option<String> {
+    if character.is_ascii_digit() {
+        return Some(format!("{character}0"));
+    }
+    (1..).zip(LETTERS).find_map(|(key, letters)| {
+        let place = letters.find(character)? + 1;
+        Some(format!("{key}{place}"))
+    })
+}
+
 /// The code before the name, both in quotes: `"123456" "W1AW-L"`.
 impl<const N: usize> fmt::Display for DtmfEntry<N> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -450,6 +502,13 @@ pub enum DtmfMemoryError {
         code: String,
         /// How many characters it can have.
         capacity: usize,
+    },
+    /// A callsign for [`DtmfMemoryEntry::query_by_call`] is too long, empty, or has
+    /// another character than a letter or a digit.
+    #[error("{callsign:?} is no callsign of one to six letters and digits")]
+    InvalidCallsign {
+        /// The callsign, in capitals.
+        callsign: String,
     },
     /// A channel has neither a name nor a code. [`DtmfMemories::clear`] empties
     /// a channel.

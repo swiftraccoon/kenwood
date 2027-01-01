@@ -1,3 +1,6 @@
+use proptest::option;
+use proptest::prelude::*;
+
 use super::*;
 use crate::memory::configuration::fixture;
 use crate::memory::repeater_list::RepeaterListKind;
@@ -346,8 +349,8 @@ fn an_edit_can_program_a_repeater_and_change_it_to_a_split() -> TestResult {
     );
     assert_eq!(stored.mode.mode(), OperatingMode::Fm, "the mode");
     assert!(!stored.narrow_fm, "FM");
-    assert_eq!(stored.shift, ShiftDirection::Minus, "the shift");
-    assert_eq!(stored.transmit, TransmitSetting::Offset(offset), "offset");
+    assert_eq!(stored.shift(), ShiftDirection::Minus, "the shift");
+    assert_eq!(stored.transmit(), TransmitSetting::Offset(offset), "offset");
     assert_eq!(stored.tone_mode, ToneMode::CrossTone, "the signaling");
     assert_eq!(
         stored.cross_tone.combination(),
@@ -373,8 +376,8 @@ fn an_edit_can_program_a_repeater_and_change_it_to_a_split() -> TestResult {
     )?;
     let entry = channels.entry(address)?;
     let stored = entry.record().ok_or("empty")?;
-    assert_eq!(stored.shift, ShiftDirection::Simplex, "no shift");
-    assert_eq!(stored.transmit, TransmitSetting::Split(transmit), "split");
+    assert_eq!(stored.shift(), ShiftDirection::Simplex, "no shift");
+    assert_eq!(stored.transmit(), TransmitSetting::Split(transmit), "split");
     assert_eq!(stored.transmit_step, StepSize::Hz12500, "the step");
     assert_eq!(stored.tone_mode, ToneMode::Off, "no signaling");
     assert_eq!(stored.tone, tone.into(), "the inactive code stays");
@@ -605,22 +608,257 @@ fn a_channel_in_dr_mode_needs_a_repeater() -> TestResult {
     Ok(())
 }
 
+/// The two frequencies have different codes: one is below 216 MHz, the other
+/// one above.
+#[test]
+fn reverse_in_an_edit_exchanges_the_frequencies() -> TestResult {
+    let new = ChannelEdit {
+        frequency: Some(Frequency::new(216_500_000)?),
+        transmit: Some(ChannelTransmit::Minus(OffsetFrequency::new(1_600_000)?)),
+        ..ChannelEdit::default()
+    };
+    let reverse = |reverse| ChannelEdit {
+        reverse: Some(reverse),
+        ..ChannelEdit::default()
+    };
+    let new_and_reversed = ChannelEdit {
+        reverse: Some(true),
+        ..new.clone()
+    };
+    let shift_and_reverse = ChannelEdit {
+        frequency: None,
+        ..new_and_reversed.clone()
+    };
+    let frequency_and_reverse = ChannelEdit {
+        transmit: None,
+        ..new_and_reversed.clone()
+    };
+    let shift = ChannelEdit {
+        frequency: None,
+        ..new.clone()
+    };
+    let frequency = ChannelEdit {
+        frequency: Some(Frequency::new(220_000_000)?),
+        ..ChannelEdit::default()
+    };
+    let normal = (216_500_000, 214_900_000, false, 0x02);
+    let reversed = (214_900_000, 216_500_000, true, 0x06);
+
+    let mut channels = Channels::read(&empty_channels()?)?;
+    let address = regular(40)?;
+    for (edit, expected) in [
+        (&new, normal),
+        (&reverse(false), normal),
+        (&reverse(true), reversed),
+        (&reverse(true), reversed),
+        (&reverse(false), normal),
+        // The frequency and the offset in an edit with reverse are those without it,
+        // so the same edit leads to the same channel again.
+        (&new_and_reversed, reversed),
+        (&new_and_reversed, reversed),
+        (&shift_and_reverse, reversed),
+        (&frequency_and_reverse, reversed),
+        // A new frequency alone keeps reverse, as the tuning knob does.
+        (&frequency, (220_000_000, 221_600_000, true, 0x02)),
+        // Whoever says where to transmit switches reverse off.
+        (&shift, (220_000_000, 218_400_000, false, 0x02)),
+    ] {
+        channels.edit(address, edit)?;
+        let entry = channels.entry(address)?;
+        let record = entry.record().ok_or("empty")?;
+        let place = (
+            record.receive_frequency.as_hz(),
+            record.transmit_frequency()?.as_hz(),
+            record.reverse(),
+            entry.flag().band().ok_or("no code")?.as_raw(),
+        );
+        assert_eq!(place, expected, "{edit:?}");
+    }
+    Ok(())
+}
+
+/// Any frequency that a band can have.
+fn any_frequency() -> impl Strategy<Value = Frequency> {
+    (Frequency::MIN_HZ..=Frequency::MAX_HZ)
+        .prop_filter_map("frequency", |hz| Frequency::new(hz).ok())
+}
+
+/// Any edit of where a channel receives and transmits.
+fn any_places() -> impl Strategy<Value = ChannelEdit> {
+    let offset = || {
+        (0..=OffsetFrequency::MAX_HZ).prop_filter_map("offset", |hz| OffsetFrequency::new(hz).ok())
+    };
+    let transmit = prop_oneof![
+        Just(ChannelTransmit::Simplex),
+        offset().prop_map(ChannelTransmit::Plus),
+        offset().prop_map(ChannelTransmit::Minus),
+        any_frequency().prop_map(ChannelTransmit::Split),
+    ];
+    let named = (
+        option::of(any_frequency()),
+        option::of(transmit),
+        option::of(any::<bool>()),
+    );
+    named.prop_map(|(frequency, transmit, reverse)| ChannelEdit {
+        frequency,
+        transmit,
+        reverse,
+        ..ChannelEdit::default()
+    })
+}
+
+/// Where a channel receives and transmits after an edit, and whether reverse is
+/// on, worked out in hertz from where it was. `None` when it cannot be there.
+fn places_after(
+    before: &StoredChannel,
+    edit: &ChannelEdit,
+) -> Option<(Frequency, Frequency, bool)> {
+    let hz = |frequency: Frequency| i64::from(frequency.as_hz());
+    let received = hz(before.receive_frequency);
+    let sent = hz(before.transmit_frequency().ok()?);
+    // Both without reverse.
+    let (input, output) = if before.reverse() {
+        (received, sent)
+    } else {
+        (sent, received)
+    };
+    let (distance, own) = match edit.transmit {
+        None if before.split() => (0, Some(input)),
+        None => (input - output, None),
+        Some(ChannelTransmit::Simplex) => (0, None),
+        Some(ChannelTransmit::Plus(offset)) => (i64::from(offset.as_hz()), None),
+        Some(ChannelTransmit::Minus(offset)) => (-i64::from(offset.as_hz()), None),
+        Some(ChannelTransmit::Split(frequency)) => (0, Some(hz(frequency))),
+    };
+    let reverse = edit
+        .reverse
+        .unwrap_or_else(|| before.reverse() && edit.transmit.is_none());
+    if reverse && own.is_some() {
+        return None;
+    }
+    let output = match edit.frequency.map(hz) {
+        // Alone, it is the frequency that the channel receives from now on.
+        Some(frequency) if reverse && edit.reverse.is_none() => frequency - distance,
+        Some(frequency) => frequency,
+        None if reverse || edit.reverse.is_some() => output,
+        // Reverse goes off, and the channel goes on receiving where it does.
+        None => received,
+    };
+    let frequency = |hz| Frequency::new(u32::try_from(hz).ok()?).ok();
+    let input = frequency(own.unwrap_or(output + distance))?;
+    let output = frequency(output)?;
+    Some(if reverse {
+        (input, output, true)
+    } else {
+        (output, input, false)
+    })
+}
+
+#[test]
+fn every_edit_of_the_frequencies_leads_where_it_says() -> TestResult {
+    let empty = Channels::read(&empty_channels()?)?;
+    let address = regular(40)?;
+    proptest!(|(at in any_frequency(), first in any_places(), edit in any_places())| {
+        let mut channels = empty.clone();
+        let first = ChannelEdit { frequency: Some(at), ..first };
+        prop_assume!(channels.edit(address, &first).is_ok());
+        let before = channels.clone();
+        let entry = before.entry(address)?;
+        let record = entry.record().ok_or_else(|| TestCaseError::fail("empty"))?;
+        let expected = places_after(record, &edit);
+
+        let result = channels.edit(address, &edit);
+        prop_assert_eq!(result.is_ok(), expected.is_some(), "{:?}", result);
+        if expected.is_none() {
+            prop_assert!(channels == before, "a refused edit changed something");
+            return Ok(());
+        }
+        let entry = channels.entry(address)?;
+        let record = entry.record().ok_or_else(|| TestCaseError::fail("empty"))?;
+        let (received, sent) = (record.receive_frequency, record.transmit_frequency()?);
+        prop_assert_eq!(Some((received, sent, record.reverse())), expected);
+        prop_assert_eq!(entry.flag().band(), Some(BandCode::for_frequency(received)));
+
+        let once = channels.clone();
+        channels.edit(address, &edit)?;
+        prop_assert!(channels == once, "the same edit leads elsewhere");
+    });
+    Ok(())
+}
+
+#[test]
+fn a_channel_with_two_frequencies_refuses_reverse() -> TestResult {
+    let mut channels = Channels::read(&empty_channels()?)?;
+    let address = regular(40)?;
+    let split = ChannelEdit {
+        source: Some(stored()?),
+        transmit: Some(ChannelTransmit::Split(Frequency::from_mhz_str("224.5")?)),
+        ..ChannelEdit::default()
+    };
+    channels.edit(address, &split)?;
+    let before = channels.clone();
+    for edit in [
+        ChannelEdit {
+            reverse: Some(true),
+            ..split
+        },
+        ChannelEdit {
+            reverse: Some(true),
+            ..ChannelEdit::default()
+        },
+        // This one has the flag already, and would lose it in the channel.
+        ChannelEdit {
+            source: Some(StoredChannel::from_bytes(&REPEATER_RECORD)?),
+            reverse: Some(true),
+            ..ChannelEdit::default()
+        },
+    ] {
+        let refused = channels.edit(address, &edit);
+        assert_eq!(
+            refused,
+            Err(ChannelsError::Channel {
+                channel: PhysicalChannel::from(address),
+                source: ValidationError::SplitHasNoReverse,
+            }),
+            "{edit:?}"
+        );
+        assert_eq!(channels, before, "nothing changed");
+    }
+    let off = ChannelEdit {
+        reverse: Some(false),
+        ..ChannelEdit::default()
+    };
+    channels.edit(address, &off)?;
+    assert_eq!(channels, before, "it is off already");
+    assert_eq!(
+        ValidationError::SplitHasNoReverse.to_string(),
+        "a channel with a transmit frequency of its own has no reverse; exchange its two \
+         frequencies instead"
+    );
+    Ok(())
+}
+
 /// What the radio changes in a channel that it stores, an edit changes too.
 #[test]
 fn an_edit_leaves_out_what_the_radio_does_not_keep() -> TestResult {
     let mut channels = Channels::read(&empty_channels()?)?;
     let address = regular(40)?;
+    let reversed = StoredChannel::from_bytes(&REPEATER_RECORD)?;
+    assert!(reversed.split() && reversed.reverse(), "{reversed:?}");
     let edit = ChannelEdit {
-        source: Some(stored()?),
-        transmit: Some(ChannelTransmit::Split(Frequency::from_mhz_str("224.5")?)),
-        reverse: Some(true),
+        source: Some(reversed.clone()),
         ur_call: Some(UrCallsign::new("")?),
         ..ChannelEdit::default()
     };
     channels.edit(address, &edit)?;
     let entry = channels.entry(address)?;
     let record = entry.record().ok_or("empty")?;
-    assert!(!record.reverse, "a split channel has no reverse");
+    assert!(!record.reverse(), "a split channel has no reverse");
+    assert_eq!(
+        (record.receive_frequency, record.transmit_frequency()?),
+        (reversed.receive_frequency, reversed.transmit_frequency()?),
+        "both frequencies stay"
+    );
     assert_eq!(
         record.ur_call,
         StoredCallsign::CQCQCQ,
@@ -635,9 +873,9 @@ fn an_edit_leaves_out_what_the_radio_does_not_keep() -> TestResult {
     channels.edit(address, &simplex)?;
     let entry = channels.entry(address)?;
     let record = entry.record().ok_or("empty")?;
-    assert!(record.reverse, "another channel has it");
+    assert!(record.reverse(), "another channel has it");
     assert_eq!(
-        record.transmit,
+        record.transmit(),
         TransmitSetting::Offset(OffsetFrequency::new(0)?),
         "the transmit frequency is no offset"
     );

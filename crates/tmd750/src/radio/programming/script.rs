@@ -1,7 +1,7 @@
 //! A radio for tests that follows a script on the paused clock.
 
 use std::collections::VecDeque;
-use std::future::ready;
+use std::future::{pending, ready};
 use std::io;
 use std::time::Duration;
 
@@ -14,6 +14,10 @@ use tokio::time::{Instant, sleep_until};
 /// after which it comes: `20:page 25:06`. A request with a `*` behind its name
 /// may come any number of times.
 pub(super) type Step = (&'static str, &'static str);
+
+/// In place of the answers: the connection does not take the request, so that
+/// its write never ends.
+pub(super) const STUCK: &str = "stuck";
 
 /// A connection to a radio that expects the requests of a script, in their
 /// order.
@@ -84,13 +88,18 @@ impl Script {
 }
 
 impl Transport for Script {
-    fn write(&mut self, request: &[u8]) -> impl Future<Output = Result<(), TransportError>> {
-        ready(self.answers_to(request).map(|answers| self.send(answers)))
+    async fn write(&mut self, request: &[u8]) -> Result<(), TransportError> {
+        let answers = self.answers_to(request)?;
+        if answers == STUCK {
+            return pending().await;
+        }
+        self.send(answers);
+        Ok(())
     }
 
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
         let Some((due, _)) = self.coming.front() else {
-            return std::future::pending().await;
+            return pending().await;
         };
         sleep_until(*due).await;
         let Some((due, mut bytes)) = self.coming.pop_front() else {

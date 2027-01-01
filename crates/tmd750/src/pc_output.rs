@@ -37,8 +37,12 @@ use nmea_codec::Sentence;
 /// Other stations decide what is in the data of a D-STAR call. A GPS sentence
 /// in it looks like one of the radio's own receiver, and a line in it that
 /// looks like the reply to a command is taken for one. So set Menu 985 to a
-/// port that no program uses for commands. How this data comes was not tried on
-/// a radio.
+/// port that no program uses for commands. When both bands are in DV or DR and
+/// the display shows them, only the data of the control band comes. This was
+/// tried with firmware 1.02 and 1.03 in an emulator, not on a radio.
+///
+/// [`TmD750::run_dstar_data`](crate::TmD750::run_dstar_data) gives a program
+/// this data at a port of its own, and sends some, too.
 ///
 /// [`Radio::set_gps_sentences`]: crate::Radio::set_gps_sentences
 /// [`Radio::set_gps_settings`]: crate::Radio::set_gps_settings

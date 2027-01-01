@@ -4,14 +4,18 @@ use kenwood_transport::MockTransport;
 
 use super::*;
 use crate::settings::fixture::factory;
+use crate::status::fixture::Bench;
 use crate::transport::fixture::Rfcomm;
 use crate::types::Profile;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Commands with what the radio answers.
+type Script<'a> = &'a [(&'a str, &'a str)];
+
 /// A radio that answers `script`, preceded by the identity that the first
 /// setter asks for when `writes` is set.
-fn radio(writes: bool, script: &[(&str, &str)]) -> Radio<MockTransport> {
+fn radio(writes: bool, script: Script<'_>) -> Radio<MockTransport> {
     let mut mock = MockTransport::new();
     let identity = [("ID", "ID TM-D750"), ("FV", "FV 1.02"), ("TY", "TY K,2,1")];
     let (reads, changes) = script.split_at(
@@ -38,7 +42,15 @@ type Reading = (
 );
 
 /// Each command with its reply on a new radio.
-const FACTORY: [Reading; 15] = [
+const FACTORY: [Reading; 16] = [
+    (
+        "BC",
+        "BC 0,0",
+        &[
+            (Setting::ControlBand, "A Band"),
+            (Setting::PttBand, "A Band"),
+        ],
+    ),
     ("SH 0", "SH 0,2", &[(Setting::AmHighCut, "6.0 kHz")]),
     ("VX", "VX 0", &[(Setting::Vox, "Off")]),
     ("VG", "VG 4", &[(Setting::VoxGain, "4")]),
@@ -157,10 +169,14 @@ async fn every_value_goes_out_and_comes_back() -> TestResult {
         ),
     ];
     for (setting, value, read, before, after) in cases {
-        let mut radio = radio(
-            true,
-            &[(read, before), ("--", ""), (after, after), (read, after)],
-        );
+        // `Radio::set_beacon_method` looks at the method from before as well.
+        let looks_again = (setting, value) == (Setting::AprsBeaconMethod, "Manual");
+        let script = [
+            &[(read, before), ("--", "")][..],
+            if looks_again { &[(read, before)] } else { &[] },
+            &[(after, after), (read, after)],
+        ];
+        let mut radio = radio(true, &script.concat());
         let report = radio.set_settings([setting.to(value)?]).await?;
         radio.into_transport().assert_complete();
         let [difference] = report.changed() else {
@@ -175,6 +191,117 @@ async fn every_value_goes_out_and_comes_back() -> TestResult {
         assert_eq!(back.value(), difference.before(), "{setting}");
         assert_eq!(report.backup_file(), None);
     }
+    Ok(())
+}
+
+/// The radio can name another PTT band than it has. So that one goes out also
+/// when the radio names it already, and the control band does not.
+#[tokio::test]
+async fn the_ptt_band_goes_out_whatever_the_radio_names() -> TestResult {
+    let read = ("BC", "BC 0,0");
+    let both = ("DL", "DL 0");
+    let cases: [(Setting, &str, Script<'_>, Script<'_>, usize); 4] = [
+        (
+            Setting::ControlBand,
+            "B Band",
+            &[read, both],
+            &[both, read, ("BC 1,0", "BC 1,0"), ("BC", "BC 1,0")],
+            1,
+        ),
+        (
+            Setting::PttBand,
+            "B Band",
+            &[read, both],
+            &[both, read, ("BC 0,1", "BC 0,1"), ("BC", "BC 0,1")],
+            1,
+        ),
+        (Setting::ControlBand, "A Band", &[read], &[], 0),
+        (
+            Setting::PttBand,
+            "A Band",
+            &[read],
+            &[both, read, ("BC 1,1", "BC 1,1"), ("BC 0,0", "BC 0,0"), read],
+            0,
+        ),
+    ];
+    for (setting, value, asked, sent, changed) in cases {
+        let script = [asked, &[("--", "")], sent].concat();
+        let mut radio = radio(!sent.is_empty(), &script);
+        let report = radio.set_settings([setting.to(value)?]).await?;
+        radio.into_transport().assert_complete();
+        assert_eq!(
+            (report.changed().len(), report.undo().len()),
+            (changed, changed),
+            "{setting} {value}: {report}"
+        );
+    }
+    Ok(())
+}
+
+/// The TNC of the band that is shown is off, and the radio does not transmit.
+const NO_PACKET: [(&str, &str); 3] = [("TN", "TN 0,0"), ("VD", "VD 4"), ("VD 4", "VD 4")];
+
+/// With one band shown, the radio would stop answering when it transmits on the
+/// other one. So both roles move together, and nothing is sent for one of them.
+#[tokio::test]
+async fn the_only_band_that_is_shown_keeps_both_roles() -> TestResult {
+    let read = ("BC", "BC 0,0");
+    let one = ("DL", "DL 1");
+    let to_band_b = |setting: Setting| setting.to("B Band");
+    for setting in BAND_ROLES {
+        let mut radio = radio(false, &[read, one]);
+        let refused = radio.set_settings([to_band_b(setting)?]).await;
+        radio.into_transport().assert_complete();
+        assert!(
+            matches!(
+                refused,
+                Err(CommandError::Plan(PlanError::Rule {
+                    setting: named,
+                    profile: None,
+                    condition: HIDDEN_PTT_BAND,
+                })) if named == setting
+            ),
+            "{setting}: {refused:?}"
+        );
+    }
+    let moved = [("BC 1,1", "BC 1,1"), ("BC", "BC 1,1")];
+    let script = [&[read, ("--", ""), one, read][..], &NO_PACKET, &moved].concat();
+    let mut radio = radio(true, &script);
+    let changes: Result<Vec<_>, _> = BAND_ROLES.into_iter().map(to_band_b).collect();
+    let report = radio.set_settings(changes?).await?;
+    radio.into_transport().assert_complete();
+    assert_eq!(report.changed().len(), 2, "{report}");
+    Ok(())
+}
+
+/// Somebody has switched to one band since. The PTT band then follows the
+/// control band back, and does not go where the display hides it.
+#[tokio::test]
+async fn an_old_ptt_band_is_not_put_back_when_it_is_hidden() -> TestResult {
+    let before = ("BC", "BC 0,1");
+    let after = ("BC", "BC 1,1");
+    let one = ("DL", "DL 1");
+    let there = [
+        before,
+        ("--", ""),
+        ("DL", "DL 0"),
+        before,
+        ("BC 1,1", "BC 1,1"),
+        after,
+    ];
+    let back = [one, after, after, one, after];
+    let moved = [("BC 0,0", "BC 0,0"), ("BC", "BC 0,0")];
+    let script = [&there[..], &back, &NO_PACKET, &moved].concat();
+    let mut radio = radio(true, &script);
+    let to_band_b = Setting::ControlBand.to("B Band")?;
+    let report = radio.set_settings([to_band_b]).await?;
+    assert_eq!(report.undo().len(), 1, "{report}");
+    let back = radio.set_settings(report.undo()).await?;
+    radio.into_transport().assert_complete();
+    assert_eq!(
+        back.to_string(),
+        "Control Band: B Band -> A Band\nPTT Band: B Band -> A Band"
+    );
     Ok(())
 }
 
@@ -351,8 +478,12 @@ async fn a_failed_change_says_how_to_go_back() -> TestResult {
     else {
         return Err(format!("{failed:?}").into());
     };
-    let back = [Setting::VoxGain.to(4)?, Setting::VoxDelay.to("500 ms")?];
-    assert_eq!(undo, back);
+    let lines = |undo: Vec<Change>| -> Vec<String> {
+        let lines = undo.iter().map(ToString::to_string);
+        lines.collect()
+    };
+    let back = ["Menu 151 VOX Gain: 4", "Menu 152 VOX Delay: 500 ms"];
+    assert_eq!(lines(undo), back);
     assert_eq!(uncertain, [], "the radio refused the second change");
     radio.into_transport().assert_complete();
 
@@ -374,7 +505,7 @@ async fn a_failed_change_says_how_to_go_back() -> TestResult {
     else {
         return Err(format!("{failed:?}").into());
     };
-    assert_eq!(undo, back);
+    assert_eq!(lines(undo), back);
     let [delay] = uncertain.as_slice() else {
         return Err(format!("one setting is in doubt: {uncertain:?}").into());
     };
@@ -384,6 +515,67 @@ async fn a_failed_change_says_how_to_go_back() -> TestResult {
         "the first change was confirmed"
     );
     breaks.into_transport().assert_complete();
+    Ok(())
+}
+
+/// A new PTT band can take three changes: the radio goes on naming the other
+/// one after the first, and gives both roles away before it gets them. It has
+/// begun when one of the later ones is refused, and nothing is changed when the
+/// first one is.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_between_two_changes_leaves_something_to_undo() -> TestResult {
+    for (answers, has_begun) in [(["BC 0,0", "N"], true), (["N", "N"], false)] {
+        let bench = Bench::new();
+        let control = if has_begun { "BC 1,0" } else { "BC 0,0" };
+        bench.show("BC", ["BC 0,0", "BC 0,0", control]);
+        bench.show("BC 0,1", answers);
+        bench.show("BC 1,0", ["BC 1,0"]);
+        let to_band_b = Setting::PttBand.to("B Band")?;
+        match bench.connect().set_settings([to_band_b]).await {
+            Err(CommandError::Interrupted {
+                undo, uncertain, ..
+            }) if has_begun => {
+                let uncertain = uncertain.iter().map(ToString::to_string);
+                let shown: Vec<String> = uncertain
+                    .chain(undo.iter().map(ToString::to_string))
+                    .collect();
+                assert_eq!(shown, ["PTT Band: A Band -> B Band", "PTT Band: A Band"]);
+            }
+            Err(CommandError::Radio(Error::Protocol(ProtocolError::NotAvailable { .. })))
+                if !has_begun => {}
+            other => return Err(format!("has begun: {has_begun}: {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failure_before_the_first_change_leaves_nothing_to_undo() -> TestResult {
+    // A radio that transmits refuses every change.
+    let mut busy = radio(
+        true,
+        &[
+            ("VG", "VG 4"),
+            ("VD", "VD 1"),
+            ("--", ""),
+            ("VG 5", "N"),
+            ("ID", "ID TM-D750"),
+            ("VG 5", "N"),
+            ("ID", "ID TM-D750"),
+        ],
+    );
+    let changes = [Setting::VoxGain.to(5)?, Setting::VoxDelay.to("750 ms")?];
+    let refused = busy.set_settings(changes).await;
+    assert!(
+        matches!(
+            refused,
+            Err(CommandError::Radio(Error::Protocol(
+                ProtocolError::NotAvailable { .. }
+            )))
+        ),
+        "nothing was changed: {refused:?}"
+    );
+    busy.into_transport().assert_complete();
 
     let mut other = MockTransport::new();
     for (command, reply) in [

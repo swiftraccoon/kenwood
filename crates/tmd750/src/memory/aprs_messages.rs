@@ -22,6 +22,35 @@
 //! the place of the oldest, but the radio refuses it while the oldest is a
 //! message to the radio that nobody has read.
 //!
+//! # Sending a message
+//!
+//! [`AprsMessages::send`] adds a message that the radio transmits, repeats and
+//! keeps in its list, like one that somebody writes there:
+//!
+//! ```no_run
+//! use kenwood_tmd750::memory::aprs_messages::AprsMessages;
+//! use kenwood_tmd750::types::AprsCallsign;
+//! use kenwood_tmd750::{MemoryPart, TmD750};
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut radio = TmD750::find()?;
+//! let now = radio.connect().await?.get_real_time_clock().await?;
+//! let to = AprsCallsign::new("W1AW-7")?;
+//! let _report = radio
+//!     .change_memory_with("before.d750", &[MemoryPart::ReceivedLists], move |memory| {
+//!         let mut messages = AprsMessages::read(memory)?;
+//!         messages.send(&to, "See you at eight", now)?;
+//!         messages.store(memory)?;
+//!         Ok(())
+//!     })
+//!     .await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A program that sends often transmits its own packets in
+//! [KISS mode](crate::radio::kiss) instead, and repeats them itself.
+//!
 //! # Stored format
 //!
 //! | Address | Bytes | Field |
@@ -41,7 +70,7 @@
 //! | 19 | 5 | the clock of the radio: year since 2000, month, day, hour, minute |
 //! | 24 | 9 | group, filled with spaces |
 //! | 33 | 67 | text |
-//! | 100 | 28 | `0xFF` |
+//! | 100 | 28 | received: `0xFF`; sent: NUL |
 //!
 //! The record of a message that was taken out of the list stays in its slot.
 //!
@@ -51,10 +80,10 @@ use std::fmt;
 
 pub use super::aprs_list::UnreadableRow;
 use super::aprs_list::{Listed, name, text};
-use super::record::{clock, field};
+use super::record::{clock, clock_bytes, field, put};
 use super::{Configuration, NotRead};
 use crate::protocol::mcp::regions::APRS_MESSAGES;
-use crate::types::{RealTimeClock, Region};
+use crate::types::{AprsCallsign, RealTimeClock, Region};
 
 #[cfg(test)]
 #[path = "aprs_messages_tests.rs"]
@@ -67,17 +96,32 @@ pub const APRS_MESSAGE_RECORD_SIZE: usize = 128;
 
 const ORDER: Region = APRS_MESSAGES[0];
 const RECORDS: Region = APRS_MESSAGES[1];
+/// Where the order has the number of the next message, after its rows.
+const NEXT_NUMBER: usize = 100;
+/// The numbers of sent messages go from 0 to 99 and then begin again.
+const NUMBERS: u8 = 100;
+
+/// The first byte of a slot.
+const UNREAD: u8 = 0x19;
+const READ: u8 = 0x1C;
+const SENT: u8 = 0x1D;
 /// Where a slot has the kind of a received message, and what is left to do for
 /// a sent one.
 const KIND: usize = 18;
+
+/// The transmissions of a new message.
+const TRANSMISSIONS: u8 = 5;
+/// What a message begins with that asks the other station for something. The
+/// radio sends such a message once, and without a number.
+const QUERIES: [&str; 6] = ["?APRS?", "?APRSP", "?APRSS", "?APRSM", "?APRST", "?APRSD"];
 
 /// Whether a message came in or went out, and what became of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum MessageState {
-    /// It came in, and nobody has read it at the radio.
+    /// It came in, and nobody has read it.
     Unread,
-    /// It came in, and somebody has read it at the radio.
+    /// It came in, and is marked as read.
     Read,
     /// The radio is sending it, until the other station acknowledges it or no
     /// transmission is left.
@@ -161,11 +205,11 @@ impl AprsMessage {
     #[must_use]
     pub const fn state(&self) -> MessageState {
         match (self.record[0], self.record[KIND]) {
-            (0x19, _) => MessageState::Unread,
-            (0x1C, _) => MessageState::Read,
-            (0x1D, b'*') => MessageState::Acknowledged,
-            (0x1D, 0) => MessageState::NotAcknowledged,
-            (0x1D, left) => MessageState::Sending { left },
+            (UNREAD, _) => MessageState::Unread,
+            (READ, _) => MessageState::Read,
+            (SENT, b'*') => MessageState::Acknowledged,
+            (SENT, 0) => MessageState::NotAcknowledged,
+            (SENT, left) => MessageState::Sending { left },
             (other, _) => MessageState::Unnamed(other),
         }
     }
@@ -174,7 +218,7 @@ impl AprsMessage {
     #[must_use]
     pub const fn kind(&self) -> MessageKind {
         match (self.record[0], self.record[KIND]) {
-            (0x1D, _) | (_, b'M') => MessageKind::Station,
+            (SENT, _) | (_, b'M') => MessageKind::Station,
             (_, b'B') => MessageKind::Bulletin,
             (_, b'G') => MessageKind::Group,
             (_, b'!') => MessageKind::WeatherService,
@@ -218,10 +262,10 @@ impl AprsMessage {
 
     /// The bytes to store in a slot that has `present` in the list of the memory.
     ///
-    /// The radio transmits a message that has transmissions left. Such a message
-    /// gets into a list only by the hands of a person at the radio, so one that is
-    /// not `present` has none left.
-    fn over(&self, present: Option<&Self>) -> [u8; APRS_MESSAGE_RECORD_SIZE] {
+    /// The radio transmits a message that has transmissions left. So only a `new`
+    /// one keeps them, and the radio goes on with the one that is `present`. Any
+    /// other has none left.
+    fn over(&self, present: Option<&Self>, new: bool) -> [u8; APRS_MESSAGE_RECORD_SIZE] {
         if !matches!(self.state(), MessageState::Sending { .. }) {
             return self.record;
         }
@@ -230,8 +274,11 @@ impl AprsMessage {
             record[KIND] = 0;
             record
         };
-        let same = present.filter(|present| unsent(present) == unsent(self));
-        same.map_or_else(|| unsent(self), |present| present.record)
+        match present.filter(|present| unsent(present) == unsent(self)) {
+            Some(present) => present.record,
+            None if new => self.record,
+            None => unsent(self),
+        }
     }
 
     fn field<const N: usize>(&self, start: usize) -> [u8; N] {
@@ -259,6 +306,27 @@ impl fmt::Debug for AprsMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AprsMessages {
     listed: Listed<AprsMessage>,
+    /// The number of the next message to send.
+    next_number: u8,
+    /// The slots of the messages that [`Self::send`] has added.
+    new: Vec<u8>,
+}
+
+/// Why [`AprsMessages::send`] does not add a message.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SendMessageError {
+    /// The text is empty, too long, or has a character that an APRS message cannot
+    /// hold.
+    #[error("{text:?} is not 1 to 67 ASCII characters, none of them {{, | or ~")]
+    InvalidText {
+        /// The text.
+        text: String,
+    },
+    /// The list has 100 messages, and nobody has read the oldest one, which is to
+    /// this radio. The radio takes no message then either.
+    #[error("the list is full, and nobody has read its oldest message")]
+    Full,
 }
 
 impl AprsMessages {
@@ -275,8 +343,15 @@ impl AprsMessages {
     /// Returns [`NotRead`] when `memory` does not hold them.
     pub fn read(memory: &Configuration) -> Result<Self, NotRead> {
         let (order, records) = (memory.bytes(ORDER)?, memory.bytes(RECORDS)?);
+        let [next_number] = field(order, NEXT_NUMBER);
         Ok(Self {
             listed: Listed::read(order, records, AprsMessage::from_bytes),
+            next_number: if next_number < NUMBERS {
+                next_number
+            } else {
+                0
+            },
+            new: Vec::new(),
         })
     }
 
@@ -311,6 +386,91 @@ impl AprsMessages {
         self.listed.unreadable()
     }
 
+    /// The radio transmits it: add a message to the station `to`, which becomes
+    /// the newest of the list.
+    ///
+    /// Nobody has to press PTT. The radio sends the message by itself when the
+    /// [stored](Self::store) list is written, it has started again and its TNC is
+    /// in APRS mode: once a minute until the other station acknowledges it, five
+    /// times at most. This call is the permission for that. It needs none of
+    /// [those for settings](crate::settings#values-that-need-a-permission).
+    ///
+    /// When the list is read again, [`AprsMessage::state`] says what became of the
+    /// message.
+    ///
+    /// `now` is the time of the radio's clock, which
+    /// [`Radio::get_real_time_clock`](crate::Radio::get_real_time_clock) reads. A
+    /// message that is five minutes old when the radio starts is not sent, nor is
+    /// one from the future.
+    ///
+    /// A `text` that begins with a query of APRS, such as `?APRSP` for the position
+    /// of the other station, is sent once. No station acknowledges it.
+    ///
+    /// Firmware 1.02 soon stops sending when two messages are waiting. With it, add
+    /// the next one when the last is acknowledged or five minutes old.
+    ///
+    /// This was tried with firmware 1.02 and 1.03 in an emulator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendMessageError`]; the list then stays as it was.
+    #[doc(alias = "Position Request")]
+    #[doc(alias = "RE-TX")]
+    pub fn send(
+        &mut self,
+        to: &AprsCallsign,
+        text: &str,
+        now: RealTimeClock,
+    ) -> Result<(), SendMessageError> {
+        let fits = (1..=67).contains(&text.len());
+        let is_allowed = |byte| matches!(byte, b' '..=b'}') && !matches!(byte, b'{' | b'|');
+        if !fits || !text.bytes().all(is_allowed) {
+            let text = text.to_owned();
+            return Err(SendMessageError::InvalidText { text });
+        }
+
+        let mut record = [0; APRS_MESSAGE_RECORD_SIZE];
+        let [year, month, day, hour, minute, _second] = clock_bytes(now);
+        put(&mut record, 0, &[SENT]);
+        put(&mut record, 1, to.as_str().as_bytes());
+        put(&mut record, KIND + 1, &[year, month, day, hour, minute]);
+        put(&mut record, 33, text.as_bytes());
+        let mut next_number = self.next_number;
+        if QUERIES.iter().any(|query| text.starts_with(query)) {
+            put(&mut record, 10, &[0xFF; 8]);
+            put(&mut record, KIND, &[1]);
+        } else {
+            put(&mut record, 10, next_number.to_string().as_bytes());
+            put(&mut record, KIND, &[TRANSMISSIONS]);
+            next_number = (next_number + 1) % NUMBERS;
+        }
+
+        let may_go = |oldest: &AprsMessage| {
+            oldest.state() != MessageState::Unread || oldest.kind() != MessageKind::Station
+        };
+        let added = self.listed.add(AprsMessage { record }, may_go);
+        let slot = added.ok_or(SendMessageError::Full)?;
+        self.next_number = next_number;
+        self.new.push(slot);
+        Ok(())
+    }
+
+    /// Mark the message with this number, counted from 0 for the newest, as read
+    /// or as unread. Returns `false`, and changes nothing, for one that the radio
+    /// sent and past the last message.
+    ///
+    /// A full list takes new messages again when its oldest one is read.
+    #[doc(alias = "UNREAD")]
+    pub fn set_read(&mut self, index: usize, is_read: bool) -> bool {
+        match self.listed.get_mut(index) {
+            Some(message) if matches!(message.record[0], UNREAD | READ) => {
+                message.record[0] = if is_read { READ } else { UNREAD };
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Take out the message with this number, counted from 0 for the newest.
     /// Returns `None` past the last message.
     pub fn remove(&mut self, index: usize) -> Option<AprsMessage> {
@@ -329,20 +489,30 @@ impl AprsMessages {
     /// list that was not changed alters no byte. In a changed one, an
     /// [unreadable row](Self::unreadable) is dropped.
     ///
-    /// No message is sent again by this: one that is [`MessageState::Sending`]
-    /// becomes [`MessageState::NotAcknowledged`], unless the list in `memory` has
-    /// the same message in the same slot. It gets the state from there then.
+    /// Only a message from [`Self::send`] is sent by this. Any other one that is
+    /// [`MessageState::Sending`] becomes [`MessageState::NotAcknowledged`]. When
+    /// the list in `memory` has the same message in the same slot, the message
+    /// keeps the state that it has there.
+    ///
+    /// This takes the list, because each store can send its new messages. A second
+    /// one would send a message again that the radio has sent and dropped from its
+    /// list since. For the next change, [read](Self::read) the list again. Clone it
+    /// to send the messages with another radio too.
     ///
     /// # Errors
     ///
     /// Returns [`NotRead`] when `memory` does not hold the messages; it then stays
     /// as it was.
-    pub fn store(&self, memory: &mut Configuration) -> Result<(), NotRead> {
+    pub fn store(self, memory: &mut Configuration) -> Result<(), NotRead> {
         let present = Self::read(memory)?;
-        if present == *self {
+        if present == self {
             return Ok(());
         }
-        self.listed.write_order(memory.bytes_mut(ORDER)?);
+        let order = memory.bytes_mut(ORDER)?;
+        self.listed.write_order(order);
+        if !self.new.is_empty() {
+            put(order, NEXT_NUMBER, &[self.next_number]);
+        }
         self.write_records(memory, &present)
     }
 
@@ -359,7 +529,7 @@ impl AprsMessages {
     fn write_records(&self, memory: &mut Configuration, present: &Self) -> Result<(), NotRead> {
         let records = memory.bytes_mut(RECORDS)?;
         self.listed.write_records(records, |slot, message| {
-            message.over(present.listed.in_slot(slot))
+            message.over(present.listed.in_slot(slot), self.new.contains(&slot))
         });
         Ok(())
     }

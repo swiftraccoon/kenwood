@@ -194,7 +194,7 @@ fn an_unknown_value_costs_no_row() -> TestResult {
         ("TX\t", "TRANSMIT\t", "TX/RX"),
         ("2026/03/30 12:53", "2026/02/30 12:53", "Date"),
         ("434.320.000", "434.32", "Frequency"),
-        ("\tDV\t", "\tNFM\t", "Mode"),
+        ("\tDV\t", "\tAM\t", "Mode"),
         ("\tMID\t", "\t\t", "RF Power"),
         ("\tOn\t0\t", "\tOn\t2\t", "Fast Data"),
     ] {
@@ -206,6 +206,24 @@ fn an_unknown_value_costs_no_row() -> TestResult {
             .collect();
         assert_eq!(columns, [(2, column)], "{unknown:?}");
         assert_eq!(log.to_bytes()?, file.as_bytes(), "{unknown:?} is kept");
+    }
+    Ok(())
+}
+
+#[test]
+fn narrow_fm_has_two_spellings() -> TestResult {
+    for text in ["FM-N", "NFM"] {
+        let row = ROW.replacen("\tDV\t", &format!("\t{text}\t"), 1);
+        for file in [
+            format!("{TH_D75}\r\n{row}\r\n"),
+            format!("{TM_D750}\r\n{row}\t\r\n"),
+        ] {
+            let log = QsoLog::parse(file.as_bytes())?;
+            log.check()?;
+            let modes: Vec<_> = log.rows().iter().map(|row| row.mode.value()).collect();
+            assert_eq!(modes, [Some(QsoMode::FmNarrow)], "{text}");
+            assert_eq!(log.to_bytes()?, file.as_bytes(), "{text} is kept");
+        }
     }
     Ok(())
 }
@@ -228,7 +246,7 @@ fn a_column_has_only_the_texts_of_the_radio() {
     spellings(
         QsoMode::ALL,
         &["DV", "FM", "FM-N"],
-        &["", "NFM", "AM", "FMN", "dv"],
+        &["", "AM", "FMN", "FM-NFM", "nfm", "dv"],
     );
     spellings(
         RfPower::ALL,

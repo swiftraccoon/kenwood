@@ -3,10 +3,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use kenwood_schema::DecodedFieldValue;
+
 use super::Setting;
 use super::change::{Change, Effect, InvalidValue};
-use super::ports::{effect_of_moving, mode_at};
-use super::rules::{broken, related};
+use super::ports::{deciding_with, effect_of_moving};
+use super::rules::{BAND_ROLES, broken, related};
 use super::value::Value;
 use super::view::{Difference, MEMORY_FORMAT, Settings, SettingsError, places, priority_flag};
 use crate::error::{SchemaError, debug_is_message};
@@ -43,7 +45,8 @@ impl Plan {
     /// They name their profile, and an old value that
     /// [needs a permission](crate::settings#values-that-need-a-permission) needs it
     /// here too. An old value that is [not recognized](Value::is_recognized) is
-    /// left out: only a backup holds it.
+    /// left out: only a backup holds it. An old PTT band that the display hides by
+    /// then [is not used](crate::settings#settings-that-exclude-one-another).
     #[must_use]
     pub fn undo(&self) -> Vec<Change> {
         self.undo.clone()
@@ -107,9 +110,16 @@ impl Settings {
     ///
     /// Returns the first [`PlanError`] that applies to `changes`.
     pub fn plan(&self, changes: impl IntoIterator<Item = Change>) -> Result<Plan, PlanError> {
-        let changes: Vec<Change> = changes.into_iter().collect();
+        let mut changes: Vec<Change> = changes.into_iter().collect();
         let active = self.active_profile();
         check(&changes)?;
+        for profile in Profile::ALL {
+            if self.shows_one_band(profile) {
+                let held = BAND_ROLES.map(|role| self.stored(role, profile));
+                let is_here = |change: &Change| change.scope(active) == Some(profile);
+                follow_display(&mut changes, held, is_here);
+            }
+        }
         let mut seen = BTreeSet::new();
         let mut touched = Vec::new();
         let mut planner = PatchPlanner::new();
@@ -162,7 +172,7 @@ impl Settings {
         let permitted = after.configuration().permitted();
         let changes = differences
             .iter()
-            .map(|difference| Ok(difference.change()?.permitted_by(permitted, active)))
+            .map(|difference| Ok(difference.change()?.permitted_by(&permitted, active)))
             .collect::<Result<Vec<_>, InvalidValue>>()?;
         check(&changes)?;
         let touched: Vec<_> = changes
@@ -175,6 +185,10 @@ impl Settings {
             for profile in Profile::ALL {
                 after.check_rules(Setting::PriorityScan, Some(profile))?;
             }
+        }
+        // Nor is the display, on which the PTT band depends.
+        for profile in self.other_displays(after) {
+            after.check_rules(Setting::PttBand, Some(profile))?;
         }
         Ok(differences)
     }
@@ -233,8 +247,8 @@ impl Settings {
     }
 
     /// The pages that hold what `changes` rely on: the layout of the memory, the
-    /// profile in use, the settings to change and those that have to fit
-    /// together with them.
+    /// profile in use, the settings to change, those that have to fit together
+    /// with them and those that decide with them whether a port takes commands.
     fn relied_on(&self, changes: &[Change], after: &Self) -> Vec<Page> {
         let active = self.active_profile();
         let mut settings = vec![(Setting::ActiveProfile, active)];
@@ -243,18 +257,20 @@ impl Settings {
             let profile = change.profile().unwrap_or(active);
             settings.push((setting, profile));
             settings.extend(related(setting).map(|related| (related, profile)));
-            settings.extend(mode_at(setting).map(|mode| (mode, profile)));
+            let deciding = deciding_with(setting).iter();
+            settings.extend(deciding.map(|deciding| (*deciding, profile)));
             if change.units.is_some() {
                 settings.push((Setting::SpeedDistanceUnits, profile));
             }
             if setting == Setting::ActiveProfile {
-                let compared = Setting::ALL
-                    .iter()
-                    .copied()
-                    .filter(|setting| setting.spec().gate.is_some() || mode_at(*setting).is_some());
+                let compared = Setting::ALL.iter().copied().filter(|setting| {
+                    setting.spec().gate.is_some() || !deciding_with(*setting).is_empty()
+                });
                 settings.extend(compared.flat_map(|setting| {
                     [active, after.active_profile()].map(|profile| (setting, profile))
                 }));
+                // The byte for the display lies in the same page as the control band.
+                settings.extend(BAND_ROLES.map(|role| (role, after.active_profile())));
             }
         }
         let priority = changes
@@ -294,6 +310,15 @@ impl Settings {
     /// Check what the profile that `change` recalls brings into effect.
     fn check_recall(&self, after: &Self, change: &Change) -> Result<(), PlanError> {
         let (active, recalled) = (self.active_profile(), after.active_profile());
+        if !change.is_undo()
+            && let Some(rule) = broken(after, Setting::PttBand, recalled)
+        {
+            return Err(PlanError::Rule {
+                setting: Setting::PttBand,
+                profile: Some(recalled),
+                condition: rule.condition,
+            });
+        }
         for setting in Setting::ALL.iter().copied() {
             let value = after.get(setting);
             if !setting.is_per_profile() || value == self.get(setting) {
@@ -367,6 +392,36 @@ impl Configuration {
             None => change,
         }));
         Ok(())
+    }
+}
+
+/// Let the PTT band follow the control band in `changes` that take others back,
+/// for a display that shows one band by now.
+///
+/// The radio holds `held` as control band and PTT band, in their stored form,
+/// and `is_here` picks the changes for the profile of that display.
+pub(super) fn follow_display(
+    changes: &mut Vec<Change>,
+    held: [Vec<DecodedFieldValue>; 2],
+    is_here: impl Fn(&Change) -> bool,
+) {
+    let of_role = |role| {
+        let mut here = changes.iter().filter(|change| is_here(change));
+        here.find(|change| change.setting() == role)
+    };
+    let roles = BAND_ROLES.map(of_role);
+    let Some(scope) = roles.iter().flatten().map(|change| change.profile()).next() else {
+        return;
+    };
+    if !roles.iter().flatten().all(|change| change.is_undo()) {
+        return;
+    }
+    let [control, ptt] = held;
+    let [new_control, new_ptt] = roles.map(|role| role.map(|change| change.stored.clone()));
+    let control = new_control.unwrap_or(control);
+    if new_ptt.unwrap_or(ptt) != control {
+        changes.retain(|change| change.setting() != Setting::PttBand || !is_here(change));
+        changes.extend(Change::restoring(Setting::PttBand, scope, control));
     }
 }
 

@@ -64,6 +64,11 @@ impl fmt::Display for Effect {
 /// assert_eq!(elsewhere.to_string(), "Menu 921 Beep Volume in PM1: Level 3");
 /// # Ok::<(), kenwood_tmd750::settings::InvalidValue>(())
 /// ```
+///
+/// Two changes are equal when they also allow the same. One that puts an old
+/// value back ([`ChangeReport::undo`](super::ChangeReport::undo)) is never
+/// equal to one of [`Setting::to`], because the two are
+/// [not refused alike](super#settings-that-exclude-one-another).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use = "a change does nothing until it is sent to a radio or planned"]
 pub struct Change {
@@ -73,9 +78,19 @@ pub struct Change {
     pub(super) stored: Vec<DecodedFieldValue>,
     /// The units that Menu 970 has to select, when the text named one.
     pub(super) units: Option<SpeedDistance>,
+    purpose: Purpose,
     transmit: bool,
     disconnect: bool,
     shell_commands: bool,
+}
+
+/// What a change is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// Somebody wants the value.
+    NewValue,
+    /// It takes another change back.
+    Undo,
 }
 
 impl Change {
@@ -88,15 +103,16 @@ impl Change {
             value: kind.show(&parsed.stored, parsed.units),
             stored: parsed.stored,
             units: parsed.units,
+            purpose: Purpose::NewValue,
             transmit: false,
             disconnect: false,
             shell_commands: false,
         })
     }
 
-    /// A change back to `stored`, one value for each field of the setting.
-    /// `None` when the setting does not accept it.
-    pub(super) fn restoring(
+    /// A change to `stored`, one value for each field of the setting. `None` when
+    /// the setting does not accept it.
+    pub(super) fn from_stored(
         setting: Setting,
         profile: Option<Profile>,
         stored: Vec<DecodedFieldValue>,
@@ -108,10 +124,29 @@ impl Change {
             value,
             stored,
             units: None,
+            purpose: Purpose::NewValue,
             transmit: false,
             disconnect: false,
             shell_commands: false,
         })
+    }
+
+    /// [`Self::from_stored`] for a value that the setting had before.
+    pub(super) fn restoring(
+        setting: Setting,
+        profile: Option<Profile>,
+        stored: Vec<DecodedFieldValue>,
+    ) -> Option<Self> {
+        let change = Self::from_stored(setting, profile, stored)?;
+        Some(Self {
+            purpose: Purpose::Undo,
+            ..change
+        })
+    }
+
+    /// Whether it takes another change back.
+    pub(super) fn is_undo(&self) -> bool {
+        self.purpose == Purpose::Undo
     }
 
     /// Whether the change allows `effect`.

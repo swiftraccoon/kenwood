@@ -41,10 +41,13 @@ tokio-serial = "5.5.0"
 tracing = "0.1.44"
 
 [dev-dependencies]
+# The D-STAR calls that the tests send to a radio in Terminal Mode.
+dstar-gateway-core = { path = "../dstar-gateway-core" }
 # The station that the example `reflector` becomes.
 dstar-station = { path = "../dstar-station" }
 # Typed access to the committed manifest for the registry agreement test.
 mcp-d75-extract = { path = "../mcp-d75-extract" }
+mmdvm = { path = "../mmdvm", default-features = false, features = ["dstar"] }
 # Property-based round trips of the value types, CAT echoes and codecs.
 proptest = "1.12.0"
 # A clock that tests move, for deadlines and pauses, and Ctrl-C in the examples.
