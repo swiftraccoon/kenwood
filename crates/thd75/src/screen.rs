@@ -33,7 +33,7 @@ const fn zero_extend_rgb565(pixel: u16) -> [u8; 3] {
 #[non_exhaustive]
 pub enum ScreenError {
     /// There are not [`SCREEN_BYTES`] bytes.
-    #[error("RGB565 framebuffer is {actual} bytes, expected exactly {expected}")]
+    #[error("a picture of the screen has {expected} bytes, not {actual}")]
     InvalidLength {
         /// The number of bytes.
         actual: usize,
@@ -41,7 +41,7 @@ pub enum ScreenError {
         expected: usize,
     },
     /// The pixel is outside the screen.
-    #[error("screen coordinate ({x},{y}) is outside {width}x{height} LCD geometry")]
+    #[error("the pixel ({x}, {y}) is outside the screen, which has {width} x {height} pixels")]
     CoordinateOutOfRange {
         /// Its column.
         x: usize,

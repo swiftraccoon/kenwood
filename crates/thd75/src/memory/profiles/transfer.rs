@@ -128,7 +128,7 @@ impl ProfileStore {
         }
         let _identity = verify(radio, Some(reviewed.identity())).await?;
         let step = &reviewed.prepared.exchange;
-        let observed = radio.read_page(step.page().page()).await?;
+        let observed = radio.read_memory_page(step.page().page()).await?;
         let outcome = if &observed == step.expected() {
             RecoveryOutcome::Unchanged
         } else {

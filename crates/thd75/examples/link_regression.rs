@@ -37,6 +37,9 @@
 //! `Radio::direct_tune` needs. Save a backup first. After a failure the
 //! frequency can remain changed; the journal of the tuning then holds the old
 //! one.
+//!
+//! Ctrl-C ends the program: a read of the memory after the page, and `--tune`
+//! or `--dv-mcp` after the way back. The lines of the counters still come.
 
 use std::fmt;
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
@@ -45,6 +48,8 @@ use std::time::Duration;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console::Signal;
+use cli_console::signals::EndSignals;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -63,12 +68,16 @@ use tokio_serial as _;
 use tracing as _;
 
 use kenwood_thd75::protocol::programming::TOTAL_SIZE;
+use kenwood_thd75::radio::programming::McpStop;
 use kenwood_thd75::recovery::{RecoveryJournal, RecoveryKind, RecoveryOutcome};
 use kenwood_thd75::types::{
     Band, BandMode, BatteryLevel, BeaconMode, CatChannelRecord, FirmwareIdentity, Frequency,
     GpsSettings, NmeaSentences, SerialInformation, TncMode, TncState, TuningMode,
 };
 use kenwood_thd75::{EitherTransport, LinkHealth, MemoryImage, Radio, SerialTransport};
+
+mod common;
+use common::until_signal;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 type Driver = Radio<EitherTransport>;
@@ -87,7 +96,7 @@ struct State {
 }
 
 async fn band_state(
-    radio: &mut Driver,
+    radio: &mut Radio<impl Transport>,
     band: Band,
 ) -> Result<(TuningMode, CatChannelRecord), Failure> {
     let tuning = radio.get_tuning_mode(band).await?;
@@ -98,7 +107,7 @@ async fn band_state(
     Ok((tuning, record))
 }
 
-async fn state(radio: &mut Driver) -> Result<State, Failure> {
+async fn state(radio: &mut Radio<impl Transport>) -> Result<State, Failure> {
     let info = radio.inspect_cat().await?;
     if !info.supports_menu_schema()
         || info.tnc.mode != TncMode::Off
@@ -120,14 +129,18 @@ async fn state(radio: &mut Driver) -> Result<State, Failure> {
     })
 }
 
-async fn check(radio: &mut Driver, baseline: &State) -> Result<(), Failure> {
+async fn check(radio: &mut Radio<impl Transport>, baseline: &State) -> Result<(), Failure> {
     if state(radio).await? != *baseline {
         return Err("Radio identity, firmware or operating state changed.".into());
     }
     Ok(())
 }
 
-async fn snapshot(radio: &mut Driver, baseline: &State) -> Result<MemoryImage, Failure> {
+async fn snapshot(
+    radio: &mut Radio<impl Transport>,
+    baseline: &State,
+    signal: impl Future<Output = Signal>,
+) -> Result<MemoryImage, Failure> {
     check(radio, baseline).await?;
     if !matches!(
         radio.get_battery_level().await?,
@@ -135,9 +148,11 @@ async fn snapshot(radio: &mut Driver, baseline: &State) -> Result<MemoryImage, F
     ) {
         return Err("Charge the battery before reading a full image.".into());
     }
-    let raw = radio.read_memory_image().await?;
+    let stop = McpStop::default();
+    radio.set_mcp_stop(stop.clone());
+    let image = until_signal(&stop, signal, radio.read_memory_image()).await?;
     check(radio, baseline).await?;
-    Ok(MemoryImage::from_raw(raw)?)
+    Ok(image)
 }
 
 fn compare(before: &MemoryImage, after: &MemoryImage) -> Result<(), Failure> {
@@ -352,18 +367,23 @@ impl fmt::Display for Metrics {
 }
 
 async fn exercise(
-    radio: &mut Driver,
+    radio: &mut Radio<impl Transport>,
     baseline: &State,
     duration: Duration,
     label: &str,
     total: &mut Metrics,
+    signal: impl Future<Output = Signal>,
 ) -> Result<(), Failure> {
     let mut leg = Metrics::default();
     let start = radio.link_health();
     let before = resources();
     leg.trend.observe(before);
     total.trend.observe(before);
-    let result = sample(radio, baseline, duration, label, &mut leg, total).await;
+    let result = tokio::select! {
+        biased;
+        signal = signal => Err(format!("the program was stopped (signal {signal})").into()),
+        result = sample(radio, baseline, duration, label, &mut leg, total) => result,
+    };
     let end = radio.link_health();
     let after = resources();
     for metrics in [&mut leg, total] {
@@ -375,7 +395,7 @@ async fn exercise(
 }
 
 async fn sample(
-    radio: &mut Driver,
+    radio: &mut Radio<impl Transport>,
     baseline: &State,
     duration: Duration,
     label: &str,
@@ -558,9 +578,10 @@ async fn run(settings: Options, total: &mut Metrics, closed: &mut Trend) -> Resu
     #[cfg(not(target_os = "linux"))]
     drop(peer);
     closed.observe(resources());
+    let mut signals = EndSignals::with_hangup()?;
     let mut initial = usb(&port)?;
     let baseline = state(&mut initial).await?;
-    let before = snapshot(&mut initial, &baseline).await?;
+    let before = snapshot(&mut initial, &baseline, signals.recv()).await?;
     if let Some(reference) = reference {
         if let Err(error) = compare(&reference, &before) {
             initial.disconnect().await?;
@@ -569,26 +590,29 @@ async fn run(settings: Options, total: &mut Metrics, closed: &mut Trend) -> Resu
         println!("CHECK original backup matches all {TOTAL_SIZE} bytes.");
     }
     if let Some(trial) = trial {
+        // A signal waits until the radio has its old frequency again.
         trial.round_trip(&mut initial, &baseline).await?;
     }
     let mut current = initial;
     for round in 1..=rounds.get() {
         println!("CHECK round {round} of {rounds}");
-        let result = exercise(&mut current, &baseline, duration, "USB", total).await;
+        let signal = signals.recv();
+        let result = exercise(&mut current, &baseline, duration, "USB", total, signal).await;
         current.disconnect().await?;
         closed.observe(resources());
         result?;
         #[cfg(target_os = "linux")]
         if let Some(address) = address.clone() {
             let mut bluetooth = Radio::new(EitherTransport::connect_rfcomm(address).await?);
-            let result = exercise(&mut bluetooth, &baseline, duration, "Bluetooth", total).await;
+            let (label, signal) = ("Bluetooth", signals.recv());
+            let result = exercise(&mut bluetooth, &baseline, duration, label, total, signal).await;
             bluetooth.disconnect().await?;
             closed.observe(resources());
             result?;
         }
         current = usb(&port)?;
     }
-    let after = snapshot(&mut current, &baseline).await?;
+    let after = snapshot(&mut current, &baseline, signals.recv()).await?;
     current.disconnect().await?;
     closed.observe(resources());
     compare(&before, &after)
@@ -597,6 +621,107 @@ async fn run(settings: Options, total: &mut Metrics, closed: &mut Trend) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kenwood_thd75::protocol::programming;
+    use kenwood_transport::MockTransport;
+
+    const SERIAL_NUMBER: [&[u8]; 2] = [b"AE\r", b"AE SYN00001,K01\r"];
+
+    /// The radio answers all questions of [`state`], each time the same.
+    fn expect_state(mock: &mut MockTransport) {
+        let replies: [[&[u8]; 2]; 17] = [
+            [b"ID\r", b"ID TH-D75\r"],
+            [b"FV\r", b"FV 1.03.000\r"],
+            SERIAL_NUMBER,
+            [b"BT\r", b"BT 0\r"],
+            [b"TN\r", b"TN 0,0\r"],
+            [b"AI\r", b"AI 0\r"],
+            [b"PT\r", b"PT 0\r"],
+            [b"DL\r", b"DL 0\r"],
+            [b"BC\r", b"BC 0\r"],
+            [b"GP\r", b"GP 0,0\r"],
+            [b"GS\r", b"GS 1,0,0,0,0,0\r"],
+            [b"VM 0\r", b"VM 0,0\r"],
+            [
+                b"FO 0\r",
+                b"FO 0,0146900000,0005000000,0,0,1,0,0,0,0,0,0,1,0,08,08,000,0,CQCQCQ,0,00\r",
+            ],
+            [b"FQ 0\r", b"FQ 0,0146900000\r"],
+            [b"VM 1\r", b"VM 1,0\r"],
+            [
+                b"FO 1\r",
+                b"FO 1,0145240000,0003000000,0,0,0,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00\r",
+            ],
+            [b"FQ 1\r", b"FQ 1,0145240000\r"],
+        ];
+        for [question, reply] in replies {
+            mock.expect(question, reply);
+        }
+    }
+
+    /// The radio is there again after the connection was closed.
+    fn expect_reconnect(mock: &mut MockTransport) {
+        let [question, reply] = SERIAL_NUMBER;
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(question, reply);
+    }
+
+    async fn interrupt_after(time: Duration) -> Signal {
+        tokio::time::sleep(time).await;
+        Signal::Interrupt
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_ends_the_read_of_the_memory_and_programming_mode() -> Result<(), Failure> {
+        let mut mock = MockTransport::new();
+        expect_state(&mut mock);
+        expect_state(&mut mock);
+        mock.expect(b"BL\r", b"BL 3\r");
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        mock.expect(&[programming::EXIT], &[programming::ACK]);
+        expect_reconnect(&mut mock);
+        let mut radio = Radio::new(mock);
+        let baseline = state(&mut radio).await?;
+
+        let signal = interrupt_after(Duration::from_millis(20));
+        let Err(error) = snapshot(&mut radio, &baseline, signal).await else {
+            return Err("the program did not stop".into());
+        };
+        assert!(
+            error.to_string().contains("is not in programming mode"),
+            "{error}"
+        );
+        assert!(!radio.cat_recovery_required(), "it answers commands");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_signal_the_counters_so_far_remain() -> Result<(), Failure> {
+        let mut mock = MockTransport::new();
+        expect_state(&mut mock);
+        expect_state(&mut mock);
+        expect_reconnect(&mut mock);
+        expect_state(&mut mock);
+        for _ in 0..3 {
+            mock.expect(b"BL\r", b"BL 3\r");
+        }
+        let mut radio = Radio::new(mock);
+        let baseline = state(&mut radio).await?;
+
+        let mut total = Metrics::default();
+        let signal = interrupt_after(Duration::from_millis(2_500));
+        let minute = Duration::from_secs(60);
+        let result = exercise(&mut radio, &baseline, minute, "USB", &mut total, signal).await;
+        let Err(error) = result else {
+            return Err("the program did not stop".into());
+        };
+        assert_eq!(
+            error.to_string(),
+            "the program was stopped (signal interrupt)"
+        );
+        assert_eq!((total.latency.samples, total.reconnects), (3, 1), "{total}");
+        Ok(())
+    }
 
     #[test]
     fn bounded_histogram_reports_nearest_ranks_and_exact_rounded_maximum() -> Result<(), Failure> {

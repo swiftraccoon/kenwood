@@ -76,58 +76,64 @@ fn preference_page() -> WritableMcpPage {
 #[non_exhaustive]
 pub enum ProfileError {
     /// A text is no [`ProfileSlot`].
-    #[error("select home, mobile, travel or emergency")]
+    #[error("the profiles are called home, mobile, travel and emergency")]
     UnknownSlot,
     /// A text is no [`ProfileField`].
-    #[error("unknown profile field, review the available preference names")]
+    #[error("a profile has no such setting")]
     UnknownField,
     /// No setting is chosen.
-    #[error("select at least one profile preference")]
+    #[error("choose at least one setting for the profile")]
     Empty,
     /// A setting is chosen twice.
-    #[error("duplicate profile preference {0}")]
+    #[error("the setting {0} occurs twice")]
     Duplicate(ProfileField),
     /// The setting stands at another address or has another size than profiles
     /// expect.
-    #[error("unsupported profile preference {0}")]
+    #[error("the setting {0} is not where profiles expect it")]
     UnsupportedField(ProfileField),
     /// A stored number is no value of its menu.
     #[error(transparent)]
     Schema(#[from] SchemaError),
     /// There is no profile under this name.
-    #[error("no saved {0} profile")]
+    #[error("no profile is saved as {0}")]
     Missing(ProfileSlot),
     /// There is a profile under this name already.
-    #[error("{0} already exists, review it before replacement")]
+    #[error("a profile is already saved as {0}")]
     Occupied(ProfileSlot),
     /// The saved profile is another one than the one given.
-    #[error("saved profile changed, review it again")]
+    #[error("the saved profile has changed meanwhile; look at it again")]
     SlotChanged,
     /// A file is damaged, cut off or of another version.
-    #[error("invalid profile file, check the selected slot and backup")]
+    #[error("the file of the profile, or of the last change, cannot be read")]
     InvalidFile,
     /// An earlier change waits for [`ProfileStore::rollback`] or
     /// [`ProfileStore::accept`].
-    #[error("review the pending profile change before applying another")]
+    #[error("the last change by a profile is still open; take it back or accept it first")]
     Pending,
     /// The file of the change is gone or is another one than the one given.
-    #[error("profile journal changed, review it again")]
+    #[error("the file of the change is gone or has changed meanwhile; look at it again")]
     JournalChanged,
     /// The program ended before the page was compared with the radio, so there is
     /// nothing to bring back. Look at the settings of the radio, then call
     /// [`ProfileStore::accept`].
-    #[error("page comparison incomplete, check the backup before accepting current settings")]
+    #[error(
+        "the change stopped before anything was written, so there is nothing to take back; look \
+         at the settings of the radio, then accept them"
+    )]
     Unconfirmed,
     /// The plan comes from an image. Only a plan from [`OperatingProfile::preview`]
     /// can be applied.
-    #[error("preview the saved profile on the connected radio first")]
+    #[error("compare the profile with the connected radio first")]
     LiveRequired,
     /// The radio has another serial number or model code.
-    #[error("profile change belongs to another radio")]
+    #[error("the change was made on another radio")]
     DifferentRadio,
     /// The page in the radio is neither as before nor as after the change. Compare
     /// the radio with a backup.
-    #[error("profile page changed, compare the radio with the original backup")]
+    #[error(
+        "the radio has neither the old nor the new settings of the change; compare it with a \
+         backup"
+    )]
     StalePage,
     /// A file cannot be made, locked, read or synced.
     #[error(transparent)]
@@ -140,7 +146,7 @@ pub enum ProfileError {
     #[error(transparent)]
     Exchange(#[from] McpPageExchangeError),
     /// Nothing was written, and the file of the change could not be removed.
-    #[error("{exchange}. Could not remove the unused journal: {cleanup}")]
+    #[error("{exchange}; the file of the change cannot be removed: {cleanup}")]
     ExchangeAndCleanup {
         /// Why nothing was written.
         #[source]
@@ -193,7 +199,7 @@ impl OperatingProfile {
         let _identity = transfer::verify(radio, None).await?;
         Self::from_page(
             slot,
-            &radio.read_page(preference_page().page()).await?,
+            &radio.read_memory_page(preference_page().page()).await?,
             fields,
         )
     }
@@ -251,7 +257,7 @@ impl OperatingProfile {
         radio: &mut Radio<T>,
     ) -> Result<ProfilePlan, ProfileError> {
         let identity = transfer::verify(radio, None).await?;
-        let current = radio.read_page(preference_page().page()).await?;
+        let current = radio.read_memory_page(preference_page().page()).await?;
         Ok(ProfilePlan {
             identity: Some(identity),
             prepared: self.prepare(&current)?,

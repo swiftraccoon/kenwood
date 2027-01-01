@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kenwood_transport::serial::{
-    CloseMode, FlowControl, LineState, SerialOptions, SerialTransport as SerialEndpoint,
+    FlowControl, LineState, SerialOptions, SerialTransport as SerialEndpoint,
 };
 use kenwood_transport::{Transport, TransportError};
 
@@ -243,7 +243,7 @@ fn select_usb_reopen_path(
     stored_path: &str,
 ) -> Result<String, String> {
     if !identity.can_reopen() {
-        return Err("the selected USB serial number is shared by multiple devices".to_string());
+        return Err("several devices have the USB serial number of this radio".to_owned());
     }
 
     let matching = candidates
@@ -260,7 +260,7 @@ fn select_usb_reopen_path(
         .collect::<Vec<_>>();
 
     if matches!(identity, UsbReopenIdentity::Node(UsbNode::Interface(_))) && matching.len() > 1 {
-        return Err("multiple tty nodes reported the selected radio's USB interface".to_owned());
+        return Err("several ports belong to the USB interface of this radio".to_owned());
     }
 
     if matches!(identity, UsbReopenIdentity::SerialNumber { .. }) {
@@ -272,9 +272,7 @@ fn select_usb_reopen_path(
         matching_keys.dedup();
         let matching_physical_count = matching_keys.len();
         if matching_physical_count > 1 {
-            return Err(
-                "multiple USB devices reported the selected radio's serial number".to_string(),
-            );
+            return Err("several devices have the USB serial number of this radio".to_owned());
         }
     }
 
@@ -282,7 +280,7 @@ fn select_usb_reopen_path(
         return Ok(path);
     }
 
-    Err("the selected USB radio could not be identified after re-enumeration".to_string())
+    Err("this radio is not among the USB devices now".to_owned())
 }
 
 /// Opens the port again as USB or Bluetooth, as before. A name such as `COM5`
@@ -322,25 +320,16 @@ impl SerialTransport {
     }
 
     const fn serial_options(requested_baud: NonZeroU32, is_bluetooth: bool) -> SerialOptions {
-        let baud = if is_bluetooth {
-            BT_BAUD
+        let (baud, flow_control) = if is_bluetooth {
+            (BT_BAUD, FlowControl::Hardware)
         } else {
-            requested_baud
+            (requested_baud, FlowControl::None)
         };
         SerialOptions {
             baud,
-            flow_control: if is_bluetooth {
-                FlowControl::Hardware
-            } else {
-                FlowControl::None
-            },
+            flow_control,
             dtr: LineState::Preserve,
             rts: LineState::Preserve,
-            close_mode: if is_bluetooth {
-                CloseMode::Drop
-            } else {
-                CloseMode::Shutdown
-            },
         }
     }
 
@@ -550,8 +539,7 @@ impl Transport for SerialTransport {
                 path: self.path.clone(),
                 source: std::io::Error::new(
                     std::io::ErrorKind::NotFound,
-                    "serial endpoint has no captured TH-D75 USB identity; refusing an \
-                     identity-less reopen",
+                    "this port did not say which USB device it is, so it cannot be opened again",
                 ),
             });
         };
@@ -563,7 +551,7 @@ impl Transport for SerialTransport {
                     path,
                     source: std::io::Error::new(
                         std::io::ErrorKind::NotFound,
-                        "USB identity changed between discovery and reopen",
+                        "another USB device has this port now",
                     ),
                 });
             }
@@ -717,7 +705,7 @@ mod tests {
         assert!(SerialTransport::is_bluetooth_port("/dev/cu.TH-D75"));
         assert!(SerialTransport::is_bluetooth_port("/dev/tty.TH-D75"));
         assert!(SerialTransport::is_bluetooth_port("/dev/rfcomm0"));
-        assert!(!SerialTransport::is_bluetooth_port("/dev/cu.usbmodem1101"));
+        assert!(!SerialTransport::is_bluetooth_port("/dev/cu.usbmodem101"));
         assert!(!SerialTransport::is_bluetooth_port(
             "/dev/cu.Bluetooth-Incoming-Port"
         ));
@@ -752,7 +740,6 @@ mod tests {
         assert_eq!(options.flow_control, FlowControl::None);
         assert_eq!(options.dtr, LineState::Preserve);
         assert_eq!(options.rts, LineState::Preserve);
-        assert_eq!(options.close_mode, CloseMode::Shutdown);
         Ok(())
     }
 
@@ -768,7 +755,6 @@ mod tests {
             assert_eq!(options.flow_control, FlowControl::Hardware);
             assert_eq!(options.dtr, LineState::Preserve);
             assert_eq!(options.rts, LineState::Preserve);
-            assert_eq!(options.close_mode, CloseMode::Drop);
         }
         Ok(())
     }
@@ -793,7 +779,6 @@ mod tests {
         )?;
         assert_eq!(options.baud, BT_BAUD);
         assert_eq!(options.flow_control, FlowControl::Hardware);
-        assert_eq!(options.close_mode, CloseMode::Drop);
         Ok(())
     }
 

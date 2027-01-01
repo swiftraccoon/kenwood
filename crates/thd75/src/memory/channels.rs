@@ -1,9 +1,10 @@
-//! The 1,000 channels in a copy of the memory, and the names of the 30 groups.
+//! The channels in a copy of the memory, and the names of the 30 groups.
 //!
-//! [`MemoryImage::channels`](super::MemoryImage::channels) reads them,
-//! [`MemoryImage::channels_mut`](super::MemoryImage::channels_mut) changes them
-//! in the copy. [`channel_plan`](super::channel_plan) changes them in a
-//! connected radio.
+//! [`MemoryImage::channels`](super::MemoryImage::channels) reads the 1,000
+//! regular channels, the names, and the [special channels](SpecialChannel).
+//! [`MemoryImage::channels_mut`](super::MemoryImage::channels_mut) changes
+//! regular channels and names in the copy, and
+//! [`channel_plan`](super::channel_plan) in a connected radio.
 //!
 //! # Layout
 //!
@@ -13,13 +14,17 @@
 //! | `0x04000` | 1,152 channels of 40 bytes, see [`StoredChannel`]; a page of 256 bytes holds six and 16 unused bytes |
 //! | `0x10000` | 1,200 names of 16 bytes |
 //!
-//! The records 0 to 999 are the channels of that number. The names 1,152 to
-//! 1,181 are the groups 0 to 29.
+//! The records 0 to 999 are the channels of that number, and the ones after
+//! them the special channels. A name stands at the number of its record, that
+//! of a call channel five places later. The names 1,152 to 1,181 are the groups
+//! 0 to 29.
+
+use std::fmt;
 
 use crate::error::ValidationError;
 use crate::protocol::programming::{
     self, CHANNEL_DATA_RECORD_COUNT, CHANNEL_RECORD_SIZE, CHANNELS_PER_MEMGROUP, FLAG_RECORD_SIZE,
-    MEMGROUP_COUNT, NAME_ENTRY_SIZE, PAGE_SIZE,
+    NAME_ENTRY_SIZE, PAGE_SIZE,
 };
 use crate::types::{
     ChannelDisplayName, ChannelMode, Frequency, MemoryChannelBand, MemoryGroup, RegularChannel,
@@ -27,6 +32,10 @@ use crate::types::{
 };
 
 use super::MemoryError;
+
+pub use special::{CallBand, CallMode, SpecialChannel, SpecialChannelEntry};
+
+mod special;
 
 /// Address of the flags.
 const FLAGS_OFFSET: usize = 0x2000;
@@ -36,6 +45,28 @@ const DATA_OFFSET: usize = 0x4000;
 
 /// Address of the names.
 const NAMES_OFFSET: usize = 0x10000;
+
+/// Address of a flag.
+const fn flag_address(index: usize) -> usize {
+    FLAGS_OFFSET + index * FLAG_RECORD_SIZE
+}
+
+/// Address of the settings of a channel.
+const fn record_address(index: usize) -> usize {
+    DATA_OFFSET
+        + index / CHANNELS_PER_MEMGROUP * PAGE_SIZE
+        + index % CHANNELS_PER_MEMGROUP * CHANNEL_RECORD_SIZE
+}
+
+/// Address of a name.
+const fn name_address(index: usize) -> usize {
+    NAMES_OFFSET + index * NAME_ENTRY_SIZE
+}
+
+/// Place of the name of a group in the table of names.
+const fn group_name_index(group: MemoryGroup) -> usize {
+    1152 + group.as_raw() as usize
+}
 
 /// A channel of the memory: its number, name, settings and flag.
 ///
@@ -245,7 +276,36 @@ impl<'a> ChannelAccess<'a> {
         Self { image }
     }
 
-    /// Number of channels in use, 0 to 1,000.
+    /// The bytes of `item`, which stands at `address`.
+    fn bytes<const N: usize>(
+        &self,
+        address: usize,
+        item: impl fmt::Display,
+    ) -> Result<[u8; N], MemoryError> {
+        self.image
+            .get(address..)
+            .and_then(<[u8]>::first_chunk)
+            .copied()
+            .ok_or_else(|| MemoryError::ParseError {
+                region: item.to_string(),
+                detail: "it is outside the memory image".to_owned(),
+            })
+    }
+
+    /// The name `item`, the one with this index in the table of names.
+    fn name_at(
+        &self,
+        index: usize,
+        item: impl fmt::Display,
+    ) -> Result<ChannelDisplayName, MemoryError> {
+        let bytes = self.bytes(name_address(index), &item)?;
+        programming::decode_channel_display_name(bytes).map_err(|error| MemoryError::ParseError {
+            region: item.to_string(),
+            detail: error.to_string(),
+        })
+    }
+
+    /// Number of regular channels in use, 0 to 1,000.
     ///
     /// # Errors
     ///
@@ -258,7 +318,7 @@ impl<'a> ChannelAccess<'a> {
         Ok(count)
     }
 
-    /// Whether a channel is in use.
+    /// Whether a regular channel is in use.
     ///
     /// # Errors
     ///
@@ -267,7 +327,7 @@ impl<'a> ChannelAccess<'a> {
         Ok(!self.flag(number)?.is_empty())
     }
 
-    /// A channel, which may be empty.
+    /// A regular channel, which may be empty.
     ///
     /// # Errors
     ///
@@ -285,7 +345,7 @@ impl<'a> ChannelAccess<'a> {
         })
     }
 
-    /// The channels in use, by number.
+    /// The regular channels in use, by number.
     ///
     /// # Errors
     ///
@@ -320,24 +380,7 @@ impl<'a> ChannelAccess<'a> {
     ///
     /// [`MemoryError::ParseError`] if it is malformed.
     pub fn name(&self, number: RegularChannel) -> Result<ChannelDisplayName, MemoryError> {
-        let number_usize = usize::from(number);
-        let offset = NAMES_OFFSET + number_usize * NAME_ENTRY_SIZE;
-        let bytes = self
-            .image
-            .get(offset..offset + NAME_ENTRY_SIZE)
-            .ok_or_else(|| MemoryError::ParseError {
-                region: format!("channel {number} name"),
-                detail: "name entry is outside the memory image".to_owned(),
-            })?;
-        let wire: [u8; NAME_ENTRY_SIZE] =
-            bytes.try_into().map_err(|_| MemoryError::ParseError {
-                region: format!("channel {number} name"),
-                detail: format!("expected {NAME_ENTRY_SIZE} bytes, got {}", bytes.len()),
-            })?;
-        programming::decode_channel_display_name(wire).map_err(|error| MemoryError::ParseError {
-            region: format!("channel {number} name"),
-            detail: error.to_string(),
-        })
+        self.name_at(usize::from(number), format_args!("channel {number} name"))
     }
 
     /// The flag of a channel: frequency range, group and scan lockout.
@@ -347,16 +390,11 @@ impl<'a> ChannelAccess<'a> {
     /// [`MemoryError::ParseError`] if a channel in use has an unknown frequency
     /// range or a group above 29.
     pub fn flag(&self, number: RegularChannel) -> Result<StoredChannelFlag, MemoryError> {
-        let number_usize = usize::from(number);
-        let offset = FLAGS_OFFSET + number_usize * FLAG_RECORD_SIZE;
-        let slice = self
-            .image
-            .get(offset..offset + FLAG_RECORD_SIZE)
-            .ok_or_else(|| MemoryError::ParseError {
-                region: format!("channel {number} flag"),
-                detail: "flag record is outside the memory image".to_owned(),
-            })?;
-        programming::parse_channel_flag(slice).map_err(|error| MemoryError::ParseError {
+        let bytes = self.bytes(
+            flag_address(usize::from(number)),
+            format_args!("channel {number} flag"),
+        )?;
+        StoredChannelFlag::try_from_wire(bytes).map_err(|error| MemoryError::ParseError {
             region: format!("channel {number} flag"),
             detail: error.to_string(),
         })
@@ -377,25 +415,11 @@ impl<'a> ChannelAccess<'a> {
         number: RegularChannel,
         flag: StoredChannelFlag,
     ) -> Result<StoredChannelData, MemoryError> {
-        let number_usize = usize::from(number);
-
-        let memgroup = number_usize / CHANNELS_PER_MEMGROUP;
-        let slot = number_usize % CHANNELS_PER_MEMGROUP;
-
-        debug_assert!(
-            memgroup < MEMGROUP_COUNT,
-            "validated regular channel must map inside the channel memory groups"
-        );
-
-        let offset = DATA_OFFSET + memgroup * PAGE_SIZE + slot * CHANNEL_RECORD_SIZE;
-        let slice = self
-            .image
-            .get(offset..offset + CHANNEL_RECORD_SIZE)
-            .ok_or_else(|| MemoryError::ParseError {
-                region: format!("channel {number} data"),
-                detail: "channel record is outside the memory image".to_owned(),
-            })?;
-        StoredChannelData::from_bytes(slice, flag).map_err(|error| MemoryError::ParseError {
+        let bytes: [u8; CHANNEL_RECORD_SIZE] = self.bytes(
+            record_address(usize::from(number)),
+            format_args!("channel {number} data"),
+        )?;
+        StoredChannelData::from_bytes(&bytes, flag).map_err(|error| MemoryError::ParseError {
             region: format!("channel {number} data"),
             detail: error.to_string(),
         })
@@ -421,24 +445,7 @@ impl<'a> ChannelAccess<'a> {
     ///
     /// [`MemoryError::ParseError`] if it is malformed.
     pub fn group_name(&self, group: MemoryGroup) -> Result<ChannelDisplayName, MemoryError> {
-        let name_index = 1152 + usize::from(group);
-        let offset = NAMES_OFFSET + name_index * NAME_ENTRY_SIZE;
-        let bytes = self
-            .image
-            .get(offset..offset + NAME_ENTRY_SIZE)
-            .ok_or_else(|| MemoryError::ParseError {
-                region: format!("group {group} name"),
-                detail: "group-name entry is outside the memory image".to_owned(),
-            })?;
-        let wire: [u8; NAME_ENTRY_SIZE] =
-            bytes.try_into().map_err(|_| MemoryError::ParseError {
-                region: format!("group {group} name"),
-                detail: format!("expected {NAME_ENTRY_SIZE} bytes, got {}", bytes.len()),
-            })?;
-        programming::decode_channel_display_name(wire).map_err(|error| MemoryError::ParseError {
-            region: format!("group {group} name"),
-            detail: error.to_string(),
-        })
+        self.name_at(group_name_index(group), format_args!("group {group} name"))
     }
 
     /// The names of all 30 groups, by number.
@@ -497,15 +504,11 @@ impl<'a> ChannelWriter<'a> {
             max: RegularChannel::MAX,
         };
 
-        let flag_offset = FLAGS_OFFSET + number * FLAG_RECORD_SIZE;
+        let flag_offset = flag_address(number);
         let flag_end = flag_offset + FLAG_RECORD_SIZE;
-
-        let memgroup = number / CHANNELS_PER_MEMGROUP;
-        let slot = number % CHANNELS_PER_MEMGROUP;
-        let data_offset = DATA_OFFSET + memgroup * PAGE_SIZE + slot * CHANNEL_RECORD_SIZE;
+        let data_offset = record_address(number);
         let data_end = data_offset + CHANNEL_RECORD_SIZE;
-
-        let name_offset = NAMES_OFFSET + number * NAME_ENTRY_SIZE;
+        let name_offset = name_address(number);
         let name_end = name_offset + NAME_ENTRY_SIZE;
 
         // Look up all three records first, so that an error changes nothing.
@@ -553,8 +556,7 @@ impl<'a> ChannelWriter<'a> {
         group: MemoryGroup,
         name: &ChannelDisplayName,
     ) -> Result<(), MemoryError> {
-        let name_index = 1152 + usize::from(group);
-        let offset = NAMES_OFFSET + name_index * NAME_ENTRY_SIZE;
+        let offset = name_address(group_name_index(group));
         let dst = self
             .image
             .get_mut(offset..offset + NAME_ENTRY_SIZE)

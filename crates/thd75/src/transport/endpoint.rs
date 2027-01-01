@@ -12,7 +12,7 @@ use crate::types::PcOutputInterface;
 #[derive(Debug, thiserror::Error)]
 pub enum SerialSelectionError {
     /// There are several ports. Let the user choose one of them.
-    #[error("multiple serial endpoints, select a port explicitly from {paths:?}")]
+    #[error("there are several serial ports, choose one: {}", paths.join(", "))]
     Ambiguous {
         /// Their names.
         paths: Vec<String>,

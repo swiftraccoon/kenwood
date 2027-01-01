@@ -3,7 +3,7 @@
 //! [`Radio::monitor`](super::Radio::monitor) uses it. If you read the reports
 //! with [`Radio::subscribe`](super::Radio::subscribe) instead, pass each one to
 //! [`StateMonitor::apply`]. After [`StateChange::BecameBusy`], read the S-meter
-//! once and pass it to [`StateMonitor::apply_smeter`].
+//! once and pass it on as [`Response::Smeter`].
 
 use crate::protocol::Response;
 use crate::types::{Band, Frequency, OperatingMode, SMeterReading, SquelchLevel};
@@ -166,15 +166,6 @@ impl StateMonitor {
             _ => None,
         }
     }
-
-    /// Takes in the S-meter value that was read after [`StateChange::BecameBusy`].
-    ///
-    /// It is ignored if the squelch is no longer open.
-    pub const fn apply_smeter(&mut self, band: Band, reading: SMeterReading) {
-        if matches!(self.band(band).busy, Some(true)) {
-            self.band_mut(band).s_meter = Some(reading);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -191,16 +182,16 @@ mod tests {
         let mut monitor = StateMonitor::new();
         let band = Band::B;
         let level = SMeterReading::new(4)?;
-        monitor.apply_smeter(band, level);
-        assert_eq!(monitor.band(band).s_meter, None);
         let _opened = monitor.apply(&Response::Busy { band, busy: true });
         let _closed = monitor.apply(&Response::Busy { band, busy: false });
         assert_eq!(monitor.apply(&Response::Smeter { band, level }), None);
-        monitor.apply_smeter(band, level);
         assert_eq!(monitor.band(band).s_meter, Some(SMeterReading::ZERO));
         let _reopened = monitor.apply(&Response::Busy { band, busy: true });
         assert_eq!(monitor.band(band).s_meter, None);
-        monitor.apply_smeter(band, level);
+        assert_eq!(
+            monitor.apply(&Response::Smeter { band, level }),
+            Some(StateChange::SMeter { band })
+        );
         assert_eq!(monitor.band(band).s_meter, Some(level));
         Ok(())
     }
@@ -217,7 +208,10 @@ mod tests {
         assert_eq!(monitor.band(Band::A).busy, Some(true));
 
         // The S-meter is read once after the squelch opened.
-        monitor.apply_smeter(Band::A, SMeterReading::new(4)?);
+        let _reading = monitor.apply(&Response::Smeter {
+            band: Band::A,
+            level: SMeterReading::new(4)?,
+        });
         assert_eq!(monitor.band(Band::A).s_meter, Some(SMeterReading::new(4)?));
 
         let change = monitor.apply(&Response::Busy {
@@ -245,7 +239,10 @@ mod tests {
             }),
             Some(StateChange::BecameBusy { band: Band::A })
         );
-        monitor.apply_smeter(Band::A, SMeterReading::new(4)?);
+        let _reading = monitor.apply(&Response::Smeter {
+            band: Band::A,
+            level: SMeterReading::new(4)?,
+        });
         assert_eq!(
             monitor.apply(&Response::Busy {
                 band: Band::A,

@@ -1,5 +1,6 @@
 #![no_main]
-//! Checks exact preservation of channel flags, programmed records and unused slot data.
+//! Checks exact preservation of channel flags, programmed records and unused
+//! slot data.
 
 use kenwood_thd75::types::{StoredChannel, StoredChannelData, StoredChannelFlag};
 use libfuzzer_sys::fuzz_target;

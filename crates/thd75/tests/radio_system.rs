@@ -1,10 +1,11 @@
 //! Integration tests for radio system and scan methods.
 
+use kenwood_schema::FieldValue;
+use kenwood_thd75::memory::{PatchPlanner, menu_field};
 use kenwood_thd75::protocol::programming;
 use kenwood_thd75::radio::Radio;
 use kenwood_thd75::types::{
     BacklightControl, Band, BandMode, LinkedVolumeLevel, RadioRegion, RegularChannel,
-    ScanResumeMethod,
 };
 use kenwood_transport::MockTransport;
 
@@ -14,10 +15,10 @@ use kenwood_transport::MockTransport;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
-use kenwood_schema as _;
 use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
@@ -67,8 +68,8 @@ fn build_w_response(page: u16, data: &[u8]) -> Result<Vec<u8>, BoxErr> {
     Ok(resp)
 }
 
-/// Set up `MockTransport` exchanges for a single-page `modify_memory_page`
-/// call: model and firmware, enter MCP, read page, ACK, write modified page,
+/// Set up `MockTransport` exchanges for menu settings of a single page: model,
+/// firmware and serial number, enter MCP, read page, ACK, write modified page,
 /// ACK, exit.
 ///
 /// `original` is the 256-byte page content the mock will return on read.
@@ -82,6 +83,7 @@ fn mock_modify_page_sequence(
     // Enter programming mode.
     mock.expect(b"ID\r", b"ID TH-D75\r");
     mock.expect(b"FV\r", b"FV 1.03\r");
+    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
     mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
 
     // Read page.
@@ -104,6 +106,7 @@ fn mock_modify_page_sequence(
     mock.expect(b"E", &[programming::ACK]);
     mock.expect_reopen(Ok(()));
     mock.expect(b"ID\r", b"ID TH-D75\r");
+    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
     Ok(())
 }
 
@@ -169,6 +172,7 @@ async fn attenuator_control() -> TestResult {
 async fn auto_info_control() -> TestResult {
     let mut mock = MockTransport::new();
     mock.expect(b"AI\r", b"AI 0\r");
+    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
     mock.expect(b"AI 1\r", b"AI 1\r");
     let mut radio = Radio::new(mock);
     assert!(!radio.get_auto_info().await?);
@@ -180,9 +184,9 @@ async fn auto_info_control() -> TestResult {
 // MCP-based setting writes
 // ---------------------------------------------------------------------------
 
-/// Return a 256-byte page with `page[idx] = value`, cloning `base`.
-/// Returns an error if `idx` is out of range (256-byte array, so it can't happen
-/// in practice, but the Result preserves the no-panic policy).
+/// Return a 256-byte page with `page[idx] = value`, cloning `base`. Returns an
+/// error if `idx` is out of range (256-byte array, so it can't happen in
+/// practice, but the Result preserves the no-panic policy).
 fn patch_page(base: &[u8; 256], idx: usize, value: u8) -> Result<[u8; 256], BoxErr> {
     let mut out = *base;
     let slot: &mut u8 = out.get_mut(idx).ok_or_else(|| -> BoxErr {
@@ -192,164 +196,33 @@ fn patch_page(base: &[u8; 256], idx: usize, value: u8) -> Result<[u8; 256], BoxE
     Ok(out)
 }
 
+/// These are the settings that the documentation of a CAT command, or of a
+/// type, names as the way to change the menu.
 #[tokio::test(start_paused = true)]
-async fn set_analog_scan_resume_via_mcp_changes_only_menu_130() -> TestResult {
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x0C;
-    let original = [0xA5; 256];
-    let expected = patch_page(
-        &original,
-        byte_index,
-        ScanResumeMethod::CarrierOperated.as_raw(),
-    )?;
+async fn a_menu_setting_changes_its_byte_and_no_other() -> TestResult {
+    let page = programming::WritableMcpPage::new(0x0010)?;
+    for (name, value, byte_index, stored) in [
+        ("radio.ScanResumeAnalog", FieldValue::Unsigned(1), 0x0C, 1),
+        ("radio.ScanResumeDigital", FieldValue::Unsigned(2), 0x0D, 2),
+        ("radio.Vox", FieldValue::Bool(true), 0x1B, 1),
+        ("radio.FmRadioMode", FieldValue::Bool(true), 0x40, 1),
+        ("radio.Beep", FieldValue::Bool(false), 0x71, 0),
+        ("radio.BeepVolume", FieldValue::Unsigned(7), 0x72, 7),
+        ("radio.BluetoothOnOff", FieldValue::Bool(true), 0x78, 1),
+    ] {
+        let original = [0xA5; 256];
+        let expected = patch_page(&original, byte_index, stored)?;
+        let mut mock = MockTransport::new();
+        mock_modify_page_sequence(&mut mock, page.as_raw(), &original, &expected)?;
 
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio
-        .set_analog_scan_resume_via_mcp(ScanResumeMethod::CarrierOperated)
-        .await?;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn set_digital_scan_resume_via_mcp_changes_only_menu_131() -> TestResult {
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x0D;
-    let original = [0x5A; 256];
-    let expected = patch_page(&original, byte_index, ScanResumeMethod::Seek.as_raw())?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio
-        .set_digital_scan_resume_via_mcp(ScanResumeMethod::Seek)
-        .await?;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn set_fm_radio_via_mcp_changes_only_menu_700() -> TestResult {
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x40;
-    let original = [0xA5; 256];
-    let expected = patch_page(&original, byte_index, 1)?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio.set_fm_radio_via_mcp(true).await?;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn set_beep_via_mcp_enables() -> TestResult {
-    // Offset 0x1071 => page 0x0010, byte index 0x71.
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x71;
-
-    let original = [0u8; 256];
-    let expected = patch_page(&original, byte_index, 1)?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio.set_beep_via_mcp(true).await?;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn set_beep_via_mcp_disables() -> TestResult {
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x71;
-
-    let original = patch_page(&[0u8; 256], byte_index, 1)?; // currently enabled
-    let expected = patch_page(&original, byte_index, 0)?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio.set_beep_via_mcp(false).await?;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn set_beep_volume_via_mcp() -> TestResult {
-    // Offset 0x1072 => page 0x0010, byte index 0x72.
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x72;
-
-    let original = [0u8; 256];
-    let expected = patch_page(&original, byte_index, 5)?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio
-        .set_beep_volume_via_mcp(LinkedVolumeLevel::try_from(5)?)
-        .await?;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn set_vox_via_mcp_enables() -> TestResult {
-    // Offset 0x101B => page 0x0010, byte index 0x1B.
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x1B;
-
-    let original = [0u8; 256];
-    let expected = patch_page(&original, byte_index, 1)?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio.set_vox_via_mcp(true).await?;
-    Ok(())
-}
-
-// MCP offset 0x1060 and CAT LC both control `radio.BacklightControl`; no
-// key-lock operation is verified, so none is exposed.
-
-#[tokio::test(start_paused = true)]
-async fn set_bluetooth_via_mcp_enables() -> TestResult {
-    // Offset 0x1078 => page 0x0010, byte index 0x78.
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x78;
-
-    let original = [0u8; 256];
-    let expected = patch_page(&original, byte_index, 1)?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio.set_bluetooth_via_mcp(true).await?;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn set_beep_via_mcp_preserves_other_bytes() -> TestResult {
-    // The page should be read-modify-write: only the target byte changes,
-    // all other bytes in the page are preserved.
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x71;
-
-    // Fill original with non-zero pattern to verify preservation.
-    let original = patch_page(&[0xABu8; 256], byte_index, 0x00)?; // beep currently off
-    let expected = patch_page(&original, byte_index, 0x01)?; // beep turning on
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio.set_beep_via_mcp(true).await?;
+        let field = menu_field(name).ok_or("no such setting")?;
+        let mut planner = PatchPlanner::new();
+        field.plan_value(&mut planner, value)?;
+        let written = Radio::new(mock)
+            .apply_menu_patches(&planner.finish()?)
+            .await?;
+        assert_eq!(written, [page], "{name}");
+    }
     Ok(())
 }
 
@@ -380,52 +253,9 @@ async fn frequency_down_blind() -> TestResult {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// set_beep_volume_via_mcp: typed domain and boundary success
-// ---------------------------------------------------------------------------
-
 #[test]
 fn beep_volume_type_rejects_out_of_range() {
     assert!(LinkedVolumeLevel::try_from(8).is_err());
-}
-
-#[tokio::test(start_paused = true)]
-async fn set_beep_volume_boundary_max() -> TestResult {
-    // Volume 7 is the maximum valid value, so it should succeed and do an MCP write.
-    // Offset 0x1072 => page 0x0010, byte index 0x72.
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x72;
-
-    let original = [0u8; 256];
-    let expected = patch_page(&original, byte_index, 7)?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio
-        .set_beep_volume_via_mcp(LinkedVolumeLevel::try_from(7)?)
-        .await?;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn set_beep_volume_boundary_min() -> TestResult {
-    // Volume 0 is the minimum valid value, so it should succeed.
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x72;
-
-    let original = patch_page(&[0u8; 256], byte_index, 5)?; // currently at 5
-    let expected = patch_page(&original, byte_index, 0)?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio
-        .set_beep_volume_via_mcp(LinkedVolumeLevel::VOLUME_LINK)
-        .await?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

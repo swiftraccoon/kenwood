@@ -154,7 +154,7 @@ impl TryFrom<&str> for RadioDateTime {
         {
             return Err(Self::invalid(
                 value.to_owned(),
-                "expected exactly 12 ASCII digits in YYMMDDHHmmss format",
+                "must be the 12 digits YYMMDDHHmmss",
             ));
         }
 
@@ -184,11 +184,12 @@ impl TryFrom<&str> for RadioDateTime {
         };
 
         Self::new(2000 + u16::from(year), month, day, hour, minute, second).map_err(|error| {
-            let detail = match error {
-                ValidationError::InvalidRadioDateTime { detail, .. } => detail,
-                _ => "invalid radio date/time",
-            };
-            Self::invalid(value.to_owned(), detail)
+            match error {
+                ValidationError::InvalidRadioDateTime { detail, .. } => {
+                    Self::invalid(value.to_owned(), detail)
+                }
+                other => other,
+            }
         })
     }
 }

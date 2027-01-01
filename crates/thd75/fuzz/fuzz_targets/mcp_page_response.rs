@@ -1,5 +1,6 @@
 #![no_main]
-//! Checks the physical page address, offset, and all 256 bytes of an MCP read reply.
+//! Checks the physical page address, offset, and all 256 bytes of an MCP read
+//! reply.
 
 use kenwood_thd75::protocol::programming::{
     PAGE_SIZE, TOTAL_PAGES, W_RESPONSE_SIZE, parse_page_read_response,

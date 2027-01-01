@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Structural and hardware-fixture checks for the extracted MCP-D75 menu schema.
+//! Structural and hardware-fixture checks for the extracted MCP-D75 menu
+//! schema.
 //!
-//! These tests deliberately inspect the generated JSON and raw MCP image directly. They do not
-//! use the legacy hand-written settings accessors, so a stale accessor cannot make an incorrect
-//! schema mapping appear correct.
+//! These tests deliberately inspect the generated JSON and raw MCP image
+//! directly. They do not use the legacy hand-written settings accessors, so a
+//! stale accessor cannot make an incorrect schema mapping appear correct.
 
 use std::collections::{HashMap, HashSet};
 
@@ -23,6 +24,7 @@ use serde_json::Value;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;

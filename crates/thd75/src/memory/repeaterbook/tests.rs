@@ -11,6 +11,7 @@ fn header_is_required() {
 }
 
 use crate::protocol::programming::TOTAL_SIZE;
+use crate::test_folder::TestFolder;
 use crate::types::{CrossToneType, CtcssCode, DcsCode, ToneCode, ToneMode};
 
 type BoxError = Box<dyn std::error::Error>;
@@ -23,6 +24,46 @@ const HEADER: &str = concat!(
 
 fn parse(rows: &str) -> Result<RepeaterBook, BookError> {
     RepeaterBook::parse(&format!("{HEADER}{rows}"))
+}
+
+#[test]
+fn a_file_is_read_up_to_its_limit_and_named_in_the_error() -> TestResult {
+    let folder = TestFolder::new()?;
+    let list = folder.path().join("list.csv");
+    let row = "145.100000,144.50000,-,100.0,,W1AW,Example,,,FM ,\n";
+    std::fs::write(&list, format!("{HEADER}{row}"))?;
+    assert_eq!(RepeaterBook::open(&list)?, parse(row)?, "the same list");
+
+    let mut long = format!("{HEADER}{row}");
+    while long.len() < 8 * 1024 * 1024 {
+        long.push('\n');
+    }
+    std::fs::write(&list, &long)?;
+    assert_eq!(RepeaterBook::open(&list)?, parse(row)?, "exactly 8 MiB");
+    long.push('\n');
+    std::fs::write(&list, &long)?;
+    // The limit of 8 MiB lies inside a character of two bytes.
+    let accents = folder.path().join("accents.csv");
+    std::fs::write(&accents, "é".repeat(5 * 1024 * 1024))?;
+    let latin1 = folder.path().join("latin1.csv");
+    std::fs::write(&latin1, [0xE9])?;
+    let missing = folder.path().join("nosuch.csv");
+    for (path, problem) in [
+        (&list, "larger than 8 MiB"),
+        (&accents, "larger than 8 MiB"),
+        (&latin1, "cannot read"),
+        (&missing, "cannot read"),
+    ] {
+        let error = RepeaterBook::open(path)
+            .err()
+            .ok_or("a file is taken for a list")?
+            .to_string();
+        assert!(
+            error.contains(problem) && error.contains(&path.display().to_string()),
+            "{error}"
+        );
+    }
+    Ok(())
 }
 
 fn blank() -> Result<MemoryImage, MemoryError> {
@@ -95,6 +136,24 @@ fn malformed_data_rows_fail_with_the_first_physical_line() -> TestResult {
         );
     }
     assert!(CsvLine::new(1).is_err(), "header is not selectable");
+    Ok(())
+}
+
+#[test]
+fn a_line_number_is_read_from_text() -> TestResult {
+    assert_eq!("2".parse::<CsvLine>()?, CsvLine::new(2)?);
+    for (text, reason) in [("1", "before the first data row"), ("x", "invalid digit")] {
+        let error = text
+            .parse::<CsvLine>()
+            .err()
+            .ok_or_else(|| format!("{text:?} is taken for a line"))?
+            .to_string();
+        assert!(
+            error.starts_with(&format!("line number value {text:?} is invalid"))
+                && error.contains(reason),
+            "{error}"
+        );
+    }
     Ok(())
 }
 
@@ -334,29 +393,42 @@ fn batch_import_targets_only_vacant_selected_slots_in_number_order() -> TestResu
 
 #[test]
 fn input_uses_split_reverse_and_special_shift_with_checked_arithmetic() -> TestResult {
-    let mut record = example()?.record;
-    record.receive_frequency = Frequency::new(439_100_000);
-    record.transmit_offset_or_frequency = Frequency::new(5_000_000);
-    record.shift = ShiftDirection::Minus7Point6MHz;
-    assert_eq!(frequencies(&record).1, Some(Frequency::new(431_500_000)));
-    record.reverse = true;
+    let mut draft = example()?;
+    let book = parse("145.100000,144.500000,-,,,W1AW,Example,,,FM ,\n")?;
+    let mut input = |receive, value, shift, split, reverse| {
+        draft.record.receive_frequency = Frequency::new(receive);
+        draft.record.transmit_offset_or_frequency = Frequency::new(value);
+        draft.record.shift = shift;
+        draft.record.split = split;
+        draft.record.reverse = reverse;
+        book.inspect(&draft).input.map(Frequency::as_hz)
+    };
+    let (plus, minus) = (ShiftDirection::Plus, ShiftDirection::Minus);
+    let special = ShiftDirection::Minus7Point6MHz;
+    for (receive, value, shift, split, reverse, expected) in [
+        (439_100_000, 5_000_000, special, false, false, 431_500_000),
+        // With reverse the record holds the input of the repeater.
+        (431_500_000, 5_000_000, special, false, true, 439_100_000),
+        (146_340_000, 600_000, minus, false, true, 146_940_000),
+        (147_720_000, 600_000, plus, false, true, 147_120_000),
+        (439_100_000, 440_000_000, minus, true, false, 440_000_000),
+    ] {
+        assert_eq!(
+            input(receive, value, shift, split, reverse),
+            Some(expected),
+            "{receive} {value} {shift} split {split} reverse {reverse}"
+        );
+    }
     assert_eq!(
-        frequencies(&record),
-        (
-            Some(Frequency::new(431_500_000)),
-            Some(record.receive_frequency)
-        )
+        input(439_100_000, 440_000_000, minus, false, false),
+        None,
+        "below 0 Hz"
     );
-    record.reverse = false;
-    record.shift = ShiftDirection::Minus;
-    record.transmit_offset_or_frequency = Frequency::new(440_000_000);
-    assert_eq!(frequencies(&record).1, None);
-    record.split = true;
-    assert_eq!(frequencies(&record).1, Some(Frequency::new(440_000_000)));
-    record.split = false;
-    record.shift = ShiftDirection::Plus;
-    record.transmit_offset_or_frequency = Frequency::new(u32::MAX);
-    assert_eq!(frequencies(&record).1, None);
+    assert_eq!(
+        input(439_100_000, u32::MAX, plus, false, false),
+        None,
+        "above u32::MAX"
+    );
     Ok(())
 }
 

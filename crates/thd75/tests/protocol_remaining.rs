@@ -11,6 +11,7 @@ use kenwood_thd75::types::*;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -237,23 +238,23 @@ fn serialize_cs_read() {
 
 #[test]
 fn serialize_cs_write() -> TestResult {
-    let callsign = AprsCallsign::new("KQ4NIT-7")?;
+    let callsign = AprsCallsign::new("W1AW-7")?;
     assert_eq!(
         protocol::serialize(&Command::SetAprsCallsign { callsign }),
-        b"CS KQ4NIT-7\r"
+        b"CS W1AW-7\r"
     );
     Ok(())
 }
 
 #[test]
 fn parse_cs_response() -> TestResult {
-    let r = protocol::parse(b"CS KQ4NIT-7")?;
+    let r = protocol::parse(b"CS W1AW-7")?;
     let Response::AprsCallsign { callsign } = r else {
         return Err(format!("expected AprsCallsign, got {r:?}").into());
     };
     assert_eq!(
         callsign.map(|value| value.to_string()).as_deref(),
-        Some("KQ4NIT-7")
+        Some("W1AW-7")
     );
     Ok(())
 }

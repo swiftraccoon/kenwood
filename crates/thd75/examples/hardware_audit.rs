@@ -4,12 +4,12 @@
 //!
 //! ```text
 //! cargo run -p kenwood-thd75 --example hardware_audit -- \
-//!   baseline --port /dev/cu.usbmodem101 --capture-root /private/path/thd75-audit
+//!   --port /dev/cu.usbmodem101 --capture-root /private/path/thd75-audit
 //! cargo run -p kenwood-thd75 --example hardware_audit -- \
-//!   baseline --bluetooth TH-D75 --machine-checked-read-only \
+//!   --bluetooth TH-D75 --machine-checked-read-only \
 //!   --capture-root /private/path/thd75-audit
 //! cargo run -p kenwood-thd75 --example hardware_audit -- \
-//!   baseline --automation --bluetooth TH-D75 \
+//!   --automation --bluetooth TH-D75 \
 //!   --machine-checked-read-only --capture-root /private/path/thd75-audit
 //! ```
 //!
@@ -25,7 +25,8 @@
 //!
 //! The program makes a new directory below the capture root with
 //! `private.jsonl`, `sanitized.jsonl` (without callsigns, positions and names)
-//! and `manifest.json`. `make-safe` is switched off and returns an error.
+//! and `manifest.json`. After Ctrl-C or an error they have the status
+//! `aborted`.
 
 // `unused_crate_dependencies` wants a use of every dependency.
 use aprs_station as _;
@@ -50,6 +51,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cli_console::signals::EndSignals;
+use cli_console::{Signal, aeprintln, aprintln};
 use durable_file::Access;
 use kenwood_thd75::Radio;
 use kenwood_thd75::protocol::Codec;
@@ -65,13 +68,11 @@ type AuditResult<T> = Result<T, AuditError>;
 
 const CAT_BAUD: u32 = 115_200;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+const COMMAND_PAUSE: Duration = Duration::from_millis(10);
 const DRAIN_WINDOW: Duration = Duration::from_millis(30);
 const DRAIN_TOTAL_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_DRAIN_BYTES: usize = 64 * 1024;
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPECTED_TY: &[u8] = b"TY K,2";
-const STATIC_RE_IMAGE_SHA256: &str =
-    "193963ca4b7a38392815686893858eec20292b629fe999f10b93a22a3a8e4001";
 const OPERATOR_ASSERTIONS: &[&str] = &[
     "packet/TNC mode is Off",
     "APRS Beacon TX Method is Manual",
@@ -84,21 +85,6 @@ const OPERATOR_ASSERTIONS: &[&str] = &[
     "headphones and amplified speakers are disconnected",
     "the TUI, REPL, and every other process that could own or use the port are closed",
 ];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Baseline,
-    MakeSafe,
-}
-
-impl Mode {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Baseline => "baseline",
-            Self::MakeSafe => "make-safe",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BaselineProfile {
@@ -187,7 +173,6 @@ impl EvidencePrivacy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Config {
-    mode: Mode,
     profile: BaselineProfile,
     endpoint: Endpoint,
     capture_root: PathBuf,
@@ -214,7 +199,6 @@ struct CommandSpec {
     wire: &'static [u8],
     sensitive: bool,
     response_prefix: Option<&'static [u8]>,
-    state_change: bool,
 }
 
 impl CommandSpec {
@@ -224,7 +208,6 @@ impl CommandSpec {
             wire,
             sensitive: false,
             response_prefix: None,
-            state_change: false,
         }
     }
 
@@ -234,7 +217,6 @@ impl CommandSpec {
             wire,
             sensitive: true,
             response_prefix: None,
-            state_change: false,
         }
     }
 
@@ -248,7 +230,6 @@ impl CommandSpec {
             wire,
             sensitive: false,
             response_prefix: Some(response_prefix),
-            state_change: false,
         }
     }
 
@@ -262,31 +243,8 @@ impl CommandSpec {
             wire,
             sensitive: true,
             response_prefix: Some(response_prefix),
-            state_change: false,
         }
     }
-
-    const fn exact_echo(
-        probe_id: &'static str,
-        wire: &'static [u8],
-        response: &'static [u8],
-    ) -> Self {
-        Self {
-            probe_id,
-            wire,
-            sensitive: false,
-            response_prefix: Some(response),
-            state_change: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ContainmentTarget {
-    name: &'static str,
-    write: CommandSpec,
-    read: CommandSpec,
-    expected: &'static [u8],
 }
 
 #[derive(Debug)]
@@ -447,55 +405,9 @@ fn baseline_rest_specs(profile: BaselineProfile) -> impl Iterator<Item = &'stati
         .filter(move |spec| profile.includes_rest_spec(spec))
 }
 
-const SAFETY_READS: &[CommandSpec] = &[
-    CommandSpec::public("A1-P0-AI-READ", b"AI\r"),
-    CommandSpec::public("A1-P0-TN-READ", b"TN\r"),
-    CommandSpec::public("A1-P0-PT-READ", b"PT\r"),
-    CommandSpec::public("A1-P0-VX-READ", b"VX\r"),
-    CommandSpec::public("A1-P0-IO-READ", b"IO\r"),
-];
-
-const CONTAINMENT_TARGETS: &[ContainmentTarget] = &[
-    ContainmentTarget {
-        name: "tnc-off",
-        write: CommandSpec::exact_echo("A1-CONTAIN-TN-OFF", b"TN 0,0\r", b"TN 0,0"),
-        read: CommandSpec::public("A1-P0-TN-READ", b"TN\r"),
-        expected: b"TN 0,0",
-    },
-    ContainmentTarget {
-        name: "beacon-manual",
-        write: CommandSpec::exact_echo("A1-CONTAIN-PT-MANUAL", b"PT 0\r", b"PT 0"),
-        read: CommandSpec::public("A1-P0-PT-READ", b"PT\r"),
-        expected: b"PT 0",
-    },
-    ContainmentTarget {
-        name: "vox-off",
-        write: CommandSpec::exact_echo("A1-CONTAIN-VX-OFF", b"VX 0\r", b"VX 0"),
-        read: CommandSpec::public("A1-P0-VX-READ", b"VX\r"),
-        expected: b"VX 0",
-    },
-    ContainmentTarget {
-        name: "io-af",
-        write: CommandSpec::exact_echo("A1-CONTAIN-IO-AF", b"IO 0\r", b"IO 0"),
-        read: CommandSpec::public("A1-P0-IO-READ", b"IO\r"),
-        expected: b"IO 0",
-    },
-    ContainmentTarget {
-        name: "auto-info-off",
-        write: CommandSpec::exact_echo("A1-CONTAIN-AI-OFF", b"AI 0\r", b"AI 0"),
-        read: CommandSpec::public("A1-P0-AI-READ", b"AI\r"),
-        expected: b"AI 0",
-    },
-];
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> AuditResult<()> {
     let config = parse_args()?;
-    if config.mode == Mode::MakeSafe {
-        return Err(invalid_input(
-            "make-safe is switched off; change the settings on the radio and run baseline",
-        ));
-    }
     validate_endpoint(&config.endpoint)?;
 
     let mut captures = create_capture_files(&config.capture_root)?;
@@ -516,20 +428,39 @@ async fn main() -> AuditResult<()> {
         config.profile,
         config.machine_checked_read_only,
     )?;
-    if config.mode == Mode::MakeSafe {
-        confirm_make_safe(&config.endpoint)?;
-    }
 
+    // From here on a signal ends the audit, but not the program.
+    let mut signals = EndSignals::with_hangup()?;
+    record_audit(&config, &mut captures, signals.recv()).await?;
+    aprintln!(
+        "Audit capture complete; transport closed. Capture ID: {}",
+        captures.capture_id
+    );
+    Ok(())
+}
+
+/// Runs the audit until `signal` is ready. In any case the records get their
+/// end and the manifest, so nothing in here calls `println!`: it panics if the
+/// terminal is gone.
+async fn record_audit(
+    config: &Config,
+    captures: &mut CaptureFiles,
+    signal: impl Future<Output = Signal>,
+) -> AuditResult<()> {
     let mut automation_attestation = None;
-    let result = run_selected_profile(
-        &config,
-        &mut captures.private,
-        &mut captures.sanitized,
-        &captures.capture_id,
-        &captures.session_dir,
-        &mut automation_attestation,
-    )
-    .await;
+    let result = tokio::select! {
+        biased;
+        signal = signal => {
+            Err(invalid_input(format!("the program was stopped (signal {signal})")))
+        }
+        result = run_selected_profile(
+            config,
+            &mut captures.private,
+            &mut captures.sanitized,
+            &captures.capture_id,
+            &mut automation_attestation,
+        ) => result,
+    };
     let session_status = if result.is_ok() {
         "complete"
     } else {
@@ -545,22 +476,16 @@ async fn main() -> AuditResult<()> {
     durable_flush(&mut captures.sanitized)?;
     end_result?;
     write_capture_manifest(
-        &captures,
+        captures,
         session_status,
-        &config,
+        config,
         automation_attestation.as_ref(),
     )?;
-    eprintln!(
+    aeprintln!(
         "Audit capture records and manifest written with status {session_status}. Capture ID: {}",
         captures.capture_id
     );
-
-    result?;
-    println!(
-        "Audit capture complete; transport closed. Capture ID: {}",
-        captures.capture_id
-    );
-    Ok(())
+    result
 }
 
 fn parse_args() -> AuditResult<Config> {
@@ -573,18 +498,9 @@ where
     S: Into<String>,
 {
     let mut args = args.into_iter().map(Into::into).peekable();
-    let mode = match args.peek().map(String::as_str) {
-        Some("baseline") => {
-            drop(args.next());
-            Mode::Baseline
-        }
-        Some("make-safe") => {
-            drop(args.next());
-            Mode::MakeSafe
-        }
-        Some(flag) if flag.starts_with("--") => Mode::Baseline,
-        _ => return Err(invalid_input(usage())),
-    };
+    if args.peek().is_none() {
+        return Err(invalid_input(usage()));
+    }
 
     let mut port = None;
     let mut bluetooth = None;
@@ -624,16 +540,6 @@ where
             ));
         }
     };
-    if machine_checked_read_only && mode != Mode::Baseline {
-        return Err(invalid_input(
-            "--machine-checked-read-only is valid only for the read-only baseline",
-        ));
-    }
-    if automation && mode != Mode::Baseline {
-        return Err(invalid_input(
-            "--automation is valid only for the read-only baseline",
-        ));
-    }
     if automation && !machine_checked_read_only {
         return Err(invalid_input(
             "--automation requires --machine-checked-read-only",
@@ -641,7 +547,6 @@ where
     }
 
     Ok(Config {
-        mode,
         profile: if automation {
             BaselineProfile::Automation
         } else {
@@ -667,8 +572,8 @@ where
 }
 
 const fn usage() -> &'static str {
-    "usage: hardware_audit [baseline|make-safe] (--port PATH | --bluetooth NAME) \
-     --capture-root DIR [--machine-checked-read-only] [--automation]"
+    "usage: hardware_audit (--port PATH | --bluetooth NAME) --capture-root DIR \
+     [--machine-checked-read-only] [--automation]"
 }
 
 fn invalid_input(message: impl Into<String>) -> AuditError {
@@ -678,63 +583,6 @@ fn invalid_input(message: impl Into<String>) -> AuditError {
 fn create_capture(path: &Path) -> AuditResult<BufWriter<File>> {
     let file = durable_file::create_empty(path, Access::Private)?;
     Ok(BufWriter::new(file))
-}
-
-#[derive(Debug)]
-struct ContainmentJournal {
-    writer: BufWriter<File>,
-    sequence: u64,
-}
-
-impl ContainmentJournal {
-    fn create(session_dir: &Path, original: &[(String, Vec<u8>)]) -> AuditResult<Self> {
-        let mut journal = Self {
-            writer: create_capture(&session_dir.join("containment-journal.jsonl"))?,
-            sequence: 0,
-        };
-        let original_values: Vec<Value> = original
-            .iter()
-            .map(|(command, response)| {
-                json!({
-                    "command": command,
-                    "response_hex": hex_with_cr(response),
-                })
-            })
-            .collect();
-        journal.append(
-            "prepared",
-            &json!({
-                "original": original_values,
-                "targets": CONTAINMENT_TARGETS
-                    .iter()
-                    .map(|target| {
-                        json!({
-                            "name": target.name,
-                            "write_hex": hex(target.write.wire),
-                            "expected_hex": hex_with_cr(target.expected),
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            }),
-        )?;
-        Ok(journal)
-    }
-
-    fn append(&mut self, status: &str, data: &Value) -> AuditResult<()> {
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-        write_json_line(
-            &mut self.writer,
-            &json!({
-                "schema_version": 1,
-                "sequence": self.sequence,
-                "timestamp_unix_ms": timestamp,
-                "status": status,
-                "data": data,
-            }),
-        )?;
-        self.sequence = self.sequence.saturating_add(1);
-        durable_flush(&mut self.writer)
-    }
 }
 
 fn create_capture_files(root: &Path) -> AuditResult<CaptureFiles> {
@@ -862,47 +710,20 @@ fn open_bluetooth_transport(_device_name: &str) -> AuditResult<EitherTransport> 
     ))
 }
 
-async fn close_transport<T: Transport>(transport: &mut T) -> AuditResult<()> {
-    tokio::time::timeout(CLOSE_TIMEOUT, transport.close())
-        .await
-        .map_or_else(
-            |_| Err(invalid_input("transport close timed out")),
-            |inner| inner.map_err(Into::into),
-        )
-}
-
-async fn qualify_automation_on_endpoint(
+async fn open_automation_on_endpoint(
     endpoint: &Endpoint,
 ) -> AuditResult<(Radio<EitherTransport>, AutomationAbi)> {
     let transport = open_transport(endpoint)?;
     let mut radio = Radio::new(transport);
-    let qualification = radio
-        .qualify_automation()
+    let opened = radio
+        .open_automation_session()
         .await
         .map(|session| session.abi());
-    match qualification {
+    match opened {
         Ok(abi) => Ok((radio, abi)),
         Err(error) => {
-            drop(tokio::time::timeout(CLOSE_TIMEOUT, radio.disconnect()).await);
+            drop(radio.disconnect().await);
             Err(error.into())
-        }
-    }
-}
-
-async fn run_configured_audit<T: Transport>(
-    config: &Config,
-    transport: &mut T,
-    private: &mut BufWriter<File>,
-    sanitized: &mut BufWriter<File>,
-    session_dir: &Path,
-) -> AuditResult<()> {
-    let mut codec = Codec::new();
-    match config.mode {
-        Mode::Baseline => {
-            run_baseline(transport, &mut codec, private, sanitized, config.profile).await
-        }
-        Mode::MakeSafe => {
-            run_make_safe(transport, &mut codec, private, sanitized, session_dir).await
         }
     }
 }
@@ -912,13 +733,12 @@ async fn run_selected_profile(
     private: &mut BufWriter<File>,
     sanitized: &mut BufWriter<File>,
     capture_id: &str,
-    session_dir: &Path,
     automation_attestation: &mut Option<AutomationAttestation>,
 ) -> AuditResult<()> {
     if config.profile == BaselineProfile::Automation {
-        println!("Checking that the radio runs V1.03.AZM...");
-        let (mut radio, abi) = match qualify_automation_on_endpoint(&config.endpoint).await {
-            Ok(qualified) => qualified,
+        aprintln!("Checking that the radio runs V1.03.AZM...");
+        let (mut radio, abi) = match open_automation_on_endpoint(&config.endpoint).await {
+            Ok(opened) => opened,
             Err(error) => {
                 write_automation_attestation(
                     private,
@@ -946,7 +766,7 @@ async fn run_selected_profile(
                 Some(&evidence),
                 Some(&error.to_string()),
             );
-            drop(tokio::time::timeout(CLOSE_TIMEOUT, radio.disconnect()).await);
+            drop(radio.disconnect().await);
             evidence_result?;
             return Err(error);
         }
@@ -960,35 +780,28 @@ async fn run_selected_profile(
             Some(&evidence),
             None,
         ) {
-            drop(tokio::time::timeout(CLOSE_TIMEOUT, radio.disconnect()).await);
+            drop(radio.disconnect().await);
             return Err(error);
         }
         let mut transport = match radio.into_raw_protocol_session() {
             Ok(transport) => transport,
             Err(failure) => {
-                let (radio, error) = *failure;
-                drop(tokio::time::timeout(CLOSE_TIMEOUT, radio.disconnect()).await);
+                let (radio, error) = failure.into_parts();
+                drop(radio.disconnect().await);
                 return Err(error.into());
             }
         };
-        let result =
-            run_configured_audit(config, &mut transport, private, sanitized, session_dir).await;
-        let close = tokio::time::timeout(CLOSE_TIMEOUT, transport.disconnect())
-            .await
-            .map_or_else(
-                |_| Err(invalid_input("transport close timed out")),
-                |inner| inner.map_err(Into::into),
-            );
+        let result = run_baseline(&mut transport, private, sanitized, config.profile).await;
+        let close = transport.disconnect().await;
         result?;
-        return close;
+        return close.map_err(Into::into);
     }
 
     let mut transport = open_transport(&config.endpoint)?;
-    let result =
-        run_configured_audit(config, &mut transport, private, sanitized, session_dir).await;
-    let close = close_transport(&mut transport).await;
+    let result = run_baseline(&mut transport, private, sanitized, config.profile).await;
+    let close = transport.close().await;
     result?;
-    close
+    close.map_err(Into::into)
 }
 
 fn write_headers(
@@ -1028,7 +841,6 @@ fn session_start_record(
             "schema_version": 1,
             "privacy": privacy.as_str(),
             "capture_id": capture_id,
-            "mode": config.mode.as_str(),
             "profile": config.profile.as_str(),
             "fixed_cat_case_count": config.profile.case_count(),
             "automation_attestation_required": config.profile == BaselineProfile::Automation,
@@ -1070,8 +882,6 @@ fn write_capture_manifest(
 ) -> AuditResult<()> {
     let private_path = captures.session_dir.join("private.jsonl");
     let sanitized_path = captures.session_dir.join("sanitized.jsonl");
-    let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hardware_audit.rs");
-    let executable_path = std::env::current_exe()?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let manifest = json!({
         "type": "capture_manifest",
@@ -1092,30 +902,21 @@ fn write_capture_manifest(
             },
         },
         "allowlist": {
-            "risk": "R0",
             "profile": config.profile.as_str(),
             "case_count": config.profile.case_count(),
             "arbitrary_command_mode": false,
         },
         "automation_attestation": automation_attestation_manifest(config.profile, automation_attestation),
-        "static_re_target": {
-            "firmware_image_sha256": STATIC_RE_IMAGE_SHA256,
-            "basis": "pinned-offline-image-not-an-observed-radio-hash",
-        },
         "private_transcript": {
             "file": "private.jsonl",
             "bytes": std::fs::metadata(&private_path)?.len(),
-            "sha256": sha256_file(&private_path)?,
         },
         "sanitized_transcript": {
             "file": "sanitized.jsonl",
             "bytes": std::fs::metadata(&sanitized_path)?.len(),
-            "sha256": sha256_file(&sanitized_path)?,
         },
         "runner_provenance": {
-            "source_sha256": sha256_file(&source_path)?,
-            "executable_sha256": sha256_file(&executable_path)?,
-            "git_head": git_head(&source_path),
+            "git_head": git_head(Path::new(env!("CARGO_MANIFEST_DIR"))),
         },
     });
 
@@ -1134,7 +935,7 @@ fn automation_attestation_manifest(
         return json!({
             "required": false,
             "status": "not-applicable",
-            "qualifier": "Radio::qualify_automation",
+            "qualifier": "Radio::open_automation_session",
         });
     }
     attestation.map_or_else(
@@ -1142,7 +943,7 @@ fn automation_attestation_manifest(
             json!({
                 "required": true,
                 "status": "not-proved",
-                "qualifier": "Radio::qualify_automation",
+                "qualifier": "Radio::open_automation_session",
                 "automation_qualified": false,
                 "transport_reopened_before_raw_audit": false,
             })
@@ -1155,7 +956,7 @@ fn automation_attestation_manifest(
                 } else {
                     "qualified-reopen-not-proved"
                 },
-                "qualifier": "Radio::qualify_automation",
+                "qualifier": "Radio::open_automation_session",
                 "automation_qualified": true,
                 "transport_reopened_before_raw_audit": evidence.transport_reopened_before_raw_audit,
                 "abi": {
@@ -1169,31 +970,7 @@ fn automation_attestation_manifest(
     )
 }
 
-fn sha256_file(path: &Path) -> AuditResult<String> {
-    let output = std::process::Command::new("shasum")
-        .arg("-a")
-        .arg("256")
-        .arg("--")
-        .arg(path)
-        .output()?;
-    if !output.status.success() {
-        return Err(invalid_input(format!(
-            "shasum failed while hashing an audit artifact: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let digest = std::str::from_utf8(&output.stdout)?
-        .split_ascii_whitespace()
-        .next()
-        .ok_or_else(|| invalid_input("shasum returned no digest"))?;
-    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(invalid_input("shasum returned an invalid SHA-256 digest"));
-    }
-    Ok(digest.to_ascii_lowercase())
-}
-
-fn git_head(path: &Path) -> Option<String> {
-    let directory = path.parent()?;
+fn git_head(directory: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(directory)
@@ -1291,12 +1068,12 @@ fn preflight_observation_record(
     let (action_code, result_code, evidence_basis, assertions) = if machine_checked {
         let mut assertions = vec![
             "exact identity must pass before non-identity reads",
-            "CAT containment must pass before the remaining read allowlist",
+            "the settings against transmissions must be right before the remaining reads",
             "the runner exposes no arbitrary-command mode",
         ];
         if profile == BaselineProfile::Automation {
             assertions.extend([
-                "Radio::qualify_automation must exact-attest V1.03.AZM before raw probing",
+                "Radio::open_automation_session must exact-attest V1.03.AZM before raw probing",
                 "the qualified transport must close and a fresh transport must open before the 59-case CAT audit",
             ]);
         }
@@ -1415,7 +1192,7 @@ fn automation_attestation_record(
             "fixed_cat_case_count": BaselineProfile::Automation.case_count(),
             "action_code": "qualify-automation",
             "result_code": result_code,
-            "evidence_basis": "Radio::qualify_automation",
+            "evidence_basis": "Radio::open_automation_session",
             "automation_qualified": automation_qualified,
             "transport_reopened_before_raw_audit": transport_reopened,
             "abi": abi,
@@ -1428,12 +1205,12 @@ fn automation_attestation_record(
 
 async fn run_baseline<T: Transport>(
     transport: &mut T,
-    codec: &mut Codec,
     private: &mut BufWriter<File>,
     sanitized: &mut BufWriter<File>,
     profile: BaselineProfile,
 ) -> AuditResult<()> {
-    println!("Running raw read-only preflight...");
+    let codec = &mut Codec::new();
+    aprintln!("Reading the model, the firmware and the settings against transmissions...");
     let identity = run_specs(transport, codec, private, sanitized, 0, IDENTITY_READS).await?;
     validate_identity(&identity, profile)?;
     let (ai_spec, remaining_preflight) = BASELINE_PREFLIGHT
@@ -1461,9 +1238,9 @@ async fn run_baseline<T: Transport>(
         )
         .await?,
     );
-    validate_cat_containment(&preflight)?;
+    validate_quiet_settings(&preflight)?;
 
-    println!("CAT containment subset passed; running the remaining read-only allowlist...");
+    aprintln!("They are right. Reading the rest...");
     let summary = run_specs_collect_all(
         transport,
         codec,
@@ -1473,279 +1250,18 @@ async fn run_baseline<T: Transport>(
         baseline_rest_specs(profile),
     )
     .await?;
-    println!(
-        "Remaining allowlist summary: {} pass, {} inconclusive, {} fail.",
-        summary.passed, summary.inconclusive, summary.failed
+    aprintln!(
+        "The rest: {} pass, {} inconclusive, {} fail.",
+        summary.passed,
+        summary.inconclusive,
+        summary.failed
     );
     if summary.is_all_pass() {
         Ok(())
     } else {
         Err(invalid_input(format!(
-            "read-only baseline completed every remaining case but was not all-pass: {} \
-             inconclusive, {} fail",
+            "all commands were sent, but {} replies are inconclusive and {} are wrong",
             summary.inconclusive, summary.failed
-        )))
-    }
-}
-
-async fn run_make_safe<T: Transport>(
-    transport: &mut T,
-    codec: &mut Codec,
-    private: &mut BufWriter<File>,
-    sanitized: &mut BufWriter<File>,
-    session_dir: &Path,
-) -> AuditResult<()> {
-    let mut sequence = 0;
-    println!("Verifying exact radio identity before containment...");
-    let identity = run_specs_interruptible(
-        transport,
-        codec,
-        private,
-        sanitized,
-        sequence,
-        IDENTITY_READS,
-    )
-    .await?;
-    sequence += IDENTITY_READS.len();
-    validate_identity(&identity, BaselineProfile::StockDefault)?;
-
-    println!("Capturing original safety state...");
-    let original =
-        run_specs_interruptible(transport, codec, private, sanitized, sequence, SAFETY_READS)
-            .await?;
-    sequence += SAFETY_READS.len();
-    validate_safety_read_grammar(&original)?;
-
-    let mut journal = ContainmentJournal::create(session_dir, &original)?;
-    println!("Applying journaled containment one setting at a time...");
-    let apply_result = apply_containment(
-        transport,
-        codec,
-        private,
-        sanitized,
-        &mut journal,
-        &mut sequence,
-    )
-    .await;
-
-    if let Err(primary) = apply_result {
-        let recovery_start = journal.append(
-            "recovery-start",
-            &json!({"reason": "interrupted-or-step-failed"}),
-        );
-        let recovery = recover_containment(
-            transport,
-            codec,
-            private,
-            sanitized,
-            &mut journal,
-            &mut sequence,
-        )
-        .await;
-        match (recovery_start, recovery) {
-            (Ok(()), Ok(())) => {
-                journal.append("recovered", &json!({"contained": true}))?;
-                return Err(invalid_input(format!(
-                    "containment encountered an error but recovery verified every safe target: \
-                     {primary}"
-                )));
-            }
-            (journal_result, recovery_result) => {
-                let journal_status = if journal_result.is_ok() {
-                    "recorded"
-                } else {
-                    "failed"
-                };
-                let recovery_status = if recovery_result.is_ok() {
-                    "verified"
-                } else {
-                    "failed"
-                };
-                return Err(invalid_input(format!(
-                    "containment is unresolved (journal={journal_status}, \
-                     recovery={recovery_status}); use the radio UI immediately and inspect the \
-                     private containment journal"
-                )));
-            }
-        }
-    }
-
-    println!("Running final CAT containment readback...");
-    let verified =
-        run_specs_interruptible(transport, codec, private, sanitized, sequence, SAFETY_READS)
-            .await?;
-    validate_cat_containment(&verified)?;
-    journal.append("complete", &json!({"contained": true}))?;
-    Ok(())
-}
-
-async fn run_specs_interruptible<T: Transport>(
-    transport: &mut T,
-    codec: &mut Codec,
-    private: &mut BufWriter<File>,
-    sanitized: &mut BufWriter<File>,
-    sequence_base: usize,
-    specs: &[CommandSpec],
-) -> AuditResult<Vec<(String, Vec<u8>)>> {
-    run_specs(transport, codec, private, sanitized, sequence_base, specs).await
-}
-
-async fn apply_containment<T: Transport>(
-    transport: &mut T,
-    codec: &mut Codec,
-    private: &mut BufWriter<File>,
-    sanitized: &mut BufWriter<File>,
-    journal: &mut ContainmentJournal,
-    sequence: &mut usize,
-) -> AuditResult<()> {
-    for target in CONTAINMENT_TARGETS {
-        let write_sequence = *sequence;
-        *sequence = sequence.saturating_add(1);
-        journal.append(
-            "write-intent",
-            &json!({
-                "target": target.name,
-                "tx_hex": hex(target.write.wire),
-                "sequence": write_sequence,
-            }),
-        )?;
-        let written = run_specs_interruptible(
-            transport,
-            codec,
-            private,
-            sanitized,
-            write_sequence,
-            std::slice::from_ref(&target.write),
-        )
-        .await?;
-        expect_response(
-            &written,
-            command_text(target.write.wire)?.as_str(),
-            target.expected,
-        )?;
-        journal.append(
-            "write-acknowledged",
-            &json!({"target": target.name, "response_hex": hex_with_cr(target.expected)}),
-        )?;
-
-        let read_sequence = *sequence;
-        *sequence = sequence.saturating_add(1);
-        let readback = run_specs_interruptible(
-            transport,
-            codec,
-            private,
-            sanitized,
-            read_sequence,
-            std::slice::from_ref(&target.read),
-        )
-        .await?;
-        expect_response(
-            &readback,
-            command_text(target.read.wire)?.as_str(),
-            target.expected,
-        )?;
-        journal.append(
-            "target-verified",
-            &json!({"target": target.name, "response_hex": hex_with_cr(target.expected)}),
-        )?;
-    }
-    Ok(())
-}
-
-async fn recover_containment<T: Transport>(
-    transport: &mut T,
-    codec: &mut Codec,
-    private: &mut BufWriter<File>,
-    sanitized: &mut BufWriter<File>,
-    journal: &mut ContainmentJournal,
-    sequence: &mut usize,
-) -> AuditResult<()> {
-    let mut failed = Vec::new();
-    let mut evidence_failures = 0_u64;
-    for target in CONTAINMENT_TARGETS {
-        let write_sequence = *sequence;
-        *sequence = sequence.saturating_add(1);
-        if journal
-            .append(
-                "recovery-write-intent",
-                &json!({
-                    "target": target.name,
-                    "tx_hex": hex(target.write.wire),
-                    "sequence": write_sequence,
-                }),
-            )
-            .is_err()
-        {
-            evidence_failures = evidence_failures.saturating_add(1);
-        }
-        let write_ok = run_specs(
-            transport,
-            codec,
-            private,
-            sanitized,
-            write_sequence,
-            std::slice::from_ref(&target.write),
-        )
-        .await
-        .map_or_else(
-            |_| {
-                evidence_failures = evidence_failures.saturating_add(1);
-                false
-            },
-            |observed| {
-                command_text(target.write.wire).is_ok_and(|command| {
-                    expect_response(&observed, &command, target.expected).is_ok()
-                })
-            },
-        );
-
-        let read_sequence = *sequence;
-        *sequence = sequence.saturating_add(1);
-        let read_ok = run_specs(
-            transport,
-            codec,
-            private,
-            sanitized,
-            read_sequence,
-            std::slice::from_ref(&target.read),
-        )
-        .await
-        .map_or_else(
-            |_| {
-                evidence_failures = evidence_failures.saturating_add(1);
-                false
-            },
-            |observed| {
-                command_text(target.read.wire).is_ok_and(|command| {
-                    expect_response(&observed, &command, target.expected).is_ok()
-                })
-            },
-        );
-        if journal
-            .append(
-                "recovery-target-result",
-                &json!({
-                    "target": target.name,
-                    "write_ok": write_ok,
-                    "readback_ok": read_ok,
-                }),
-            )
-            .is_err()
-        {
-            evidence_failures = evidence_failures.saturating_add(1);
-        }
-        if !(write_ok && read_ok) {
-            failed.push(target.name);
-        }
-    }
-
-    if failed.is_empty() && evidence_failures == 0 {
-        Ok(())
-    } else {
-        Err(invalid_input(format!(
-            "containment recovery incomplete: failed targets [{}], record failures \
-             {evidence_failures}",
-            failed.join(", ")
         )))
     }
 }
@@ -1778,7 +1294,7 @@ async fn run_specs<T: Transport>(
                 |response| String::from_utf8_lossy(response).into_owned(),
             )
         };
-        println!("  {command:<10} -> {printable}");
+        aprintln!("  {command:<10} -> {printable}");
         if status != CaseStatus::Pass {
             return Err(case_error(&command, &exchange, status, reason));
         }
@@ -1786,7 +1302,7 @@ async fn run_specs<T: Transport>(
             .response()
             .ok_or_else(|| invalid_input("passing case has no response"))?;
         observed.push((command, response.to_vec()));
-        intercommand_pause().await?;
+        tokio::time::sleep(COMMAND_PAUSE).await;
     }
     Ok(observed)
 }
@@ -1825,12 +1341,12 @@ where
                 |response| String::from_utf8_lossy(response).into_owned(),
             )
         };
-        println!("  {command:<10} -> {printable} [{}]", status.as_str());
+        aprintln!("  {command:<10} -> {printable} [{}]", status.as_str());
 
         if matches!(exchange.terminal, ExchangeTerminal::Failure { .. }) {
             return Err(case_error(&command, &exchange, status, reason));
         }
-        intercommand_pause().await?;
+        tokio::time::sleep(COMMAND_PAUSE).await;
     }
     Ok(summary)
 }
@@ -1860,20 +1376,6 @@ fn case_error(command: &str, exchange: &Exchange, status: CaseStatus, reason: &s
         "{command} ended {} ({reason}){detail}",
         status.as_str()
     ))
-}
-
-async fn intercommand_pause() -> AuditResult<()> {
-    tokio::select! {
-        biased;
-        interrupt = tokio::signal::ctrl_c() => {
-            interrupt?;
-            Err(Box::new(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "operator interrupted between CAT cases",
-            )))
-        }
-        () = tokio::time::sleep(Duration::from_millis(10)) => Ok(()),
-    }
 }
 
 async fn exchange<T: Transport>(
@@ -1908,21 +1410,7 @@ async fn exchange<T: Transport>(
     }
     codec.clear();
 
-    let write_result = tokio::select! {
-        biased;
-        interrupt = tokio::signal::ctrl_c() => {
-            return exchange_before_response(
-                drain,
-                "operator-interrupt",
-                interrupt.map_or_else(
-                    |error| format!("Ctrl-C monitor failed before CAT write: {error}"),
-                    |()| "operator interrupted before CAT write".to_owned(),
-                ),
-            );
-        }
-        result = tokio::time::timeout(RESPONSE_TIMEOUT, transport.write(spec.wire)) => result,
-    };
-    match write_result {
+    match tokio::time::timeout(RESPONSE_TIMEOUT, transport.write(spec.wire)).await {
         Err(_) => {
             return exchange_before_response(
                 drain,
@@ -1984,20 +1472,7 @@ async fn await_response<T: Transport>(
 ) -> ExchangeTerminal {
     let mut buffer = [0u8; 4096];
     loop {
-        let read_result = tokio::select! {
-            biased;
-            interrupt = tokio::signal::ctrl_c() => {
-                return ExchangeTerminal::Failure {
-                    code: "operator-interrupt",
-                    detail: interrupt.map_or_else(
-                        |error| format!("Ctrl-C monitor failed during CAT read: {error}"),
-                        |()| "operator interrupted while awaiting the CAT response".to_owned(),
-                    ),
-                };
-            }
-            result = transport.read(&mut buffer) => result,
-        };
-        let count = match read_result {
+        let count = match transport.read(&mut buffer).await {
             Ok(count) => count,
             Err(error) => {
                 return ExchangeTerminal::Failure {
@@ -2070,21 +1545,7 @@ async fn drain_stale<T: Transport>(transport: &mut T, codec: &mut Codec) -> Drai
             break;
         };
         let wait = DRAIN_WINDOW.min(remaining);
-        let read_result = tokio::select! {
-            biased;
-            interrupt = tokio::signal::ctrl_c() => {
-                failure = Some((
-                    "operator-interrupt",
-                    interrupt.map_or_else(
-                        |error| format!("Ctrl-C monitor failed during stale-input drain: {error}"),
-                        |()| "operator interrupted during stale-input drain".to_owned(),
-                    ),
-                ));
-                break;
-            }
-            result = tokio::time::timeout(wait, transport.read(&mut buffer)) => result,
-        };
-        match read_result {
+        match tokio::time::timeout(wait, transport.read(&mut buffer)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(count)) => {
                 let Some(chunk) = buffer.get(..count) else {
@@ -2157,10 +1618,8 @@ fn write_attempt(
         "timestamp_unix_ms": timestamp,
         "sequence": sequence,
         "probe_id": spec.probe_id,
-        "risk": if spec.state_change { "R1" } else { "R0" },
         "command": command,
         "tx_hex": hex(spec.wire),
-        "state_change": spec.state_change,
         "durability": "flushed-before-io",
     });
     write_json_line(private, &record)?;
@@ -2216,7 +1675,6 @@ fn write_exchange(
             "timestamp_unix_ms": timestamp,
             "sequence": sequence,
             "probe_id": spec.probe_id,
-            "risk": if spec.state_change { "R1" } else { "R0" },
             "command": command,
             "tx_hex": hex(spec.wire),
             "drained_hex": hex(&exchange.drained),
@@ -2239,7 +1697,6 @@ fn write_exchange(
             "timestamp_unix_ms": timestamp,
             "sequence": sequence,
             "probe_id": spec.probe_id,
-            "risk": if spec.state_change { "R1" } else { "R0" },
             "command": command,
             "tx_hex": hex(spec.wire),
             "drained_bytes": exchange.drained.len(),
@@ -2280,13 +1737,11 @@ fn write_case_result(
         "timestamp_unix_ms": timestamp,
         "sequence": sequence,
         "probe_id": spec.probe_id,
-        "risk": if spec.state_change { "R1" } else { "R0" },
         "command": command,
         "status": status.as_str(),
         "reason_code": reason,
         "oracle": "raw-cat-bytes-and-strict-response-grammar",
         "claim_scope": "wire-response-shape",
-        "restore_result": if spec.state_change { "not-recorded-here" } else { "not-needed-read-only" },
     });
     write_json_line(private, &record)?;
     write_json_line(sanitized, &record)?;
@@ -2460,7 +1915,7 @@ fn validate_response_grammar(command: &str, response: &[u8]) -> bool {
         "TY" => validate_ty_shape(response),
         "AE" => validate_ae(response),
         "AI" => decimal_field(response, b"AI ", 1, 0, 1),
-        "TN" => ranged_csv(response, b"TN ", &[(0, 3), (0, 1)]),
+        "TN" => ranged_csv(response, b"TN ", &[(0, 2), (0, 1)]),
         "PT" => decimal_field(response, b"PT ", 1, 0, 3),
         "CS" => validate_callsign(response),
         "VX" => decimal_field(response, b"VX ", 1, 0, 1),
@@ -2520,11 +1975,6 @@ fn validate_response_grammar(command: &str, response: &[u8]) -> bool {
         "DS" => decimal_field(response, b"DS ", 1, 1, 6),
         "RT" => response == b"RT ------------" || validate_rt(response),
         "GW" => decimal_field(response, b"GW ", 1, 0, 1),
-        "TN 0,0" => response == b"TN 0,0",
-        "PT 0" => response == b"PT 0",
-        "VX 0" => response == b"VX 0",
-        "IO 0" => response == b"IO 0",
-        "AI 0" => response == b"AI 0",
         _ => false,
     }
 }
@@ -2715,26 +2165,8 @@ fn validate_identity(observed: &[(String, Vec<u8>)], profile: BaselineProfile) -
     expect_response(observed, "TY", EXPECTED_TY)
 }
 
-fn validate_safety_read_grammar(observed: &[(String, Vec<u8>)]) -> AuditResult<()> {
-    let ai = response_for(observed, "AI")?;
-    let tn = response_for(observed, "TN")?;
-    let pt = response_for(observed, "PT")?;
-    let vx = response_for(observed, "VX")?;
-    let io = response_for(observed, "IO")?;
-    if !matches!(ai, [b'A', b'I', b' ', b'0' | b'1'])
-        || !matches!(tn, [b'T', b'N', b' ', b'0'..=b'9', b',', b'0'..=b'9'])
-        || !matches!(pt, [b'P', b'T', b' ', b'0'..=b'3'])
-        || !matches!(vx, [b'V', b'X', b' ', b'0' | b'1'])
-        || !matches!(io, [b'I', b'O', b' ', b'0'..=b'2'])
-    {
-        return Err(invalid_input(
-            "one or more containment pre-read responses failed strict grammar",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_cat_containment(observed: &[(String, Vec<u8>)]) -> AuditResult<()> {
+/// Checks that nothing in the radio transmits or reports by itself.
+fn validate_quiet_settings(observed: &[(String, Vec<u8>)]) -> AuditResult<()> {
     let exact = [
         ("AI", b"AI 0".as_slice()),
         ("PT", b"PT 0".as_slice()),
@@ -2756,8 +2188,7 @@ fn validate_cat_containment(observed: &[(String, Vec<u8>)]) -> AuditResult<()> {
         Ok(())
     } else {
         Err(invalid_input(format!(
-            "CAT containment subset failed: {}; the physical safety checklist remains \
-             independently required",
+            "AI, TN, PT, VX and IO must be 0 on the radio, but it answered {}",
             mismatches.join(", ")
         )))
     }
@@ -2825,27 +2256,6 @@ fn read_confirmation_line() -> AuditResult<String> {
         .ok_or_else(|| invalid_input("confirmation must end with Enter"))
 }
 
-fn confirm_make_safe(endpoint: &Endpoint) -> AuditResult<()> {
-    use std::io::IsTerminal;
-
-    if !io::stdin().is_terminal() {
-        return Err(invalid_input(
-            "make-safe confirmation requires an interactive terminal",
-        ));
-    }
-    let required = format!("MAKE SAFE {}", endpoint.value());
-    println!("This will leave TNC Off, PT Manual, VOX Off, IO AF, and AI Off.");
-    println!("Type exactly: {required}");
-    io::stdout().flush()?;
-    let entered = read_confirmation_line()?;
-    if entered != required {
-        return Err(invalid_input(
-            "confirmation did not match; no port was opened",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2861,13 +2271,12 @@ mod tests {
 
     #[test]
     fn cli_requires_exactly_one_endpoint() -> TestResult {
-        let Err(missing) = test_config(&["baseline", "--capture-root", "/tmp/audit"]) else {
+        let Err(missing) = test_config(&["--capture-root", "/tmp/audit"]) else {
             return Err(invalid_input("an endpoint is required"));
         };
         assert!(missing.to_string().contains("exactly one"));
 
         let Err(both) = test_config(&[
-            "baseline",
             "--port",
             "/dev/cu.usbmodem101",
             "--bluetooth",
@@ -2882,9 +2291,27 @@ mod tests {
     }
 
     #[test]
+    fn cli_explains_itself_and_refuses_other_words() -> TestResult {
+        let Err(empty) = test_config(&[]) else {
+            return Err(invalid_input("an empty command line was accepted"));
+        };
+        assert!(empty.to_string().starts_with("usage: "), "{empty}");
+        let Err(other) = test_config(&[
+            "write",
+            "--port",
+            "/dev/cu.usbmodem101",
+            "--capture-root",
+            "/tmp/audit",
+        ]) else {
+            return Err(invalid_input("an unknown word was accepted"));
+        };
+        assert_eq!(other.to_string(), "unknown argument: write");
+        Ok(())
+    }
+
+    #[test]
     fn cli_preserves_interactive_usb_baseline() -> TestResult {
         let config = test_config(&[
-            "baseline",
             "--port",
             "/dev/cu.usbmodem101",
             "--capture-root",
@@ -2894,7 +2321,6 @@ mod tests {
             config.endpoint,
             Endpoint::Usb("/dev/cu.usbmodem101".to_owned())
         );
-        assert_eq!(config.mode, Mode::Baseline);
         assert_eq!(config.profile, BaselineProfile::StockDefault);
         assert!(!config.machine_checked_read_only);
         Ok(())
@@ -2910,16 +2336,14 @@ mod tests {
             "/tmp/audit",
         ])?;
         assert_eq!(config.endpoint, Endpoint::Bluetooth("TH-D75".to_owned()));
-        assert_eq!(config.mode, Mode::Baseline);
         assert_eq!(config.profile, BaselineProfile::StockDefault);
         assert!(config.machine_checked_read_only);
         Ok(())
     }
 
     #[test]
-    fn automation_profile_requires_explicit_machine_checked_baseline() -> TestResult {
+    fn automation_profile_requires_explicit_machine_checking() -> TestResult {
         let config = test_config(&[
-            "baseline",
             "--automation",
             "--bluetooth",
             "TH-D75",
@@ -2928,12 +2352,10 @@ mod tests {
             "/tmp/audit",
         ])?;
         assert_eq!(config.profile, BaselineProfile::Automation);
-        assert_eq!(config.mode, Mode::Baseline);
         assert!(config.machine_checked_read_only);
         assert_eq!(config.profile.case_count(), 59);
 
         let Err(interactive) = test_config(&[
-            "baseline",
             "--automation",
             "--bluetooth",
             "TH-D75",
@@ -2949,47 +2371,12 @@ mod tests {
                 .to_string()
                 .contains("requires --machine-checked-read-only")
         );
-
-        let Err(write_capable) = test_config(&[
-            "make-safe",
-            "--automation",
-            "--bluetooth",
-            "TH-D75",
-            "--capture-root",
-            "/tmp/audit",
-        ]) else {
-            return Err(invalid_input(
-                "V1.03.AZM unexpectedly enabled a write-capable mode",
-            ));
-        };
-        assert!(write_capable.to_string().contains("read-only baseline"));
-        Ok(())
-    }
-
-    #[test]
-    fn machine_checked_mode_cannot_enable_make_safe() -> TestResult {
-        let Err(error) = test_config(&[
-            "make-safe",
-            "--bluetooth",
-            "TH-D75",
-            "--machine-checked-read-only",
-            "--capture-root",
-            "/tmp/audit",
-        ]) else {
-            return Err(invalid_input("machine checking is read-only"));
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("only for the read-only baseline")
-        );
         Ok(())
     }
 
     #[test]
     fn evidence_names_transport_and_redacts_endpoint() -> TestResult {
         let config = test_config(&[
-            "baseline",
             "--bluetooth",
             "TH-D75",
             "--machine-checked-read-only",
@@ -3044,17 +2431,12 @@ mod tests {
             .iter()
             .chain(BASELINE_PREFLIGHT)
             .chain(BASELINE_REST)
-            .chain(SAFETY_READS)
         {
             let _command = command_text(spec.wire)?;
             assert!(
                 spec.wire.len() >= 3,
                 "every CAT frame needs a two-byte mnemonic and CR"
             );
-        }
-        for target in CONTAINMENT_TARGETS {
-            let _write = command_text(target.write.wire)?;
-            let _read = command_text(target.read.wire)?;
         }
         Ok(())
     }
@@ -3115,13 +2497,11 @@ mod tests {
         assert_eq!(removed, vec![b"GM\r".as_slice(), b"GW\r".as_slice()]);
         assert!(!automation_wires.contains(b"GM\r".as_slice()));
         assert!(!automation_wires.contains(b"GW\r".as_slice()));
-        assert!(automation.iter().all(|spec| !spec.state_change));
     }
 
     #[test]
     fn automation_evidence_records_profile_attestation_reopen_and_case_count() -> TestResult {
         let config = test_config(&[
-            "baseline",
             "--automation",
             "--bluetooth",
             "TH-D75",
@@ -3217,7 +2597,7 @@ mod tests {
             ("VX".to_owned(), b"VX 0".to_vec()),
             ("IO".to_owned(), b"IO 0".to_vec()),
         ];
-        assert!(validate_cat_containment(&observed).is_err());
+        assert!(validate_quiet_settings(&observed).is_err());
     }
 
     #[test]
@@ -3233,6 +2613,8 @@ mod tests {
         assert!(validate_ty_shape(b"TY E,A"));
         assert!(!validate_ty_shape(b"TY X,2"));
         assert!(!validate_ty_shape(b"TY K,a"));
+        assert!(validate_response_grammar("TN", b"TN 2,1"));
+        assert!(!validate_response_grammar("TN", b"TN 3,1"));
         assert!(!validate_response_grammar("BL", b"BL 6"));
         assert!(!validate_response_grammar("VD", b"VD 7"));
         assert!(!validate_response_grammar("SF 1", b"SF 1,C"));
@@ -3342,6 +2724,39 @@ mod tests {
         .await;
         assert_eq!(result.terminal_code(), "framing-overflow");
         transport.assert_complete();
+    }
+
+    #[tokio::test]
+    async fn after_a_signal_the_records_get_their_end_and_the_manifest() -> TestResult {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "kenwood-hardware-audit-signal-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root)?;
+        let mut captures = create_capture_files(&root)?;
+        let mut config = test_config(&["--port", "/no/port", "--capture-root", "/"])?;
+        config.capture_root.clone_from(&root);
+
+        let signal = std::future::ready(Signal::Terminate);
+        let Err(error) = record_audit(&config, &mut captures, signal).await else {
+            return Err(invalid_input("the audit did not stop"));
+        };
+        assert_eq!(
+            error.to_string(),
+            "the program was stopped (signal termination)"
+        );
+        for name in ["private.jsonl", "sanitized.jsonl"] {
+            let text = std::fs::read_to_string(captures.session_dir.join(name))?;
+            let end: Value = serde_json::from_str(text.lines().last().unwrap_or_default())?;
+            assert_eq!(end.get("type"), Some(&json!("session_end")), "{name}");
+            assert_eq!(end.get("status"), Some(&json!("aborted")), "{name}");
+        }
+        let manifest = std::fs::read(captures.session_dir.join("manifest.json"))?;
+        let manifest: Value = serde_json::from_slice(&manifest)?;
+        assert_eq!(manifest.get("session_status"), Some(&json!("aborted")));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -3466,7 +2881,6 @@ mod tests {
             .mode()
             & 0o777;
         let config = test_config(&[
-            "baseline",
             "--port",
             "/dev/cu.usbmodem101",
             "--capture-root",
@@ -3511,10 +2925,9 @@ mod tests {
         assert_eq!(
             manifest
                 .get("private_transcript")
-                .and_then(|value| value.get("sha256"))
-                .and_then(Value::as_str)
-                .map(str::len),
-            Some(64)
+                .and_then(|value| value.get("bytes"))
+                .and_then(Value::as_u64),
+            Some(0)
         );
         drop(captures);
         std::fs::remove_dir_all(root)?;

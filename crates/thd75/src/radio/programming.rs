@@ -2,14 +2,16 @@
 //! settings.
 //!
 //! The memory has 500,480 bytes, in 1,955 pages of 256 bytes.
-//! [`MemoryImage`](crate::memory::MemoryImage) knows what they mean.
+//! [`MemoryImage`] knows what they mean.
 //!
 //! | Task | Method |
 //! | --- | --- |
-//! | Save or restore everything | [`Radio::read_configuration`], [`Radio::write_configuration`] |
-//! | Read some pages | [`Radio::read_sparse_memory_pages`] |
+//! | Save or restore everything | [`Radio::read_memory_image`], [`Radio::write_memory_image`] |
+//! | Read the channels | [`Radio::read_channels`], [`Radio::read_special_channels`] |
+//! | Read some pages | [`Radio::read_memory_pages`] |
 //! | Change some pages | [`Radio::modify_memory_pages`] |
 //! | Change pages only if they are as expected | [`Radio::compare_exchange_memory_pages`] |
+//! | The same, with a way back after an interruption | [`Radio::compare_exchange_memory_pages_journaled`] |
 //! | Several steps in one session | [`Radio::enter_mcp`] |
 //!
 //! For menu settings by their name see [`menu`](super::menu).
@@ -23,35 +25,39 @@
 //! return.
 //!
 //! - The whole memory takes about 55 seconds over USB. Over Bluetooth it takes
-//!   about 9 minutes; this is calculated, not measured.
+//!   about 9 minutes; this is calculated, not measured. A method with
+//!   `with_progress` in its name calls a function of yours after each page.
 //! - Each step, such as one page, has the time limit of [`Radio::set_timeout`],
 //!   or 120 seconds if the whole memory is read or written. A session has no
 //!   limit.
-//! - Each page that is written is read back and compared, except by the methods
-//!   with `unverified` in their name.
+//! - Each page that is written is read back and compared.
 //! - The last two pages, 1953 and 1954, hold the factory calibration. They can
 //!   be read, but this library never writes them.
 //! - Over Bluetooth, nothing is written that would switch Bluetooth off (Menu
 //!   930).
 //! - After a change, the methods with `detached` in their name do not connect
 //!   again. They are for settings that make the radio restart into another
-//!   mode.
+//!   mode. CAT commands are refused until a new connection works.
 //! - If a future is dropped during a session, CAT commands return
 //!   [`Error::McpInterrupted`] until [`Radio::recover_from_interrupted_mcp`]
-//!   succeeds.
+//!   succeeds. In the middle of a page it cannot succeed. [`McpStop`] ends a
+//!   session between two pages instead.
 //!
 //! # Errors of a session
 //!
 //! | Error | Meaning |
 //! | --- | --- |
-//! | [`McpUnsupportedSchemaTarget`](Error::McpUnsupportedSchemaTarget) | Only from a method that can write: the radio or its firmware has a memory layout that this crate does not know. It did not enter programming mode. |
+//! | [`MemoryLayoutUnknown`](Error::MemoryLayoutUnknown) | From a method that can write, and from those that read channels: the firmware has a memory layout that this crate does not know. The radio did not enter programming mode. |
+//! | [`McpRefused`](Error::McpRefused) | The radio refused programming mode. CAT commands still work. |
+//! | [`McpEndedEarly`](Error::McpEndedEarly) | [`McpStop::request`] was called. The session did not begin, or it ended after a complete page. CAT commands work. |
 //! | [`McpTimeout`](Error::McpTimeout) | The radio did not answer in time. The error names the step and how many bytes arrived. |
 //! | [`McpVerifyMismatch`](Error::McpVerifyMismatch) | After the write, a page has other bytes. |
-//! | [`McpWriteNotAcknowledged`](Error::McpWriteNotAcknowledged), [`McpPageReadNotAcknowledged`](Error::McpPageReadNotAcknowledged), [`McpExitNotAcknowledged`](Error::McpExitNotAcknowledged) | The radio did not confirm a step. |
+//! | [`McpWriteNotAcknowledged`](Error::McpWriteNotAcknowledged), [`McpPageReadNotAcknowledged`](Error::McpPageReadNotAcknowledged) | The radio did not confirm a page. |
+//! | [`McpExitNotAcknowledged`](Error::McpExitNotAcknowledged) | The radio did not confirm the end of the session, but answers CAT commands again. |
 //! | [`McpPageMismatch`](Error::McpPageMismatch) | The radio sent another page than the requested one, twice. |
 //! | [`BluetoothControlActive`](Error::BluetoothControlActive) | The write would switch Bluetooth off, which this connection uses. The page was not written. |
-//! | [`McpWireBoundaryUnproved`](Error::McpWireBoundaryUnproved) | A step stopped half-way, and the connection is closed. Switch the radio off and on, and connect with a new [`Radio`]. |
-//! | [`McpCleanupNotProved`](Error::McpCleanupNotProved) | The session did not end with a radio that answers CAT commands. The error holds the reason. |
+//! | [`McpStoppedMidExchange`](Error::McpStoppedMidExchange) | A step stopped half-way, and the connection is closed. Switch the radio off and on, and connect with a new [`Radio`]. |
+//! | [`NoCatAfterMcp`](Error::NoCatAfterMcp) | The radio does not answer CAT commands after the session. The error holds the reason. If the display shows `PROG MCP`, switch the radio off and on, then call [`Radio::recover_cat`]. |
 //! | [`McpOperationAndCleanupFailed`](Error::McpOperationAndCleanupFailed) | The session and its end failed. The error holds both reasons. |
 //! | [`McpWriteProgress`](Error::McpWriteProgress) | The error came after a write had started. [`Error::mcp_write_progress`] names the pages. |
 //!
@@ -59,20 +65,78 @@
 //! exchange was not completed, it does not start; see the
 //! [errors of a CAT command](Radio#errors-of-a-cat-command).
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use durable_file::LockedFile;
 
 use crate::error::{Error, McpTransfer, ProtocolError};
+use crate::memory::channel_plan::channel_pages;
+use crate::memory::{ChannelEntry, MemoryError, MemoryImage, SpecialChannel, SpecialChannelEntry};
 use crate::protocol::programming;
-use crate::types::{
-    ChannelDisplayName, RegularChannel, StoredChannelData, StoredChannelFlag, StoredChannelSlot,
-};
+use crate::recovery::{Action, Record, RecoveryError, RecoveryJournal, RecoveryKind};
+use crate::types::{ChannelDisplayName, RegularChannel};
 use kenwood_transport::{Transport, TransportError};
 
-use super::{McpPhase, McpWireBoundary, Radio, mcp_offsets};
+use super::{CatState, LinkState, McpPhase, McpWireBoundary, Radio, read_some};
 
 pub use crate::protocol::programming::{McpPage, WritableMcpPage};
+
+/// Asks the sessions of a [`Radio`] to end early, from any thread.
+///
+/// The session ends after the page that is being transferred, and CAT works
+/// again when its method returns. Use it to stop a program or a long transfer:
+/// if a future is dropped instead, the radio usually has to be switched off and
+/// on.
+///
+/// All clones stand for one request, which cannot be taken back. Give one of
+/// them to [`Radio::set_mcp_stop`].
+///
+/// # Examples
+///
+/// Ctrl-C ends a backup in order:
+///
+/// ```no_run
+/// use kenwood_thd75::memory::MemoryImage;
+/// use kenwood_thd75::radio::programming::McpStop;
+/// use kenwood_thd75::{Error, Radio};
+/// use kenwood_transport::Transport;
+///
+/// async fn backup(radio: &mut Radio<impl Transport>) -> Result<Option<MemoryImage>, Error> {
+///     let stop = McpStop::default();
+///     radio.set_mcp_stop(stop.clone());
+///     let ctrl_c = tokio::spawn(async move {
+///         if tokio::signal::ctrl_c().await.is_ok() {
+///             stop.request();
+///         }
+///     });
+///     let result = radio.read_memory_image().await;
+///     ctrl_c.abort();
+///     match result {
+///         Ok(image) => Ok(Some(image)),
+///         Err(Error::McpEndedEarly) => Ok(None),
+///         Err(error) => Err(error),
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct McpStop(Arc<AtomicBool>);
+
+impl McpStop {
+    /// Ends the session after the page that is being read, or written and read
+    /// back. No other session begins.
+    pub fn request(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Returns whether [`request`](Self::request) was called.
+    #[must_use]
+    pub fn is_requested(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 /// Which pages a failed write has reached, see [`Error::mcp_write_progress`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -107,12 +171,45 @@ impl McpWriteProgress {
     }
 }
 
+/// Says in a message how far a write got.
+pub(crate) fn changed_pages(
+    possibly_written: &[WritableMcpPage],
+    verified: &[WritableMcpPage],
+) -> String {
+    if possibly_written.is_empty() {
+        return "nothing was written".to_owned();
+    }
+    format!(
+        "memory pages that may have changed: {} (read back: {})",
+        page_list(possibly_written),
+        page_list(verified)
+    )
+}
+
+/// Names up to 8 pages. Of more pages, it only says how many they are.
+fn page_list(pages: &[WritableMcpPage]) -> String {
+    match pages.len() {
+        0 => "none".to_owned(),
+        1..=8 => pages
+            .iter()
+            .map(|page| format!("0x{page:04X}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        count => count.to_string(),
+    }
+}
+
 /// The speed for the whole session. A radio crashed at 57600 baud.
 const PROGRAMMING_BAUD: NonZeroU32 = NonZeroU32::new(9600).unwrap();
 
 /// Pause between the reply to the entry command and the first command after it.
 /// How much of it the radio needs is unknown.
 const MCP_ENTRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long nothing may follow an `N` or `?` that came instead of `0M`. It can
+/// also answer an earlier command, and then the radio enters the mode after
+/// all.
+const MCP_REFUSAL_SILENCE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Pause before the reconnect. With the 2 seconds in
 /// `settle_after_programming_exit` it makes up the 5 seconds that a USB port
@@ -125,8 +222,13 @@ const MCP_EXIT_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// Time limit for each of the two bytes that confirm a page after a read.
 const MCP_PAGE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Number of pages with the flags of the 1,152 channel records.
-const DATA_BACKED_CHANNEL_FLAG_PAGE_COUNT: u16 = 18;
+/// What the error says if the connection ends between the request for a page
+/// and its confirmation.
+const ENDED_DURING_READ: &str = "the connection ended while a memory page was read";
+
+/// Address of the setting that switches Bluetooth on or off (Menu 930),
+/// `radio.BluetoothOnOff`.
+const BLUETOOTH_SWITCH: usize = 0x1078;
 
 /// What a method with `detached` in its name did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -135,7 +237,8 @@ pub enum DetachedMcpPageUpdate {
     UnchangedCatReady,
     /// Pages were written and compared, and the radio restarts.
     ///
-    /// Wait for it. Then call [`Radio::reconnect`], or
+    /// CAT commands return [`Error::CatRecoveryRequired`] now. Wait for the
+    /// radio, and then call [`Radio::reconnect`], or
     /// [`Radio::reopen_for_link_diagnosis`] if the new mode has no CAT.
     ChangedRadioRebooting,
 }
@@ -147,20 +250,20 @@ pub enum DetachedMcpPageUpdate {
 #[non_exhaustive]
 pub enum DetachedMcpPageUpdateError {
     /// No page was given. Nothing was sent.
-    #[error("detached MCP update requires at least one writable page")]
+    #[error("no memory page was given")]
     EmptyPageSet,
     /// The radio was refused, or did not enter programming mode.
-    #[error("entering MCP for detached page update failed: {source}")]
+    #[error("programming mode did not begin: {source}")]
     Entry {
-        /// [`Error::McpUnsupportedSchemaTarget`], or why it did not enter.
+        /// [`Error::MemoryLayoutUnknown`], or why it did not enter.
         #[source]
         source: Box<Error>,
     },
     /// A page could not be read, changed or written. The session ended, and CAT
     /// works.
     #[error(
-        "detached MCP page update failed; possibly written pages: \
-         {possibly_written_pages:?}; verified pages: {verified_written_pages:?}: {source}"
+        "{source}; {}",
+        changed_pages(possibly_written_pages, verified_written_pages)
     )]
     Operation {
         /// The pages whose write has started, in ascending order.
@@ -173,8 +276,8 @@ pub enum DetachedMcpPageUpdateError {
     },
     /// All pages are done, but the session did not end properly.
     #[error(
-        "detached MCP page update cleanup failed; possibly written pages: \
-         {possibly_written_pages:?}; verified pages: {verified_written_pages:?}: {source}"
+        "programming mode did not end properly: {source}; {}",
+        changed_pages(possibly_written_pages, verified_written_pages)
     )]
     Cleanup {
         /// The pages whose write has started, in ascending order.
@@ -187,9 +290,8 @@ pub enum DetachedMcpPageUpdateError {
     },
     /// A page failed, and the session did not end properly either.
     #[error(
-        "detached MCP page update failed ({operation}); possibly written pages: \
-         {possibly_written_pages:?}; verified pages: {verified_written_pages:?}; cleanup also \
-         failed: {cleanup}"
+        "{operation}; programming mode did not end properly either: {cleanup}; {}",
+        changed_pages(possibly_written_pages, verified_written_pages)
     )]
     OperationAndCleanup {
         /// The pages whose write has started, in ascending order.
@@ -302,7 +404,7 @@ fn confirm_exchange_journal(
             .iter()
             .find(|step| step.expected != step.replacement)
     {
-        crate::recovery::RecoveryJournal::confirm_comparison(file).map_err(|source| {
+        RecoveryJournal::confirm_comparison(file).map_err(|source| {
             McpPageExchangeOperationError::Journal {
                 page: first.page,
                 source,
@@ -351,7 +453,9 @@ impl McpPageExchange {
 #[non_exhaustive]
 pub enum McpPageExchangeOperationError {
     /// The journal on the disk could not be written. The radio was not changed.
-    #[error("could not sync the recovery journal before writing MCP page 0x{page:04X}: {source}")]
+    #[error(
+        "the journal could not be saved before the write of memory page 0x{page:04X}: {source}"
+    )]
     Journal {
         /// The first page that would have changed.
         page: WritableMcpPage,
@@ -360,7 +464,7 @@ pub enum McpPageExchangeOperationError {
         source: std::io::Error,
     },
     /// A page could not be read. Nothing was written.
-    #[error("could not read MCP page 0x{page:04X} for comparison: {source}")]
+    #[error("memory page 0x{page:04X} could not be read: {source}")]
     Read {
         /// The page.
         page: WritableMcpPage,
@@ -371,8 +475,8 @@ pub enum McpPageExchangeOperationError {
 
     /// A page does not have the expected bytes. Nothing was written.
     #[error(
-        "MCP compare mismatch on page 0x{page:04X} at offset 0x{offset:02X}: \
-         expected 0x{expected:02X}, found 0x{actual:02X}"
+        "memory page 0x{page:04X} has 0x{actual:02X} at byte 0x{offset:02X}, and \
+         0x{expected:02X} was expected"
     )]
     CompareMismatch {
         /// The first page that differs.
@@ -386,7 +490,7 @@ pub enum McpPageExchangeOperationError {
     },
 
     /// A page could not be written, or has other bytes afterwards.
-    #[error("verified write of MCP page 0x{page:04X} failed: {source}")]
+    #[error("memory page 0x{page:04X} could not be written: {source}")]
     Write {
         /// The page. It may be written or not.
         page: WritableMcpPage,
@@ -433,28 +537,28 @@ impl McpPageExchangeOperationError {
 pub enum McpPageExchangeError {
     /// The change would switch Bluetooth off, which this connection uses. Nothing
     /// was sent.
-    #[error("use USB control to turn Bluetooth off")]
+    #[error("this connection uses Bluetooth; connect over USB to turn Bluetooth off")]
     BluetoothControlActive,
 
     /// A page occurs twice in the list. Nothing was sent.
-    #[error("duplicate MCP compare-and-exchange page 0x{page:04X}")]
+    #[error("memory page 0x{page:04X} occurs twice")]
     DuplicatePage {
         /// The page.
         page: WritableMcpPage,
     },
 
     /// The radio was refused, or did not enter programming mode.
-    #[error("could not enter MCP mode for compare-and-exchange: {source}")]
+    #[error("programming mode did not begin: {source}")]
     Entry {
-        /// [`Error::McpUnsupportedSchemaTarget`], or why it did not enter.
+        /// [`Error::MemoryLayoutUnknown`], or why it did not enter.
         #[source]
         source: Box<Error>,
     },
 
     /// A step failed. The session ended, and CAT works.
     #[error(
-        "MCP compare-and-exchange failed after writes may have started for \
-         {possibly_written_pages:?}: {operation}"
+        "{operation}; memory pages that may have changed: {}",
+        page_list(possibly_written_pages)
     )]
     Operation {
         /// The pages whose write has started, in the order of the list.
@@ -466,8 +570,8 @@ pub enum McpPageExchangeError {
 
     /// All pages are written and compared, but the session did not end properly.
     #[error(
-        "MCP compare-and-exchange cleanup failed after writes to \
-         {possibly_written_pages:?}: {cleanup}"
+        "programming mode did not end properly: {cleanup}; memory pages that changed: {}",
+        page_list(possibly_written_pages)
     )]
     Cleanup {
         /// The pages that were written, in the order of the list.
@@ -479,8 +583,9 @@ pub enum McpPageExchangeError {
 
     /// A step failed, and the session did not end properly either.
     #[error(
-        "MCP compare-and-exchange failed after writes may have started for \
-         {possibly_written_pages:?}: {operation}; cleanup also failed: {cleanup}"
+        "{operation}; programming mode did not end properly either: {cleanup}; memory pages that \
+         may have changed: {}",
+        page_list(possibly_written_pages)
     )]
     OperationAndCleanup {
         /// The pages whose write has started, in the order of the list.
@@ -585,22 +690,6 @@ impl<T: Transport> McpSession<'_, T> {
         self.radio.write_single_page(page, data).await
     }
 
-    /// Writes a page without reading it back.
-    ///
-    /// Compare it yourself before you end the session: that the radio confirms the
-    /// write does not mean that the page has the new bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn write_page_unverified(
-        &mut self,
-        page: WritableMcpPage,
-        data: &[u8; programming::PAGE_SIZE],
-    ) -> Result<(), Error> {
-        self.radio.write_single_page_unverified(page, data).await
-    }
-
     /// Leaves programming mode, waits until the radio has restarted, and connects
     /// again. CAT works when this returns.
     ///
@@ -618,6 +707,15 @@ impl<T: Transport> McpSession<'_, T> {
 /// All pages together take at least 532 seconds at 9600 baud.
 const FULL_DUMP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// The error for a channel that cannot be read out of the pages of the radio.
+fn malformed_channel(error: &MemoryError) -> Error {
+    Error::Protocol(ProtocolError::FieldParse {
+        command: "R".to_owned(),
+        field: "channel".to_owned(),
+        detail: error.to_string(),
+    })
+}
+
 impl<T: Transport> Radio<T> {
     /// Enters programming mode, and stays there until [`McpSession::exit`].
     ///
@@ -626,7 +724,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// A session can write, so a radio or firmware whose memory layout this
     /// crate does not know is refused before programming mode.
-    /// [`Self::read_memory_pages`] and the other reading methods accept every
+    /// [`Self::read_memory_pages`] and [`Self::read_memory_image`] accept every
     /// TH-D75.
     ///
     /// # Examples
@@ -663,11 +761,9 @@ impl<T: Transport> Radio<T> {
         cleanup: Result<(), Error>,
     ) -> Result<R, Error> {
         let cleanup = cleanup.map_err(|cleanup_error| {
-            if self.mcp_phase != McpPhase::Inactive
-                && !Self::contains_unproved_cleanup(&cleanup_error)
-            {
-                Error::McpCleanupNotProved {
-                    cleanup: Box::new(cleanup_error),
+            if self.mcp_phase != McpPhase::Inactive && !Self::says_no_cat(&cleanup_error) {
+                Error::NoCatAfterMcp {
+                    cause: Box::new(cleanup_error),
                 }
             } else {
                 cleanup_error
@@ -687,40 +783,23 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    fn finish_mcp_write(
-        &self,
-        operation: Result<McpWriteProgress, Error>,
-        cleanup: Result<(), Error>,
-    ) -> Result<(), Error> {
-        let (result, progress) = match operation {
-            Ok(progress) => (Ok(()), progress),
-            Err(Error::McpWriteProgress { progress, source }) => (Err(*source), progress),
-            Err(source) => (Err(source), McpWriteProgress::default()),
-        };
-        self.finish_mcp_operation(result, cleanup)
-            .map_err(|source| progress.retain(source))
-    }
-
     /// Returns whether the error already says that CAT does not work again.
-    fn contains_unproved_cleanup(error: &Error) -> bool {
+    fn says_no_cat(error: &Error) -> bool {
         match error {
-            Error::McpCleanupNotProved { .. } => true,
-            Error::McpOperationAndCleanupFailed { cleanup, .. } => {
-                Self::contains_unproved_cleanup(cleanup)
+            Error::NoCatAfterMcp { .. } | Error::McpStoppedMidExchange => true,
+            Error::McpOperationAndCleanupFailed { operation, cleanup } => {
+                Self::says_no_cat(operation) || Self::says_no_cat(cleanup)
             }
             _ => false,
         }
     }
 
-    /// Reads the whole memory, 500,480 bytes.
-    ///
-    /// [`read_configuration`](Self::read_configuration) returns the same as a
-    /// [`MemoryImage`](crate::memory::MemoryImage).
+    /// Reads the whole memory.
     ///
     /// # Errors
     ///
     /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn read_memory_image(&mut self) -> Result<Vec<u8>, Error> {
+    pub async fn read_memory_image(&mut self) -> Result<MemoryImage, Error> {
         self.read_memory_image_with_progress(|_, _| {}).await
     }
 
@@ -734,49 +813,59 @@ impl<T: Transport> Radio<T> {
     pub async fn read_memory_image_with_progress<F>(
         &mut self,
         mut on_progress: F,
-    ) -> Result<Vec<u8>, Error>
+    ) -> Result<MemoryImage, Error>
     where
         F: FnMut(u16, u16),
     {
-        self.begin_full_image_operation()?;
+        self.begin_session(Some(FULL_DUMP_TIMEOUT)).await?;
 
-        if let Err(error) = self.enter_programming_mode().await {
-            self.restore_mcp_timeout();
-            return Err(error);
+        let result: Result<Vec<u8>, Error> = async {
+            let mut raw = Vec::with_capacity(programming::TOTAL_SIZE);
+            for page in McpPage::all() {
+                self.check_mcp_stop()?;
+                raw.extend(self.read_single_page(page).await?);
+                on_progress(page.as_raw() + 1, programming::TOTAL_PAGES);
+            }
+            Ok(raw)
         }
-
-        let result = self
-            .read_pages_raw(McpPage::new(0)?, programming::TOTAL_PAGES, &mut on_progress)
-            .await;
+        .await;
 
         let exit_result = self.exit_programming_mode().await;
         self.restore_mcp_timeout();
 
-        self.finish_mcp_operation(result, exit_result)
+        let raw = self.finish_mcp_operation(result, exit_result)?;
+        let image = MemoryImage::from_raw(raw)
+            .unwrap_or_else(|error| unreachable!("all pages make an image: {error}"));
+        Ok(image)
     }
 
     /// Writes the whole memory, except the factory calibration in the last two
     /// pages.
     ///
-    /// **This replaces all channels and settings.**
+    /// **This replaces all channels and settings.** An image does not say from
+    /// which radio it is, and this checks only the model and the firmware: it
+    /// also writes the image of another TH-D75, with its callsigns. Make sure
+    /// that it is the right one.
+    /// [`get_serial_information`](Self::get_serial_information) reads the serial
+    /// number of the connected radio.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpInvalidImageSize`], before anything is sent, if `image`
-    /// does not have 500,480 bytes, and otherwise the
-    /// [errors of a session](self#errors-of-a-session).
-    pub async fn write_memory_image(&mut self, image: &[u8]) -> Result<(), Error> {
+    /// Returns the [errors of a session](self#errors-of-a-session).
+    pub async fn write_memory_image(&mut self, image: &MemoryImage) -> Result<(), Error> {
         self.write_memory_image_with_progress(image, |_, _| {})
             .await
     }
 
-    fn check_bluetooth_bytes(
+    /// Refuses `bytes`, which go to `first_page` and behind it, if they would
+    /// switch off the Bluetooth connection in use.
+    pub(super) fn check_bluetooth_bytes(
         &self,
         first_page: WritableMcpPage,
         bytes: &[u8],
     ) -> Result<(), Error> {
         let start = usize::from(first_page.as_raw()) * programming::PAGE_SIZE;
-        if let Some(value) = mcp_offsets::BLUETOOTH
+        if let Some(value) = BLUETOOTH_SWITCH
             .checked_sub(start)
             .and_then(|index| bytes.get(index))
             && *value != 1
@@ -795,119 +884,59 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`write_memory_image`](Self::write_memory_image).
+    /// Returns the [errors of a session](self#errors-of-a-session).
     pub async fn write_memory_image_with_progress<F>(
         &mut self,
-        image: &[u8],
+        image: &MemoryImage,
         mut on_progress: F,
     ) -> Result<(), Error>
     where
         F: FnMut(u16, u16),
     {
-        if image.len() != programming::TOTAL_SIZE {
-            return Err(Error::McpInvalidImageSize {
-                actual: image.len(),
-                expected: programming::TOTAL_SIZE,
-            });
-        }
-
-        self.check_bluetooth_bytes(WritableMcpPage::new(0)?, image)?;
+        self.check_bluetooth_bytes(WritableMcpPage::new(0)?, image.as_raw())?;
         self.require_mcp_schema_target().await?;
-        self.begin_full_image_operation()?;
+        self.begin_session(Some(FULL_DUMP_TIMEOUT)).await?;
 
-        if let Err(error) = self.enter_programming_mode().await {
-            self.restore_mcp_timeout();
-            return Err(error);
+        let (pages, _) = image.as_raw().as_chunks::<{ programming::PAGE_SIZE }>();
+        let mut progress = McpWriteProgress::default();
+        let result: Result<(), Error> = async {
+            for (page, data) in WritableMcpPage::all().zip(pages) {
+                self.check_mcp_stop()?;
+                progress.possibly_written_pages.push(page);
+                self.write_single_page(page, data).await?;
+                progress.verified_written_pages.push(page);
+                on_progress(page.as_raw() + 1, programming::MAX_WRITABLE_PAGE + 1);
+            }
+            Ok(())
         }
-
-        let writable_pages = programming::TOTAL_PAGES - programming::FACTORY_CAL_PAGES;
-        let writable_bytes = writable_pages as usize * programming::PAGE_SIZE;
-        // The length was checked above, so this cannot fail.
-        let writable_slice = image
-            .get(..writable_bytes)
-            .ok_or(Error::McpInvalidImageSize {
-                actual: image.len(),
-                expected: writable_bytes,
-            })?;
-        let result = self
-            .write_pages_raw(WritableMcpPage::new(0)?, writable_slice, &mut on_progress)
-            .await;
+        .await;
 
         let exit_result = self.exit_programming_mode().await;
         self.restore_mcp_timeout();
 
-        self.finish_mcp_write(result, exit_result)
+        self.finish_mcp_operation(result, exit_result)
+            .map_err(|source| progress.retain(source))
     }
 
-    /// Raises the time limit of a step for a transfer of the whole memory.
-    ///
-    /// `restore_mcp_timeout` sets the old one again, also if the future was dropped
-    /// in between.
-    fn begin_full_image_operation(&mut self) -> Result<(), Error> {
-        if self.mcp_phase != McpPhase::Inactive {
-            return Err(Error::McpInterrupted);
-        }
-        if self.mcp_saved_timeout.is_none() {
-            self.mcp_saved_timeout = Some(self.timeout);
-        }
-        self.timeout = FULL_DUMP_TIMEOUT;
-        Ok(())
-    }
-
-    /// Sets the time limit back that `begin_full_image_operation` has raised.
+    /// Sets the time limit back that `begin_session` has replaced.
     const fn restore_mcp_timeout(&mut self) {
         if let Some(saved) = self.mcp_saved_timeout.take() {
             self.timeout = saved;
         }
     }
 
-    /// Checks that a range of pages lies within the memory. An empty range does.
-    fn validate_mcp_page_range(start_page: u16, count: u16) -> Result<(), Error> {
-        if count == 0 {
-            return Ok(());
-        }
-        if start_page >= programming::TOTAL_PAGES {
-            return Err(Error::McpPageOutOfRange {
-                page: start_page,
-                total_pages: programming::TOTAL_PAGES,
-            });
-        }
-
-        let last_page = count
-            .checked_sub(1)
-            .and_then(|offset| start_page.checked_add(offset));
-        if !matches!(last_page, Some(page) if page < programming::TOTAL_PAGES) {
-            return Err(Error::McpPageOutOfRange {
-                // The first page behind the memory.
-                page: programming::TOTAL_PAGES,
-                total_pages: programming::TOTAL_PAGES,
-            });
-        }
-        Ok(())
-    }
-
-    /// Reads `count` pages from `start_page` on, and returns their bytes.
-    ///
-    /// If `count` is 0, this sends nothing.
+    /// Reads a page.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpPageOutOfRange`], before anything is sent, if the range
-    /// goes beyond the last page, and otherwise the
-    /// [errors of a session](self#errors-of-a-session).
-    pub async fn read_memory_pages(
+    /// Returns the [errors of a session](self#errors-of-a-session).
+    pub async fn read_memory_page(
         &mut self,
-        start_page: McpPage,
-        count: u16,
-    ) -> Result<Vec<u8>, Error> {
-        Self::validate_mcp_page_range(start_page.as_raw(), count)?;
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
+        page: McpPage,
+    ) -> Result<[u8; programming::PAGE_SIZE], Error> {
         self.enter_programming_mode().await?;
 
-        let result = self.read_pages_raw(start_page, count, &mut |_, _| {}).await;
+        let result = self.read_single_page(page).await;
 
         let exit_result = self.exit_programming_mode().await;
 
@@ -922,25 +951,23 @@ impl<T: Transport> Radio<T> {
     /// # Errors
     ///
     /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn read_sparse_memory_pages(
+    pub async fn read_memory_pages(
         &mut self,
         pages: &[McpPage],
     ) -> Result<Vec<(McpPage, [u8; programming::PAGE_SIZE])>, Error> {
-        self.read_sparse_memory_pages_with_progress(pages, |_, _| {})
-            .await
+        self.read_memory_pages_with_progress(pages, |_, _| {}).await
     }
 
-    /// Reads some pages like
-    /// [`read_sparse_memory_pages`](Self::read_sparse_memory_pages), and calls
-    /// `on_progress` after each.
+    /// Reads some pages like [`read_memory_pages`](Self::read_memory_pages), and
+    /// calls `on_progress` after each.
     ///
-    /// Its arguments are the number of pages that were read, and the number of
-    /// different pages in `pages`.
+    /// Its arguments are the number of pages that were read, and how many there
+    /// are to read. A page that occurs twice in `pages` counts once.
     ///
     /// # Errors
     ///
     /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn read_sparse_memory_pages_with_progress<F>(
+    pub async fn read_memory_pages_with_progress<F>(
         &mut self,
         pages: &[McpPage],
         mut on_progress: F,
@@ -948,94 +975,29 @@ impl<T: Transport> Radio<T> {
     where
         F: FnMut(u16, u16),
     {
-        let mut pages = pages.to_vec();
-        pages.sort_unstable();
-        pages.dedup();
-
+        let pages: BTreeSet<McpPage> = pages.iter().copied().collect();
         if pages.is_empty() {
             return Ok(Vec::new());
         }
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "The validated and deduplicated page list can contain at most TOTAL_PAGES \
-                      (1955) entries, which fits in u16."
-        )]
-        let total = pages.len() as u16;
+        let total = u16::try_from(pages.len())
+            .unwrap_or_else(|_| unreachable!("there are only 1,955 different pages"));
 
         self.enter_programming_mode().await?;
 
-        let result: Result<Vec<(McpPage, [u8; programming::PAGE_SIZE])>, Error> = async {
-            let mut page_data = Vec::with_capacity(pages.len());
-            for (completed, page) in (1u16..=total).zip(pages) {
-                let data = self.read_single_page(page).await?;
-                page_data.push((page, data));
-                on_progress(completed, total);
+        let result = async {
+            let mut read = Vec::with_capacity(pages.len());
+            for (done, page) in (1..).zip(pages) {
+                self.check_mcp_stop()?;
+                read.push((page, self.read_single_page(page).await?));
+                on_progress(done, total);
             }
-            Ok(page_data)
+            Ok(read)
         }
         .await;
 
         let exit_result = self.exit_programming_mode().await;
 
         self.finish_mcp_operation(result, exit_result)
-    }
-
-    /// Writes `data` from `start_page` on.
-    ///
-    /// If `data` is empty, this sends nothing.
-    ///
-    /// # Errors
-    ///
-    /// Before anything is sent:
-    ///
-    /// - [`Error::McpInvalidImageSize`]: the length of `data` is not a multiple
-    ///   of 256.
-    /// - [`Error::McpPageOutOfRange`]: the range goes beyond the last page.
-    /// - [`Error::McpWriteProtected`]: it contains a page of the factory
-    ///   calibration.
-    /// - [`Error::BluetoothControlActive`]: it would switch Bluetooth off, which
-    ///   this connection uses.
-    ///
-    /// Later it returns the [errors of a session](self#errors-of-a-session).
-    pub async fn write_memory_pages(
-        &mut self,
-        start_page: WritableMcpPage,
-        data: &[u8],
-    ) -> Result<(), Error> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        if !data.len().is_multiple_of(programming::PAGE_SIZE) {
-            return Err(Error::McpInvalidImageSize {
-                actual: data.len(),
-                expected: data.len().next_multiple_of(programming::PAGE_SIZE),
-            });
-        }
-        let page_count = u16::try_from(data.len() / programming::PAGE_SIZE).map_err(|_| {
-            Error::McpInvalidImageSize {
-                actual: data.len(),
-                expected: programming::PAGE_SIZE * usize::from(u16::MAX),
-            }
-        })?;
-        Self::validate_mcp_page_range(start_page.as_raw(), page_count)?;
-
-        let last_page = start_page.as_raw() + (page_count - 1);
-        if last_page > programming::MAX_WRITABLE_PAGE {
-            let first_protected = start_page.as_raw().max(programming::MAX_WRITABLE_PAGE + 1);
-            return Err(Error::McpWriteProtected {
-                page: McpPage::new(first_protected)?,
-            });
-        }
-
-        self.check_bluetooth_bytes(start_page, data)?;
-        self.enter_for_writing().await?;
-
-        let result = self.write_pages_raw(start_page, data, &mut |_, _| {}).await;
-
-        let exit_result = self.exit_programming_mode().await;
-
-        self.finish_mcp_write(result, exit_result)
     }
 
     /// Replaces pages, but only if all of them still have the expected bytes.
@@ -1065,6 +1027,55 @@ impl<T: Transport> Radio<T> {
     ) -> Result<Vec<WritableMcpPage>, McpPageExchangeError> {
         self.compare_exchange_page_sequence(exchanges, PageSequence::Distinct)
             .await
+    }
+
+    /// Does [`compare_exchange_memory_pages`](Self::compare_exchange_memory_pages)
+    /// with a file that allows the way back even after the program has ended.
+    ///
+    /// The file holds the serial number of the radio and the old and new pages. It
+    /// is synced before the radio enters programming mode, and a second time when
+    /// all pages have been compared; only then the first page is written.
+    /// [`RecoveryJournal::recover`] takes the change back,
+    /// [`RecoveryJournal::discard`] keeps it. A list that changes nothing makes no
+    /// file.
+    ///
+    /// # Errors
+    ///
+    /// [`RecoveryError::Pending`] if there is a file already; nothing is sent then.
+    /// [`RecoveryError::Pages`] if the change fails. If that is before the first
+    /// write, the file is removed again, or the error is
+    /// [`RecoveryError::ChangeAndCleanup`]. After any write that may have arrived,
+    /// and if the future is dropped, it stays.
+    pub async fn compare_exchange_memory_pages_journaled(
+        &mut self,
+        exchanges: &[McpPageExchange],
+        journal: &RecoveryJournal,
+    ) -> Result<Vec<WritableMcpPage>, RecoveryError> {
+        journal.ensure_available(RecoveryKind::Pages)?;
+        let changes_nothing =
+            |exchange: &McpPageExchange| exchange.expected == exchange.replacement;
+        if exchanges.iter().all(changes_nothing) {
+            return Ok(self.compare_exchange_memory_pages(exchanges).await?);
+        }
+        let identity =
+            self.verify_mcp_radio()
+                .await
+                .map_err(|source| McpPageExchangeError::Entry {
+                    source: Box::new(source),
+                })?;
+        let lock = journal.create(&Record {
+            identity,
+            action: Action::Pages(exchanges.to_vec()),
+        })?;
+        let result = self
+            .compare_exchange_with_journal(exchanges, PageSequence::Distinct, Some(&lock))
+            .await;
+        match result {
+            Err(error) if error.possibly_written_pages().is_empty() => {
+                Err(journal.remove_after(error.into()))
+            }
+            result => Ok(result?),
+        }
     }
 
     /// Replaces pages like `compare_exchange_memory_pages`.
@@ -1127,13 +1138,14 @@ impl<T: Transport> Radio<T> {
             let mut live_pages = Vec::with_capacity(comparisons.len());
             for exchange in &comparisons {
                 let page = exchange.page;
-                let live = self.read_single_page(page.page()).await.map_err(|source| {
-                    McpPageExchangeOperationError::Read {
-                        page,
-                        source: Box::new(source),
-                    }
-                })?;
-                live_pages.push(live);
+                let live = match self.check_mcp_stop() {
+                    Ok(()) => self.read_single_page(page.page()).await,
+                    Err(ended) => Err(ended),
+                };
+                live_pages.push(live.map_err(|source| McpPageExchangeOperationError::Read {
+                    page,
+                    source: Box::new(source),
+                })?);
             }
 
             for (exchange, live) in comparisons.iter().zip(&live_pages) {
@@ -1159,15 +1171,19 @@ impl<T: Transport> Radio<T> {
                 if exchange.expected == exchange.replacement {
                     continue;
                 }
-
-                // After an error the page may be written or not.
-                possibly_written_pages.push(exchange.page);
-                self.write_single_page(exchange.page, &exchange.replacement)
-                    .await
-                    .map_err(|source| McpPageExchangeOperationError::Write {
-                        page: exchange.page,
-                        source: Box::new(source),
-                    })?;
+                let written = match self.check_mcp_stop() {
+                    Ok(()) => {
+                        // After an error the page may be written or not.
+                        possibly_written_pages.push(exchange.page);
+                        self.write_single_page(exchange.page, &exchange.replacement)
+                            .await
+                    }
+                    Err(ended) => Err(ended),
+                };
+                written.map_err(|source| McpPageExchangeOperationError::Write {
+                    page: exchange.page,
+                    source: Box::new(source),
+                })?;
             }
 
             Ok(possibly_written_pages.clone())
@@ -1192,67 +1208,6 @@ impl<T: Transport> Radio<T> {
                 cleanup: Box::new(cleanup),
             }),
         }
-    }
-
-    /// Reads a page.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn read_page(
-        &mut self,
-        page: McpPage,
-    ) -> Result<[u8; programming::PAGE_SIZE], Error> {
-        self.enter_programming_mode().await?;
-
-        let result = self.read_single_page(page).await;
-
-        let exit_result = self.exit_programming_mode().await;
-
-        self.finish_mcp_operation(result, exit_result)
-    }
-
-    /// Writes a page, reads it back, and compares it.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn write_page(
-        &mut self,
-        page: WritableMcpPage,
-        data: &[u8; programming::PAGE_SIZE],
-    ) -> Result<(), Error> {
-        self.check_bluetooth_bytes(page, data)?;
-        self.enter_for_writing().await?;
-
-        let result = self.write_single_page(page, data).await;
-
-        let exit_result = self.exit_programming_mode().await;
-
-        self.finish_mcp_operation(result, exit_result)
-    }
-
-    /// Writes a page without reading it back.
-    ///
-    /// Compare it later: that the radio confirms the write does not mean that the
-    /// page has the new bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn write_page_unverified(
-        &mut self,
-        page: WritableMcpPage,
-        data: &[u8; programming::PAGE_SIZE],
-    ) -> Result<(), Error> {
-        self.check_bluetooth_bytes(page, data)?;
-        self.enter_for_writing().await?;
-
-        let result = self.write_single_page_unverified(page, data).await;
-
-        let exit_result = self.exit_programming_mode().await;
-
-        self.finish_mcp_operation(result, exit_result)
     }
 
     /// Changes some pages, and returns those that were written.
@@ -1291,8 +1246,7 @@ impl<T: Transport> Radio<T> {
     where
         F: FnMut(WritableMcpPage, &mut [u8; programming::PAGE_SIZE]),
     {
-        let pages: std::collections::BTreeSet<WritableMcpPage> = pages.iter().copied().collect();
-
+        let pages: BTreeSet<WritableMcpPage> = pages.iter().copied().collect();
         if pages.is_empty() {
             return Ok(Vec::new());
         }
@@ -1300,39 +1254,18 @@ impl<T: Transport> Radio<T> {
         self.enter_for_writing().await?;
 
         let mut progress = McpWriteProgress::default();
-        let result: Result<Vec<WritableMcpPage>, Error> = async {
-            // Read all pages first: if one fails, nothing has been written.
-            let mut page_data = Vec::with_capacity(pages.len());
-            for page in pages {
-                let original = self.read_single_page(page.page()).await?;
-                page_data.push((page, original, original));
-            }
-
-            for (page, original, modified) in &mut page_data {
-                modify(*page, modified);
-                if original != modified {
-                    self.check_bluetooth_bytes(*page, modified)?;
-                }
-            }
-
-            let mut changed_pages = Vec::new();
-            for (page, original, modified) in &page_data {
-                if original != modified {
-                    progress.possibly_written_pages.push(*page);
-                    self.write_single_page(*page, modified).await?;
-                    progress.verified_written_pages.push(*page);
-                    changed_pages.push(*page);
-                }
-            }
-
-            Ok(changed_pages)
-        }
-        .await;
+        let modify = |page, bytes: &mut _| {
+            modify(page, bytes);
+            Ok(())
+        };
+        let result = self.modify_pages(pages, modify, &mut progress).await;
 
         let exit_result = self.exit_programming_mode().await;
 
-        self.finish_mcp_operation(result, exit_result)
-            .map_err(|source| progress.retain(source))
+        match self.finish_mcp_operation(result, exit_result) {
+            Ok(()) => Ok(progress.verified_written_pages),
+            Err(source) => Err(progress.retain(source)),
+        }
     }
 
     /// Changes some pages like [`modify_memory_pages`](Self::modify_memory_pages),
@@ -1342,47 +1275,23 @@ impl<T: Transport> Radio<T> {
     /// [`DetachedMcpPageUpdate::ChangedRadioRebooting`]. If nothing had to be
     /// written, it does, and CAT works.
     ///
+    /// `modify` can refuse a page with an error. Then nothing is written, and CAT
+    /// works again.
+    ///
     /// # Errors
     ///
     /// Returns [`DetachedMcpPageUpdateError::EmptyPageSet`] if `pages` is empty.
-    /// The other variants hold one of the [errors of a
+    /// The other variants hold the error of `modify`, or one of the [errors of a
     /// session](self#errors-of-a-session).
-    pub async fn modify_memory_pages_detached_if_changed<F>(
+    pub async fn modify_memory_pages_detached<F>(
         &mut self,
         pages: &[WritableMcpPage],
-        mut modify: F,
-    ) -> Result<DetachedMcpPageUpdate, DetachedMcpPageUpdateError>
-    where
-        F: FnMut(WritableMcpPage, &mut [u8; programming::PAGE_SIZE]),
-    {
-        self.try_modify_memory_pages_detached_if_changed(pages, |page, data| {
-            modify(page, data);
-            Ok(())
-        })
-        .await
-    }
-
-    /// Changes some pages like
-    /// [`modify_memory_pages_detached_if_changed`](Self::modify_memory_pages_detached_if_changed),
-    /// with a function that can refuse.
-    ///
-    /// If `modify` returns an error for one page, nothing is written, and CAT works
-    /// again.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of `modify` in [`DetachedMcpPageUpdateError::Operation`],
-    /// and otherwise the errors of the method above.
-    pub async fn try_modify_memory_pages_detached_if_changed<F>(
-        &mut self,
-        pages: &[WritableMcpPage],
-        mut modify: F,
+        modify: F,
     ) -> Result<DetachedMcpPageUpdate, DetachedMcpPageUpdateError>
     where
         F: FnMut(WritableMcpPage, &mut [u8; programming::PAGE_SIZE]) -> Result<(), Error>,
     {
-        let pages: std::collections::BTreeSet<WritableMcpPage> = pages.iter().copied().collect();
-
+        let pages: BTreeSet<WritableMcpPage> = pages.iter().copied().collect();
         if pages.is_empty() {
             return Err(DetachedMcpPageUpdateError::EmptyPageSet);
         }
@@ -1393,46 +1302,22 @@ impl<T: Transport> Radio<T> {
                 source: Box::new(source),
             })?;
 
-        let mut possibly_written_pages = Vec::with_capacity(pages.len());
-        let mut verified_written_pages = Vec::with_capacity(pages.len());
-        let result: Result<bool, Error> = async {
-            // Read all pages first: if one fails, nothing has been written.
-            let mut page_data = Vec::with_capacity(pages.len());
-            for page in pages {
-                let original = self.read_single_page(page.page()).await?;
-                page_data.push((page, original, original));
-            }
+        let mut progress = McpWriteProgress::default();
+        let result = self.modify_pages(pages, modify, &mut progress).await;
+        let McpWriteProgress {
+            possibly_written_pages,
+            verified_written_pages,
+        } = progress;
+        let changed = !verified_written_pages.is_empty();
 
-            for (page, original, modified) in &mut page_data {
-                modify(*page, modified)?;
-                if original != modified {
-                    self.check_bluetooth_bytes(*page, modified)?;
-                }
-            }
-
-            let mut changed = false;
-            for (page, original, modified) in &page_data {
-                if original != modified {
-                    // After an error the page may be written or not.
-                    possibly_written_pages.push(*page);
-                    self.write_single_page(*page, modified).await?;
-                    verified_written_pages.push(*page);
-                    changed = true;
-                }
-            }
-
-            Ok(changed)
-        }
-        .await;
-
-        let exit_result = if matches!(&result, Ok(true)) {
+        let exit_result = if result.is_ok() && changed {
             self.exit_programming_mode_detached().await
         } else {
             self.exit_programming_mode().await
         };
 
         match (result, exit_result) {
-            (Ok(changed), Ok(())) => Ok(if changed {
+            (Ok(()), Ok(())) => Ok(if changed {
                 DetachedMcpPageUpdate::ChangedRadioRebooting
             } else {
                 DetachedMcpPageUpdate::UnchangedCatReady
@@ -1442,7 +1327,7 @@ impl<T: Transport> Radio<T> {
                 verified_written_pages,
                 source: Box::new(source),
             }),
-            (Ok(_), Err(source)) => Err(DetachedMcpPageUpdateError::Cleanup {
+            (Ok(()), Err(source)) => Err(DetachedMcpPageUpdateError::Cleanup {
                 possibly_written_pages,
                 verified_written_pages,
                 source: Box::new(source),
@@ -1458,125 +1343,106 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Changes a page: reads it, calls `modify`, and writes it.
+    /// Changes pages in an open session, and notes in `progress` those that were
+    /// written.
     ///
-    /// The page is written even if `modify` has changed nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn modify_memory_page<F>(
+    /// All pages are read, and `modify` has accepted all of them, before the first
+    /// one is written.
+    async fn modify_pages<F>(
         &mut self,
-        page: WritableMcpPage,
-        modify: F,
+        pages: BTreeSet<WritableMcpPage>,
+        mut modify: F,
+        progress: &mut McpWriteProgress,
     ) -> Result<(), Error>
     where
-        F: FnOnce(&mut [u8; programming::PAGE_SIZE]),
+        F: FnMut(WritableMcpPage, &mut [u8; programming::PAGE_SIZE]) -> Result<(), Error>,
     {
-        self.enter_for_writing().await?;
-
-        let result: Result<(), Error> = async {
-            let mut page_data = self.read_single_page(page.page()).await?;
-
-            modify(&mut page_data);
-
-            self.write_single_page(page, &page_data).await?;
-
-            Ok(())
-        }
-        .await;
-
-        let exit_result = self.exit_programming_mode().await;
-
-        self.finish_mcp_operation(result, exit_result)
-    }
-
-    /// Changes a page like [`modify_memory_page`](Self::modify_memory_page), for a
-    /// setting that makes the radio restart into another mode.
-    ///
-    /// This does not connect again afterwards. Wait for the radio, and then call
-    /// [`reconnect`](Self::reconnect), or
-    /// [`reopen_for_link_diagnosis`](Self::reopen_for_link_diagnosis) if the new
-    /// mode has no CAT. If the page could not be changed, this does connect again.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn modify_memory_page_detached<F>(
-        &mut self,
-        page: WritableMcpPage,
-        modify: F,
-    ) -> Result<(), Error>
-    where
-        F: FnOnce(&mut [u8; programming::PAGE_SIZE]),
-    {
-        self.enter_for_writing().await?;
-
-        let result: Result<(), Error> = async {
-            let mut page_data = self.read_single_page(page.page()).await?;
-            modify(&mut page_data);
-            self.write_single_page(page, &page_data).await?;
-            Ok(())
-        }
-        .await;
-
-        let exit_result = if result.is_ok() {
-            self.exit_programming_mode_detached().await
-        } else {
-            // The setting may be the old one after an error. The normal exit connects
-            // again and checks whether the radio answers CAT commands.
-            self.exit_programming_mode().await
-        };
-
-        self.finish_mcp_operation(result, exit_result)
-    }
-
-    /// Changes a page like
-    /// [`modify_memory_page_detached`](Self::modify_memory_page_detached), but
-    /// writes it only if `modify` has changed something.
-    ///
-    /// If not, this connects again, and CAT works.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn modify_memory_page_detached_if_changed<F>(
-        &mut self,
-        page: WritableMcpPage,
-        modify: F,
-    ) -> Result<DetachedMcpPageUpdate, Error>
-    where
-        F: FnOnce(&mut [u8; programming::PAGE_SIZE]),
-    {
-        self.enter_for_writing().await?;
-
-        let result: Result<bool, Error> = async {
+        let mut page_data = Vec::with_capacity(pages.len());
+        for page in pages {
+            self.check_mcp_stop()?;
             let original = self.read_single_page(page.page()).await?;
-            let mut modified = original;
-            modify(&mut modified);
-            if modified == original {
-                Ok(false)
-            } else {
-                self.write_single_page(page, &modified).await?;
-                Ok(true)
+            page_data.push((page, original, original));
+        }
+
+        for (page, original, modified) in &mut page_data {
+            modify(*page, modified)?;
+            if original != modified {
+                self.check_bluetooth_bytes(*page, modified)?;
             }
         }
-        .await;
 
-        let exit_result = if matches!(&result, Ok(true)) {
-            self.exit_programming_mode_detached().await
-        } else {
-            self.exit_programming_mode().await
-        };
+        for (page, original, modified) in &page_data {
+            if original != modified {
+                self.check_mcp_stop()?;
+                // After an error the page may be written or not.
+                progress.possibly_written_pages.push(*page);
+                self.write_single_page(*page, modified).await?;
+                progress.verified_written_pages.push(*page);
+            }
+        }
+        Ok(())
+    }
 
-        self.finish_mcp_operation(result, exit_result)
-            .map(|changed| {
-                if changed {
-                    DetachedMcpPageUpdate::ChangedRadioRebooting
-                } else {
-                    DetachedMcpPageUpdate::UnchangedCatReady
-                }
-            })
+    /// Reads the memory channels 0 to 999 that are in use, in this order.
+    ///
+    /// This reads 246 of the 1,955 pages. The channels of a
+    /// [whole image](Self::read_memory_image) are the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MemoryLayoutUnknown`], before programming mode, for a
+    /// firmware whose memory layout this crate does not know, [`Error::Protocol`]
+    /// if a channel in the memory is malformed, and the [errors of a
+    /// session](self#errors-of-a-session).
+    pub async fn read_channels(&mut self) -> Result<Vec<ChannelEntry>, Error> {
+        self.read_channels_with_progress(|_, _| {}).await
+    }
+
+    /// Reads the memory channels like [`read_channels`](Self::read_channels), and
+    /// calls `on_progress` after each page.
+    ///
+    /// Its arguments are the number of pages that were read, and 246.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`read_channels`](Self::read_channels).
+    pub async fn read_channels_with_progress<F>(
+        &mut self,
+        on_progress: F,
+    ) -> Result<Vec<ChannelEntry>, Error>
+    where
+        F: FnMut(u16, u16),
+    {
+        let mut image = MemoryImage::erased();
+        let pages: Vec<McpPage> = RegularChannel::all()
+            .flat_map(channel_pages)
+            .map(WritableMcpPage::page)
+            .collect();
+        image.refresh_pages(self, &pages, on_progress).await?;
+        image
+            .channels()
+            .all()
+            .map_err(|error| malformed_channel(&error))
+    }
+
+    /// Reads the [special channels](SpecialChannel) that are in use, by the number
+    /// of their record: the limits of the program scans, the priority channel, the
+    /// weather channels and the call channels.
+    ///
+    /// This reads 39 of the 1,955 pages. The channels of a
+    /// [whole image](Self::read_memory_image) are the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`read_channels`](Self::read_channels).
+    pub async fn read_special_channels(&mut self) -> Result<Vec<SpecialChannelEntry>, Error> {
+        let mut image = MemoryImage::erased();
+        let pages = SpecialChannel::pages();
+        image.refresh_pages(self, &pages, |_, _| {}).await?;
+        image
+            .channels()
+            .all_special()
+            .map_err(|error| malformed_channel(&error))
     }
 
     /// Reads the names of the memory channels 0 to 999, in this order.
@@ -1588,13 +1454,18 @@ impl<T: Transport> Radio<T> {
     /// Returns the [errors of a session](self#errors-of-a-session), and
     /// [`Error::Validation`] if a name in the memory is not valid text.
     pub async fn read_channel_names(&mut self) -> Result<Vec<ChannelDisplayName>, Error> {
-        self.enter_programming_mode().await?;
-
-        let result = self.read_name_pages().await;
-
-        let exit_result = self.exit_programming_mode().await;
-
-        self.finish_mcp_operation(result, exit_result)
+        let pages = (0..programming::NAME_PAGE_COUNT)
+            .map(|index| McpPage::new(programming::NAME_START_PAGE + index))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut names = Vec::with_capacity(programming::MAX_CHANNELS);
+        for (_, bytes) in self.read_memory_pages(&pages).await? {
+            let (entries, _) = bytes.as_chunks::<{ programming::NAME_ENTRY_SIZE }>();
+            // The last page also has the names of eight special channels.
+            for entry in entries.iter().take(programming::MAX_CHANNELS - names.len()) {
+                names.push(programming::decode_channel_display_name(*entry)?);
+            }
+        }
+        Ok(names)
     }
 
     /// Writes the name of a memory channel.
@@ -1613,244 +1484,16 @@ impl<T: Transport> Radio<T> {
         let offset = usize::from(channel_number % 16) * programming::NAME_ENTRY_SIZE;
 
         tracing::info!(channel = channel_number, name = %name, page = page.as_raw(), offset, "writing channel name via MCP");
-        self.modify_memory_page(page, |data| {
-            // Always within the page: `offset` is at most 240.
-            let Some(slot) = data.get_mut(offset..offset + programming::NAME_ENTRY_SIZE) else {
-                return;
-            };
-            slot.copy_from_slice(&name.to_wire_bytes());
-        })
-        .await
-    }
-
-    /// Reads the flags of all 1,200 channel entries.
-    ///
-    /// A flag tells whether an entry is used and on which band, whether a scan
-    /// leaves it out, and its group.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session), and
-    /// [`Error::Protocol`] if a flag cannot be read.
-    pub async fn read_channel_flags(&mut self) -> Result<Vec<StoredChannelFlag>, Error> {
-        self.enter_programming_mode().await?;
-
-        let page_count = programming::CHANNEL_FLAGS_END - programming::CHANNEL_FLAGS_START + 1;
-        let result = self
-            .read_pages_raw(
-                McpPage::new(programming::CHANNEL_FLAGS_START)?,
-                page_count,
-                &mut |_, _| {},
-            )
-            .await;
-
-        let exit_result = self.exit_programming_mode().await;
-
-        let raw = self.finish_mcp_operation(result, exit_result)?;
-
-        // A flag that cannot be read is an error. Left out, it would shift all channels
-        // behind it.
-        let mut flags = Vec::with_capacity(programming::TOTAL_CHANNEL_ENTRIES);
-        for i in 0..programming::TOTAL_CHANNEL_ENTRIES {
-            let offset = i * programming::FLAG_RECORD_SIZE;
-            let flag_bytes = raw
-                .get(offset..offset + programming::FLAG_RECORD_SIZE)
-                .ok_or_else(|| {
-                    Error::Protocol(ProtocolError::FieldParse {
-                        command: "MCP channel flags".to_owned(),
-                        field: format!("flag record {i}"),
-                        detail: "record is missing".to_owned(),
-                    })
-                })?;
-            let flag = programming::parse_channel_flag(flag_bytes).map_err(|error| {
-                Error::Protocol(ProtocolError::FieldParse {
-                    command: "MCP channel flags".to_owned(),
-                    field: format!("flag record {i}"),
-                    detail: error.to_string(),
-                })
-            })?;
-            flags.push(flag);
-        }
-
-        tracing::info!(count = flags.len(), "channel flags read");
-        Ok(flags)
-    }
-
-    /// Reads all 1,152 channel records with their flags, in the order of the
-    /// memory.
-    ///
-    /// The flag of a record tells whether it is used. An unused record is returned
-    /// as its 40 bytes. The last 48 of the 1,200 channel entries have a flag and a
-    /// name, but no record.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session), and
-    /// [`Error::Protocol`] if a flag or a used record cannot be read.
-    pub async fn read_all_channels(&mut self) -> Result<Vec<StoredChannelSlot>, Error> {
-        self.enter_programming_mode().await?;
-
-        debug_assert_eq!(
-            usize::from(DATA_BACKED_CHANNEL_FLAG_PAGE_COUNT) * programming::PAGE_SIZE,
-            programming::CHANNEL_DATA_RECORD_COUNT * programming::FLAG_RECORD_SIZE,
-            "the data-backed flag page count must cover exactly 1,152 flags"
-        );
-
-        let result = async {
-            let flags = self
-                .read_pages_raw(
-                    McpPage::new(programming::CHANNEL_FLAGS_START)?,
-                    DATA_BACKED_CHANNEL_FLAG_PAGE_COUNT,
-                    &mut |_, _| {},
-                )
-                .await?;
-            let data_page_count =
-                programming::CHANNEL_DATA_END - programming::CHANNEL_DATA_START + 1;
-            let data = self
-                .read_pages_raw(
-                    McpPage::new(programming::CHANNEL_DATA_START)?,
-                    data_page_count,
-                    &mut |_, _| {},
-                )
-                .await?;
-            Ok((flags, data))
-        }
-        .await;
-
-        let exit_result = self.exit_programming_mode().await;
-
-        let (raw_flags, raw_data) = self.finish_mcp_operation(result, exit_result)?;
-
-        // A page holds 6 records of 40 bytes, and 16 bytes that are not used.
-        let mut slots = Vec::with_capacity(programming::CHANNEL_DATA_RECORD_COUNT);
-        for memgroup_idx in 0..programming::MEMGROUP_COUNT {
-            let group_offset = memgroup_idx * programming::PAGE_SIZE;
-            for group_slot in 0..programming::CHANNELS_PER_MEMGROUP {
-                let data_offset = group_offset + group_slot * programming::CHANNEL_RECORD_SIZE;
-                let physical_index = memgroup_idx * programming::CHANNELS_PER_MEMGROUP + group_slot;
-                let flag_offset = physical_index * programming::FLAG_RECORD_SIZE;
-                let flag_bytes = raw_flags
-                    .get(flag_offset..flag_offset + programming::FLAG_RECORD_SIZE)
-                    .ok_or_else(|| {
-                        Error::Protocol(ProtocolError::FieldParse {
-                            command: "MCP channel flags".to_owned(),
-                            field: format!("flag record {physical_index}"),
-                            detail: "record is missing".to_owned(),
-                        })
-                    })?;
-                let flag = programming::parse_channel_flag(flag_bytes).map_err(|error| {
-                    Error::Protocol(ProtocolError::FieldParse {
-                        command: "MCP channel flags".to_owned(),
-                        field: format!("flag record {physical_index}"),
-                        detail: error.to_string(),
-                    })
-                })?;
-                let record = raw_data
-                    .get(data_offset..data_offset + programming::CHANNEL_RECORD_SIZE)
-                    .ok_or_else(|| {
-                        Error::Protocol(ProtocolError::FieldParse {
-                            command: "MCP channel data".to_owned(),
-                            field: format!("channel slot {physical_index}"),
-                            detail: "record is missing".to_owned(),
-                        })
-                    })?;
-                let data = StoredChannelData::from_bytes(record, flag).map_err(|error| {
-                    // A damaged record is an error, not an empty channel.
-                    Error::Protocol(ProtocolError::FieldParse {
-                        command: "MCP channel data".to_owned(),
-                        field: format!("channel slot {physical_index}"),
-                        detail: error.to_string(),
-                    })
-                })?;
-                slots.push(StoredChannelSlot::new(physical_index, flag, data));
-            }
-        }
-
-        debug_assert_eq!(
-            slots.len(),
-            programming::CHANNEL_DATA_RECORD_COUNT,
-            "every requested channel slot must be returned"
-        );
-
-        tracing::info!(count = slots.len(), "channel memory slots read");
-        Ok(slots)
-    }
-
-    /// Reads the whole memory of the radio.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn read_configuration(&mut self) -> Result<crate::memory::MemoryImage, Error> {
-        let raw = self.read_memory_image().await?;
-        crate::memory::MemoryImage::from_raw(raw).map_err(|e| {
-            Error::Protocol(ProtocolError::FieldParse {
-                command: "read_configuration".into(),
-                field: "memory_image".into(),
-                detail: e.to_string(),
+        let _written = self
+            .modify_memory_pages(&[page], |_, data| {
+                // Always within the page: `offset` is at most 240.
+                let Some(slot) = data.get_mut(offset..offset + programming::NAME_ENTRY_SIZE) else {
+                    return;
+                };
+                slot.copy_from_slice(&name.to_wire_bytes());
             })
-        })
-    }
-
-    /// Reads the whole memory of the radio, and calls `on_progress` after each
-    /// page.
-    ///
-    /// Its arguments are the number of pages that were read, and 1,955.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn read_configuration_with_progress<F>(
-        &mut self,
-        on_progress: F,
-    ) -> Result<crate::memory::MemoryImage, Error>
-    where
-        F: FnMut(u16, u16),
-    {
-        let raw = self.read_memory_image_with_progress(on_progress).await?;
-        crate::memory::MemoryImage::from_raw(raw).map_err(|e| {
-            Error::Protocol(ProtocolError::FieldParse {
-                command: "read_configuration".into(),
-                field: "memory_image".into(),
-                detail: e.to_string(),
-            })
-        })
-    }
-
-    /// Writes a whole memory image, except the factory calibration in its last two
-    /// pages.
-    ///
-    /// **This replaces all channels and settings.**
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn write_configuration(
-        &mut self,
-        image: &crate::memory::MemoryImage,
-    ) -> Result<(), Error> {
-        self.write_memory_image(image.as_raw()).await
-    }
-
-    /// Writes a whole memory image like
-    /// [`write_configuration`](Self::write_configuration), and calls `on_progress`
-    /// after each page.
-    ///
-    /// Its arguments are the number of pages that were written, and 1,953.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](self#errors-of-a-session).
-    pub async fn write_configuration_with_progress<F>(
-        &mut self,
-        image: &crate::memory::MemoryImage,
-        on_progress: F,
-    ) -> Result<(), Error>
-    where
-        F: FnMut(u16, u16),
-    {
-        self.write_memory_image_with_progress(image.as_raw(), on_progress)
-            .await
+            .await?;
+        Ok(())
     }
 
     /// Enters programming mode for a method that can write.
@@ -1863,19 +1506,24 @@ impl<T: Transport> Radio<T> {
         self.enter_programming_mode().await
     }
 
-    /// Enters programming mode at 9600 baud.
-    ///
-    /// The whole reply to `0M PROGRAM` must be `0M`. After any other reply this
-    /// leaves the mode again, in case the radio has entered it.
+    /// Enters programming mode with the time limit of a CAT command for each step.
     async fn enter_programming_mode(&mut self) -> Result<(), Error> {
+        self.begin_session(None).await
+    }
+
+    /// Enters programming mode at 9600 baud. A `step_limit` replaces the time limit
+    /// of each step until the session is over.
+    ///
+    /// If the radio refuses, CAT goes on. After any other reply than `0M`, and
+    /// without one, the radio may have entered the mode or not. This then sends
+    /// nothing and closes the connection.
+    async fn begin_session(
+        &mut self,
+        step_limit: Option<std::time::Duration>,
+    ) -> Result<(), Error> {
         // Nothing may be sent if an earlier exchange was not completed.
         self.require_cat_ready()?;
-
-        self.require_unpoisoned_gm_stream()?;
-
-        if self.mcp_phase != McpPhase::Inactive {
-            return Err(Error::McpInterrupted);
-        }
+        self.check_mcp_stop()?;
         if let Some(exit_error) = self.mcp_pending_exit_error.take() {
             // The error of an earlier exit that no caller has seen yet.
             return Err(exit_error);
@@ -1895,83 +1543,79 @@ impl<T: Transport> Radio<T> {
         // programming mode.
         self.mcp_phase = McpPhase::Active;
         self.mcp_wire_boundary = McpWireBoundary::Ambiguous;
-
-        let entry: Result<(), Error> = async {
-            tokio::time::timeout(
-                self.timeout,
-                self.transport.write(programming::ENTER_PROGRAMMING),
-            )
-            .await
-            .map_err(|_| Error::McpTimeout {
-                transfer: McpTransfer::EntryWrite,
-                timeout: self.timeout,
-            })?
-            .map_err(Error::Transport)?;
-
-            let mut buf = [0u8; 64];
-            let mut received = Vec::new();
-
-            match tokio::time::timeout(self.timeout, async {
-                loop {
-                    let n = self
-                        .transport
-                        .read(&mut buf)
-                        .await
-                        .map_err(Error::Transport)?;
-                    if n == 0 {
-                        return Err(Error::Transport(TransportError::Disconnected(
-                            std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                "connection closed during programming mode entry",
-                            ),
-                        )));
-                    }
-                    let chunk = buf.get(..n).ok_or_else(|| {
-                        Error::Transport(TransportError::Read(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "transport returned more MCP entry bytes than requested",
-                        )))
-                    })?;
-                    received.extend_from_slice(chunk);
-                    if received == programming::ENTER_RESPONSE {
-                        return Ok(());
-                    }
-                    if !programming::ENTER_RESPONSE.starts_with(&received) {
-                        return Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                            expected: "0M\\r".to_string(),
-                            actual: received.clone(),
-                        }));
-                    }
-                }
-            })
-            .await
-            {
-                Ok(inner) => inner,
-                Err(_elapsed) => Err(Error::McpTimeout {
-                    transfer: McpTransfer::EntryReply {
-                        received: received.len(),
-                    },
-                    timeout: self.timeout,
-                }),
-            }?;
-
-            self.mcp_wire_boundary =
-                McpWireBoundary::Switching(tokio::time::Instant::now() + MCP_ENTRY_SETTLE);
-            self.settle_mcp_entry().await;
-            tracing::info!("programming mode entered, staying at {PROGRAMMING_BAUD} baud");
-
-            Ok(())
+        if let Some(limit) = step_limit {
+            self.mcp_saved_timeout = Some(std::mem::replace(&mut self.timeout, limit));
         }
-        .await;
 
-        match entry {
-            Ok(()) => Ok(()),
+        match self.ask_for_programming_mode().await {
+            Ok(()) => {
+                self.mcp_wire_boundary =
+                    McpWireBoundary::Switching(tokio::time::Instant::now() + MCP_ENTRY_SETTLE);
+                self.settle_mcp_entry().await;
+                tracing::info!("programming mode entered, staying at {PROGRAMMING_BAUD} baud");
+                Ok(())
+            }
+            Err(refused @ Error::McpRefused { .. }) => {
+                self.mcp_phase = McpPhase::Inactive;
+                self.mcp_wire_boundary = McpWireBoundary::Quiescent;
+                self.last_cmd_time = Some(tokio::time::Instant::now());
+                self.restore_mcp_timeout();
+                Err(refused)
+            }
             Err(entry_error) => {
                 // The radio may be in programming mode in spite of the error.
                 let cleanup = self.exit_programming_mode().await;
+                self.restore_mcp_timeout();
                 self.finish_mcp_operation::<()>(Err(entry_error), cleanup)
             }
         }
+    }
+
+    /// Sends `0M PROGRAM`, and reads the reply, which can come in parts.
+    ///
+    /// `N` or `?` is a refusal only if nothing follows.
+    async fn ask_for_programming_mode(&mut self) -> Result<(), Error> {
+        let timeout = self.timeout;
+        tokio::time::timeout(
+            timeout,
+            self.transport.write(programming::ENTER_PROGRAMMING),
+        )
+        .await
+        .map_err(|_| Error::McpTimeout {
+            transfer: McpTransfer::EntryWrite,
+            timeout,
+        })?
+        .map_err(Error::Transport)?;
+
+        let ended = "the connection ended while the radio entered programming mode";
+        let mut buf = [0u8; 64];
+        let mut received = Vec::new();
+        let reply = async {
+            loop {
+                let chunk = read_some(&mut self.transport, &mut buf, ended).await?;
+                received.extend_from_slice(chunk);
+                if let Some(result) = programming::entry_result(&received) {
+                    return result;
+                }
+            }
+        };
+        let result = tokio::time::timeout(timeout, reply)
+            .await
+            .map_err(|_elapsed| Error::McpTimeout {
+                transfer: McpTransfer::EntryReply {
+                    received: received.len(),
+                },
+                timeout,
+            })
+            .flatten();
+        if matches!(result, Err(Error::McpRefused { .. })) {
+            let more = read_some(&mut self.transport, &mut buf, ended);
+            if let Ok(more) = tokio::time::timeout(MCP_REFUSAL_SILENCE, more).await {
+                received.extend_from_slice(more?);
+                return programming::entry_result(&received).unwrap_or(result);
+            }
+        }
+        result
     }
 
     /// Waits for the rest of the pause after the entry.
@@ -2005,7 +1649,8 @@ impl<T: Transport> Radio<T> {
         self.finish_mcp_operation(exit_result, reconnect_result)
     }
 
-    /// Leaves programming mode without connecting again.
+    /// Leaves programming mode without connecting again, and blocks CAT commands:
+    /// the radio restarts, and this connection ends.
     ///
     /// The reply to the `E` is the only sign that the radio has left. Without it
     /// the session counts as interrupted.
@@ -2016,11 +1661,17 @@ impl<T: Transport> Radio<T> {
             return self.close_ambiguous_mcp_boundary().await;
         }
 
-        self.send_programming_exit().await?;
+        self.send_programming_exit()
+            .await
+            .map_err(|error| Error::NoCatAfterMcp {
+                cause: Box::new(error),
+            })?;
         self.settle_after_programming_exit().await;
 
         self.mcp_phase = McpPhase::Inactive;
         self.mcp_wire_boundary = McpWireBoundary::Quiescent;
+        self.cat_state = CatState::RecoveryRequired;
+        let _previous = self.link_state_tx.send_replace(LinkState::Down);
         Ok(())
     }
 
@@ -2030,12 +1681,12 @@ impl<T: Transport> Radio<T> {
             "MCP exchange boundary is ambiguous; closing without sending the exit byte"
         );
         self.desynced = true;
-        let _ = self.link_state_tx.send_replace(super::LinkState::Down);
-        let boundary = Error::McpWireBoundaryUnproved;
+        let _previous = self.link_state_tx.send_replace(LinkState::Down);
+        let stopped = Error::McpStoppedMidExchange;
         match self.transport.close().await {
-            Ok(()) => Err(boundary),
+            Ok(()) => Err(stopped),
             Err(close) => Err(Error::McpOperationAndCleanupFailed {
-                operation: Box::new(boundary),
+                operation: Box::new(stopped),
                 cleanup: Box::new(Error::Transport(close)),
             }),
         }
@@ -2047,7 +1698,7 @@ impl<T: Transport> Radio<T> {
     /// session therefore counts as interrupted.
     async fn send_programming_exit(&mut self) -> Result<(), Error> {
         if self.mcp_phase == McpPhase::ExitSent {
-            return Err(Error::McpExitAlreadySent);
+            return Err(Error::McpInterrupted);
         }
         self.settle_mcp_entry().await;
 
@@ -2067,28 +1718,17 @@ impl<T: Transport> Radio<T> {
         .map_err(Error::Transport)?;
 
         let mut ack = [0u8; 1];
-        let read_result = tokio::time::timeout(MCP_EXIT_ACK_TIMEOUT, self.transport.read(&mut ack))
+        let read = read_some(
+            &mut self.transport,
+            &mut ack,
+            "the connection ended while the radio left programming mode",
+        );
+        let _byte = tokio::time::timeout(MCP_EXIT_ACK_TIMEOUT, read)
             .await
             .map_err(|_| Error::McpTimeout {
                 transfer: McpTransfer::ExitReply,
                 timeout: MCP_EXIT_ACK_TIMEOUT,
-            })?;
-
-        let count = read_result.map_err(Error::Transport)?;
-        if count == 0 {
-            return Err(Error::Transport(TransportError::Disconnected(
-                std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "connection closed waiting for MCP exit ACK",
-                ),
-            )));
-        }
-        if count != ack.len() {
-            return Err(Error::Transport(TransportError::Read(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "transport returned more MCP exit ACK bytes than requested",
-            ))));
-        }
+            })??;
         if ack[0] != programming::ACK {
             return Err(Error::McpExitNotAcknowledged { got: ack[0] });
         }
@@ -2145,9 +1785,10 @@ impl<T: Transport> Radio<T> {
             }
         }
 
-        // Allows the CAT commands of the reconnect.
+        // Allows the CAT commands of the reconnect, with their own time limit.
         let recovery_phase = self.mcp_phase;
         self.mcp_phase = McpPhase::Inactive;
+        self.restore_mcp_timeout();
         let mut guard = ReconnectGuard {
             radio: self,
             recovery_phase,
@@ -2169,9 +1810,11 @@ impl<T: Transport> Radio<T> {
     ///
     /// If the last step was completed, this leaves programming mode and connects
     /// again. If not, it closes the connection and returns
-    /// [`Error::McpWireBoundaryUnproved`]. Then switch the radio off and on, and
-    /// connect with a new [`Radio`]. After any other error you can call this again.
-    /// Without an interrupted session it does nothing.
+    /// [`Error::McpStoppedMidExchange`]. Then switch the radio off and on, and
+    /// connect with a new [`Radio`]. After any other error look at the display. If
+    /// it shows `PROG MCP`, the radio did not get the command that ends the
+    /// session, and this does not send it again: switch the radio off and on. Then
+    /// call this again. Without an interrupted session it does nothing.
     ///
     /// # Errors
     ///
@@ -2181,9 +1824,6 @@ impl<T: Transport> Radio<T> {
     /// [`cat_recovery_required`](Self::cat_recovery_required).
     pub async fn recover_from_interrupted_mcp(&mut self) -> Result<(), Error> {
         if self.mcp_phase == McpPhase::Inactive {
-            // A dropped transfer of the whole memory can have raised the time limit before
-            // its session began.
-            self.restore_mcp_timeout();
             // The error of an exit whose future was dropped during the reconnect.
             return self.take_pending_mcp_exit_result();
         }
@@ -2200,72 +1840,6 @@ impl<T: Transport> Radio<T> {
         };
         self.restore_mcp_timeout();
         recovery_result
-    }
-
-    /// Reads `count` pages in an open session.
-    async fn read_pages_raw<F>(
-        &mut self,
-        start_page: McpPage,
-        count: u16,
-        on_progress: &mut F,
-    ) -> Result<Vec<u8>, Error>
-    where
-        F: FnMut(u16, u16),
-    {
-        let mut image = Vec::with_capacity(count as usize * programming::PAGE_SIZE);
-
-        for i in 0..count {
-            let page = McpPage::new(start_page.as_raw() + i)?;
-            let data = self.read_single_page(page).await?;
-            image.extend_from_slice(&data);
-            on_progress(i + 1, count);
-        }
-
-        Ok(image)
-    }
-
-    /// Writes pages in an open session.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::McpInvalidImageSize`] if the length of `data` is not a
-    /// multiple of 256.
-    async fn write_pages_raw<F>(
-        &mut self,
-        start_page: WritableMcpPage,
-        data: &[u8],
-        on_progress: &mut F,
-    ) -> Result<McpWriteProgress, Error>
-    where
-        F: FnMut(u16, u16),
-    {
-        if !data.len().is_multiple_of(programming::PAGE_SIZE) {
-            return Err(Error::McpInvalidImageSize {
-                actual: data.len(),
-                expected: data.len().next_multiple_of(programming::PAGE_SIZE),
-            });
-        }
-        let page_count = data.len() / programming::PAGE_SIZE;
-        let page_count_u16 = u16::try_from(page_count).map_err(|_| Error::McpInvalidImageSize {
-            actual: data.len(),
-            expected: programming::PAGE_SIZE * usize::from(u16::MAX),
-        })?;
-
-        let mut progress = McpWriteProgress::default();
-
-        for (i, page_data) in
-            (0u16..page_count_u16).zip(data.as_chunks::<{ programming::PAGE_SIZE }>().0)
-        {
-            let page = WritableMcpPage::new(start_page.as_raw() + i)?;
-            progress.possibly_written_pages.push(page);
-            if let Err(source) = self.write_single_page(page, page_data).await {
-                return Err(progress.retain(source));
-            }
-            progress.verified_written_pages.push(page);
-            on_progress(i + 1, page_count_u16);
-        }
-
-        Ok(progress)
     }
 
     /// Reads a page in an open session.
@@ -2307,55 +1881,24 @@ impl<T: Transport> Radio<T> {
             .map_err(Error::Transport)?;
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
-        let mut received = Vec::with_capacity(programming::W_RESPONSE_SIZE);
-        let mut buf = [0u8; programming::W_RESPONSE_SIZE];
-        let result = tokio::time::timeout(self.timeout, async {
-            while received.len() < programming::W_RESPONSE_SIZE {
-                let remaining = programming::W_RESPONSE_SIZE - received.len();
-                let capacity = buf.len();
-                let read_target = buf.get_mut(..remaining).ok_or_else(|| {
-                    Error::Transport(TransportError::Read(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!(
-                            "MCP reader requested {remaining} bytes from a {capacity}-byte buffer"
-                        ),
-                    )))
-                })?;
-                let n = self
-                    .transport
-                    .read(&mut *read_target)
-                    .await
-                    .map_err(Error::Transport)?;
-                if n == 0 {
-                    return Err(Error::Transport(TransportError::Disconnected(
-                        std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "connection closed during page read",
-                        ),
-                    )));
-                }
-                let chunk = read_target.get(..n).ok_or_else(|| {
-                    Error::Transport(TransportError::Read(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("transport reported {n} bytes for a {remaining}-byte read buffer"),
-                    )))
-                })?;
-                received.extend_from_slice(chunk);
+        let mut reply = [0u8; programming::W_RESPONSE_SIZE];
+        let mut received = 0;
+        tokio::time::timeout(self.timeout, async {
+            while let Some(rest) = reply.get_mut(received..).filter(|rest| !rest.is_empty()) {
+                received += read_some(&mut self.transport, rest, ENDED_DURING_READ)
+                    .await?
+                    .len();
             }
-            Ok(())
+            Ok::<(), TransportError>(())
         })
         .await
         .map_err(|_| Error::McpTimeout {
-            transfer: McpTransfer::PageReply {
-                page,
-                received: received.len(),
-            },
+            transfer: McpTransfer::PageReply { page, received },
             timeout: self.timeout,
-        })?;
-        result?;
+        })??;
 
         let (answered_page, data) =
-            programming::parse_page_read_response(&received).map_err(Error::Protocol)?;
+            programming::parse_page_read_response(&reply).map_err(Error::Protocol)?;
         let page_data = *data;
 
         // Both sides must confirm a page before the next command, also a wrong one.
@@ -2386,27 +1929,13 @@ impl<T: Transport> Radio<T> {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
         let mut ack_buf = [0u8; 1];
-        let count = tokio::time::timeout(MCP_PAGE_ACK_TIMEOUT, self.transport.read(&mut ack_buf))
+        let read = read_some(&mut self.transport, &mut ack_buf, ENDED_DURING_READ);
+        let _byte = tokio::time::timeout(MCP_PAGE_ACK_TIMEOUT, read)
             .await
             .map_err(|_| Error::McpTimeout {
                 transfer: McpTransfer::ReadAckReply(answered_page),
                 timeout: MCP_PAGE_ACK_TIMEOUT,
-            })?
-            .map_err(Error::Transport)?;
-        if count == 0 {
-            return Err(Error::Transport(TransportError::Disconnected(
-                std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "connection closed waiting for MCP page-read ACK",
-                ),
-            )));
-        }
-        if count != ack_buf.len() {
-            return Err(Error::Transport(TransportError::Read(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "transport returned more MCP page-read ACK bytes than requested",
-            ))));
-        }
+            })??;
         if ack_buf[0] != programming::ACK {
             return Err(Error::McpPageReadNotAcknowledged {
                 page: answered_page,
@@ -2425,7 +1954,7 @@ impl<T: Transport> Radio<T> {
         page: WritableMcpPage,
         data: &[u8; programming::PAGE_SIZE],
     ) -> Result<(), Error> {
-        self.write_single_page_unverified(page, data).await?;
+        self.send_page(page, data).await?;
         let readback = self.read_single_page(page.page()).await?;
         if let Some((offset, (&expected, &actual))) = data
             .iter()
@@ -2443,7 +1972,10 @@ impl<T: Transport> Radio<T> {
         Ok(())
     }
 
-    async fn write_single_page_unverified(
+    /// Sends a page in an open session, and reads the confirmation of the radio.
+    ///
+    /// The radio also confirms a page that it does not store as sent.
+    async fn send_page(
         &mut self,
         page: WritableMcpPage,
         data: &[u8; programming::PAGE_SIZE],
@@ -2465,35 +1997,17 @@ impl<T: Transport> Radio<T> {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
         let mut ack_buf = [0u8; 1];
-        let result = tokio::time::timeout(self.timeout, async {
-            let n = self
-                .transport
-                .read(&mut ack_buf)
-                .await
-                .map_err(Error::Transport)?;
-            if n == 0 {
-                return Err(Error::Transport(TransportError::Disconnected(
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "connection closed waiting for write ACK",
-                    ),
-                )));
-            }
-            if n != ack_buf.len() {
-                return Err(Error::Transport(TransportError::Read(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "transport returned more MCP page-write ACK bytes than requested",
-                ))));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| Error::McpTimeout {
-            transfer: McpTransfer::WriteAckReply(page),
-            timeout: self.timeout,
-        })?;
-        result?;
-
+        let read = read_some(
+            &mut self.transport,
+            &mut ack_buf,
+            "the connection ended while a memory page was written",
+        );
+        let _byte = tokio::time::timeout(self.timeout, read)
+            .await
+            .map_err(|_| Error::McpTimeout {
+                transfer: McpTransfer::WriteAckReply(page),
+                timeout: self.timeout,
+            })??;
         if ack_buf[0] != programming::ACK {
             return Err(Error::McpWriteNotAcknowledged {
                 page,
@@ -2506,61 +2020,49 @@ impl<T: Transport> Radio<T> {
         Ok(())
     }
 
+    /// Lets `stop` end the programming sessions of this radio from now on. It
+    /// replaces the last one.
+    ///
+    /// A method that has written pages before it ended names them, as after any
+    /// other error. [`McpSession`] checks `stop` only at its start.
+    pub fn set_mcp_stop(&mut self, stop: McpStop) {
+        self.mcp_stop = stop;
+    }
+
+    /// Fails if the session has to end. Never call it between the write of a page
+    /// and its reading back.
+    fn check_mcp_stop(&self) -> Result<(), Error> {
+        if self.mcp_stop.is_requested() {
+            return Err(Error::McpEndedEarly);
+        }
+        Ok(())
+    }
+
     /// Refuses the next command if the last exchange was not completed.
     fn require_mcp_page_boundary(&self) -> Result<(), Error> {
         if self.mcp_phase != McpPhase::Active {
             return Err(Error::McpInterrupted);
         }
         if self.mcp_wire_boundary != McpWireBoundary::Quiescent {
-            return Err(Error::McpWireBoundaryUnproved);
+            return Err(Error::McpStoppedMidExchange);
         }
         Ok(())
-    }
-
-    /// Reads the names of the channels 0 to 999 in an open session.
-    async fn read_name_pages(&mut self) -> Result<Vec<ChannelDisplayName>, Error> {
-        let mut names = Vec::with_capacity(programming::MAX_CHANNELS);
-
-        for page_offset in 0..programming::NAME_PAGE_COUNT {
-            let page = McpPage::new(programming::NAME_START_PAGE + page_offset)?;
-            let data = self.read_single_page(page).await?;
-
-            for i in 0..programming::NAMES_PER_PAGE {
-                let start = i * programming::NAME_ENTRY_SIZE;
-                let slot = data
-                    .get(start..start + programming::NAME_ENTRY_SIZE)
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .ok_or_else(|| {
-                        Error::Protocol(ProtocolError::FieldParse {
-                            command: "MCP channel-name page".into(),
-                            field: format!("slot {i}"),
-                            detail: "16-byte name entry was outside the 256-byte page".into(),
-                        })
-                    })?;
-                names.push(programming::decode_channel_display_name(slot)?);
-            }
-
-            if names.len() >= programming::MAX_CHANNELS {
-                names.truncate(programming::MAX_CHANNELS);
-                break;
-            }
-        }
-
-        tracing::info!(count = names.len(), "channel names read");
-        Ok(names)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{
-        DATA_BACKED_CHANNEL_FLAG_PAGE_COUNT, DetachedMcpPageUpdate, DetachedMcpPageUpdateError,
-        McpPage, McpPageExchange, McpPageExchangeError, McpPageExchangeOperationError,
-        WritableMcpPage,
+        BLUETOOTH_SWITCH, DetachedMcpPageUpdate, DetachedMcpPageUpdateError, McpPage,
+        McpPageExchange, McpPageExchangeError, McpPageExchangeOperationError, McpStop,
+        WritableMcpPage, changed_pages,
     };
     use crate::error::{Error, McpTransfer, ProtocolError};
+    use crate::memory::menu_fields::menu_field;
+    use crate::memory::{CallBand, CallMode, ChannelEntry, MemoryImage, SpecialChannel};
     use crate::protocol::programming;
     use crate::protocol::{Command, Response};
+    use crate::radio::tests::assert_tells_recovery;
     use crate::radio::{
         BinaryProtocolProof, CatState, LinkState, McpPhase, McpWireBoundary, Radio,
     };
@@ -2584,6 +2086,45 @@ mod tests {
         expect_entry(mock);
     }
 
+    #[test]
+    fn a_message_names_the_pages_or_counts_them() -> TestResult {
+        let pages = (0x10..0x19)
+            .map(WritableMcpPage::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        let (one, _) = pages.split_at(1);
+        let (eight, _) = pages.split_at(8);
+
+        assert_eq!(
+            changed_pages(&[], &[]),
+            "nothing was written",
+            "no write has started"
+        );
+        assert_eq!(
+            changed_pages(one, &[]),
+            "memory pages that may have changed: 0x0010 (read back: none)",
+            "the page is not read back"
+        );
+        assert_eq!(
+            changed_pages(eight, one),
+            "memory pages that may have changed: 0x0010, 0x0011, 0x0012, 0x0013, 0x0014, 0x0015, \
+             0x0016, 0x0017 (read back: 0x0010)",
+            "up to eight pages are named"
+        );
+        assert_eq!(
+            changed_pages(&pages, one),
+            "memory pages that may have changed: 9 (read back: 0x0010)",
+            "nine pages are counted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_bluetooth_switch_has_its_address_in_the_registry() -> TestResult {
+        let field = menu_field("radio.BluetoothOnOff").ok_or("no setting for Bluetooth")?;
+        assert_eq!(field.descriptor.offset, BLUETOOTH_SWITCH);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn bluetooth_page_buffers_are_checked_before_entry_and_in_session() -> TestResult {
         use crate::radio::tests::BluetoothMock;
@@ -2602,34 +2143,21 @@ mod tests {
             matches!(result, Err(McpPageExchangeError::BluetoothControlActive)),
             "{result:?}"
         );
-        let data = [0; 2 * programming::PAGE_SIZE];
-        let first = WritableMcpPage::new(0x0f)?;
-        let image = vec![0; programming::TOTAL_SIZE];
-        for result in [
-            radio.write_memory_pages(first, &data).await,
-            radio.write_memory_image(&image).await,
-            radio.write_page(page, &off).await,
-            radio.write_page_unverified(page, &off).await,
-        ] {
-            assert!(
-                matches!(result, Err(Error::BluetoothControlActive)),
-                "{result:?}"
-            );
-        }
+        let image = MemoryImage::from_raw(vec![0; programming::TOTAL_SIZE])?;
+        let result = radio.write_memory_image(&image).await;
+        assert!(
+            matches!(result, Err(Error::BluetoothControlActive)),
+            "{result:?}"
+        );
         assert!(
             radio.transport.0.writes().is_empty(),
             "preflight reached the wire"
         );
         let mut session = radio.enter_mcp().await?;
-        let verified = session.write_page(page, &off).await;
-        let unchecked = session.write_page_unverified(page, &off).await;
+        let result = session.write_page(page, &off).await;
         assert!(
-            matches!(verified, Err(Error::BluetoothControlActive)),
-            "{verified:?}"
-        );
-        assert!(
-            matches!(unchecked, Err(Error::BluetoothControlActive)),
-            "{unchecked:?}"
+            matches!(result, Err(Error::BluetoothControlActive)),
+            "{result:?}"
         );
         session.exit().await?;
         radio.transport.0.assert_complete();
@@ -2671,21 +2199,14 @@ mod tests {
         let page = WritableMcpPage::new(0x0700)?;
         let bytes = [0x5A; programming::PAGE_SIZE];
         let exchange = McpPageExchange::new(page, bytes, [0; programming::PAGE_SIZE]);
-        let image = crate::memory::MemoryImage::from_raw(vec![0; programming::TOTAL_SIZE])?;
+        let image = MemoryImage::from_raw(vec![0; programming::TOTAL_SIZE])?;
         let name = ChannelDisplayName::new("CLUB")?;
         for writer in [
             "enter_mcp",
             "write_memory_image",
-            "write_configuration",
-            "write_memory_pages",
             "compare_exchange_memory_pages",
-            "write_page",
-            "write_page_unverified",
             "modify_memory_pages",
-            "modify_memory_pages_detached_if_changed",
-            "modify_memory_page",
-            "modify_memory_page_detached",
-            "modify_memory_page_detached_if_changed",
+            "modify_memory_pages_detached",
             "write_channel_name",
         ] {
             let mut mock = MockTransport::new();
@@ -2694,35 +2215,24 @@ mod tests {
             let mut radio = Radio::new(mock);
             let result = match writer {
                 "enter_mcp" => radio.enter_mcp().await.map(drop),
-                "write_memory_image" => radio.write_memory_image(image.as_raw()).await,
-                "write_configuration" => radio.write_configuration(&image).await,
-                "write_memory_pages" => radio.write_memory_pages(page, &bytes).await,
+                "write_memory_image" => radio.write_memory_image(&image).await,
                 "compare_exchange_memory_pages" => radio
                     .compare_exchange_memory_pages(std::slice::from_ref(&exchange))
                     .await
                     .map(drop)
                     .map_err(Error::from),
-                "write_page" => radio.write_page(page, &bytes).await,
-                "write_page_unverified" => radio.write_page_unverified(page, &bytes).await,
                 "modify_memory_pages" => radio
                     .modify_memory_pages(&[page], |_, data| data.fill(1))
                     .await
                     .map(drop),
-                "modify_memory_pages_detached_if_changed" => radio
-                    .modify_memory_pages_detached_if_changed(&[page], |_, data| data.fill(1))
+                "modify_memory_pages_detached" => radio
+                    .modify_memory_pages_detached(&[page], |_, data| {
+                        data.fill(1);
+                        Ok(())
+                    })
                     .await
                     .map(drop)
                     .map_err(Error::from),
-                "modify_memory_page" => radio.modify_memory_page(page, |data| data.fill(1)).await,
-                "modify_memory_page_detached" => {
-                    radio
-                        .modify_memory_page_detached(page, |data| data.fill(1))
-                        .await
-                }
-                "modify_memory_page_detached_if_changed" => radio
-                    .modify_memory_page_detached_if_changed(page, |data| data.fill(1))
-                    .await
-                    .map(drop),
                 _ => {
                     radio
                         .write_channel_name(RegularChannel::new(5)?, &name)
@@ -2738,7 +2248,7 @@ mod tests {
                 Ok(()) => None,
             };
             assert!(
-                matches!(cause, Some(Error::McpUnsupportedSchemaTarget { .. })),
+                matches!(cause, Some(Error::MemoryLayoutUnknown { .. })),
                 "{writer}: {result:?}"
             );
             assert!(
@@ -2781,17 +2291,11 @@ mod tests {
                 }
                 assert!(matches!(
                     session.read_page(page.page()).await,
-                    Err(Error::McpWireBoundaryUnproved)
+                    Err(Error::McpStoppedMidExchange)
                 ));
                 assert!(matches!(
                     session.write_page(page, &[0; programming::PAGE_SIZE]).await,
-                    Err(Error::McpWireBoundaryUnproved)
-                ));
-                assert!(matches!(
-                    session
-                        .write_page_unverified(page, &[0; programming::PAGE_SIZE])
-                        .await,
-                    Err(Error::McpWireBoundaryUnproved)
+                    Err(Error::McpStoppedMidExchange)
                 ));
             }
             assert_eq!(
@@ -2856,7 +2360,7 @@ mod tests {
         mock.expect(b"ID\r", b"ID TH-D75\r");
         let mut radio = Radio::new(mock);
         let early = std::time::Duration::from_millis(20);
-        let read = tokio::time::timeout(early, radio.read_page(McpPage::new(0x10)?)).await;
+        let read = tokio::time::timeout(early, radio.read_memory_page(McpPage::new(0x10)?)).await;
         assert!(read.is_err(), "page request overtook the entry wait");
         let recovery = tokio::time::timeout(early, radio.recover_from_interrupted_mcp()).await;
         assert!(recovery.is_err(), "recovery skipped the remaining wait");
@@ -2878,7 +2382,7 @@ mod tests {
                 if matches!(operation.as_ref(), Error::McpTimeout {
                     transfer: McpTransfer::EntryReply { received: 2 }, ..
                 }) && operation.is_link_lost() && operation.requires_recovery()
-                    && matches!(cleanup.as_ref(), Error::McpCleanupNotProved { .. })),
+                    && matches!(cleanup.as_ref(), Error::McpStoppedMidExchange)),
             "missing entry reply context: {result:?}"
         );
         assert_eq!(radio.transport.writes(), [b"0M PROGRAM\r".to_vec()]);
@@ -2903,25 +2407,59 @@ mod tests {
         Ok(())
     }
 
+    /// `N` and `?` are replies of CAT, so the radio has not left it.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_refusal_of_programming_mode_the_connection_goes_on() -> TestResult {
+        for (reply, refusal) in [(b"N\r", 'N'), (b"?\r", '?')] {
+            let mut mock = MockTransport::new();
+            mock.pend_when_empty();
+            let parts = reply.iter().map(|byte| vec![*byte]);
+            mock.expect_reads(programming::ENTER_PROGRAMMING, parts);
+            mock.expect(b"ID\r", b"ID TH-D75\r");
+            let mut radio = Radio::new(mock);
+            let time_limit = std::time::Duration::from_secs(7);
+            radio.set_timeout(time_limit);
+            let Err(error) = radio.read_memory_image().await else {
+                return Err("the radio refused".into());
+            };
+            assert!(
+                matches!(&error, Error::McpRefused { answer } if *answer == refusal),
+                "{error:?}"
+            );
+            assert_tells_recovery(&error, &radio);
+            assert_eq!(radio.timeout, time_limit, "the time limit of a command");
+            let _model = radio.identify().await?;
+            radio.transport.assert_complete();
+            radio.transport.assert_reopen_script_complete();
+        }
+        Ok(())
+    }
+
+    /// `N` and `?` can also answer an earlier command. Then the radio does enter
+    /// the mode, and its `0M` comes in a packet of its own.
     #[tokio::test(start_paused = true)]
     async fn programming_entry_requires_the_exact_acknowledgement_frame() -> TestResult {
-        for reply in [
-            b"junk0M\r".as_slice(),
-            b"0M\rjunk",
-            b"\r0M\r",
-            b"?\r",
-            b"?\r0M\r",
-        ] {
+        let replies: [&[&[u8]]; 7] = [
+            &[b"junk0M\r"],
+            &[b"0M\rjunk"],
+            &[b"\r0M\r"],
+            &[b"N\r0M\r"],
+            &[b"?\r0M\r"],
+            &[b"N\r", b"0M\r"],
+            &[b"?\r", b"0M\r"],
+        ];
+        for packets in replies {
+            let reply = packets.concat();
             let mut mock = MockTransport::new();
-            mock.expect(programming::ENTER_PROGRAMMING, reply);
+            let parts = packets.iter().map(|packet| packet.to_vec());
+            mock.expect_reads(programming::ENTER_PROGRAMMING, parts);
             let mut radio = Radio::new(mock);
             let result = radio.enter_programming_mode().await;
             assert!(
                 matches!(&result, Err(Error::McpOperationAndCleanupFailed { operation, cleanup })
-                    if matches!(operation.as_ref(), Error::Protocol(ProtocolError::UnexpectedResponse { actual, .. }) if actual == reply)
-                    && matches!(cleanup.as_ref(), Error::McpCleanupNotProved { cleanup }
-                        if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved))),
-                "unexpected entry outcome for {reply:?}: {result:?}"
+                    if matches!(operation.as_ref(), Error::Protocol(ProtocolError::UnexpectedResponse { actual, .. }) if *actual == reply)
+                    && matches!(cleanup.as_ref(), Error::McpStoppedMidExchange)),
+                "unexpected entry outcome for {packets:?}: {result:?}"
             );
             assert!(
                 radio.cat_recovery_required(),
@@ -2949,7 +2487,7 @@ mod tests {
     async fn programming_entry_rejects_untrusted_cat_boundaries_before_io() -> TestResult {
         for cat_state in [
             CatState::RecoveryRequired,
-            CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None }),
+            CatState::BinaryProven(BinaryProtocolProof::Mmdvm),
         ] {
             let mut radio = Radio::new(MockTransport::new());
             radio.cat_state = cat_state;
@@ -3093,8 +2631,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ordinary_bulk_failures_retain_ordered_progress_and_both_causes() -> TestResult {
         for modify in [false, true] {
-            let first = WritableMcpPage::new(0x10)?;
-            let second = WritableMcpPage::new(0x11)?;
+            // A whole image is written from the first page on.
+            let first = WritableMcpPage::new(0)?;
+            let second = WritableMcpPage::new(1)?;
             let original = [0; programming::PAGE_SIZE];
             let replacement = [1; programming::PAGE_SIZE];
             let mut mock = MockTransport::new();
@@ -3120,9 +2659,8 @@ mod tests {
                     .await
                     .map(|_| ())
             } else {
-                radio
-                    .write_memory_pages(first, &[replacement, replacement].concat())
-                    .await
+                let image = MemoryImage::from_raw(vec![1; programming::TOTAL_SIZE])?;
+                radio.write_memory_image(&image).await
             };
             let Err(error) = result else {
                 return Err("NAK must fail".into());
@@ -3140,7 +2678,8 @@ mod tests {
                 matches!(operation.as_ref(), Error::McpWriteNotAcknowledged { page, got: 0x15 } if *page == second)
             );
             assert!(
-                matches!(cleanup.as_ref(), Error::McpCleanupNotProved { cleanup } if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved))
+                matches!(cleanup.as_ref(), Error::McpStoppedMidExchange),
+                "{cleanup:?}"
             );
             assert!(error.requires_recovery());
             radio.transport.assert_complete();
@@ -3151,15 +2690,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ordinary_bulk_cleanup_failure_retains_all_verified_pages() -> TestResult {
         let page = WritableMcpPage::new(0x10)?;
-        let data = [0x42; programming::PAGE_SIZE];
         let mut mock = MockTransport::new();
         expect_writing_entry(&mut mock);
-        expect_verified_write(&mut mock, page, &data)?;
+        expect_read_pages(&mut mock, page.as_raw(), &[[0; programming::PAGE_SIZE]])?;
+        expect_verified_write(&mut mock, page, &[0x42; programming::PAGE_SIZE])?;
         mock.expect(b"E", &[0x15]);
         mock.expect_reopen(Ok(()));
         mock.expect(b"ID\r", b"ID TH-D75\r");
         let mut radio = Radio::new(mock);
-        let result = radio.write_memory_pages(page, &data).await;
+        let result = radio
+            .modify_memory_pages(&[page], |_, bytes| bytes.fill(0x42))
+            .await;
         let Err(error) = result else {
             return Err("wrong exit ACK must fail".into());
         };
@@ -3215,8 +2756,8 @@ mod tests {
         let mut radio = Radio::new(MockTransport::new());
         radio.gm_poisoned = true;
 
-        let result = radio.read_memory_pages(McpPage::new(0)?, 1).await;
-        assert!(matches!(result, Err(Error::MemoryReadStreamPoisoned)));
+        let result = radio.read_memory_page(McpPage::new(0)?).await;
+        assert!(matches!(result, Err(Error::MemoryReadUnfinished)));
         assert_eq!(
             radio.mcp_phase,
             McpPhase::Inactive,
@@ -3226,31 +2767,28 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn read_channel_names_full_sequence() -> TestResult {
-        let mut mock = MockTransport::new();
-
-        expect_entry(&mut mock);
-
-        let first_page_data = build_name_page(&["SampleCityPD", "RPT1", "", "NOAA WX"])?;
-        let read_cmd = programming::build_read_command(McpPage::new(256)?);
-        mock.expect(&read_cmd, &build_w_response(256, &first_page_data)?);
-
-        // A page is confirmed before the command for the next one.
-        for page_offset in 1..programming::NAME_PAGE_COUNT {
-            mock.expect(&[programming::ACK], &[programming::ACK]);
-
-            let page = programming::NAME_START_PAGE + page_offset;
-            let cmd = programming::build_read_command(McpPage::new(page)?);
-            let empty = vec![0u8; 256];
-            mock.expect(&cmd, &build_w_response(page, &empty)?);
-        }
-
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-
+    /// Expects a session that reads all names. The first channels have `names`, the
+    /// others have none.
+    pub(in crate::radio) fn expect_channel_names(
+        mock: &mut MockTransport,
+        names: &[&str],
+    ) -> TestResult {
+        let mut pages =
+            vec![[0; programming::PAGE_SIZE]; usize::from(programming::NAME_PAGE_COUNT)];
+        let first = pages.first_mut().ok_or("no page of names")?;
+        *first = into_page_array(build_name_page(names)?)?;
+        expect_entry(mock);
+        expect_read_pages(mock, programming::NAME_START_PAGE, &pages)?;
         mock.expect(b"E", &[programming::ACK]);
         mock.expect_reopen(Ok(()));
         mock.expect(b"ID\r", b"ID TH-D75\r");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_channel_names_full_sequence() -> TestResult {
+        let mut mock = MockTransport::new();
+        expect_channel_names(&mut mock, &["SampleCityPD", "RPT1", "", "NOAA WX"])?;
 
         let mut radio = Radio::new(mock);
         let names = radio.read_channel_names().await?;
@@ -3289,10 +2827,9 @@ mod tests {
         mock.expect(b"ID\r", b"ID TH-D75\r");
 
         let mut radio = Radio::new(mock);
-        let data = radio.read_page(McpPage::new(page)?).await?;
+        let data = radio.read_memory_page(McpPage::new(page)?).await?;
         assert_eq!(
-            *data.first().ok_or("data[0] missing")?,
-            0x22,
+            data[0], 0x22,
             "mismatched page must be rejected, not stored"
         );
         radio.transport.assert_complete();
@@ -3317,7 +2854,7 @@ mod tests {
         mock.expect(b"ID\r", b"ID TH-D75\r");
 
         let mut radio = Radio::new(mock);
-        let result = radio.read_page(McpPage::new(page)?).await;
+        let result = radio.read_memory_page(McpPage::new(page)?).await;
         assert!(
             matches!(
                 result,
@@ -3351,7 +2888,7 @@ mod tests {
         let mut radio = Radio::new(mock);
         let page_timeout = std::time::Duration::from_millis(50);
         radio.set_timeout(page_timeout);
-        let result = radio.read_page(McpPage::new(page)?).await;
+        let result = radio.read_memory_page(McpPage::new(page)?).await;
         assert!(
             matches!(
                 &result,
@@ -3359,11 +2896,7 @@ mod tests {
                     if matches!(operation.as_ref(), Error::McpTimeout {
                         transfer: McpTransfer::PageReply { page: requested, received: 32 }, timeout
                     } if *timeout == page_timeout && requested.as_raw() == page)
-                        && matches!(
-                            cleanup.as_ref(),
-                            Error::McpCleanupNotProved { cleanup }
-                                if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved)
-                        )
+                        && matches!(cleanup.as_ref(), Error::McpStoppedMidExchange)
             ),
             "partial frame must time out and refuse raw-E cleanup: {result:?}"
         );
@@ -3391,7 +2924,7 @@ mod tests {
         mock.expect(&[programming::ACK], &[programming::ACK]);
 
         let mut radio = Radio::new(mock);
-        let result = radio.read_page(McpPage::new(page)?).await;
+        let result = radio.read_memory_page(McpPage::new(page)?).await;
         assert!(
             matches!(
                 &result,
@@ -3400,11 +2933,7 @@ mod tests {
                         operation.as_ref(),
                         Error::McpPageReadNotAcknowledged { page, got: 0x15 }
                             if page.as_raw() == 0x0020
-                    ) && matches!(
-                        cleanup.as_ref(),
-                        Error::McpCleanupNotProved { cleanup }
-                            if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved)
-                    )
+                    ) && matches!(cleanup.as_ref(), Error::McpStoppedMidExchange)
             ),
             "the trailing byte must reach the ACK parser and force fail-closed cleanup: {result:?}"
         );
@@ -3431,7 +2960,7 @@ mod tests {
         // Nothing else may be sent, neither the command again nor an `E`.
 
         let mut radio = Radio::new(mock);
-        let result = radio.read_page(McpPage::new(requested_page)?).await;
+        let result = radio.read_memory_page(McpPage::new(requested_page)?).await;
         assert!(
             matches!(
                 &result,
@@ -3440,11 +2969,7 @@ mod tests {
                         operation.as_ref(),
                         Error::McpPageReadNotAcknowledged { page, got: 0x15 }
                             if page.as_raw() == 0x0021
-                    ) && matches!(
-                        cleanup.as_ref(),
-                        Error::McpCleanupNotProved { cleanup }
-                            if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved)
-                    )
+                    ) && matches!(cleanup.as_ref(), Error::McpStoppedMidExchange)
             ),
             "wrong-page retry must require the radio's trailing ACK: {result:?}"
         );
@@ -3483,7 +3008,7 @@ mod tests {
         // an `E`.
         let recovery = radio.recover_from_interrupted_mcp().await;
         assert!(
-            matches!(recovery, Err(Error::McpWireBoundaryUnproved)),
+            matches!(recovery, Err(Error::McpStoppedMidExchange)),
             "ambiguous recovery must require a power cycle: {recovery:?}"
         );
         assert_eq!(radio.mcp_phase, McpPhase::Active);
@@ -3493,7 +3018,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cancelled_pre_entry_full_dump_recovery_restores_original_timeout() -> TestResult {
+    async fn a_full_dump_that_is_dropped_before_its_session_keeps_the_time_limit() -> TestResult {
         let mut mock = MockTransport::new();
         // The library waits for old bytes before it enters programming mode. The future
         // is dropped meanwhile.
@@ -3514,21 +3039,8 @@ mod tests {
             McpPhase::Inactive,
             "pre-entry cancellation must not claim MCP wire traffic occurred"
         );
-        assert_eq!(radio.timeout, super::FULL_DUMP_TIMEOUT);
-        assert_eq!(radio.mcp_saved_timeout, Some(original_timeout));
-
-        // The next attempt must not take the raised time limit for the old one.
-        let second_cancel = tokio::time::timeout(
-            std::time::Duration::from_millis(1),
-            radio.read_memory_image(),
-        )
-        .await;
-        assert!(second_cancel.is_err(), "second full dump was not cancelled");
-        assert_eq!(radio.mcp_saved_timeout, Some(original_timeout));
-
-        // This sets the time limit back and sends nothing.
-        radio.recover_from_interrupted_mcp().await?;
-        assert_eq!(radio.timeout, original_timeout);
+        assert!(!radio.cat_recovery_required(), "nothing was sent");
+        assert_eq!(radio.timeout, original_timeout, "nothing to set back");
         assert_eq!(radio.mcp_saved_timeout, None);
         radio.transport.assert_complete();
         Ok(())
@@ -3554,7 +3066,7 @@ mod tests {
         write_radio.timeout = super::FULL_DUMP_TIMEOUT;
         write_radio.mcp_saved_timeout = Some(original_timeout);
         write_radio.mcp_phase = McpPhase::ExitSent;
-        let image = vec![0; programming::TOTAL_SIZE];
+        let image = MemoryImage::from_raw(vec![0; programming::TOTAL_SIZE])?;
         let write_result = write_radio.write_memory_image(&image).await;
         assert!(
             matches!(write_result, Err(Error::McpInterrupted)),
@@ -3645,6 +3157,9 @@ mod tests {
         let mut radio = Radio::new(mock);
         let _identity = radio.get_serial_information().await?;
         radio.mcp_phase = McpPhase::ExitSent;
+        let original_timeout = std::time::Duration::from_secs(7);
+        radio.mcp_saved_timeout = Some(original_timeout);
+        radio.timeout = super::FULL_DUMP_TIMEOUT;
         radio.auto_info_enabled = true;
 
         let cancelled = tokio::time::timeout(
@@ -3656,6 +3171,8 @@ mod tests {
             cancelled.is_err(),
             "cached-state restoration was not cancelled"
         );
+        assert_eq!(radio.timeout, original_timeout, "the session is over");
+        assert_eq!(radio.mcp_saved_timeout, None);
         assert_eq!(
             radio.mcp_phase,
             McpPhase::Inactive,
@@ -3742,11 +3259,14 @@ mod tests {
         radio.mcp_phase = McpPhase::Active;
 
         let result = radio.exit_programming_mode_detached().await;
+        let Err(Error::NoCatAfterMcp { cause }) = &result else {
+            return Err(format!("the end is not confirmed: {result:?}").into());
+        };
         assert!(
             matches!(
-                result,
-                Err(Error::McpTimeout { transfer: McpTransfer::ExitReply, timeout })
-                    if timeout == super::MCP_EXIT_ACK_TIMEOUT
+                cause.as_ref(),
+                Error::McpTimeout { transfer: McpTransfer::ExitReply, timeout }
+                    if *timeout == super::MCP_EXIT_ACK_TIMEOUT
             ),
             "missing detached-exit ACK must time out explicitly: {result:?}"
         );
@@ -3767,6 +3287,56 @@ mod tests {
             "CAT must remain blocked after an unconfirmed detached exit: {refused:?}"
         );
         radio.transport.assert_complete();
+        Ok(())
+    }
+
+    /// Reads a page in every way in which a session can go, and asks each error
+    /// whether the radio still takes commands.
+    #[tokio::test(start_paused = true)]
+    async fn an_error_of_a_session_tells_whether_commands_are_blocked() -> TestResult {
+        let page = McpPage::new(0x10)?;
+        let request = programming::build_read_command(page);
+        let (mut blocked, mut free) = (0, 0);
+        for answered in [Some(0x10), Some(0x11), None] {
+            for exit in [Some(programming::ACK), Some(0x15), None] {
+                for reopens in [true, false] {
+                    let mut mock = MockTransport::new();
+                    expect_entry(&mut mock);
+                    match answered {
+                        Some(number) => {
+                            // The library asks again for a page that it did not get.
+                            for _ in 0..if number == 0x10 { 1 } else { 2 } {
+                                mock.expect(&request, build_w_response(number, &[0; 256])?);
+                                mock.expect(&[programming::ACK], &[programming::ACK]);
+                            }
+                            match exit {
+                                Some(byte) => mock.expect(&[programming::EXIT], &[byte]),
+                                None => mock.expect_hang(&[programming::EXIT]),
+                            }
+                            if reopens {
+                                mock.expect_reopen(Ok(()));
+                                mock.expect(b"ID\r", b"ID TH-D75\r");
+                            } else {
+                                mock.expect_reopen(Err(TransportError::NotFound));
+                            }
+                        }
+                        None => mock.expect_hang(&request),
+                    }
+                    let mut radio = Radio::new(mock);
+                    let Err(error) = radio.read_memory_page(page).await else {
+                        continue;
+                    };
+                    assert_tells_recovery(&error, &radio);
+                    if error.requires_recovery() {
+                        blocked += 1;
+                    } else {
+                        free += 1;
+                    }
+                }
+            }
+        }
+        // Without a page, or without a new connection, commands stay blocked.
+        assert_eq!((blocked, free), (12, 5), "errors of 18 sessions");
         Ok(())
     }
 
@@ -3804,7 +3374,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn sparse_read_reports_operation_and_ambiguous_boundary_cleanup() -> TestResult {
+    async fn an_incomplete_page_closes_the_connection_and_keeps_both_errors() -> TestResult {
         let mut mock = MockTransport::new();
         expect_entry(&mut mock);
 
@@ -3814,7 +3384,7 @@ mod tests {
         mock.expect(&read, b"W");
 
         let mut radio = Radio::new(mock);
-        let result = radio.read_sparse_memory_pages(&[page]).await;
+        let result = radio.read_memory_pages(&[page]).await;
 
         match result {
             Err(Error::McpOperationAndCleanupFailed { operation, cleanup }) => {
@@ -3823,11 +3393,7 @@ mod tests {
                     "the original page-read failure was not retained: {operation:?}"
                 );
                 assert!(
-                    matches!(
-                        &*cleanup,
-                        Error::McpCleanupNotProved { cleanup }
-                            if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved)
-                    ),
+                    matches!(&*cleanup, Error::McpStoppedMidExchange),
                     "the ambiguous boundary cleanup was not retained: {cleanup:?}"
                 );
             }
@@ -3868,7 +3434,7 @@ mod tests {
         mock.expect(b"ID\r", b"ID TH-D75\r");
 
         let mut radio = Radio::new(mock);
-        let result = radio.read_sparse_memory_pages(&[page]).await;
+        let result = radio.read_memory_pages(&[page]).await;
         match result {
             Err(Error::McpOperationAndCleanupFailed { operation, cleanup }) => {
                 assert!(
@@ -3897,6 +3463,44 @@ mod tests {
         Ok(())
     }
 
+    /// Without the `E` the radio stays in programming mode, and no command helps.
+    #[tokio::test(start_paused = true)]
+    async fn if_the_end_is_lost_the_error_says_what_to_do_at_the_radio() -> TestResult {
+        let page = McpPage::new(0x10)?;
+        let mut mock = MockTransport::new();
+        expect_entry(&mut mock);
+        mock.expect(
+            &programming::build_read_command(page),
+            build_w_response(page.as_raw(), &[0; programming::PAGE_SIZE])?,
+        );
+        mock.expect(&[programming::ACK], &[programming::ACK]);
+        mock.expect_hang(&[programming::EXIT]);
+        for _attempt in 0..2 {
+            mock.expect_reopen(Ok(()));
+            mock.expect_hang(b"ID\r");
+        }
+        // Somebody switches the radio off and on.
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+
+        let mut radio = Radio::new(mock);
+        for result in [
+            radio.read_memory_page(page).await.map(drop),
+            radio.recover_cat().await,
+        ] {
+            let Err(error) = result else {
+                return Err("the radio does not answer".into());
+            };
+            let text = error.to_string();
+            assert!(text.contains("PROG MCP"), "what to look at: {text}");
+            assert!(text.contains("switch the radio off and on"), "{text}");
+        }
+        radio.recover_cat().await?;
+        radio.transport.assert_complete();
+        radio.transport.assert_reopen_script_complete();
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn failed_entry_closes_without_sending_an_unframed_exit() -> TestResult {
         let mut mock = MockTransport::new();
@@ -3906,7 +3510,7 @@ mod tests {
         );
 
         let mut radio = Radio::new(mock);
-        let result = radio.read_page(McpPage::new(0)?).await;
+        let result = radio.read_memory_page(McpPage::new(0)?).await;
 
         match result {
             Err(Error::McpOperationAndCleanupFailed { operation, cleanup }) => {
@@ -3915,11 +3519,7 @@ mod tests {
                     "the failed entry was not retained: {operation:?}"
                 );
                 assert!(
-                    matches!(
-                        cleanup.as_ref(),
-                        Error::McpCleanupNotProved { cleanup }
-                            if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved)
-                    ),
+                    matches!(cleanup.as_ref(), Error::McpStoppedMidExchange),
                     "failed entry did not retain its ambiguous-boundary cleanup: {cleanup:?}"
                 );
             }
@@ -3952,131 +3552,8 @@ mod tests {
         mock.expect(b"ID\r", b"ID TH-D75\r");
 
         let mut radio = Radio::new(mock);
-        let data = radio.read_page(McpPage::new(page)?).await?;
-        assert_eq!(*data.first().ok_or("data[0] missing")?, 0xAA);
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn read_all_channels_pairs_flags_and_preserves_empty_records() -> TestResult {
-        let mut mock = MockTransport::new();
-        expect_entry(&mut mock);
-
-        let mut flag_pages =
-            vec![[0xFF; programming::PAGE_SIZE]; usize::from(DATA_BACKED_CHANNEL_FLAG_PAGE_COUNT)];
-        let first_flag_page = flag_pages.first_mut().ok_or("first flag page missing")?;
-        let empty_first_flag = [0xFF, 0x7A, 0x1D, 0xA5];
-        let programmed_second_flag = [0x08, 0x01, 0x05, 0xA5];
-        write_slice(first_flag_page, 0, &empty_first_flag)?;
-        write_slice(
-            first_flag_page,
-            programming::FLAG_RECORD_SIZE,
-            &programmed_second_flag,
-        )?;
-        let empty_last_flag = [0xFF, 0x33, 0xAA, 0x55];
-        let last_flag_page = flag_pages.last_mut().ok_or("last flag page missing")?;
-        write_slice(
-            last_flag_page,
-            programming::PAGE_SIZE - programming::FLAG_RECORD_SIZE,
-            &empty_last_flag,
-        )?;
-        expect_read_pages(&mut mock, programming::CHANNEL_FLAGS_START, &flag_pages)?;
-
-        let data_page_count = programming::CHANNEL_DATA_END - programming::CHANNEL_DATA_START + 1;
-        let mut data_pages = vec![[0xFF; programming::PAGE_SIZE]; usize::from(data_page_count)];
-        let programmed = synthetic_stored_channel(Frequency::new(145_000_000));
-        let first_data_page = data_pages.first_mut().ok_or("first data page missing")?;
-        write_slice(
-            first_data_page,
-            programming::CHANNEL_RECORD_SIZE,
-            &programmed.to_bytes(),
-        )?;
-        let empty_last_data = [0xA5; programming::CHANNEL_RECORD_SIZE];
-        let last_data_page = data_pages.last_mut().ok_or("last data page missing")?;
-        write_slice(
-            last_data_page,
-            (programming::CHANNELS_PER_MEMGROUP - 1) * programming::CHANNEL_RECORD_SIZE,
-            &empty_last_data,
-        )?;
-        expect_read_pages(&mut mock, programming::CHANNEL_DATA_START, &data_pages)?;
-
-        mock.expect(b"E", &[programming::ACK]);
-        mock.expect_reopen(Ok(()));
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-
-        let mut radio = Radio::new(mock);
-        let slots = radio.read_all_channels().await?;
-        assert_eq!(slots.len(), programming::CHANNEL_DATA_RECORD_COUNT);
-
-        let first = slots.first().ok_or("first channel slot missing")?;
-        assert_eq!(first.physical_index(), 0);
-        assert_eq!(first.flag().to_wire_bytes(), empty_first_flag);
-        assert!(!first.is_programmed());
-        assert_eq!(
-            first.data().to_bytes(),
-            [0xFF; programming::CHANNEL_RECORD_SIZE],
-            "the erased record must remain byte-for-byte intact"
-        );
-
-        let second = slots.get(1).ok_or("second channel slot missing")?;
-        assert_eq!(second.physical_index(), 1);
-        assert_eq!(second.flag().to_wire_bytes(), programmed_second_flag);
-        assert!(second.is_programmed());
-        assert_eq!(
-            second
-                .data()
-                .programmed()
-                .ok_or("programmed channel was not decoded")?
-                .receive_frequency,
-            Frequency::new(145_000_000)
-        );
-
-        let last = slots.last().ok_or("last channel slot missing")?;
-        assert_eq!(
-            last.physical_index(),
-            programming::CHANNEL_DATA_RECORD_COUNT - 1
-        );
-        assert_eq!(last.flag().to_wire_bytes(), empty_last_flag);
-        assert!(!last.is_programmed());
-        assert_eq!(last.data().to_bytes(), empty_last_data);
-        radio.transport.assert_complete();
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn read_all_channels_rejects_corrupt_record() -> TestResult {
-        let mut mock = MockTransport::new();
-        expect_entry(&mut mock);
-
-        let mut flag_pages =
-            vec![[0xFF; programming::PAGE_SIZE]; usize::from(DATA_BACKED_CHANNEL_FLAG_PAGE_COUNT)];
-        write_slice(
-            flag_pages.first_mut().ok_or("first flag page missing")?,
-            0,
-            &[0x00, 0x00, 0x00, 0xFF],
-        )?;
-        expect_read_pages(&mut mock, programming::CHANNEL_FLAGS_START, &flag_pages)?;
-
-        let data_page_count = programming::CHANNEL_DATA_END - programming::CHANNEL_DATA_START + 1;
-        let mut data_pages = vec![[0u8; programming::PAGE_SIZE]; usize::from(data_page_count)];
-        // Damages the first used record: the upper half of byte `0x0A` is 0, 1, 2, 4
-        // or 8.
-        set_byte(
-            data_pages.first_mut().ok_or("first data page missing")?,
-            0x0A,
-            0xC0,
-        )?;
-        expect_read_pages(&mut mock, programming::CHANNEL_DATA_START, &data_pages)?;
-        mock.expect(b"E", &[programming::ACK]);
-        mock.expect_reopen(Ok(()));
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-
-        let mut radio = Radio::new(mock);
-        let result = radio.read_all_channels().await;
-        assert!(
-            matches!(result, Err(Error::Protocol(_))),
-            "a corrupt channel record must error, not become a fabricated default: {result:?}"
-        );
+        let data = radio.read_memory_page(McpPage::new(page)?).await?;
+        assert_eq!(data[0], 0xAA);
         Ok(())
     }
 
@@ -4099,14 +3576,14 @@ mod tests {
         mock.expect(b"ID\r", b"ID TH-D75\r");
 
         let mut radio = Radio::new(mock);
-        let result = radio.read_page(McpPage::new(page)?).await?;
-        assert_eq!(*result.first().ok_or("result[0] missing")?, 0x00);
-        assert_eq!(*result.get(1).ok_or("result[1] missing")?, 0xAB);
+        let result = radio.read_memory_page(McpPage::new(page)?).await?;
+        assert_eq!(result.as_slice(), page_data);
+        radio.transport.assert_complete();
         Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn sparse_page_read_sorts_deduplicates_and_reports_progress() -> TestResult {
+    async fn pages_are_read_once_and_in_ascending_order() -> TestResult {
         let mut mock = MockTransport::new();
         expect_entry(&mut mock);
 
@@ -4135,81 +3612,22 @@ mod tests {
         let mut radio = Radio::new(mock);
         let mut progress = Vec::new();
         let pages = radio
-            .read_sparse_memory_pages_with_progress(
-                &[high_page, low_page, high_page],
-                |completed, total| progress.push((completed, total)),
-            )
+            .read_memory_pages_with_progress(&[high_page, low_page, high_page], |done, all| {
+                progress.push((done, all));
+            })
             .await?;
 
         assert_eq!(pages, vec![(low_page, low_data), (high_page, high_data)]);
-        assert_eq!(progress, vec![(1, 2), (2, 2)]);
+        assert_eq!(progress, [(1, 2), (2, 2)], "one call for each page");
         radio.transport.assert_complete();
         Ok(())
     }
 
     #[tokio::test]
-    async fn mcp_page_rejects_out_of_range_address_before_io() -> TestResult {
-        let mock = MockTransport::new();
-        let radio = Radio::new(mock);
-        let result = McpPage::new(programming::TOTAL_PAGES);
-
-        assert!(
-            matches!(
-                result,
-                Err(Error::McpPageOutOfRange {
-                    page,
-                    total_pages
-                }) if page == programming::TOTAL_PAGES
-                    && total_pages == programming::TOTAL_PAGES
-            ),
-            "out-of-range request should return the invalid page: {result:?}"
-        );
-        radio.transport.assert_complete();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn sparse_page_read_empty_request_is_noop() -> TestResult {
-        let mock = MockTransport::new();
-        let mut radio = Radio::new(mock);
-        let mut callback_called = false;
-
-        let pages = radio
-            .read_sparse_memory_pages_with_progress(&[], |_, _| callback_called = true)
-            .await?;
-
-        assert_eq!(pages, []);
-        assert!(
-            !callback_called,
-            "empty request must not invoke the callback"
-        );
-        radio.transport.assert_complete();
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn sparse_page_read_exits_after_read_failure() -> TestResult {
-        let mut mock = MockTransport::new();
-        expect_entry(&mut mock);
-
-        let page = 0x0010;
-        let read = programming::build_read_command(McpPage::new(page)?);
-        // After this byte `MockTransport` returns an error, not a timeout.
-        mock.expect(&read, b"W");
-
-        let mut radio = Radio::new(mock);
-        let result = radio.read_sparse_memory_pages(&[McpPage::new(page)?]).await;
-
-        let Err(error) = result else {
-            return Err("short page response unexpectedly succeeded".into());
-        };
-        assert!(
-            error.to_string().contains("MCP wire boundary is ambiguous"),
-            "short page response must refuse unsafe raw-E cleanup: {error}"
-        );
-        assert_eq!(radio.mcp_phase, McpPhase::Active);
-        assert_eq!(radio.mcp_wire_boundary, McpWireBoundary::Ambiguous);
-        radio.transport.assert_complete();
+    async fn no_pages_need_no_programming_mode() -> TestResult {
+        let mut radio = Radio::new(MockTransport::new());
+        assert_eq!(radio.read_memory_pages(&[]).await?, []);
+        assert_eq!(radio.transport.writes(), Vec::<Vec<u8>>::new());
         Ok(())
     }
 
@@ -4233,7 +3651,10 @@ mod tests {
         mock.expect(b"ID\r", b"ID TH-D75\r");
 
         let mut radio = Radio::new(mock);
-        radio.write_page(page, &page_data).await?;
+        let mut session = radio.enter_mcp().await?;
+        session.write_page(page, &page_data).await?;
+        session.exit().await?;
+        radio.transport.assert_complete();
         Ok(())
     }
 
@@ -4344,27 +3765,86 @@ mod tests {
         let mut radio = Radio::new(mock);
         let mut visited = Vec::new();
         let outcome = radio
-            .modify_memory_pages_detached_if_changed(
-                &[high_page, low_page, high_page],
-                |page, data| {
-                    visited.push(page);
-                    if page == low_page {
-                        if let Some(byte) = data.get_mut(0x71) {
-                            *byte = 0xA1;
-                        }
-                    } else if page == high_page
-                        && let Some(byte) = data.get_mut(0xA0)
-                    {
-                        *byte = 0xB2;
-                    }
-                },
-            )
+            .modify_memory_pages_detached(&[high_page, low_page, high_page], |page, data| {
+                visited.push(page);
+                if page == low_page {
+                    data[0x71] = 0xA1;
+                } else {
+                    data[0xA0] = 0xB2;
+                }
+                Ok(())
+            })
             .await?;
 
         assert_eq!(visited, vec![low_page, high_page]);
         assert_eq!(outcome, DetachedMcpPageUpdate::ChangedRadioRebooting);
         assert_eq!(radio.mcp_phase, McpPhase::Inactive);
         radio.transport.assert_complete();
+        Ok(())
+    }
+
+    /// Stores another value in Menu 650, after which the radio restarts.
+    async fn radio_that_restarts() -> Result<Radio<MockTransport>, BoxErr> {
+        let page = WritableMcpPage::new(0x001C)?;
+        let original = [0; programming::PAGE_SIZE];
+        let mut modified = original;
+        set_byte(&mut modified, 0xA0, 1)?;
+        let mut mock = MockTransport::new();
+        expect_writing_entry(&mut mock);
+        let read = programming::build_read_command(page.page());
+        mock.expect(&read, build_w_response(page.as_raw(), &original)?);
+        mock.expect(&[programming::ACK], &[programming::ACK]);
+        expect_verified_write(&mut mock, page, &modified)?;
+        mock.expect(b"E", &[programming::ACK]);
+
+        let mut radio = Radio::new(mock);
+        let update = radio
+            .modify_memory_pages_detached(&[page], |_, data| {
+                *data = modified;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(update, DetachedMcpPageUpdate::ChangedRadioRebooting);
+        radio.transport.assert_complete();
+        Ok(radio)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_radio_that_restarts_gets_no_command_before_a_recovery() -> TestResult {
+        let mut radio = radio_that_restarts().await?;
+        assert!(radio.cat_recovery_required(), "the radio restarts");
+        assert_eq!(
+            *radio.link_state().borrow(),
+            LinkState::Down,
+            "this connection ends"
+        );
+        let sent = radio.transport.writes().len();
+        let refused = radio.identify().await;
+        assert!(
+            matches!(refused, Err(Error::CatRecoveryRequired)),
+            "{refused:?}"
+        );
+        assert_eq!(radio.transport.writes().len(), sent, "nothing may be sent");
+
+        radio.transport.expect_reopen(Ok(()));
+        radio.transport.expect(b"ID\r", b"ID TH-D75\r");
+        radio.reconnect().await?;
+        assert!(!radio.cat_recovery_required(), "after a reconnect");
+        radio.transport.assert_complete();
+        radio.transport.assert_reopen_script_complete();
+
+        let mut radio = radio_that_restarts().await?;
+        radio.transport.pend_when_empty();
+        radio.transport.expect(b"ID\r", b"ID TH-D75\r");
+        radio.recover_cat().await?;
+        assert!(!radio.cat_recovery_required(), "after a recovery");
+        radio.transport.assert_complete();
+
+        // For a mode without CAT.
+        let mut radio = radio_that_restarts().await?;
+        radio.transport.expect_reopen(Ok(()));
+        radio.reopen_for_link_diagnosis().await?;
+        radio.transport.assert_reopen_script_complete();
         Ok(())
     }
 
@@ -4387,8 +3867,9 @@ mod tests {
         let mut radio = Radio::new(mock);
         let mut visited = Vec::new();
         let outcome = radio
-            .modify_memory_pages_detached_if_changed(&[page, page], |visited_page, _| {
+            .modify_memory_pages_detached(&[page, page], |visited_page, _| {
                 visited.push(visited_page);
+                Ok(())
             })
             .await?;
 
@@ -4405,7 +3886,10 @@ mod tests {
         let mut radio = Radio::new(mock);
         let mut callback_called = false;
         let result = radio
-            .modify_memory_pages_detached_if_changed(&[], |_, _| callback_called = true)
+            .modify_memory_pages_detached(&[], |_, _| {
+                callback_called = true;
+                Ok(())
+            })
             .await;
 
         assert!(
@@ -4435,7 +3919,7 @@ mod tests {
             operation: Box::new(Error::CommandRejected {
                 mnemonic: "W".to_owned(),
             }),
-            cleanup: Box::new(Error::McpWireBoundaryUnproved),
+            cleanup: Box::new(Error::McpStoppedMidExchange),
         }
         .into();
         assert!(!ambiguous_cleanup.is_link_lost());
@@ -4465,8 +3949,9 @@ mod tests {
         let mut radio = Radio::new(mock);
         let mut callback_called = false;
         let result = radio
-            .modify_memory_pages_detached_if_changed(&[high_page, low_page], |_, _| {
+            .modify_memory_pages_detached(&[high_page, low_page], |_, _| {
                 callback_called = true;
+                Ok(())
             })
             .await;
 
@@ -4535,16 +4020,13 @@ mod tests {
 
         let mut radio = Radio::new(mock);
         let result = radio
-            .modify_memory_pages_detached_if_changed(&[high_page, low_page], |page, data| {
+            .modify_memory_pages_detached(&[high_page, low_page], |page, data| {
                 if page == low_page {
-                    if let Some(byte) = data.get_mut(0x71) {
-                        *byte = 0xA1;
-                    }
-                } else if page == high_page
-                    && let Some(byte) = data.get_mut(0xA0)
-                {
-                    *byte = 0xB2;
+                    data[0x71] = 0xA1;
+                } else {
+                    data[0xA0] = 0xB2;
                 }
+                Ok(())
             })
             .await;
 
@@ -4623,13 +4105,9 @@ mod tests {
 
         let mut radio = Radio::new(mock);
         let result = radio
-            .modify_memory_pages_detached_if_changed(&[high_page, low_page], |_, data| {
-                let fill = if data.first().copied() == Some(0x11) {
-                    0xA1
-                } else {
-                    0xB2
-                };
-                data.fill(fill);
+            .modify_memory_pages_detached(&[high_page, low_page], |page, data| {
+                data.fill(if page == low_page { 0xA1 } else { 0xB2 });
+                Ok(())
             })
             .await;
 
@@ -4691,13 +4169,9 @@ mod tests {
 
         let mut radio = Radio::new(mock);
         let result = radio
-            .modify_memory_pages_detached_if_changed(&[high_page, low_page], |_, data| {
-                let fill = if data.first().copied() == Some(0x11) {
-                    0xA1
-                } else {
-                    0xB2
-                };
-                data.fill(fill);
+            .modify_memory_pages_detached(&[high_page, low_page], |page, data| {
+                data.fill(if page == low_page { 0xA1 } else { 0xB2 });
+                Ok(())
             })
             .await;
 
@@ -4710,7 +4184,11 @@ mod tests {
                 DetachedMcpPageUpdateError::Cleanup { source, .. }
                     if matches!(
                         source.as_ref(),
-                        Error::McpExitNotAcknowledged { got: 0x15 }
+                        Error::NoCatAfterMcp { cause }
+                            if matches!(
+                                cause.as_ref(),
+                                Error::McpExitNotAcknowledged { got: 0x15 }
+                            )
                     )
             ),
             "detached exit failure lost its typed cause: {error:?}"
@@ -4719,20 +4197,7 @@ mod tests {
         assert_eq!(error.verified_written_pages(), &[low_page, high_page]);
         assert_eq!(radio.mcp_phase, McpPhase::ExitSent);
         assert_eq!(radio.mcp_wire_boundary, McpWireBoundary::Ambiguous);
-        radio.transport.assert_complete();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn writable_mcp_page_rejects_factory_calibration_before_io() -> TestResult {
-        let mock = MockTransport::new();
-        let radio = Radio::new(mock);
-        let result = WritableMcpPage::new(0x07A1);
-
-        assert!(
-            matches!(result, Err(Error::McpWriteProtected { page }) if page.as_raw() == 0x07A1),
-            "request should be rejected with the protected page number"
-        );
+        assert_tells_recovery(&error.into(), &radio);
         radio.transport.assert_complete();
         Ok(())
     }
@@ -4776,11 +4241,7 @@ mod tests {
                 &result,
                 Err(Error::McpOperationAndCleanupFailed { operation, cleanup })
                     if matches!(operation.as_ref(), Error::Transport(_))
-                        && matches!(
-                            cleanup.as_ref(),
-                            Error::McpCleanupNotProved { cleanup }
-                                if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved)
-                        )
+                        && matches!(cleanup.as_ref(), Error::McpStoppedMidExchange)
             ),
             "short page response must retain its error and refuse raw-E cleanup: {result:?}"
         );
@@ -4791,7 +4252,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn apply_menu_patches_via_mcp_writes_and_verifies_every_changed_page() -> TestResult {
+    async fn apply_menu_patches_writes_and_verifies_every_changed_page() -> TestResult {
         use crate::memory::{PatchPlanner, menu_field};
         use kenwood_schema::FieldValue;
 
@@ -4858,7 +4319,7 @@ mod tests {
         select.plan_value(&mut planner, FieldValue::Unsigned(2))?;
         let patches = planner.finish()?;
 
-        let changed = radio.apply_menu_patches_via_mcp(&patches).await?;
+        let changed = radio.apply_menu_patches(&patches).await?;
         assert_eq!(
             changed,
             vec![
@@ -4872,7 +4333,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_menu_patches_via_mcp_rejects_unqualified_firmware_before_mcp_io() -> TestResult {
+    async fn menu_patches_are_not_written_to_a_radio_with_other_firmware() -> TestResult {
         use crate::memory::{PatchPlanner, menu_field};
         use kenwood_schema::FieldValue;
 
@@ -4886,65 +4347,25 @@ mod tests {
         mock.expect(b"FV\r", b"FV 1.04\r");
 
         let mut radio = Radio::new(mock);
-        let result = radio.apply_menu_patches_via_mcp(&patches).await;
+        let result = radio.apply_menu_patches(&patches).await;
         let message = match &result {
             Err(error) => error.to_string(),
             Ok(changed) => {
-                return Err(format!("unqualified firmware wrote pages: {changed:?}").into());
+                return Err(format!("other firmware wrote pages: {changed:?}").into());
             }
         };
         assert!(
             message.contains("1.03.000") && message.contains("1.04"),
-            "qualification error must list accepted and actual CAT identities: {message}"
+            "the error must name the accepted versions and the actual one: {message}"
         );
         assert!(
             matches!(
                 result,
-                Err(Error::McpUnsupportedSchemaTarget {
-                    expected_model: "TH-D75",
-                    expected_firmware: "1.03",
-                    ref actual_model,
-                    ref actual_firmware,
-                    ..
-                }) if *actual_model == crate::types::RadioModel::ThD75
-                    && actual_firmware.as_str() == "1.04"
+                Err(Error::MemoryLayoutUnknown { ref firmware, .. })
+                    if firmware.as_str() == "1.04"
             ),
-            "unqualified firmware must fail before MCP I/O: {result:?}"
+            "other firmware must be refused before programming mode: {result:?}"
         );
-        radio.transport.assert_complete();
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn modify_memory_page_detached_skips_reconnect() -> TestResult {
-        let mut mock = MockTransport::new();
-        expect_writing_entry(&mut mock);
-
-        // Byte `0xA0` of this page is Menu 650.
-        let page = WritableMcpPage::new(0x001C)?;
-        let original = vec![0u8; 256];
-        let mut modified = original.clone();
-        set_byte(&mut modified, 0xA0, 0x01)?;
-        let read_cmd = programming::build_read_command(page.page());
-        mock.expect(&read_cmd, &build_w_response(page.as_raw(), &original)?);
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let modified_array = into_page_array(modified.clone())?;
-        let write_cmd = programming::build_write_command(page, &modified_array);
-        mock.expect(&write_cmd, &[programming::ACK]);
-        mock.expect(&read_cmd, &build_w_response(page.as_raw(), &modified)?);
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-
-        // This must not connect again.
-        mock.expect(b"E", &[programming::ACK]);
-
-        let mut radio = Radio::new(mock);
-        radio
-            .modify_memory_page_detached(page, |data| {
-                if let Some(b) = data.get_mut(0xA0) {
-                    *b = 0x01;
-                }
-            })
-            .await?;
         radio.transport.assert_complete();
         Ok(())
     }
@@ -4967,20 +4388,19 @@ mod tests {
         let mut radio = Radio::new(mock);
         let mut callback_called = false;
         let result = radio
-            .modify_memory_page_detached(page, |_| callback_called = true)
+            .modify_memory_pages_detached(&[page], |_, _| {
+                callback_called = true;
+                Ok(())
+            })
             .await;
         assert!(
             matches!(
                 &result,
-                Err(Error::McpOperationAndCleanupFailed { operation, cleanup })
+                Err(DetachedMcpPageUpdateError::OperationAndCleanup { operation, cleanup, .. })
                     if matches!(
                         operation.as_ref(),
                         Error::Protocol(ProtocolError::WriteResponseNonzeroOffset { got: 1 })
-                    ) && matches!(
-                        cleanup.as_ref(),
-                        Error::McpCleanupNotProved { cleanup }
-                            if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved)
-                    )
+                    ) && matches!(cleanup.as_ref(), Error::McpStoppedMidExchange)
             ),
             "nonzero W offset was not rejected: {result:?}"
         );
@@ -5017,15 +4437,16 @@ mod tests {
         let page_timeout = std::time::Duration::from_millis(50);
         radio.set_timeout(page_timeout);
         let result = radio
-            .modify_memory_page_detached(page, |data| {
-                if let Some(byte) = data.get_mut(0xA0) {
-                    *byte = 1;
-                }
+            .modify_memory_pages_detached(&[page], |_, data| {
+                data[0xA0] = 1;
+                Ok(())
             })
             .await;
 
         match result {
-            Err(Error::McpOperationAndCleanupFailed { operation, cleanup }) => {
+            Err(DetachedMcpPageUpdateError::OperationAndCleanup {
+                operation, cleanup, ..
+            }) => {
                 assert!(
                     matches!(&*operation, Error::McpTimeout {
                         transfer: McpTransfer::PageReply { page: requested, received: 32 }, timeout
@@ -5033,11 +4454,7 @@ mod tests {
                     "partial page failure was not retained: {operation:?}"
                 );
                 assert!(
-                    matches!(
-                        &*cleanup,
-                        Error::McpCleanupNotProved { cleanup }
-                            if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved)
-                    ),
+                    matches!(&*cleanup, Error::McpStoppedMidExchange),
                     "ambiguous cleanup did not refuse the stale ACK: {cleanup:?}"
                 );
             }
@@ -5202,6 +4619,208 @@ mod tests {
         Ok(())
     }
 
+    /// A connection that asks for an early end when the radio gets the command
+    /// `at`.
+    #[derive(Debug)]
+    struct StoppingTransport {
+        radio: MockTransport,
+        stop: McpStop,
+        at: Vec<u8>,
+    }
+
+    impl StoppingTransport {
+        fn radio(script: MockTransport, at: &[u8]) -> Radio<Self> {
+            let stop = McpStop::default();
+            let mut radio = Radio::new(Self {
+                radio: script,
+                stop: stop.clone(),
+                at: at.to_vec(),
+            });
+            radio.set_mcp_stop(stop);
+            radio
+        }
+    }
+
+    impl Transport for StoppingTransport {
+        async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            if data == self.at {
+                self.stop.request();
+            }
+            self.radio.write(data).await
+        }
+
+        async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
+            self.radio.read(buffer).await
+        }
+
+        async fn reopen(&mut self) -> Result<(), TransportError> {
+            self.radio.reopen().await
+        }
+
+        async fn close(&mut self) -> Result<(), TransportError> {
+            self.radio.close().await
+        }
+    }
+
+    /// The radio leaves programming mode and answers again.
+    fn expect_end(mock: &mut MockTransport) {
+        mock.expect(b"E", &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_a_read_after_the_page() -> TestResult {
+        for whole_memory in [false, true] {
+            let mut mock = MockTransport::new();
+            expect_entry(&mut mock);
+            expect_read_pages(&mut mock, 0, &[[0x11; programming::PAGE_SIZE]])?;
+            expect_end(&mut mock);
+            let first = programming::build_read_command(McpPage::new(0)?);
+            let mut radio = StoppingTransport::radio(mock, &first);
+            let time_limit = radio.timeout;
+
+            let result = if whole_memory {
+                radio.read_memory_image().await.map(|_| ())
+            } else {
+                radio
+                    .read_memory_pages(&[McpPage::new(1)?, McpPage::new(0)?])
+                    .await
+                    .map(|_| ())
+            };
+
+            assert!(matches!(result, Err(Error::McpEndedEarly)), "{result:?}");
+            assert!(!radio.cat_recovery_required(), "the radio is whole");
+            assert_eq!(radio.timeout, time_limit, "as before the session");
+            radio.transport.radio.assert_complete();
+            radio.transport.radio.assert_reopen_script_complete();
+
+            let sent = radio.transport.radio.writes().len();
+            let again = radio.read_memory_page(McpPage::new(1)?).await;
+            assert!(matches!(again, Err(Error::McpEndedEarly)), "{again:?}");
+            assert_eq!(
+                radio.transport.radio.writes().len(),
+                sent,
+                "no other session begins"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_first_write_leaves_the_memory_alone() -> TestResult {
+        let (first, second) = (WritableMcpPage::new(0)?, WritableMcpPage::new(1)?);
+        let old = [0; programming::PAGE_SIZE];
+        for read in 1..=2 {
+            let mut mock = MockTransport::new();
+            expect_writing_entry(&mut mock);
+            expect_read_pages(&mut mock, 0, &vec![old; read])?;
+            expect_end(&mut mock);
+            let last = if read == 1 { first } else { second };
+            let last = programming::build_read_command(last.page());
+            let mut radio = StoppingTransport::radio(mock, &last);
+
+            let result = radio
+                .modify_memory_pages(&[first, second], |_, bytes| bytes.fill(1))
+                .await;
+
+            assert!(matches!(result, Err(Error::McpEndedEarly)), "{result:?}");
+            radio.transport.radio.assert_complete();
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_a_write_after_the_page_and_names_it() -> TestResult {
+        let (first, second) = (WritableMcpPage::new(0)?, WritableMcpPage::new(1)?);
+        let old = [0; programming::PAGE_SIZE];
+        let new = [1; programming::PAGE_SIZE];
+        for whole_memory in [false, true] {
+            let mut mock = MockTransport::new();
+            expect_writing_entry(&mut mock);
+            if !whole_memory {
+                expect_read_pages(&mut mock, 0, &[old, old])?;
+            }
+            expect_verified_write(&mut mock, first, &new)?;
+            expect_end(&mut mock);
+            let write = programming::build_write_command(first, &new);
+            let mut radio = StoppingTransport::radio(mock, write.as_ref());
+
+            let result = if whole_memory {
+                let image = MemoryImage::from_raw(vec![1; programming::TOTAL_SIZE])?;
+                radio.write_memory_image(&image).await
+            } else {
+                radio
+                    .modify_memory_pages(&[first, second], |_, bytes| bytes.fill(1))
+                    .await
+                    .map(|_| ())
+            };
+
+            let error = result.err().ok_or("the write went on")?;
+            let progress = error.mcp_write_progress().ok_or("no page is named")?;
+            assert_eq!(progress.possibly_written_pages(), [first]);
+            assert_eq!(progress.verified_written_pages(), [first]);
+            assert!(
+                matches!(&error, Error::McpWriteProgress { source, .. }
+                    if matches!(source.as_ref(), Error::McpEndedEarly)),
+                "{error:?}"
+            );
+            assert!(!radio.cat_recovery_required(), "the radio is whole");
+            radio.transport.radio.assert_complete();
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_an_exchange_after_the_page() -> TestResult {
+        let (first, second) = (WritableMcpPage::new(0x12)?, WritableMcpPage::new(0x10)?);
+        let before = [0x11; programming::PAGE_SIZE];
+        let after = [0x22; programming::PAGE_SIZE];
+        for writes in [false, true] {
+            let mut mock = MockTransport::new();
+            expect_writing_entry(&mut mock);
+            expect_read_pages(&mut mock, first.as_raw(), &[before])?;
+            if writes {
+                expect_read_pages(&mut mock, second.as_raw(), &[before])?;
+                expect_verified_write(&mut mock, first, &after)?;
+            }
+            expect_end(&mut mock);
+            let last = if writes {
+                programming::build_write_command(first, &after)
+            } else {
+                programming::build_read_command(first.page()).to_vec()
+            };
+            let mut radio = StoppingTransport::radio(mock, &last);
+
+            let result = radio
+                .compare_exchange_memory_pages(&[
+                    McpPageExchange::new(first, before, after),
+                    McpPageExchange::new(second, before, after),
+                ])
+                .await;
+
+            let error = result.err().ok_or("the exchange went on")?;
+            let written: &[WritableMcpPage] = if writes { &[first] } else { &[] };
+            assert_eq!(error.possibly_written_pages(), written, "{error}");
+            let McpPageExchangeError::Operation { operation, .. } = &error else {
+                return Err(format!("the session did not end in order: {error:?}").into());
+            };
+            let (McpPageExchangeOperationError::Read { page, source }
+            | McpPageExchangeOperationError::Write { page, source }) = operation.as_ref()
+            else {
+                return Err(format!("another error: {operation:?}").into());
+            };
+            assert_eq!(*page, second, "the page that was to follow");
+            assert!(
+                matches!(source.as_ref(), Error::McpEndedEarly),
+                "{source:?}"
+            );
+            assert!(!radio.cat_recovery_required(), "the radio is whole");
+            radio.transport.radio.assert_complete();
+        }
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn page_exchange_write_failure_reports_ordered_possible_writes_and_exits() -> TestResult {
         let mut mock = MockTransport::new();
@@ -5272,7 +4891,7 @@ mod tests {
                                 )
                     ) && matches!(
                         cleanup.as_ref(),
-                        Error::McpWireBoundaryUnproved
+                        Error::McpStoppedMidExchange
                     )
             ),
             "write failure lost its page or typed cause: {error:?}"
@@ -5397,6 +5016,7 @@ mod tests {
             "combined operation/cleanup context was not retained: {error:?}"
         );
         assert_eq!(radio.mcp_phase, McpPhase::Inactive);
+        assert_tells_recovery(&error.into(), &radio);
         radio.transport.assert_complete();
         Ok(())
     }
@@ -5424,7 +5044,8 @@ mod tests {
         mock.expect(b"ID\r", b"ID TH-D75\r");
 
         let mut radio = Radio::new(mock);
-        let result = radio.write_page(page, &page_data).await;
+        let mut session = radio.enter_mcp().await?;
+        let result = session.write_page(page, &page_data).await;
         assert!(
             matches!(
                 result,
@@ -5437,335 +5058,251 @@ mod tests {
             ),
             "verify mismatch must surface with the differing byte: {result:?}"
         );
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn write_page_unverified_skips_readback() -> TestResult {
-        let mut mock = MockTransport::new();
-        expect_writing_entry(&mut mock);
-
-        let page = WritableMcpPage::new(0x0100)?;
-        let page_data = [0xCDu8; 256];
-        let write_cmd = programming::build_write_command(page, &page_data);
-        mock.expect(&write_cmd, &[programming::ACK]);
-
-        // The page must not be read back.
-        mock.expect(b"E", &[programming::ACK]);
-        mock.expect_reopen(Ok(()));
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-
-        let mut radio = Radio::new(mock);
-        radio.write_page_unverified(page, &page_data).await?;
+        session.exit().await?;
         radio.transport.assert_complete();
         Ok(())
     }
 
-    #[tokio::test]
-    async fn write_memory_image_wrong_size_rejected() -> TestResult {
-        let mock = MockTransport::new();
-        let mut radio = Radio::new(mock);
-
-        let bad_image = vec![0u8; 1000]; // wrong size
-        let result = radio.write_memory_image(&bad_image).await;
-        let err = result
-            .err()
-            .ok_or("expected wrong-size write to fail but it succeeded")?;
-        assert!(
-            err.to_string().contains("invalid memory image size"),
-            "error should mention size: {err}"
-        );
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn read_memory_pages_small_range() -> TestResult {
-        let mut mock = MockTransport::new();
-
-        expect_entry(&mut mock);
-
-        for i in 0..2u16 {
-            let page = 0x0040 + i;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "Test-only. `i` iterates 0..2, so the u16-to-u8 cast is trivially \
-                          lossless (max value is 1)."
-            )]
-            let data = vec![i as u8; 256];
-            let cmd = programming::build_read_command(McpPage::new(page)?);
-            mock.expect(&cmd, &build_w_response(page, &data)?);
-            mock.expect(&[programming::ACK], &[programming::ACK]);
+    /// An image in which each page says its number.
+    fn numbered_image() -> Result<MemoryImage, BoxErr> {
+        let mut raw = vec![0; programming::TOTAL_SIZE];
+        let (pages, _) = raw.as_chunks_mut::<{ programming::PAGE_SIZE }>();
+        for (page, number) in pages.iter_mut().zip(0_u16..) {
+            let [high, low] = number.to_be_bytes();
+            page.fill(low);
+            page[0] = high;
         }
+        Ok(MemoryImage::from_raw(raw)?)
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_whole_memory_is_read_and_each_page_is_reported() -> TestResult {
+        let image = numbered_image()?;
+        let (pages, _) = image.as_raw().as_chunks::<{ programming::PAGE_SIZE }>();
+        let mut mock = MockTransport::new();
+        expect_entry(&mut mock);
+        expect_read_pages(&mut mock, 0, pages)?;
         mock.expect(b"E", &[programming::ACK]);
         mock.expect_reopen(Ok(()));
         mock.expect(b"ID\r", b"ID TH-D75\r");
 
         let mut radio = Radio::new(mock);
-        let data = radio.read_memory_pages(McpPage::new(0x0040)?, 2).await?;
-        assert_eq!(data.len(), 512);
-        assert!(
-            data.get(..256)
-                .ok_or("data[..256] missing")?
-                .iter()
-                .all(|&b| b == 0x00),
-            "first page should be all 0x00"
-        );
-        assert!(
-            data.get(256..)
-                .ok_or("data[256..] missing")?
-                .iter()
-                .all(|&b| b == 0x01),
-            "second page should be all 0x01"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn contiguous_reads_validate_complete_range_before_io() -> TestResult {
-        let mock = MockTransport::new();
-        let mut radio = Radio::new(mock);
-
-        let empty = radio.read_memory_pages(McpPage::new(0)?, 0).await?;
-        assert!(empty.is_empty(), "zero-page read must be a no-op");
-
-        let crossing = radio
-            .read_memory_pages(McpPage::new(programming::TOTAL_PAGES - 1)?, 2)
-            .await;
-        assert!(
-            matches!(
-                crossing,
-                Err(Error::McpPageOutOfRange {
-                    page,
-                    total_pages,
-                }) if page == programming::TOTAL_PAGES
-                    && total_pages == programming::TOTAL_PAGES
-            ),
-            "range crossing the image end must fail before I/O: {crossing:?}"
-        );
-
-        let overflowing = radio.read_memory_pages(McpPage::new(1)?, u16::MAX).await;
-        assert!(
-            matches!(
-                overflowing,
-                Err(Error::McpPageOutOfRange {
-                    page,
-                    total_pages,
-                }) if page == programming::TOTAL_PAGES
-                    && total_pages == programming::TOTAL_PAGES
-            ),
-            "overflowing range must fail before I/O: {overflowing:?}"
-        );
-
-        let single = McpPage::new(u16::MAX);
-        assert!(
-            matches!(
-                single,
-                Err(Error::McpPageOutOfRange {
-                    page: u16::MAX,
-                    total_pages,
-                }) if total_pages == programming::TOTAL_PAGES
-            ),
-            "out-of-range single page must fail before I/O: {single:?}"
-        );
-        radio.transport.assert_complete();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn contiguous_writes_validate_shape_and_range_before_io() -> TestResult {
-        let mock = MockTransport::new();
-        let mut radio = Radio::new(mock);
-
-        radio
-            .write_memory_pages(WritableMcpPage::new(0)?, &[])
+        let time_limit = std::time::Duration::from_secs(7);
+        radio.set_timeout(time_limit);
+        let mut progress = Vec::new();
+        let read = radio
+            .read_memory_image_with_progress(|done, all| progress.push((done, all)))
             .await?;
 
-        let unaligned = vec![0; programming::PAGE_SIZE + 1];
-        let alignment_result = radio
-            .write_memory_pages(WritableMcpPage::new(0)?, &unaligned)
-            .await;
+        assert!(read.as_raw() == image.as_raw(), "each page in its place");
         assert!(
-            matches!(
-                alignment_result,
-                Err(Error::McpInvalidImageSize {
-                    actual,
-                    expected,
-                }) if actual == programming::PAGE_SIZE + 1
-                    && expected == programming::PAGE_SIZE * 2
-            ),
-            "unaligned data must fail before MCP entry: {alignment_result:?}"
+            progress
+                .iter()
+                .copied()
+                .eq((1..=1955).map(|done| (done, 1955))),
+            "one call for each page: {progress:?}"
         );
-
-        let crossing = vec![0; programming::PAGE_SIZE * 4];
-        let range_result = radio
-            .write_memory_pages(
-                WritableMcpPage::new(programming::MAX_WRITABLE_PAGE)?,
-                &crossing,
-            )
-            .await;
-        assert!(
-            matches!(
-                range_result,
-                Err(Error::McpPageOutOfRange {
-                    page,
-                    total_pages,
-                }) if page == programming::TOTAL_PAGES
-                    && total_pages == programming::TOTAL_PAGES
-            ),
-            "write crossing the image end must fail before MCP entry: {range_result:?}"
-        );
-
-        let single_result = WritableMcpPage::new(u16::MAX);
-        assert!(
-            matches!(
-                single_result,
-                Err(Error::McpPageOutOfRange {
-                    page: u16::MAX,
-                    total_pages,
-                }) if total_pages == programming::TOTAL_PAGES
-            ),
-            "out-of-range single-page write must fail before MCP entry: {single_result:?}"
-        );
+        assert_eq!(radio.timeout, time_limit, "the old time limit");
         radio.transport.assert_complete();
         Ok(())
     }
 
-    #[tokio::test]
-    async fn write_memory_pages_protected_range_rejected() -> TestResult {
-        let mock = MockTransport::new();
-        let mut radio = Radio::new(mock);
-
-        // The last two of these pages hold the factory calibration.
-        let data = vec![0u8; 768]; // 3 pages
-        let result = radio
-            .write_memory_pages(WritableMcpPage::new(0x07A0)?, &data)
-            .await;
-        assert!(
-            result.is_err(),
-            "expected protected-range write to fail: {result:?}"
-        );
-        Ok(())
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn read_channel_flags_sequence() -> TestResult {
+    async fn the_whole_memory_is_written_except_for_the_factory_calibration() -> TestResult {
+        let image = numbered_image()?;
+        let (pages, _) = image.as_raw().as_chunks::<{ programming::PAGE_SIZE }>();
         let mut mock = MockTransport::new();
-
-        expect_entry(&mut mock);
-
-        let page_count = programming::CHANNEL_FLAGS_END - programming::CHANNEL_FLAGS_START + 1;
-        for i in 0..page_count {
-            let page = programming::CHANNEL_FLAGS_START + i;
-            // All flags are empty (`0xFF`) but the first two.
-            let mut data = vec![0xFF_u8; 256];
-            if i == 0 {
-                set_byte(&mut data, 0, 0x00)?; // used = VHF
-                set_byte(&mut data, 1, 0x00)?; // not locked
-                set_byte(&mut data, 2, 0x00)?; // group 0
-                set_byte(&mut data, 3, 0xFF)?;
-                set_byte(&mut data, 4, 0x02)?; // used = UHF
-                set_byte(&mut data, 5, 0x01)?; // locked
-                set_byte(&mut data, 6, 0x05)?; // group 5
-                set_byte(&mut data, 7, 0xFF)?;
-            }
-            let cmd = programming::build_read_command(McpPage::new(page)?);
-            mock.expect(&cmd, &build_w_response(page, &data)?);
-            mock.expect(&[programming::ACK], &[programming::ACK]);
-        }
-
-        mock.expect(b"E", &[programming::ACK]);
-        mock.expect_reopen(Ok(()));
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-
-        let mut radio = Radio::new(mock);
-        let flags = radio.read_channel_flags().await?;
-
-        assert_eq!(flags.len(), programming::TOTAL_CHANNEL_ENTRIES);
-
-        let ch0 = flags.first().ok_or("channel 0 flag missing")?;
-        assert!(!ch0.is_empty());
-        assert_eq!(ch0.band(), Some(MemoryChannelBand::Vhf));
-        assert_eq!(ch0.scan_lockout(), Some(false));
-        assert_eq!(ch0.group(), Some(MemoryGroup::new(0)?));
-
-        let ch1 = flags.get(1).ok_or("channel 1 flag missing")?;
-        assert!(!ch1.is_empty());
-        assert_eq!(ch1.band(), Some(MemoryChannelBand::Uhf));
-        assert_eq!(ch1.scan_lockout(), Some(true));
-        assert_eq!(ch1.group(), Some(MemoryGroup::new(5)?));
-
-        let ch2 = flags.get(2).ok_or("channel 2 flag missing")?;
-        assert!(ch2.is_empty());
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn three_pages_are_read_in_one_session() -> TestResult {
-        let mut mock = MockTransport::new();
-
-        expect_entry(&mut mock);
-
-        for i in 0..3u16 {
-            let page = 0x0100 + i;
-            let data = vec![0u8; 256];
-            let cmd = programming::build_read_command(McpPage::new(page)?);
-            mock.expect(&cmd, &build_w_response(page, &data)?);
-            mock.expect(&[programming::ACK], &[programming::ACK]);
-        }
-
-        mock.expect(b"E", &[programming::ACK]);
-        mock.expect_reopen(Ok(()));
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-
-        let mut radio = Radio::new(mock);
-        let data = radio.read_memory_pages(McpPage::new(0x0100)?, 3).await?;
-        assert_eq!(data.len(), 768);
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn modify_memory_page_read_modify_write() -> TestResult {
-        let mut mock = MockTransport::new();
-
-        let page = WritableMcpPage::new(0x0010)?;
-        let byte_index: usize = 0x71; // offset 0x1071 within this page
-
-        let mut original_data = vec![0u8; 256];
-        set_byte(&mut original_data, byte_index, 0x00)?; // beep off
-
-        let mut expected_data = original_data.clone();
-        set_byte(&mut expected_data, byte_index, 0x01)?;
-
         expect_writing_entry(&mut mock);
-
-        let read_cmd = programming::build_read_command(page.page());
-        mock.expect(&read_cmd, &build_w_response(page.as_raw(), &original_data)?);
-
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-
-        let expected_array = into_page_array(expected_data.clone())?;
-        let write_cmd = programming::build_write_command(page, &expected_array);
-        mock.expect(&write_cmd, &[programming::ACK]);
-
-        mock.expect(
-            &read_cmd,
-            &build_w_response(page.as_raw(), &expected_array)?,
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-
+        for (number, page) in (0..1953).zip(pages) {
+            expect_verified_write(&mut mock, WritableMcpPage::new(number)?, page)?;
+        }
         mock.expect(b"E", &[programming::ACK]);
         mock.expect_reopen(Ok(()));
         mock.expect(b"ID\r", b"ID TH-D75\r");
 
         let mut radio = Radio::new(mock);
+        let time_limit = std::time::Duration::from_secs(7);
+        radio.set_timeout(time_limit);
+        let mut progress = Vec::new();
         radio
-            .modify_memory_page(page, |data| {
-                if let Some(b) = data.get_mut(byte_index) {
-                    *b = 0x01;
-                }
-            })
+            .write_memory_image_with_progress(&image, |done, all| progress.push((done, all)))
             .await?;
+
+        assert!(
+            progress
+                .iter()
+                .copied()
+                .eq((1..=1953).map(|done| (done, 1953))),
+            "one call for each page: {progress:?}"
+        );
+        assert_eq!(radio.timeout, time_limit, "the old time limit");
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_the_whole_memory_the_radio_has_the_old_time_limit_to_answer() -> TestResult {
+        let image = numbered_image()?;
+        let (pages, _) = image.as_raw().as_chunks::<{ programming::PAGE_SIZE }>();
+        let mut mock = MockTransport::new();
+        expect_entry(&mut mock);
+        expect_read_pages(&mut mock, 0, pages)?;
+        mock.expect(b"E", &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect_hang(b"ID\r");
+
+        let mut radio = Radio::new(mock);
+        let time_limit = std::time::Duration::from_secs(7);
+        radio.set_timeout(time_limit);
+        let result = radio.read_memory_image().await;
+        let Err(Error::NoCatAfterMcp { cause }) = &result else {
+            return Err(format!("the radio did not answer: {result:?}").into());
+        };
+        assert!(
+            matches!(&**cause, Error::Timeout(limit) if *limit == time_limit),
+            "the time limit of a CAT command: {cause:?}"
+        );
+        assert_eq!(radio.timeout, time_limit, "the old time limit");
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    /// An image with these channels, and no other.
+    fn image_with_channels(channels: &[ChannelEntry]) -> Result<MemoryImage, BoxErr> {
+        let mut image = MemoryImage::from_raw(vec![0; programming::TOTAL_SIZE])?;
+        let mut writer = image.channels_mut();
+        for number in RegularChannel::all() {
+            writer.set(&ChannelEntry::empty(number))?;
+        }
+        for channel in channels {
+            writer.set(channel)?;
+        }
+        Ok(image)
+    }
+
+    fn channel(number: u16, name: &str) -> Result<ChannelEntry, BoxErr> {
+        Ok(ChannelEntry::new_programmed(
+            RegularChannel::new(number)?,
+            ChannelDisplayName::new(name)?,
+            synthetic_stored_channel(Frequency::new(145_000_000)),
+            MemoryChannelBand::Vhf,
+            MemoryGroup::new(5)?,
+            true,
+        )?)
+    }
+
+    /// The first page and the number of pages of the flags, the records and the
+    /// names of the channels 0 to 999.
+    const REGULAR_CHANNEL_PAGES: [(u16, usize); 3] = [(0x20, 16), (0x40, 167), (0x100, 63)];
+
+    /// The same for the special channels.
+    const SPECIAL_CHANNEL_PAGES: [(u16, usize); 3] = [(0x2F, 3), (0xE6, 26), (0x13E, 10)];
+
+    /// Expects a session that reads these pages with channels.
+    fn expect_channel_pages(
+        mock: &mut MockTransport,
+        image: &MemoryImage,
+        ranges: [(u16, usize); 3],
+    ) -> TestResult {
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+        expect_entry(mock);
+        let (pages, _) = image.as_raw().as_chunks::<{ programming::PAGE_SIZE }>();
+        for (first, count) in ranges {
+            let start = usize::from(first);
+            let selected = pages.get(start..start + count).ok_or("no such page")?;
+            expect_read_pages(mock, first, selected)?;
+        }
+        mock.expect(b"E", &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_channels_in_use_are_read_with_their_names() -> TestResult {
+        let used = [
+            channel(0, "FIRST")?,
+            channel(17, "")?,
+            channel(999, "LAST")?,
+        ];
+        let mut mock = MockTransport::new();
+        let image = image_with_channels(&used)?;
+        expect_channel_pages(&mut mock, &image, REGULAR_CHANNEL_PAGES)?;
+        let mut radio = Radio::new(mock);
+        let mut progress = Vec::new();
+        let read = radio
+            .read_channels_with_progress(|done, all| progress.push((done, all)))
+            .await?;
+        assert_eq!(read, used);
+        assert!(
+            progress
+                .iter()
+                .copied()
+                .eq((1..=246).map(|done| (done, 246))),
+            "one call for each page: {progress:?}"
+        );
+        radio.transport.assert_complete();
+        radio.transport.assert_reopen_script_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_special_channels_in_use_are_read_with_their_names() -> TestResult {
+        let mut image = image_with_channels(&[])?;
+        // The flags of the special channels: all are empty.
+        image.write_region(0x2FA0, &[0xFF; 152 * 4])?;
+        for (flag, record, name, contents) in [
+            // Weather channel 1: record 1101.
+            (0x3134, 0xF778, 0x144D0, ([0, 0, 32, 0xFF], 162_550_000)),
+            // The call channel UHF FM: record 1135, and name 1140.
+            (0x31BC, 0xFD28, 0x14740, ([2, 0, 34, 0xFF], 446_000_000)),
+        ] {
+            let (flag_bytes, frequency) = contents;
+            let settings = synthetic_stored_channel(Frequency::new(frequency));
+            image.write_region(flag, &flag_bytes)?;
+            image.write_region(record, &settings.to_bytes())?;
+            image.write_region(name, format!("AT {}", frequency / 1000).as_bytes())?;
+        }
+
+        let mut mock = MockTransport::new();
+        expect_channel_pages(&mut mock, &image, SPECIAL_CHANNEL_PAGES)?;
+        let mut radio = Radio::new(mock);
+        let read = radio.read_special_channels().await?;
+        let found: Vec<_> = read
+            .iter()
+            .map(|entry| (entry.channel(), entry.name().as_str()))
+            .collect();
+        let expected = [
+            (SpecialChannel::weather(1)?, "AT 162550"),
+            (
+                SpecialChannel::call(CallBand::Uhf, CallMode::Fm),
+                "AT 446000",
+            ),
+        ];
+        assert_eq!(found, expected);
+        radio.transport.assert_complete();
+        radio.transport.assert_reopen_script_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_malformed_channel_is_an_error_and_not_an_empty_channel() -> TestResult {
+        let mut image = image_with_channels(&[channel(0, "FIRST")?])?;
+        // The upper half of this byte is 0, 1, 2, 4 or 8.
+        image.write_region(0x400A, &[0xC0])?;
+        let mut mock = MockTransport::new();
+        expect_channel_pages(&mut mock, &image, REGULAR_CHANNEL_PAGES)?;
+        let mut radio = Radio::new(mock);
+        let result = radio.read_channels().await;
+        let Err(error @ Error::Protocol(_)) = result else {
+            return Err(format!("the record is malformed: {result:?}").into());
+        };
+        assert!(error.to_string().contains("channel 0"), "{error}");
+        assert_tells_recovery(&error, &radio);
+        radio.transport.assert_complete();
         Ok(())
     }
 
@@ -5806,18 +5343,7 @@ mod tests {
         radio
             .write_channel_name(RegularChannel::new(5)?, &name)
             .await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn write_channel_name_out_of_range_rejected() -> TestResult {
-        let err = RegularChannel::new(1000)
-            .err()
-            .ok_or("expected out-of-range channel to fail validation")?;
-        assert!(
-            err.to_string().contains("out of range"),
-            "error should mention out of range: {err}"
-        );
+        radio.transport.assert_complete();
         Ok(())
     }
 
@@ -5850,6 +5376,7 @@ mod tests {
         radio
             .write_channel_name(RegularChannel::new(0)?, &full_width_name)
             .await?;
+        radio.transport.assert_complete();
         Ok(())
     }
 }

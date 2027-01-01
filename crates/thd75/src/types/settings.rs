@@ -1,36 +1,147 @@
-//! Values of the settings menus: display, audio, transmitter and receiver,
-//! keys, units and interfaces.
+//! Values of the settings menus: transmitter and receiver, display, audio,
+//! battery, keys, clock, units and interfaces.
 //!
-//! Each type names its menu. [`SettingsAccess`](crate::memory::SettingsAccess)
-//! reads the settings of a backup,
-//! [`SettingsWriter`](crate::memory::SettingsWriter) changes them, and
-//! [`schema`](crate::memory::schema) finds them by name.
+//! [`MemoryImage::menu_setting`](crate::MemoryImage::menu_setting) reads a
+//! setting from a backup by its name, and [`schema`](crate::memory::schema)
+//! changes it. A setting whose type stands in the table is also a method of
+//! [`SettingsAccess`](crate::memory::SettingsAccess) and
+//! [`SettingsWriter`](crate::memory::SettingsWriter).
+//!
+//! # Transmitter and receiver
+//!
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 101 | [`BeatShift`] | `radio.BeatShift` | Type 1 |
+//! | 102 | signal for a computer over USB: the received audio, IF or Detect; also the command `IO` | `radio.DetectOutput` | audio |
+//! | 104 | antenna for medium and short wave, the connector or the bar antenna; also the command `BS` | `radio.BarAntenna` | bar antenna |
+//! | 110 | whether the radio never transmits | `radio.TxInhibit` | off |
+//! | 111 | longest transmission, [`TransmitTimeout`] | `radio.TimeOutTimer` | 10 minutes |
+//! | 112 | [`MicSensitivity`] | `radio.MicSensitivity` | Medium |
+//! | 120 | receive filter of LSB and USB, [`SsbHighCut`] | `radio.SsbHighCut` | 2.4 kHz |
+//! | 121 | receive filter of CW, [`CwFilterWidth`] | `radio.CwWidth` | 1.0 kHz |
+//! | 122 | receive filter of AM, [`AmHighCut`] | `radio.AmHighCut` | 6.0 kHz |
+//! | 150 | VOX: whether a voice or noise makes the radio transmit | `radio.Vox` | off |
+//! | 151 | its sensitivity, [`VoxGain`](crate::types::VoxGain) | `radio.VoxGain` | 4 |
+//! | 152 | how long it goes on after the voice, [`VoxDelay`](crate::types::VoxDelay) | `radio.VoxDelay` | 500 ms |
+//! | 153 | whether it transmits while the frequency is busy | `radio.VoxTxOnBusy` | off |
+//! | 180 | whether the radio writes a log of the contacts to the microSD card | `radio.QsoLog` | off |
+//! | 181 | whether the LED is lit while a signal is received | `radio.LedControl_Receive` | on |
+//! | 181 | whether the LED is lit while broadcast FM plays | `radio.LedControl_FmRadio` | off |
+//!
+//! # Display
+//!
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 900 | when the display is lit, [`BacklightControl`] | `radio.BacklightControl` | Auto |
+//! | 901 | for how long, [`BacklightTimer`] | `radio.BacklightTimer` | 10 seconds |
+//! | 902 | brightness | `radio.LcdBrightness` | High |
+//! | 903 | text at switching on, [`PowerOnMessage`] | `radio.PowerOnMessage` | `HELLO !!` |
+//! | 904 | what stands beside the frequency of a single band: nothing, altitude or speed from GPS, the date, or the mode | `radio.SingleBandDisplay` | Date |
+//! | 905 | look of the meter for signal strength and transmit power | `radio.MeterType` | Type 1 |
+//! | 906 | background color, black or white | `radio.BackgroundColor` | Black |
+//! | 907 | what lights up at an APRS or D-STAR notice and when a scan pauses or stops | `radio.InfoBacklight` | display and keys |
+//!
+//! # Audio
+//!
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 302 | band whose sound the radio records on the microSD card | `radio.RecordingBand` | Band A |
+//! | 910 | volume of Band A and Band B against each other, in percent | `radio.Balance` | both 100 |
+//! | 911 | whether the equalizer of the microphone works in FM and NFM, and in DV | `radio.TxEqualizerFmNfm`, `radio.TxEqualizerDv` | |
+//! | 911 | whether the equalizer of the speaker works | `radio.RxEqualizer` | |
+//! | 912 | microphone at 0.4, 0.8, 1.6 and 3.2 kHz: -9 to +3 dB | `radio.TxEqLevel04`, `radio.TxEqLevel08`, `radio.TxEqLevel16`, `radio.TxEqLevel32` | 0 dB |
+//! | 913 | speaker at the same frequencies and at 6.4 kHz: -9 to +9 dB | `radio.RxEqLevel04`, `radio.RxEqLevel08`, `radio.RxEqLevel16`, `radio.RxEqLevel32`, `radio.RxEqLevel64` | 0 dB |
+//! | 914 | whether keys beep | `radio.Beep` | on |
+//! | 915 | volume of the beep, [`LinkedVolumeLevel`] | `radio.BeepVolume` | that of the radio |
+//! | 916 | when the voice guidance speaks, [`VoiceAnnounceMode`] | `radio.VoiceAnnounce` | never |
+//! | 917 | its volume, [`LinkedVolumeLevel`] | `radio.VoiceAnnounceVolume` | that of the radio |
+//! | 918 | its speed, [`VoiceGuideSpeed`] | `radio.VoiceGuidanceSpeed` | Speed 1 |
+//! | 919 | how it reads a callsign: letter by letter, with the words of the phonetic alphabet, or with these for the suffix only | `radio.CallsignReadout` | letter by letter |
+//! | 91A | level of the audio that goes to a computer over USB, from 1 (lowest) to 7 | `radio.UsbAudioOutLevel` | 7 |
+//!
+//! - The last choice of Menu 910 is `Operation Band Only`: of two bands that
+//!   receive, only the operation band is heard.
+//! - A level in Menus 912 and 913 is stored as its value in dB plus 9.
+//! - The level at 6.4 kHz changes nothing in DV and DR, whose audio ends at 4
+//!   kHz.
+//!
+//! # Battery
+//!
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 920 | [`BatterySaverInterval`] | `radio.BatterySaver` | 1 second |
+//! | 921 | [`AutoPowerOff`] | `radio.AutoPowerOff` | 30 minutes |
+//! | 923 | whether the battery is charged while the radio is on | `radio.Charging` | on |
+//!
+//! The radio takes 5 V from USB and does not use USB Power Delivery. A full
+//! charge takes about 5.5 hours at 1.5 A and 13 hours at 0.5 A, with the radio
+//! off.
+//!
+//! # Keys and clock
+//!
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 940, 941 | function of `[PF1]` and `[PF2]` of the radio, [`FrontPanelPfFunction`] | `radio.Pf1PfKey`, `radio.Pf2PfKey` | Balance, GPS |
+//! | 942-944 | [function](#keys-of-a-microphone) of `[PF1]`, `[PF2]` and `[PF3]` of a microphone | `radio.Pf1Mic`, `radio.Pf2Mic`, `radio.Pf3Mic` | A/B, VFO, MR |
+//! | 945 | after which time the cursor goes to the next character by itself while a text is entered | `radio.CursorShift` | never |
+//! | 950 | time zone; which zone a number means is unknown | `radio.TimeZone` | |
+//! | 960 | whether the key lock locks the keys, and the frequency | `radio.KeyLockTypeKeyLock`, `radio.KeyLockTypeFrequencyLock` | the keys |
+//! | 961 | whether the DTMF keys are locked while the radio transmits | `radio.DtmfKeys` | off |
+//! | 962 | whether the keys of the microphone are locked | `radio.MicKeys` | off |
+//! | 963 | whether the volume knob is locked | `radio.VolumeLockOnOff` | off |
+//!
+//! ## Keys of a microphone
+//!
+//! They have the functions of [`FrontPanelPfFunction`] up to number 29, and:
+//!
+//! | Number | Name in the menu | Function |
+//! |--------|------------------|----------|
+//! | 31 | Screen Capture | saves a picture of the display |
+//! | 32 | MODE | mode of the band |
+//! | 33 | MENU | menu |
+//! | 34 | A/B | Band A or Band B |
+//! | 35, 36, 37 | VFO, MR, CALL | VFO mode, memory mode, call channel |
+//! | 38, 39 | MSG, LIST | APRS messages, list of the APRS stations |
+//! | 40 | BCON | sends an APRS beacon |
+//! | 41 | REV | exchanges the receive and the transmit frequency |
+//! | 42 | TONE | tone |
+//! | 44 | MHz | tuning in steps of 1 MHz |
+//! | 45 | MARK | position memory |
+//! | 46 | DUAL | one or both bands on the display |
+//! | 47, 48 | APRS, OBJ | APRS, APRS object |
+//! | 49, 50 | ATT, FINE | attenuator, fine tuning |
+//! | 51, 52 | POS, BAND | position, band |
+//! | 53 | MONI | opens the squelch |
+//! | 54, 55 | UP, DOWN | up, down |
+//!
+//! # Units
+//!
+//! | Menu | Setting | Name | TH-D75A | TH-D75E |
+//! |------|---------|------|---------|---------|
+//! | 970 | [`SpeedDistanceUnit`] | `radio.SpeedDistance` | miles | kilometers |
+//! | 971 | [`AltitudeRainUnit`] | `radio.AltitudeRain` | feet, inches | meters, millimeters |
+//! | 972 | [`TemperatureUnit`] | `radio.Temperature` | Fahrenheit | Celsius |
+//! | 973 | [`CoordinateFormat`] | `radio.LatitudeLongitude` | degrees and minutes | the same |
+//! | 974 | [`GridSquareFormat`] | `radio.GridSquareFormat` | Maidenhead | the same |
+//!
+//! # Interfaces and language
+//!
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 980 | what the radio is for a computer: a serial port and an audio device, or a drive with the microSD card | `radio.UsbFunction` | port and audio |
+//! | 981 | [`PcOutputInterface`] of the GPS data | `radio.PcOutputInterfaceGps` | USB |
+//! | 982 | that of the APRS data | `radio.PcOutputInterfaceAprs` | USB |
+//! | 983 | that of KISS | `radio.KissModeInterface` | USB |
+//! | 984 | that of DV and DR | `radio.DigitalModeInterface` | USB |
+//! | 985 | that of the DV Gateway | `radio.DvGatewayInterface` | USB |
+//! | 990 | [`Language`] of the menus | `radio.Language` | English |
+//!
+//! This library cannot reach a radio that is a drive.
 
 use checked_newtype::{checked_integer_traits, checked_string_traits};
 
 use crate::error::ValidationError;
 use crate::types::gps::{CoordinateFormat, GridSquareFormat};
-
-/// The display settings as one value: Menus 900 to 907.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DisplaySettings {
-    /// When the display is lit (Menu 900).
-    pub backlight_control: BacklightControl,
-    /// How long the light stays on (Menu 901).
-    pub backlight_timer: BacklightTimer,
-    /// Brightness (Menu 902).
-    pub lcd_brightness: LcdBrightness,
-    /// Background color (Menu 906).
-    pub background_color: BackgroundColor,
-    /// Text at switching on (Menu 903).
-    pub power_on_message: PowerOnMessage,
-    /// What stands beside a single band (Menu 904).
-    pub single_band_display: SingleBandDisplay,
-    /// Look of the meter (Menu 905).
-    pub meter_type: MeterType,
-    /// What lights up at a notice (Menu 907).
-    pub information_backlight: InformationBacklight,
-}
 
 /// When the display and the keys are lit (Menu 900, default `Auto`). The
 /// command `LC` reads and sets it, too.
@@ -67,36 +178,6 @@ impl std::fmt::Display for BacklightControl {
             Self::On => "On",
             Self::Auto => "Auto",
             Self::AutoDcIn => "Auto (DC-IN)",
-        })
-    }
-}
-
-/// Brightness of the display (Menu 902, default `High`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum LcdBrightness {
-    /// Low. Stored number 0.
-    Low = 0,
-    /// Medium. Stored number 1.
-    Medium = 1,
-    /// High. Stored number 2.
-    High = 2,
-}
-
-impl LcdBrightness {
-    /// Number of levels.
-    pub const COUNT: u8 = 3;
-
-    /// All levels, in the order of their stored numbers.
-    pub const ALL: [Self; Self::COUNT as usize] = [Self::Low, Self::Medium, Self::High];
-}
-
-impl std::fmt::Display for LcdBrightness {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
         })
     }
 }
@@ -221,554 +302,6 @@ checked_string_traits!(PowerOnMessage, ValidationError);
 
 const fn is_printable_ascii(value: u8) -> bool {
     value == b' ' || value.is_ascii_graphic()
-}
-
-/// What the display shows beside the frequency when it shows one band (Menu
-/// 904, default `Date`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum SingleBandDisplay {
-    /// Nothing. Stored number 0.
-    Off = 0,
-    /// The altitude from GPS. Stored number 1.
-    GpsAltitude = 1,
-    /// The speed from GPS. Stored number 2.
-    GpsGroundSpeed = 2,
-    /// The date. Stored number 3.
-    Date = 3,
-    /// The mode. Stored number 4.
-    DemodulationMode = 4,
-}
-
-impl SingleBandDisplay {
-    /// Number of choices.
-    pub const COUNT: u8 = 5;
-
-    /// All choices, in the order of their stored numbers.
-    pub const ALL: [Self; Self::COUNT as usize] = [
-        Self::Off,
-        Self::GpsAltitude,
-        Self::GpsGroundSpeed,
-        Self::Date,
-        Self::DemodulationMode,
-    ];
-}
-
-impl std::fmt::Display for SingleBandDisplay {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Off => "Off",
-            Self::GpsAltitude => "GPS (Altitude)",
-            Self::GpsGroundSpeed => "GPS (GS)",
-            Self::Date => "Date",
-            Self::DemodulationMode => "Demodulation Mode",
-        })
-    }
-}
-
-/// Look of the meter for signal strength and transmit power (Menu 905, default
-/// `Type1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum MeterType {
-    /// Type 1. Stored number 0.
-    Type1 = 0,
-    /// Type 2. Stored number 1.
-    Type2 = 1,
-    /// Type 3. Stored number 2.
-    Type3 = 2,
-}
-
-impl MeterType {
-    /// Number of types.
-    pub const COUNT: u8 = 3;
-
-    /// All types, in the order of their stored numbers.
-    pub const ALL: [Self; Self::COUNT as usize] = [Self::Type1, Self::Type2, Self::Type3];
-}
-
-impl std::fmt::Display for MeterType {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Type1 => "Type1",
-            Self::Type2 => "Type2",
-            Self::Type3 => "Type3",
-        })
-    }
-}
-
-/// Background color of the display (Menu 906, default `Black`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum BackgroundColor {
-    /// Black. Stored number 0.
-    Black = 0,
-    /// White. Stored number 1.
-    White = 1,
-}
-
-impl BackgroundColor {
-    /// Number of colors.
-    pub const COUNT: u8 = 2;
-
-    /// All colors, in the order of their stored numbers.
-    pub const ALL: [Self; Self::COUNT as usize] = [Self::Black, Self::White];
-}
-
-impl std::fmt::Display for BackgroundColor {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Black => "Black",
-            Self::White => "White",
-        })
-    }
-}
-
-/// What lights up at an APRS or D-STAR notice and when a scan pauses or stops
-/// (Menu 907, default `LcdAndKeys`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum InformationBacklight {
-    /// Nothing. Stored number 0.
-    Off = 0,
-    /// The display. Stored number 1.
-    Lcd = 1,
-    /// The display and the keys. Stored number 2.
-    LcdAndKeys = 2,
-}
-
-impl InformationBacklight {
-    /// Number of choices.
-    pub const COUNT: u8 = 3;
-
-    /// All choices, in the order of their stored numbers.
-    pub const ALL: [Self; Self::COUNT as usize] = [Self::Off, Self::Lcd, Self::LcdAndKeys];
-}
-
-impl std::fmt::Display for InformationBacklight {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Off => "Off",
-            Self::Lcd => "LCD",
-            Self::LcdAndKeys => "LCD + Key",
-        })
-    }
-}
-
-/// When the LED is lit (Menu 181). The two choices are independent; the memory
-/// has a bit for each (`0x1028`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LedControl {
-    /// While a signal is received. Default on, bit 0.
-    pub receive: bool,
-    /// While broadcast FM plays. Default off, bit 1.
-    pub fm_radio: bool,
-}
-
-impl LedControl {
-    /// Never.
-    pub const ALL_OFF: Self = Self {
-        receive: false,
-        fm_radio: false,
-    };
-
-    /// In both cases.
-    pub const ALL_ON: Self = Self {
-        receive: true,
-        fm_radio: true,
-    };
-
-    /// Puts the two choices together.
-    #[must_use]
-    pub const fn new(receive: bool, fm_radio: bool) -> Self {
-        Self { receive, fm_radio }
-    }
-}
-
-/// The audio settings as one value: Menus 910 to 91A.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioSettings {
-    /// Volume of the two bands against each other (Menu 910).
-    pub balance: AudioBalance,
-    /// Equalizer of the microphone (Menus 911 and 912).
-    pub tx_equalizer: TxEqualizer,
-    /// Equalizer of the speaker (Menus 911 and 913).
-    pub rx_equalizer: RxEqualizer,
-    /// Whether keys beep (Menu 914, default on).
-    pub beep: bool,
-    /// Volume of the beep (Menu 915).
-    pub beep_volume: LinkedVolumeLevel,
-    /// When the voice guidance speaks (Menu 916).
-    pub voice_announce: VoiceAnnounceMode,
-    /// Volume of the voice guidance (Menu 917).
-    pub voice_announce_volume: LinkedVolumeLevel,
-    /// Speed of the voice guidance (Menu 918).
-    pub voice_guidance_speed: VoiceGuideSpeed,
-    /// How the voice guidance reads a callsign (Menu 919).
-    pub callsign_readout: CallsignReadout,
-    /// Level of the audio over USB (Menu 91A).
-    pub usb_audio_output_level: UsbAudioOutputLevel,
-}
-
-/// Volume of Band A and Band B against each other, in percent (Menu 910,
-/// default `A100B100`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum AudioBalance {
-    /// A 100, B 0. Stored number 0.
-    A100B0 = 0,
-    /// A 100, B 25. Stored number 1.
-    A100B25 = 1,
-    /// A 100, B 50. Stored number 2.
-    A100B50 = 2,
-    /// A 100, B 75. Stored number 3.
-    A100B75 = 3,
-    /// A 100, B 100. Stored number 4.
-    A100B100 = 4,
-    /// A 75, B 100. Stored number 5.
-    A75B100 = 5,
-    /// A 50, B 100. Stored number 6.
-    A50B100 = 6,
-    /// A 25, B 100. Stored number 7.
-    A25B100 = 7,
-    /// A 0, B 100. Stored number 8.
-    A0B100 = 8,
-    /// Only the operation band when both bands receive. Stored number 9.
-    OperationBandOnly = 9,
-}
-
-impl AudioBalance {
-    /// Number of choices.
-    pub const COUNT: u8 = 10;
-
-    /// All choices, in the order of their stored numbers.
-    pub const ALL: [Self; Self::COUNT as usize] = [
-        Self::A100B0,
-        Self::A100B25,
-        Self::A100B50,
-        Self::A100B75,
-        Self::A100B100,
-        Self::A75B100,
-        Self::A50B100,
-        Self::A25B100,
-        Self::A0B100,
-        Self::OperationBandOnly,
-    ];
-}
-
-impl std::fmt::Display for AudioBalance {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::A100B0 => "A:100/B:0",
-            Self::A100B25 => "A:100/B:25",
-            Self::A100B50 => "A:100/B:50",
-            Self::A100B75 => "A:100/B:75",
-            Self::A100B100 => "A:100/B:100",
-            Self::A75B100 => "A:75/B:100",
-            Self::A50B100 => "A:50/B:100",
-            Self::A25B100 => "A:25/B:100",
-            Self::A0B100 => "A:0/B:100",
-            Self::OperationBandOnly => "Operation Band Only",
-        })
-    }
-}
-
-/// How the voice guidance reads a callsign (Menu 919, default `Standard`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum CallsignReadout {
-    /// Letter by letter. Stored number 0.
-    Standard = 0,
-    /// With the words of the phonetic alphabet. Stored number 1.
-    FullPhonetics = 1,
-    /// With such words for the suffix only. Stored number 2.
-    SuffixPhonetics = 2,
-}
-
-impl CallsignReadout {
-    /// Number of choices.
-    pub const COUNT: u8 = 3;
-
-    /// All choices, in the order of their stored numbers.
-    pub const ALL: [Self; Self::COUNT as usize] =
-        [Self::Standard, Self::FullPhonetics, Self::SuffixPhonetics];
-}
-
-impl std::fmt::Display for CallsignReadout {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Standard => "Standard",
-            Self::FullPhonetics => "Phonetics (Full)",
-            Self::SuffixPhonetics => "Phonetics (Suffix)",
-        })
-    }
-}
-
-/// Level of the audio that the radio sends to a computer over USB (Menu 91A,
-/// default `Level7`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum UsbAudioOutputLevel {
-    /// Level 1, the lowest. Stored number 0.
-    Level1 = 0,
-    /// Level 2. Stored number 1.
-    Level2 = 1,
-    /// Level 3. Stored number 2.
-    Level3 = 2,
-    /// Level 4. Stored number 3.
-    Level4 = 3,
-    /// Level 5. Stored number 4.
-    Level5 = 4,
-    /// Level 6. Stored number 5.
-    Level6 = 5,
-    /// Level 7, the highest. Stored number 6.
-    Level7 = 6,
-}
-
-impl UsbAudioOutputLevel {
-    /// Number of levels.
-    pub const COUNT: u8 = 7;
-
-    /// All levels, the lowest first.
-    pub const ALL: [Self; Self::COUNT as usize] = [
-        Self::Level1,
-        Self::Level2,
-        Self::Level3,
-        Self::Level4,
-        Self::Level5,
-        Self::Level6,
-        Self::Level7,
-    ];
-}
-
-impl std::fmt::Display for UsbAudioOutputLevel {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Level1 => "Level 1",
-            Self::Level2 => "Level 2",
-            Self::Level3 => "Level 3",
-            Self::Level4 => "Level 4",
-            Self::Level5 => "Level 5",
-            Self::Level6 => "Level 6",
-            Self::Level7 => "Level 7",
-        })
-    }
-}
-
-/// Level of one frequency in the equalizer of the microphone: -9 to +3 dB (Menu
-/// 912, default 0). The stored numbers are 0 to 12.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TxEqLevel(i8);
-
-impl TxEqLevel {
-    /// Lowest level in dB.
-    pub const MIN_DB: i8 = -9;
-    /// Highest level in dB.
-    pub const MAX_DB: i8 = 3;
-    /// 0 dB, no change.
-    pub const FLAT: Self = Self(0);
-
-    /// Checks a level in dB.
-    ///
-    /// # Errors
-    ///
-    /// [`ValidationError::IntegerOutOfRange`] unless `db` is -9 to 3.
-    pub const fn new(db: i8) -> Result<Self, ValidationError> {
-        if db >= Self::MIN_DB && db <= Self::MAX_DB {
-            Ok(Self(db))
-        } else {
-            Err(ValidationError::IntegerOutOfRange {
-                name: "TX EQ level",
-                value: db as i64,
-                detail: "must be -9 through +3 dB",
-            })
-        }
-    }
-
-    /// The level for a stored number, `None` above 12.
-    #[must_use]
-    pub const fn from_raw(raw: u8) -> Option<Self> {
-        if raw <= 12 {
-            Some(Self(raw.cast_signed() - 9))
-        } else {
-            None
-        }
-    }
-
-    /// The level in dB.
-    #[must_use]
-    pub const fn as_db(self) -> i8 {
-        self.0
-    }
-
-    /// The stored number: the level plus 9.
-    #[must_use]
-    pub const fn as_raw(self) -> u8 {
-        (self.0 + 9).cast_unsigned()
-    }
-}
-
-impl Default for TxEqLevel {
-    fn default() -> Self {
-        Self::FLAT
-    }
-}
-
-impl TryFrom<u8> for TxEqLevel {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::from_raw(value).ok_or(ValidationError::SettingOutOfRange {
-            name: "TX EQ level",
-            value,
-            detail: "must be raw 0-12 (-9 through +3 dB)",
-        })
-    }
-}
-
-impl From<TxEqLevel> for u8 {
-    fn from(value: TxEqLevel) -> Self {
-        value.as_raw()
-    }
-}
-
-/// Level of one frequency in the equalizer of the speaker: -9 to +9 dB (Menu
-/// 913, default 0). The stored numbers are 0 to 18.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RxEqLevel(i8);
-
-impl RxEqLevel {
-    /// Lowest level in dB.
-    pub const MIN_DB: i8 = -9;
-    /// Highest level in dB.
-    pub const MAX_DB: i8 = 9;
-    /// 0 dB, no change.
-    pub const FLAT: Self = Self(0);
-
-    /// Checks a level in dB.
-    ///
-    /// # Errors
-    ///
-    /// [`ValidationError::IntegerOutOfRange`] unless `db` is -9 to 9.
-    pub const fn new(db: i8) -> Result<Self, ValidationError> {
-        if db >= Self::MIN_DB && db <= Self::MAX_DB {
-            Ok(Self(db))
-        } else {
-            Err(ValidationError::IntegerOutOfRange {
-                name: "RX EQ level",
-                value: db as i64,
-                detail: "must be -9 through +9 dB",
-            })
-        }
-    }
-
-    /// The level for a stored number, `None` above 18.
-    #[must_use]
-    pub const fn from_raw(raw: u8) -> Option<Self> {
-        if raw <= 18 {
-            Some(Self(raw.cast_signed() - 9))
-        } else {
-            None
-        }
-    }
-
-    /// The level in dB.
-    #[must_use]
-    pub const fn as_db(self) -> i8 {
-        self.0
-    }
-
-    /// The stored number: the level plus 9.
-    #[must_use]
-    pub const fn as_raw(self) -> u8 {
-        (self.0 + 9).cast_unsigned()
-    }
-}
-
-impl Default for RxEqLevel {
-    fn default() -> Self {
-        Self::FLAT
-    }
-}
-
-impl TryFrom<u8> for RxEqLevel {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::from_raw(value).ok_or(ValidationError::SettingOutOfRange {
-            name: "RX EQ level",
-            value,
-            detail: "must be raw 0-18 (-9 through +9 dB)",
-        })
-    }
-}
-
-impl From<RxEqLevel> for u8 {
-    fn from(value: RxEqLevel) -> Self {
-        value.as_raw()
-    }
-}
-
-/// Equalizer of the microphone. FM and DV switch it on separately (Menu 911)
-/// and share its levels (Menu 912).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TxEqualizer {
-    /// Whether it works in FM and NFM.
-    pub fm_nfm_enabled: bool,
-    /// Whether it works in DV.
-    pub dv_enabled: bool,
-    /// Level at 0.4 kHz.
-    pub level_400_hz: TxEqLevel,
-    /// Level at 0.8 kHz.
-    pub level_800_hz: TxEqLevel,
-    /// Level at 1.6 kHz.
-    pub level_1_6_khz: TxEqLevel,
-    /// Level at 3.2 kHz.
-    pub level_3_2_khz: TxEqLevel,
-}
-
-impl Default for TxEqualizer {
-    fn default() -> Self {
-        Self {
-            fm_nfm_enabled: false,
-            dv_enabled: false,
-            level_400_hz: TxEqLevel::FLAT,
-            level_800_hz: TxEqLevel::FLAT,
-            level_1_6_khz: TxEqLevel::FLAT,
-            level_3_2_khz: TxEqLevel::FLAT,
-        }
-    }
-}
-
-/// Equalizer of the speaker (Menus 911 and 913).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RxEqualizer {
-    /// Whether it works.
-    pub enabled: bool,
-    /// Level at 0.4 kHz.
-    pub level_400_hz: RxEqLevel,
-    /// Level at 0.8 kHz.
-    pub level_800_hz: RxEqLevel,
-    /// Level at 1.6 kHz.
-    pub level_1_6_khz: RxEqLevel,
-    /// Level at 3.2 kHz.
-    pub level_3_2_khz: RxEqLevel,
-    /// Level at 6.4 kHz. It changes nothing in DV and DR, whose audio ends at 4
-    /// kHz.
-    pub level_6_4_khz: RxEqLevel,
-}
-
-impl Default for RxEqualizer {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            level_400_hz: RxEqLevel::FLAT,
-            level_800_hz: RxEqLevel::FLAT,
-            level_1_6_khz: RxEqLevel::FLAT,
-            level_3_2_khz: RxEqLevel::FLAT,
-            level_6_4_khz: RxEqLevel::FLAT,
-        }
-    }
 }
 
 /// Sensitivity of the microphone, inside the radio or outside (Menu 112,
@@ -1578,327 +1111,6 @@ impl std::fmt::Display for FrontPanelPfFunction {
     }
 }
 
-/// Function of a key of the microphone: `[PF1]` (Menu 942, default
-/// `BandSelect`), `[PF2]` (Menu 943, default `Vfo`) or `[PF3]` (Menu 944,
-/// default `MemoryRecall`). The text after the comma is that of the menu.
-///
-/// The first 26 functions have the same numbers as in [`FrontPanelPfFunction`].
-/// The numbers 5, 23, 25, 26, 30 and 43 are not in use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum MicrophonePfFunction {
-    /// Recording. Stored number 0.
-    Recording = 0,
-    /// Voice message 1. Stored number 1.
-    VoiceMessage1 = 1,
-    /// Voice message 2. Stored number 2.
-    VoiceMessage2 = 2,
-    /// Voice message 3. Stored number 3.
-    VoiceMessage3 = 3,
-    /// Voice message 4. Stored number 4.
-    VoiceMessage4 = 4,
-    /// Voice guidance. Stored number 6.
-    VoiceGuidance = 6,
-    /// Battery level. Stored number 7.
-    BatteryLevel = 7,
-    /// VOX. Stored number 8.
-    Vox = 8,
-    /// Name of the memory group. Stored number 9.
-    GroupName = 9,
-    /// Balance of the two bands. Stored number 10.
-    Balance = 10,
-    /// GPS receiver. Stored number 11.
-    Gps = 11,
-    /// Track log. Stored number 12.
-    TrackLog = 12,
-    /// Squelch, `SQL`. Stored number 13.
-    Squelch = 13,
-    /// Direction of the repeater offset, `SHIFT`. Stored number 14.
-    Shift = 14,
-    /// Tuning step, `STEP`. Stored number 15.
-    Step = 15,
-    /// Transmit power, `LOW`. Stored number 16.
-    Power = 16,
-    /// Key lock. Stored number 17.
-    KeyLock = 17,
-    /// Scan lockout of a channel. Stored number 18.
-    Lockout = 18,
-    /// Copies a memory channel to the VFO, `M>V`. Stored number 19.
-    MemoryToVfo = 19,
-    /// Choice of the tone, `T.SEL`. Stored number 20.
-    ToneSelect = 20,
-    /// New memory channel, `NEW`. Stored number 21.
-    NewMemory = 21,
-    /// APRS voice alert. Stored number 22.
-    VoiceAlert = 22,
-    /// Brightness of the display. Stored number 24.
-    LcdBrightness = 24,
-    /// DTMF memory 0. Stored number 27.
-    DtmfChannel0 = 27,
-    /// `EchoLink` memory 0. Stored number 28.
-    EcholinkChannel0 = 28,
-    /// Transmits the 1750 Hz tone. Stored number 29.
-    Tone1750Hz = 29,
-    /// Saves a picture of the display. Stored number 31.
-    ScreenCapture = 31,
-    /// Mode of the band, `MODE`. Stored number 32.
-    Mode = 32,
-    /// Menu, `MENU`. Stored number 33.
-    Menu = 33,
-    /// Band A or B, `A/B`. Stored number 34.
-    BandSelect = 34,
-    /// VFO mode, `VFO`. Stored number 35.
-    Vfo = 35,
-    /// Memory mode, `MR`. Stored number 36.
-    MemoryRecall = 36,
-    /// Call channel, `CALL`. Stored number 37.
-    Call = 37,
-    /// APRS messages, `MSG`. Stored number 38.
-    Message = 38,
-    /// List of the APRS stations, `LIST`. Stored number 39.
-    List = 39,
-    /// Sends an APRS beacon, `BCON`. Stored number 40.
-    Beacon = 40,
-    /// Exchanges the receive and the transmit frequency, `REV`. Stored number 41.
-    Reverse = 41,
-    /// Tone, `TONE`. Stored number 42.
-    Tone = 42,
-    /// Tuning in steps of 1 MHz, `MHz`. Stored number 44.
-    Megahertz = 44,
-    /// Position memory, `MARK`. Stored number 45.
-    Mark = 45,
-    /// One or both bands on the display, `DUAL`. Stored number 46.
-    Dual = 46,
-    /// APRS, `APRS`. Stored number 47.
-    Aprs = 47,
-    /// APRS object, `OBJ`. Stored number 48.
-    Object = 48,
-    /// Attenuator, `ATT`. Stored number 49.
-    Attenuator = 49,
-    /// Fine tuning, `FINE`. Stored number 50.
-    Fine = 50,
-    /// Position, `POS`. Stored number 51.
-    Position = 51,
-    /// Band, `BAND`. Stored number 52.
-    Band = 52,
-    /// Opens the squelch, `MONI`. Stored number 53.
-    Monitor = 53,
-    /// Up, `UP`. Stored number 54.
-    Up = 54,
-    /// Down, `DOWN`. Stored number 55.
-    Down = 55,
-}
-
-impl MicrophonePfFunction {
-    /// Number of functions.
-    pub const COUNT: u8 = 50;
-
-    /// All functions, in the order of their stored numbers.
-    pub const ALL: [Self; Self::COUNT as usize] = [
-        Self::Recording,
-        Self::VoiceMessage1,
-        Self::VoiceMessage2,
-        Self::VoiceMessage3,
-        Self::VoiceMessage4,
-        Self::VoiceGuidance,
-        Self::BatteryLevel,
-        Self::Vox,
-        Self::GroupName,
-        Self::Balance,
-        Self::Gps,
-        Self::TrackLog,
-        Self::Squelch,
-        Self::Shift,
-        Self::Step,
-        Self::Power,
-        Self::KeyLock,
-        Self::Lockout,
-        Self::MemoryToVfo,
-        Self::ToneSelect,
-        Self::NewMemory,
-        Self::VoiceAlert,
-        Self::LcdBrightness,
-        Self::DtmfChannel0,
-        Self::EcholinkChannel0,
-        Self::Tone1750Hz,
-        Self::ScreenCapture,
-        Self::Mode,
-        Self::Menu,
-        Self::BandSelect,
-        Self::Vfo,
-        Self::MemoryRecall,
-        Self::Call,
-        Self::Message,
-        Self::List,
-        Self::Beacon,
-        Self::Reverse,
-        Self::Tone,
-        Self::Megahertz,
-        Self::Mark,
-        Self::Dual,
-        Self::Aprs,
-        Self::Object,
-        Self::Attenuator,
-        Self::Fine,
-        Self::Position,
-        Self::Band,
-        Self::Monitor,
-        Self::Up,
-        Self::Down,
-    ];
-}
-
-impl std::fmt::Display for MicrophonePfFunction {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Recording => "Recording",
-            Self::VoiceMessage1 => "Voice Message 1",
-            Self::VoiceMessage2 => "Voice Message 2",
-            Self::VoiceMessage3 => "Voice Message 3",
-            Self::VoiceMessage4 => "Voice Message 4",
-            Self::VoiceGuidance => "Voice Guidance",
-            Self::BatteryLevel => "Battery Level",
-            Self::Vox => "VOX",
-            Self::GroupName => "Group Name",
-            Self::Balance => "Balance",
-            Self::Gps => "GPS",
-            Self::TrackLog => "Track LOG",
-            Self::Squelch => "SQL",
-            Self::Shift => "SHIFT",
-            Self::Step => "STEP",
-            Self::Power => "LOW",
-            Self::KeyLock => "Key Lock",
-            Self::Lockout => "Lockout",
-            Self::MemoryToVfo => "M>V",
-            Self::ToneSelect => "T.SEL",
-            Self::NewMemory => "NEW",
-            Self::VoiceAlert => "Voice Alert",
-            Self::LcdBrightness => "LCD Brightness",
-            Self::DtmfChannel0 => "DTMF CH0",
-            Self::EcholinkChannel0 => "ECHOLINK CH0",
-            Self::Tone1750Hz => "1,750 [Hz] Tone",
-            Self::ScreenCapture => "Screen Capture",
-            Self::Mode => "MODE",
-            Self::Menu => "MENU",
-            Self::BandSelect => "A/B",
-            Self::Vfo => "VFO",
-            Self::MemoryRecall => "MR",
-            Self::Call => "CALL",
-            Self::Message => "MSG",
-            Self::List => "LIST",
-            Self::Beacon => "BCON",
-            Self::Reverse => "REV",
-            Self::Tone => "TONE",
-            Self::Megahertz => "MHz",
-            Self::Mark => "MARK",
-            Self::Dual => "DUAL",
-            Self::Aprs => "APRS",
-            Self::Object => "OBJ",
-            Self::Attenuator => "ATT",
-            Self::Fine => "FINE",
-            Self::Position => "POS",
-            Self::Band => "BAND",
-            Self::Monitor => "MONI",
-            Self::Up => "UP",
-            Self::Down => "DOWN",
-        })
-    }
-}
-
-/// When the cursor goes to the next character by itself while a text is entered
-/// (Menu 945, default `Off`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum CursorShift {
-    /// Never. Stored number 0.
-    Off = 0,
-    /// After 1 second. Stored number 1.
-    Seconds1 = 1,
-    /// After 1.5 seconds. Stored number 2.
-    Seconds1_5 = 2,
-    /// After 2 seconds. Stored number 3.
-    Seconds2 = 3,
-}
-
-impl CursorShift {
-    /// Number of choices.
-    pub const COUNT: u8 = 4;
-
-    /// All choices, in the order of their stored numbers.
-    pub const ALL: [Self; Self::COUNT as usize] =
-        [Self::Off, Self::Seconds1, Self::Seconds1_5, Self::Seconds2];
-}
-
-impl std::fmt::Display for CursorShift {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Off => "Off",
-            Self::Seconds1 => "1.0 s",
-            Self::Seconds1_5 => "1.5 s",
-            Self::Seconds2 => "2.0 s",
-        })
-    }
-}
-
-/// Time zone of the clock (Menu 951), as its stored number: 0 to 52, 56 to 112
-/// or 201 to 203. Which zone each number means is unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct StoredTimeZone(u8);
-
-impl StoredTimeZone {
-    /// Checks a number.
-    ///
-    /// # Errors
-    ///
-    /// [`ValidationError::SettingOutOfRange`] for 53 to 55, 113 to 200 and
-    /// above 203.
-    pub const fn new(selector: u8) -> Result<Self, ValidationError> {
-        if matches!(selector, 0..=52 | 56..=112 | 201..=203) {
-            Ok(Self(selector))
-        } else {
-            Err(ValidationError::SettingOutOfRange {
-                name: "stored time-zone selector",
-                value: selector,
-                detail: "must be 0-52, 56-112, or 201-203",
-            })
-        }
-    }
-
-    /// The number.
-    #[must_use]
-    pub const fn as_raw(self) -> u8 {
-        self.0
-    }
-}
-
-/// What the radio is for a computer (Menu 980, default `ComAndAudioOutput`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum UsbFunction {
-    /// A serial port and an audio device. Stored number 0.
-    ComAndAudioOutput = 0,
-    /// A drive with the microSD card. This library cannot reach the radio then.
-    /// Stored number 1.
-    MassStorage = 1,
-}
-
-impl UsbFunction {
-    /// Number of functions.
-    pub const COUNT: u8 = 2;
-
-    /// All functions, in the order of their stored numbers.
-    pub const ALL: [Self; Self::COUNT as usize] = [Self::ComAndAudioOutput, Self::MassStorage];
-}
-
-impl std::fmt::Display for UsbFunction {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::ComAndAudioOutput => "COM + AF/IF Output",
-            Self::MassStorage => "Mass Storage",
-        })
-    }
-}
-
 /// Stored number of a key function that the menu does not have. It can be read
 /// but not written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1934,73 +1146,6 @@ impl StoredFrontPanelPfAssignment {
             Self::OffMenu(code) => code.as_raw(),
         }
     }
-}
-
-/// The settings of Menus 920 to 990 as one value.
-///
-/// The names of the Bluetooth device (Menu 935) and the secret code (Menu 946)
-/// are not among them.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Each bool is a distinct MCP menu field; combining unrelated settings into flags \
-              would erase their independent names and storage cells."
-)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemSettings {
-    /// How long the battery saver switches the receiver off (Menu 920).
-    pub battery_saver: BatterySaverInterval,
-    /// When the radio switches itself off (Menu 921).
-    pub auto_power_off: AutoPowerOff,
-    /// Whether the battery is charged while the radio is on (Menu 923, default on).
-    ///
-    /// The radio takes 5 V from USB and does not use USB Power Delivery. A full
-    /// charge takes about 5.5 hours at 1.5 A and 13 hours at 0.5 A, with the radio
-    /// off.
-    pub charging_while_powered_on: bool,
-    /// Whether Bluetooth is on (Menu 930, default off).
-    pub bluetooth_enabled: bool,
-    /// Whether the radio connects with the last Bluetooth device by itself (Menu
-    /// 936, default on).
-    pub bluetooth_auto_connect: bool,
-    /// Function of `[PF1]` on the radio (Menu 940).
-    pub front_panel_pf1: FrontPanelPfFunction,
-    /// Function of `[PF2]` on the radio (Menu 941).
-    pub front_panel_pf2: FrontPanelPfFunction,
-    /// Function of `[PF1]` on the microphone (Menu 942).
-    pub microphone_pf1: MicrophonePfFunction,
-    /// Function of `[PF2]` on the microphone (Menu 943).
-    pub microphone_pf2: MicrophonePfFunction,
-    /// Function of `[PF3]` on the microphone (Menu 944).
-    pub microphone_pf3: MicrophonePfFunction,
-    /// When the cursor goes on by itself (Menu 945).
-    pub cursor_shift: CursorShift,
-    /// Time zone (Menu 951).
-    pub time_zone: StoredTimeZone,
-    /// What the key lock locks (Menu 960).
-    pub key_lock: KeyLockSelection,
-    /// Whether the DTMF keys are locked while the radio transmits (Menu 961,
-    /// default off).
-    pub dtmf_keys_locked: bool,
-    /// Whether the keys of the microphone are locked (Menu 962, default off).
-    pub microphone_keys_locked: bool,
-    /// Whether the volume knob is locked (Menu 963, default off).
-    pub volume_locked: bool,
-    /// Units (Menus 970 to 974).
-    pub display_units: DisplayUnits,
-    /// What the radio is for a computer (Menu 980).
-    pub usb_function: UsbFunction,
-    /// Interface for GPS data (Menu 981).
-    pub gps_output_interface: PcOutputInterface,
-    /// Interface for APRS data (Menu 982).
-    pub aprs_output_interface: PcOutputInterface,
-    /// Interface for KISS (Menu 983).
-    pub kiss_interface: PcOutputInterface,
-    /// Interface for DV and DR (Menu 984).
-    pub digital_mode_interface: PcOutputInterface,
-    /// Interface for the DV Gateway (Menu 985).
-    pub dv_gateway_interface: PcOutputInterface,
-    /// Language of the menus (Menu 990).
-    pub language: Language,
 }
 
 /// When the radio switches itself off if nobody uses it (Menu 921, default 30
@@ -2039,21 +1184,6 @@ impl std::fmt::Display for AutoPowerOff {
             Self::Min60 => "60 min",
         })
     }
-}
-
-/// What the key lock locks (Menu 960, default the keys). Both, one or none can
-/// be chosen; the memory has a bit for each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct KeyLockSelection {
-    /// The keys, `Key Lock`. Bit 0.
-    pub keys: bool,
-    /// The frequency, `Frequency Lock`. Bit 1.
-    pub frequency: bool,
-}
-
-impl KeyLockSelection {
-    /// Number of combinations.
-    pub const COUNT: u8 = 4;
 }
 
 /// Units on the display: Menus 970 to 974.
@@ -2214,131 +1344,6 @@ macro_rules! impl_raw_setting_enum {
     };
 }
 
-impl_raw_setting_enum!(LcdBrightness, "LCD brightness", "must be 0-2", {
-    0 => LcdBrightness::Low,
-    1 => LcdBrightness::Medium,
-    2 => LcdBrightness::High,
-});
-
-impl_raw_setting_enum!(SingleBandDisplay, "single-band display", "must be 0-4", {
-    0 => SingleBandDisplay::Off,
-    1 => SingleBandDisplay::GpsAltitude,
-    2 => SingleBandDisplay::GpsGroundSpeed,
-    3 => SingleBandDisplay::Date,
-    4 => SingleBandDisplay::DemodulationMode,
-});
-
-impl_raw_setting_enum!(MeterType, "meter type", "must be 0-2", {
-    0 => MeterType::Type1,
-    1 => MeterType::Type2,
-    2 => MeterType::Type3,
-});
-
-impl_raw_setting_enum!(BackgroundColor, "background color", "must be 0-1", {
-    0 => BackgroundColor::Black,
-    1 => BackgroundColor::White,
-});
-
-impl_raw_setting_enum!(InformationBacklight, "information backlight", "must be 0-2", {
-    0 => InformationBacklight::Off,
-    1 => InformationBacklight::Lcd,
-    2 => InformationBacklight::LcdAndKeys,
-});
-
-impl_raw_setting_enum!(AudioBalance, "audio balance", "must be 0-9", {
-    0 => AudioBalance::A100B0,
-    1 => AudioBalance::A100B25,
-    2 => AudioBalance::A100B50,
-    3 => AudioBalance::A100B75,
-    4 => AudioBalance::A100B100,
-    5 => AudioBalance::A75B100,
-    6 => AudioBalance::A50B100,
-    7 => AudioBalance::A25B100,
-    8 => AudioBalance::A0B100,
-    9 => AudioBalance::OperationBandOnly,
-});
-
-impl_raw_setting_enum!(CallsignReadout, "callsign readout", "must be 0-2", {
-    0 => CallsignReadout::Standard,
-    1 => CallsignReadout::FullPhonetics,
-    2 => CallsignReadout::SuffixPhonetics,
-});
-
-impl_raw_setting_enum!(UsbAudioOutputLevel, "USB audio output level", "must be 0-6", {
-    0 => UsbAudioOutputLevel::Level1,
-    1 => UsbAudioOutputLevel::Level2,
-    2 => UsbAudioOutputLevel::Level3,
-    3 => UsbAudioOutputLevel::Level4,
-    4 => UsbAudioOutputLevel::Level5,
-    5 => UsbAudioOutputLevel::Level6,
-    6 => UsbAudioOutputLevel::Level7,
-});
-
-impl_raw_setting_enum!(CursorShift, "cursor shift", "must be 0-3", {
-    0 => CursorShift::Off,
-    1 => CursorShift::Seconds1,
-    2 => CursorShift::Seconds1_5,
-    3 => CursorShift::Seconds2,
-});
-
-impl_raw_setting_enum!(UsbFunction, "USB function", "must be 0-1", {
-    0 => UsbFunction::ComAndAudioOutput,
-    1 => UsbFunction::MassStorage,
-});
-
-impl_raw_setting_enum!(MicrophonePfFunction, "microphone PF function", "must be an official menu code", {
-    0 => MicrophonePfFunction::Recording,
-    1 => MicrophonePfFunction::VoiceMessage1,
-    2 => MicrophonePfFunction::VoiceMessage2,
-    3 => MicrophonePfFunction::VoiceMessage3,
-    4 => MicrophonePfFunction::VoiceMessage4,
-    6 => MicrophonePfFunction::VoiceGuidance,
-    7 => MicrophonePfFunction::BatteryLevel,
-    8 => MicrophonePfFunction::Vox,
-    9 => MicrophonePfFunction::GroupName,
-    10 => MicrophonePfFunction::Balance,
-    11 => MicrophonePfFunction::Gps,
-    12 => MicrophonePfFunction::TrackLog,
-    13 => MicrophonePfFunction::Squelch,
-    14 => MicrophonePfFunction::Shift,
-    15 => MicrophonePfFunction::Step,
-    16 => MicrophonePfFunction::Power,
-    17 => MicrophonePfFunction::KeyLock,
-    18 => MicrophonePfFunction::Lockout,
-    19 => MicrophonePfFunction::MemoryToVfo,
-    20 => MicrophonePfFunction::ToneSelect,
-    21 => MicrophonePfFunction::NewMemory,
-    22 => MicrophonePfFunction::VoiceAlert,
-    24 => MicrophonePfFunction::LcdBrightness,
-    27 => MicrophonePfFunction::DtmfChannel0,
-    28 => MicrophonePfFunction::EcholinkChannel0,
-    29 => MicrophonePfFunction::Tone1750Hz,
-    31 => MicrophonePfFunction::ScreenCapture,
-    32 => MicrophonePfFunction::Mode,
-    33 => MicrophonePfFunction::Menu,
-    34 => MicrophonePfFunction::BandSelect,
-    35 => MicrophonePfFunction::Vfo,
-    36 => MicrophonePfFunction::MemoryRecall,
-    37 => MicrophonePfFunction::Call,
-    38 => MicrophonePfFunction::Message,
-    39 => MicrophonePfFunction::List,
-    40 => MicrophonePfFunction::Beacon,
-    41 => MicrophonePfFunction::Reverse,
-    42 => MicrophonePfFunction::Tone,
-    44 => MicrophonePfFunction::Megahertz,
-    45 => MicrophonePfFunction::Mark,
-    46 => MicrophonePfFunction::Dual,
-    47 => MicrophonePfFunction::Aprs,
-    48 => MicrophonePfFunction::Object,
-    49 => MicrophonePfFunction::Attenuator,
-    50 => MicrophonePfFunction::Fine,
-    51 => MicrophonePfFunction::Position,
-    52 => MicrophonePfFunction::Band,
-    53 => MicrophonePfFunction::Monitor,
-    54 => MicrophonePfFunction::Up,
-    55 => MicrophonePfFunction::Down,
-});
-
 impl_raw_setting_enum!(TransmitTimeout, "transmit timeout", "must be 0-10", {
     0 => TransmitTimeout::Seconds30,
     1 => TransmitTimeout::Seconds60,
@@ -2483,31 +1488,6 @@ impl From<BacklightControl> for u8 {
     }
 }
 
-impl TryFrom<u8> for LedControl {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if value & !0x03 == 0 {
-            Ok(Self {
-                receive: value & 0x01 != 0,
-                fm_radio: value & 0x02 != 0,
-            })
-        } else {
-            Err(ValidationError::SettingOutOfRange {
-                name: "LED control",
-                value,
-                detail: "must contain only RX (0x01) and FM Radio (0x02) bits",
-            })
-        }
-    }
-}
-
-impl From<LedControl> for u8 {
-    fn from(value: LedControl) -> Self {
-        Self::from(value.receive) | (Self::from(value.fm_radio) << 1)
-    }
-}
-
 impl TryFrom<u8> for MicSensitivity {
     type Error = ValidationError;
 
@@ -2607,33 +1587,6 @@ impl From<AutoPowerOff> for u8 {
     }
 }
 
-impl TryFrom<u8> for KeyLockSelection {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if value & !0x03 == 0 {
-            Ok(Self {
-                keys: value & 0x01 != 0,
-                frequency: value & 0x02 != 0,
-            })
-        } else {
-            Err(ValidationError::SettingOutOfRange {
-                name: "key lock selection",
-                value,
-                detail: "must contain only Key Lock (0x01) and Frequency Lock (0x02) bits",
-            })
-        }
-    }
-}
-
-impl From<KeyLockSelection> for u8 {
-    fn from(value: KeyLockSelection) -> Self {
-        Self::from(value.keys) | (Self::from(value.frequency) << 1)
-    }
-}
-
-checked_integer_traits!(StoredTimeZone, u8, as_raw, ValidationError);
-
 impl TryFrom<u8> for Language {
     type Error = ValidationError;
 
@@ -2726,88 +1679,6 @@ impl From<TemperatureUnit> for u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn display_settings_cover_menus_900_through_907() -> Result<(), ValidationError> {
-        let settings = DisplaySettings {
-            backlight_control: BacklightControl::Auto,
-            backlight_timer: BacklightTimer::try_from(10)?,
-            lcd_brightness: LcdBrightness::High,
-            background_color: BackgroundColor::Black,
-            power_on_message: PowerOnMessage::new("HELLO !!")?,
-            single_band_display: SingleBandDisplay::Off,
-            meter_type: MeterType::Type1,
-            information_backlight: InformationBacklight::LcdAndKeys,
-        };
-
-        assert_eq!(settings.power_on_message.as_str(), "HELLO !!");
-        assert_eq!(u8::from(settings.lcd_brightness), 2);
-        assert_eq!(u8::from(settings.background_color), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn audio_settings_cover_menus_910_through_91a() -> Result<(), ValidationError> {
-        let settings = AudioSettings {
-            balance: AudioBalance::A100B100,
-            tx_equalizer: TxEqualizer::default(),
-            rx_equalizer: RxEqualizer::default(),
-            beep: true,
-            beep_volume: LinkedVolumeLevel::try_from(4)?,
-            voice_announce: VoiceAnnounceMode::Off,
-            voice_announce_volume: LinkedVolumeLevel::VOLUME_LINK,
-            voice_guidance_speed: VoiceGuideSpeed::Speed1,
-            callsign_readout: CallsignReadout::Standard,
-            usb_audio_output_level: UsbAudioOutputLevel::Level1,
-        };
-
-        assert!(settings.beep);
-        assert_eq!(settings.beep_volume.fixed_level(), Some(4));
-        assert_eq!(u8::from(settings.balance), 4);
-        Ok(())
-    }
-
-    #[test]
-    fn led_control_preserves_independent_bits() -> Result<(), ValidationError> {
-        for raw in 0..=3 {
-            let controls = LedControl::try_from(raw)?;
-            assert_eq!(u8::from(controls), raw);
-        }
-        assert_eq!(LedControl::try_from(1)?, LedControl::new(true, false));
-        assert_eq!(LedControl::try_from(2)?, LedControl::new(false, true));
-        assert!(LedControl::try_from(4).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn tx_eq_level_validates_and_round_trips_raw() -> Result<(), Box<dyn std::error::Error>> {
-        for db in TxEqLevel::MIN_DB..=TxEqLevel::MAX_DB {
-            let level = TxEqLevel::new(db)?;
-            assert_eq!(TxEqLevel::from_raw(level.as_raw()), Some(level));
-            assert_eq!(TxEqLevel::try_from(u8::from(level))?, level);
-            assert_eq!(level.as_db(), db);
-        }
-        assert!(TxEqLevel::new(-10).is_err());
-        assert!(TxEqLevel::new(4).is_err());
-        assert!(TxEqLevel::from_raw(13).is_none());
-        assert!(TxEqLevel::try_from(13).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn rx_eq_level_validates_and_round_trips_raw() -> Result<(), Box<dyn std::error::Error>> {
-        for db in RxEqLevel::MIN_DB..=RxEqLevel::MAX_DB {
-            let level = RxEqLevel::new(db)?;
-            assert_eq!(RxEqLevel::from_raw(level.as_raw()), Some(level));
-            assert_eq!(RxEqLevel::try_from(u8::from(level))?, level);
-            assert_eq!(level.as_db(), db);
-        }
-        assert!(RxEqLevel::new(-10).is_err());
-        assert!(RxEqLevel::new(10).is_err());
-        assert!(RxEqLevel::from_raw(19).is_none());
-        assert!(RxEqLevel::try_from(19).is_err());
-        Ok(())
-    }
 
     #[test]
     fn power_on_message_preserves_printable_ascii_and_spaces() -> Result<(), ValidationError> {
@@ -2932,65 +1803,30 @@ mod tests {
 
         for raw in 0..=9 {
             assert_eq!(u8::from(BatterySaverInterval::try_from(raw)?), raw);
-            assert_eq!(u8::from(AudioBalance::try_from(raw)?), raw);
         }
         assert!(BatterySaverInterval::try_from(10).is_err());
-        assert!(AudioBalance::try_from(10).is_err());
 
         for raw in 0..=2 {
             assert_eq!(u8::from(DtmfToneDuration::try_from(raw)?), raw);
             assert_eq!(u8::from(MicSensitivity::try_from(raw)?), raw);
-            assert_eq!(u8::from(LcdBrightness::try_from(raw)?), raw);
-            assert_eq!(u8::from(MeterType::try_from(raw)?), raw);
-            assert_eq!(u8::from(InformationBacklight::try_from(raw)?), raw);
-            assert_eq!(u8::from(CallsignReadout::try_from(raw)?), raw);
         }
         assert!(DtmfToneDuration::try_from(3).is_err());
         assert!(MicSensitivity::try_from(3).is_err());
-        assert!(LcdBrightness::try_from(3).is_err());
-        assert!(MeterType::try_from(3).is_err());
-        assert!(InformationBacklight::try_from(3).is_err());
-        assert!(CallsignReadout::try_from(3).is_err());
-
-        for raw in 0..=4 {
-            assert_eq!(u8::from(SingleBandDisplay::try_from(raw)?), raw);
-        }
-        assert!(SingleBandDisplay::try_from(5).is_err());
-
-        for raw in 0..=6 {
-            assert_eq!(u8::from(UsbAudioOutputLevel::try_from(raw)?), raw);
-        }
-        assert!(UsbAudioOutputLevel::try_from(7).is_err());
-
-        for raw in 0..KeyLockSelection::COUNT {
-            assert_eq!(u8::from(KeyLockSelection::try_from(raw)?), raw);
-        }
-        assert!(KeyLockSelection::try_from(KeyLockSelection::COUNT).is_err());
         Ok(())
     }
 
     #[test]
-    fn microphone_pf_domain_preserves_registry_gaps() -> Result<(), ValidationError> {
-        const GAPS: &[u8] = &[5, 23, 25, 26, 30, 43];
-        for raw in 0..=55 {
-            if GAPS.contains(&raw) {
-                assert!(MicrophonePfFunction::try_from(raw).is_err());
-            } else {
-                assert_eq!(u8::from(MicrophonePfFunction::try_from(raw)?), raw);
-            }
+    fn dtmf_speed_covers_all_three_menu_values() -> Result<(), Box<dyn std::error::Error>> {
+        for (raw, speed, milliseconds) in [
+            (0, DtmfToneDuration::Ms50, 50),
+            (1, DtmfToneDuration::Ms100, 100),
+            (2, DtmfToneDuration::Ms150, 150),
+        ] {
+            assert_eq!(DtmfToneDuration::try_from(raw)?, speed);
+            assert_eq!(u8::from(speed), raw);
+            assert_eq!(speed.as_milliseconds(), milliseconds);
         }
-        assert!(MicrophonePfFunction::try_from(56).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn stored_time_zone_validates_registry_selector_domain() -> Result<(), ValidationError> {
-        for raw in (0..=52).chain(56..=112).chain(201..=203) {
-            assert_eq!(u8::from(StoredTimeZone::try_from(raw)?), raw);
-        }
-        for raw in [53, 54, 55, 113, 200, 204, u8::MAX] {
-            assert!(StoredTimeZone::try_from(raw).is_err());
-        }
+        assert!(DtmfToneDuration::try_from(3).is_err());
         Ok(())
     }
 
@@ -3088,14 +1924,6 @@ mod tests {
     fn all_constants_cover_each_closed_settings_domain_in_raw_order()
     -> Result<(), Box<dyn std::error::Error>> {
         assert_closed_settings_domain(&BacklightControl::ALL, BacklightControl::COUNT)?;
-        assert_closed_settings_domain(&LcdBrightness::ALL, LcdBrightness::COUNT)?;
-        assert_closed_settings_domain(&SingleBandDisplay::ALL, SingleBandDisplay::COUNT)?;
-        assert_closed_settings_domain(&MeterType::ALL, MeterType::COUNT)?;
-        assert_closed_settings_domain(&BackgroundColor::ALL, BackgroundColor::COUNT)?;
-        assert_closed_settings_domain(&InformationBacklight::ALL, InformationBacklight::COUNT)?;
-        assert_closed_settings_domain(&AudioBalance::ALL, AudioBalance::COUNT)?;
-        assert_closed_settings_domain(&CallsignReadout::ALL, CallsignReadout::COUNT)?;
-        assert_closed_settings_domain(&UsbAudioOutputLevel::ALL, UsbAudioOutputLevel::COUNT)?;
         assert_closed_settings_domain(&MicSensitivity::ALL, MicSensitivity::COUNT)?;
         assert_closed_settings_domain(&VoiceGuideSpeed::ALL, VoiceGuideSpeed::COUNT)?;
         assert_closed_settings_domain(&BeatShift::ALL, BeatShift::COUNT)?;
@@ -3109,9 +1937,6 @@ mod tests {
         assert_closed_settings_domain(&BatterySaverInterval::ALL, BatterySaverInterval::COUNT)?;
         assert_closed_settings_domain(&PcOutputInterface::ALL, PcOutputInterface::COUNT)?;
         assert_closed_settings_domain(&FrontPanelPfFunction::ALL, FrontPanelPfFunction::COUNT)?;
-        assert_closed_settings_domain(&MicrophonePfFunction::ALL, MicrophonePfFunction::COUNT)?;
-        assert_closed_settings_domain(&CursorShift::ALL, CursorShift::COUNT)?;
-        assert_closed_settings_domain(&UsbFunction::ALL, UsbFunction::COUNT)?;
         assert_closed_settings_domain(&AutoPowerOff::ALL, AutoPowerOff::COUNT)?;
         assert_closed_settings_domain(&SpeedDistanceUnit::ALL, SpeedDistanceUnit::COUNT)?;
         assert_closed_settings_domain(&AltitudeRainUnit::ALL, AltitudeRainUnit::COUNT)?;
@@ -3124,31 +1949,6 @@ mod tests {
     fn display_labels_render_display_and_audio_menu_text() {
         assert_eq!(BacklightControl::Manual.to_string(), "Manual");
         assert_eq!(BacklightControl::AutoDcIn.to_string(), "Auto (DC-IN)");
-        assert_eq!(LcdBrightness::Low.to_string(), "Low");
-        assert_eq!(LcdBrightness::High.to_string(), "High");
-        assert_eq!(SingleBandDisplay::GpsAltitude.to_string(), "GPS (Altitude)");
-        assert_eq!(
-            SingleBandDisplay::DemodulationMode.to_string(),
-            "Demodulation Mode"
-        );
-        assert_eq!(MeterType::Type1.to_string(), "Type1");
-        assert_eq!(MeterType::Type3.to_string(), "Type3");
-        assert_eq!(BackgroundColor::Black.to_string(), "Black");
-        assert_eq!(BackgroundColor::White.to_string(), "White");
-        assert_eq!(InformationBacklight::Lcd.to_string(), "LCD");
-        assert_eq!(InformationBacklight::LcdAndKeys.to_string(), "LCD + Key");
-        assert_eq!(AudioBalance::A100B0.to_string(), "A:100/B:0");
-        assert_eq!(
-            AudioBalance::OperationBandOnly.to_string(),
-            "Operation Band Only"
-        );
-        assert_eq!(CallsignReadout::Standard.to_string(), "Standard");
-        assert_eq!(
-            CallsignReadout::SuffixPhonetics.to_string(),
-            "Phonetics (Suffix)"
-        );
-        assert_eq!(UsbAudioOutputLevel::Level1.to_string(), "Level 1");
-        assert_eq!(UsbAudioOutputLevel::Level7.to_string(), "Level 7");
         assert_eq!(VoiceAnnounceMode::Off.to_string(), "Off");
         assert_eq!(VoiceAnnounceMode::Auto2.to_string(), "Auto2");
         assert_eq!(VoiceGuideSpeed::Speed1.to_string(), "Speed 1");
@@ -3178,8 +1978,6 @@ mod tests {
         assert_eq!(BatterySaverInterval::Seconds5.to_string(), "5.0 s");
         assert_eq!(AutoPowerOff::Off.to_string(), "Off");
         assert_eq!(AutoPowerOff::Min60.to_string(), "60 min");
-        assert_eq!(CursorShift::Off.to_string(), "Off");
-        assert_eq!(CursorShift::Seconds1_5.to_string(), "1.5 s");
         assert_eq!(SpeedDistanceUnit::MilesPerHour.to_string(), "mi/h , mile");
         assert_eq!(SpeedDistanceUnit::Knots.to_string(), "knots , nm");
         assert_eq!(AltitudeRainUnit::FeetInch.to_string(), "feet , inch");
@@ -3199,15 +1997,7 @@ mod tests {
             "1,750 [Hz] Tone"
         );
         assert_eq!(FrontPanelPfFunction::MemoryInput.to_string(), "M.IN");
-        assert_eq!(MicrophonePfFunction::BandSelect.to_string(), "A/B");
-        assert_eq!(MicrophonePfFunction::Megahertz.to_string(), "MHz");
-        assert_eq!(MicrophonePfFunction::Down.to_string(), "DOWN");
         assert_eq!(PcOutputInterface::Usb.to_string(), "USB");
         assert_eq!(PcOutputInterface::Bluetooth.to_string(), "Bluetooth");
-        assert_eq!(
-            UsbFunction::ComAndAudioOutput.to_string(),
-            "COM + AF/IF Output"
-        );
-        assert_eq!(UsbFunction::MassStorage.to_string(), "Mass Storage");
     }
 }

@@ -1,9 +1,9 @@
 //! The bytes of a journal: a version, the radio, the change and a CRC-32.
 //!
-//! Numbers are little-endian. A journal for channels gets [`COMPARED`] added at
-//! its end when every page of the radio was compared.
+//! Numbers are little-endian. A journal for channels or other memory pages gets
+//! [`COMPARED`] added at its end when every page of the radio was compared.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Action, McpPageExchange, Record, RecoveryError, SerialInformation, Tune, WritableMcpPage,
@@ -16,9 +16,9 @@ use crate::protocol::programming::{
 use crate::types::{Band, Frequency, MemoryGroup, ModelCode, RegularChannel, SerialNumber};
 
 const MAGIC: &[u8; 8] = b"THD75JR\x01";
-// The largest change of channels has 32 steps for flags, 167 for channels and
-// 63 for names.
-pub(super) const LIMIT: u64 = 140_000;
+// A change of all 1,955 pages, each with its number, its old and its new bytes.
+// The rest takes less than 100 bytes.
+pub(super) const LIMIT: u64 = 1_955 * (2 + 2 * 256) + 100;
 pub(crate) const COMPARED: &[u8; 8] = b"COMPARED";
 
 /// How much of [`COMPARED`] stands at the end of a journal.
@@ -63,9 +63,13 @@ pub(super) fn encode(record: &Record) -> Vec<u8> {
     let mut bytes = Vec::from(*MAGIC);
     bytes.extend(record.identity.serial_number().as_str().as_bytes());
     bytes.extend(record.identity.model_code().as_str().as_bytes());
+    bytes.push(match record.action {
+        Action::Channels(_) => 0,
+        Action::DirectTune(_) => 1,
+        Action::Pages(_) => 2,
+    });
     match &record.action {
-        Action::Channels(steps) => {
-            bytes.push(0);
+        Action::Channels(steps) | Action::Pages(steps) => {
             for step in steps {
                 bytes.extend(step.page().as_raw().to_le_bytes());
                 bytes.extend(step.expected());
@@ -73,7 +77,6 @@ pub(super) fn encode(record: &Record) -> Vec<u8> {
             }
         }
         Action::DirectTune(tune) => {
-            bytes.push(1);
             bytes.push(u8::from(tune.band));
             bytes.extend(tune.original.as_hz().to_le_bytes());
             bytes.extend(tune.target.as_hz().to_le_bytes());
@@ -115,6 +118,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(Record, bool), RecoveryError> {
     let (action, ready) = match take::<1>(&mut input)? {
         [0] => (Action::Channels(channels(input)?), marker.complete()),
         [1] if marker.0.is_empty() => (Action::DirectTune(tune(input)?), true),
+        [2] => (Action::Pages(pages(input)?), marker.complete()),
         _ => return Err(RecoveryError::Invalid),
     };
     Ok((Record { identity, action }, ready))
@@ -144,15 +148,42 @@ fn tune(mut input: &[u8]) -> Result<Tune, RecoveryError> {
     Ok(tune)
 }
 
-fn channels(mut input: &[u8]) -> Result<Vec<McpPageExchange>, RecoveryError> {
+/// The steps of a change, of which at least one changes something.
+fn steps(mut input: &[u8]) -> Result<Vec<McpPageExchange>, RecoveryError> {
     let mut steps = Vec::new();
-    let mut previous = BTreeMap::new();
-    let mut changed = false;
     while !input.is_empty() {
         let index = u16::from_le_bytes(take(&mut input)?);
         let page = WritableMcpPage::new(index).map_err(|_| RecoveryError::Invalid)?;
-        let expected: [u8; PAGE_SIZE] = take(&mut input)?;
-        let replacement: [u8; PAGE_SIZE] = take(&mut input)?;
+        let expected = take(&mut input)?;
+        let replacement = take(&mut input)?;
+        steps.push(McpPageExchange::new(page, expected, replacement));
+    }
+    if steps
+        .iter()
+        .all(|step| step.expected() == step.replacement())
+    {
+        return Err(RecoveryError::Invalid);
+    }
+    Ok(steps)
+}
+
+/// The steps of a change of any pages, each of which has one.
+fn pages(input: &[u8]) -> Result<Vec<McpPageExchange>, RecoveryError> {
+    let steps = steps(input)?;
+    let pages: BTreeSet<_> = steps.iter().map(McpPageExchange::page).collect();
+    if pages.len() != steps.len() {
+        return Err(RecoveryError::Invalid);
+    }
+    Ok(steps)
+}
+
+fn channels(input: &[u8]) -> Result<Vec<McpPageExchange>, RecoveryError> {
+    let steps = steps(input)?;
+    let mut previous = BTreeMap::new();
+    for step in &steps {
+        let page = step.page();
+        let index = page.as_raw();
+        let (expected, replacement) = (step.expected(), step.replacement());
         let length = editable_length(index).ok_or(RecoveryError::Invalid)?;
         if expected.get(length..) != replacement.get(length..) {
             return Err(RecoveryError::Invalid);
@@ -164,11 +195,6 @@ fn channels(mut input: &[u8]) -> Result<Vec<McpPageExchange>, RecoveryError> {
         {
             return Err(RecoveryError::Invalid);
         }
-        changed |= expected != replacement;
-        steps.push(McpPageExchange::new(page, expected, replacement));
-    }
-    if !changed {
-        return Err(RecoveryError::Invalid);
     }
     Ok(steps)
 }

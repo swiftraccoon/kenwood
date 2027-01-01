@@ -16,6 +16,7 @@
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -34,7 +35,7 @@ use tracing as _;
 
 use kenwood_thd75::transport::{SerialEndpoint, SerialTransport};
 use kenwood_thd75::types::PcOutputInterface;
-use kenwood_thd75::{FirmwareProfile, Radio};
+use kenwood_thd75::{Error, FirmwareProfile, Radio};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -73,9 +74,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let info = match radio.identify().await {
         Ok(info) => info,
         Err(error) => {
-            let diagnosis = radio.probe_silent_link().await;
             println!("CAT identification failed: {error}");
-            println!("{}", diagnosis.guidance());
+            if !matches!(error, Error::OtherModel { .. }) {
+                println!("{}", radio.probe_silent_link().await.guidance());
+            }
             drop(radio.disconnect().await);
             let boxed: Box<dyn std::error::Error> = Box::new(error);
             return Err(boxed);

@@ -1,9 +1,16 @@
 //! Reading the CSV file.
 
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::path::Path;
+
 use super::{
     AccessTone, BookError, ChannelDisplayName, CsvLine, Frequency, RepeaterBook, RepeaterRow,
 };
 use crate::types::ToneCode;
+
+/// The largest file that is read, in bytes.
+const MAX_FILE_SIZE: u64 = 8 * 1024 * 1024;
 
 /// The names of the columns.
 const HEADER: [&str; 11] = [
@@ -21,6 +28,32 @@ const HEADER: [&str; 11] = [
 ];
 
 impl RepeaterBook {
+    /// Reads an export from a disk, as [`parse`](Self::parse) does.
+    ///
+    /// # Errors
+    ///
+    /// [`BookError::Read`] if the file cannot be read, [`BookError::TooLong`] if it
+    /// is larger than 8 MiB, and the errors of [`parse`](Self::parse).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, BookError> {
+        let path = path.as_ref();
+        let unreadable = |source| BookError::Read {
+            path: path.to_owned(),
+            source,
+        };
+        let mut csv = Vec::new();
+        let size = File::open(path)
+            .and_then(|file| file.take(MAX_FILE_SIZE + 1).read_to_end(&mut csv))
+            .map_err(unreadable)?;
+        if !u64::try_from(size).is_ok_and(|size| size <= MAX_FILE_SIZE) {
+            return Err(BookError::TooLong {
+                path: path.to_owned(),
+            });
+        }
+        let csv = str::from_utf8(&csv)
+            .map_err(|error| unreadable(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        Self::parse(csv)
+    }
+
     /// Reads the text of an export. The [module](super) lists its columns.
     ///
     /// ```rust

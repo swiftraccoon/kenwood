@@ -1,7 +1,8 @@
 //! Verify CAT WRITE commands work by sending through the library's serialize().
 //! Tests: set value → read back → verify change → restore original.
 //!
-//! Run: cargo test --test cat_write_verification -- --ignored --nocapture --test-threads=1
+//! Run: cargo test --test cat_write_verification -- --ignored --nocapture
+//! --test-threads=1
 
 use kenwood_thd75::radio::Radio;
 use kenwood_thd75::transport::SerialTransport;

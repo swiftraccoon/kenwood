@@ -1,4 +1,4 @@
-//! What a `Radio` keeps while a KISS or MMDVM session has its connection.
+//! What a `Radio` keeps while KISS mode or a D-STAR gateway has its connection.
 
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use super::{BinaryProtocolProof, CatState, LinkState, McpPhase, McpWireBoundary,
 /// The state of open exchanges is not kept. The rebuilt radio takes CAT
 /// commands only after a check, which also reads the last bytes of the other
 /// protocol.
-pub(super) struct CatRestoreState {
+pub(crate) struct CatRestoreState {
     health: super::diagnostics::LinkHealth,
     codec: Codec,
     notifications: tokio::sync::broadcast::Sender<Response>,
@@ -23,6 +23,7 @@ pub(super) struct CatRestoreState {
     serial_information: Option<SerialInformation>,
     tuning_mode_a: Option<TuningMode>,
     tuning_mode_b: Option<TuningMode>,
+    mcp_stop: super::programming::McpStop,
     link_state_tx: tokio::sync::watch::Sender<LinkState>,
     auto_info_enabled: bool,
     gps_settings: Option<GpsSettings>,
@@ -31,28 +32,21 @@ pub(super) struct CatRestoreState {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Takes a radio apart for a KISS or MMDVM session.
+    /// Takes a radio apart for KISS mode or a D-STAR gateway.
     ///
-    /// Fails if an earlier exchange was not completed, or if the radio is known to
-    /// run another protocol than `expected_protocol`. The error holds the whole
-    /// radio.
-    pub(super) fn into_binary_mode_parts(
+    /// Fails if an earlier exchange was not completed, or if the radio is not known
+    /// to run `expected_protocol`. The error holds the whole radio.
+    pub(crate) fn into_binary_mode_parts(
         self,
         expected_protocol: BinaryProtocolProof,
     ) -> Result<(T, CatRestoreState), Box<(Self, Error)>> {
-        if self.gm_poisoned {
-            return Err(Box::new((self, Error::MemoryReadStreamPoisoned)));
-        }
-        if self.mcp_phase != McpPhase::Inactive
-            || self.mcp_saved_timeout.is_some()
-            || self.mcp_pending_exit_error.is_some()
-        {
-            return Err(Box::new((self, Error::McpInterrupted)));
+        if let Err(error) = self.require_completed_sessions() {
+            return Err(Box::new((self, error)));
         }
         match self.cat_state {
             CatState::BinaryProven(proof) if proof == expected_protocol => {}
             CatState::BinaryProven(_) | CatState::Ready => {
-                return Err(Box::new((self, Error::BinaryModeNotProven)));
+                return Err(Box::new((self, Error::KissOrMmdvmUnconfirmed)));
             }
             CatState::RecoveryRequired => return Err(Box::new((self, Error::CatRecoveryRequired))),
         }
@@ -77,6 +71,7 @@ impl<T: Transport> Radio<T> {
             mcp_wire_boundary: _,
             mcp_saved_timeout: _,
             mcp_pending_exit_error: _,
+            mcp_stop,
             link_state_tx,
             auto_info_enabled,
             gps_settings,
@@ -95,6 +90,7 @@ impl<T: Transport> Radio<T> {
                 serial_information,
                 tuning_mode_a,
                 tuning_mode_b,
+                mcp_stop,
                 link_state_tx,
                 auto_info_enabled,
                 gps_settings,
@@ -143,6 +139,7 @@ impl CatRestoreState {
             mcp_wire_boundary: McpWireBoundary::Quiescent,
             mcp_saved_timeout: None,
             mcp_pending_exit_error: None,
+            mcp_stop: self.mcp_stop,
             link_state_tx: self.link_state_tx,
             auto_info_enabled: self.auto_info_enabled,
             gps_settings: self.gps_settings,
@@ -163,10 +160,10 @@ impl CatRestoreState {
     /// The connection must not have been closed meanwhile: after that only a new
     /// probe can tell what the radio runs.
     #[cfg(any(feature = "dstar", test))]
-    pub(super) fn rebuild_binary_proven<T: Transport>(self, transport: T) -> Radio<T> {
+    pub(crate) fn rebuild_binary_proven<T: Transport>(self, transport: T) -> Radio<T> {
         self.rebuild(
             transport,
-            CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None }),
+            CatState::BinaryProven(BinaryProtocolProof::Mmdvm),
             false,
             LinkState::Up,
         )
@@ -176,6 +173,7 @@ impl CatRestoreState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radio::programming::McpStop;
     use crate::types::Band;
     use kenwood_transport::MockTransport;
 
@@ -201,10 +199,12 @@ mod tests {
         radio.auto_info_enabled = true;
         radio.gps_settings = Some(GpsSettings::new().with_enabled(true).with_pc_output(true));
         radio.gps_sentences = Some(NmeaSentences::all());
-        radio.cat_state = CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None });
+        let stop = McpStop::default();
+        radio.set_mcp_stop(stop.clone());
+        radio.cat_state = CatState::BinaryProven(BinaryProtocolProof::Mmdvm);
 
         let (transport, restore) = radio
-            .into_binary_mode_parts(BinaryProtocolProof::Mmdvm { data_band: None })
+            .into_binary_mode_parts(BinaryProtocolProof::Mmdvm)
             .map_err(|failure| failure.1)?;
         let radio = restore.rebuild_desynchronized(transport);
 
@@ -238,6 +238,11 @@ mod tests {
             Some(GpsSettings::new().with_enabled(true).with_pc_output(true))
         );
         assert_eq!(radio.gps_sentences, Some(NmeaSentences::all()));
+        stop.request();
+        assert!(
+            radio.mcp_stop.is_requested(),
+            "it still ends the sessions of this radio"
+        );
 
         assert!(radio.last_cmd_time.is_none());
         assert!(radio.desynced);
@@ -255,10 +260,10 @@ mod tests {
         radio.codec.feed(b"discarded MMDVM residue")?;
         radio.last_cmd_time = Some(tokio::time::Instant::now());
         radio.desynced = true;
-        radio.cat_state = CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None });
+        radio.cat_state = CatState::BinaryProven(BinaryProtocolProof::Mmdvm);
         let link_state = radio.link_state();
         let (transport, restore) = radio
-            .into_binary_mode_parts(BinaryProtocolProof::Mmdvm { data_band: None })
+            .into_binary_mode_parts(BinaryProtocolProof::Mmdvm)
             .map_err(|failure| failure.1)?;
 
         let radio = restore.rebuild_binary_proven(transport);
@@ -268,7 +273,7 @@ mod tests {
         assert!(!radio.desynced);
         assert_eq!(
             radio.cat_state,
-            CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None })
+            CatState::BinaryProven(BinaryProtocolProof::Mmdvm)
         );
         assert_eq!(*link_state.borrow(), LinkState::Up);
         radio.transport.assert_complete();
@@ -280,14 +285,12 @@ mod tests {
         let mut radio = Radio::new(MockTransport::new());
         radio.gm_poisoned = true;
 
-        let Err(failure) =
-            radio.into_binary_mode_parts(BinaryProtocolProof::Mmdvm { data_band: None })
-        else {
+        let Err(failure) = radio.into_binary_mode_parts(BinaryProtocolProof::Mmdvm) else {
             return Err("poisoned CAT stream unexpectedly entered a binary session".into());
         };
         let (radio, error) = *failure;
 
-        assert!(matches!(error, Error::MemoryReadStreamPoisoned));
+        assert!(matches!(error, Error::MemoryReadUnfinished));
         assert!(radio.gm_poisoned);
         radio.transport.assert_complete();
         Ok(())
@@ -297,14 +300,12 @@ mod tests {
     async fn split_rejects_an_unproved_cat_link_intact() -> TestResult {
         let radio = Radio::new(MockTransport::new());
 
-        let Err(failure) =
-            radio.into_binary_mode_parts(BinaryProtocolProof::Mmdvm { data_band: None })
-        else {
+        let Err(failure) = radio.into_binary_mode_parts(BinaryProtocolProof::Mmdvm) else {
             return Err("unproved CAT link unexpectedly entered a binary session".into());
         };
         let (radio, error) = *failure;
 
-        assert!(matches!(error, Error::BinaryModeNotProven));
+        assert!(matches!(error, Error::KissOrMmdvmUnconfirmed));
         assert_eq!(radio.cat_state, CatState::Ready);
         radio.transport.assert_complete();
         Ok(())
@@ -315,9 +316,7 @@ mod tests {
         let mut radio = Radio::new(MockTransport::new());
         radio.mcp_phase = McpPhase::ExitSent;
 
-        let Err(failure) =
-            radio.into_binary_mode_parts(BinaryProtocolProof::Mmdvm { data_band: None })
-        else {
+        let Err(failure) = radio.into_binary_mode_parts(BinaryProtocolProof::Mmdvm) else {
             return Err("interrupted MCP state unexpectedly entered a binary session".into());
         };
         let (radio, error) = *failure;
@@ -329,26 +328,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn split_returns_unresolved_mcp_markers_intact() -> TestResult {
+    async fn split_returns_an_unseen_mcp_error_intact() -> TestResult {
         let mut radio = Radio::new(MockTransport::new());
-        radio.mcp_saved_timeout = Some(Duration::from_millis(731));
-
-        let Err(failure) =
-            radio.into_binary_mode_parts(BinaryProtocolProof::Mmdvm { data_band: None })
-        else {
-            return Err("saved MCP timeout unexpectedly entered a binary session".into());
-        };
-        let (mut radio, error) = *failure;
-        assert!(matches!(error, Error::McpInterrupted));
-        assert_eq!(radio.mcp_saved_timeout, Some(Duration::from_millis(731)));
-
-        radio.mcp_saved_timeout = None;
         radio.mcp_pending_exit_error = Some(Error::CommandRejected {
             mnemonic: "0M".to_string(),
         });
-        let Err(failure) =
-            radio.into_binary_mode_parts(BinaryProtocolProof::Mmdvm { data_band: None })
-        else {
+        let Err(failure) = radio.into_binary_mode_parts(BinaryProtocolProof::Mmdvm) else {
             return Err("pending MCP exit error unexpectedly entered a binary session".into());
         };
         let (radio, error) = *failure;

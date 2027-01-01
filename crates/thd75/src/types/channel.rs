@@ -21,11 +21,13 @@
 //!
 //! There is also a call channel for each band and mode.
 //!
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 202 | which channels the knob recalls: all, or those of the present frequency range (`Current Band`); memory scan and group link scan follow it | `radio.RecallMethod` | all |
+//! | 203 | up to 30 groups for a [group link scan](super::scan), by number; 255 is none | `radio.GroupLink0` to `radio.GroupLink29` | none |
+//!
 //! - A channel has a repeater offset or, as an *odd split*, its own transmit
 //!   frequency. The display marks an odd split with `+-`.
-//! - Menu 202 chooses which channels the knob recalls: all, or those of the
-//!   present frequency range (`Current Band`). Memory scan and group link scan
-//!   follow it.
 //! - `[F]`, `[VFO]` copies a channel into the VFO. With reverse on, the
 //!   transmit frequency of an odd split becomes the VFO frequency.
 //!
@@ -70,7 +72,7 @@
 //! | `0` | 7:0 | `0xFF` if the channel is empty |
 //! | | 2:0 | frequency range: 0 VHF, 1 220 MHz, 2 UHF, 5 50 MHz |
 //! | `1` | 0 | scan lockout |
-//! | `2` | 7:0 | group |
+//! | `2` | 7:0 | group; 30 for the limits of the program scans, 31 for the priority channel, 32 for weather channels, 34 for call channels |
 //! | `3` | 7:0 | `0xFF` |
 //!
 //! A record that is read, changed and written back keeps its unknown bits.
@@ -234,7 +236,7 @@ enum StoredChannelFlagState {
     Empty,
     Programmed {
         band: MemoryChannelBand,
-        group: MemoryGroup,
+        group: Option<MemoryGroup>,
         scan_lockout: bool,
     },
 }
@@ -290,7 +292,7 @@ impl StoredChannelFlag {
             ],
             state: StoredChannelFlagState::Programmed {
                 band,
-                group,
+                group: Some(group),
                 scan_lockout,
             },
         }
@@ -305,12 +307,21 @@ impl StoredChannelFlag {
     /// an unknown frequency range, [`ValidationError::MemoryGroupOutOfRange`] for a
     /// group above 29.
     pub fn try_from_wire(wire: [u8; Self::WIRE_SIZE]) -> Result<Self, ValidationError> {
+        let mut flag = Self::of_special_channel(wire)?;
+        if let StoredChannelFlagState::Programmed { group, .. } = &mut flag.state {
+            *group = Some(MemoryGroup::new(wire[2])?);
+        }
+        Ok(flag)
+    }
+
+    /// Reads the flag of a channel that belongs to no group.
+    pub(crate) fn of_special_channel(wire: [u8; Self::WIRE_SIZE]) -> Result<Self, ValidationError> {
         let state = if wire[0] == Self::EMPTY_MARKER {
             StoredChannelFlagState::Empty
         } else {
             StoredChannelFlagState::Programmed {
                 band: MemoryChannelBand::from_wire_code(wire[0] & Self::BAND_CODE_MASK)?,
-                group: MemoryGroup::new(wire[2])?,
+                group: None,
                 scan_lockout: wire[1] & Self::SCAN_LOCKOUT_MASK != 0,
             }
         };
@@ -338,12 +349,13 @@ impl StoredChannelFlag {
         }
     }
 
-    /// The group, `None` for an empty channel.
+    /// The group, `None` for an empty channel and for a
+    /// [special one](crate::memory::SpecialChannel).
     #[must_use]
     pub const fn group(self) -> Option<MemoryGroup> {
         match self.state {
             StoredChannelFlagState::Empty => None,
-            StoredChannelFlagState::Programmed { group, .. } => Some(group),
+            StoredChannelFlagState::Programmed { group, .. } => group,
         }
     }
 
@@ -1037,7 +1049,7 @@ impl fmt::Display for FineStep {
 /// [`StoredChannelFlag`]. The [module](self) has the layout of the 40 bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredChannel {
-    /// Receive frequency.
+    /// The frequency on which the radio receives, also with reverse on.
     pub receive_frequency: Frequency,
     /// Repeater offset, or the transmit frequency if `split` is set.
     /// [`Self::transmit_value`] tells them apart.
@@ -1054,8 +1066,9 @@ pub struct StoredChannel {
     pub fine_step: FineStep,
     /// Which kind of tone or code is in use.
     pub tone_mode: ToneMode,
-    /// Whether the receive and the transmit frequency are exchanged.
-    pub reverse: bool,
+    /// Whether reverse is on. The receive frequency belongs to it, so other crates
+    /// change both with [`Self::set_reverse`].
+    pub(crate) reverse: bool,
     /// Whether the channel has its own transmit frequency (odd split).
     pub split: bool,
     /// Direction of the repeater offset.
@@ -1094,6 +1107,82 @@ impl StoredChannel {
         self.unidentified_code_bits = original.unidentified_code_bits;
         self.byte_0e_bits_3_to_2 = original.byte_0e_bits_3_to_2;
         self.cross_tone = CrossToneField((self.cross_tone.0 & 3) | (original.cross_tone.0 & !3));
+    }
+
+    /// Whether reverse is on.
+    #[must_use]
+    pub const fn reverse(&self) -> bool {
+        self.reverse
+    }
+
+    /// The frequency on which the radio transmits: the receive frequency with the
+    /// repeater offset, or the own transmit frequency of an odd split. With reverse
+    /// on, the offset counts the other way: `Plus` then transmits below the receive
+    /// frequency.
+    ///
+    /// # Errors
+    ///
+    /// [`ValidationError::IntegerOutOfRange`] if this is not a frequency from 1 Hz
+    /// to 4,294,967,294 Hz.
+    pub fn transmit_frequency(&self) -> Result<Frequency, ValidationError> {
+        let receive = i64::from(self.receive_frequency.as_hz());
+        let value = i64::from(self.transmit_offset_or_frequency.as_hz());
+        let shift = match self.shift {
+            ShiftDirection::Simplex => 0,
+            ShiftDirection::Plus => value,
+            ShiftDirection::Minus => -value,
+            ShiftDirection::Minus7Point6MHz => -7_600_000,
+        };
+        let transmit = if self.split {
+            value
+        } else if self.reverse {
+            receive - shift
+        } else {
+            receive + shift
+        };
+        u32::try_from(transmit)
+            .ok()
+            .filter(|hertz| !matches!(*hertz, 0 | u32::MAX))
+            .map(Frequency::new)
+            .ok_or(ValidationError::IntegerOutOfRange {
+                name: "stored channel transmit frequency",
+                value: transmit,
+                detail: "must be 1-4,294,967,294 Hz",
+            })
+    }
+
+    /// Turns reverse on or off. The radio then receives where it transmitted and
+    /// transmits where it received; shift and offset stay. If reverse is already
+    /// so, nothing changes.
+    ///
+    /// This is what the `[REV]` key does with the firmware 1.03. It is unverified
+    /// on a radio.
+    ///
+    /// An odd split has no reverse. Turning it off there only clears a flag without
+    /// effect.
+    ///
+    /// # Errors
+    ///
+    /// The channel stays as it is.
+    ///
+    /// - [`ValidationError::SettingOutOfRange`]: reverse cannot be turned on for an
+    ///   odd split.
+    /// - [`ValidationError::IntegerOutOfRange`]: there is no
+    ///   [`transmit_frequency`](Self::transmit_frequency).
+    pub fn set_reverse(&mut self, reverse: bool) -> Result<(), ValidationError> {
+        if self.split {
+            if reverse {
+                return Err(ValidationError::SettingOutOfRange {
+                    name: "reverse",
+                    value: 1,
+                    detail: "a channel with its own transmit frequency has no reverse",
+                });
+            }
+        } else if self.reverse != reverse {
+            self.receive_frequency = self.transmit_frequency()?;
+        }
+        self.reverse = reverse;
+        Ok(())
     }
 
     /// Checks that this can be the record of a channel that is used.
@@ -1379,63 +1468,10 @@ impl StoredChannelData {
     }
 }
 
-/// One of the 1,152 channel records of the memory, with its flag.
-///
-/// Records 0 to 999 are the regular channels. The special channels have the
-/// others.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredChannelSlot {
-    physical_index: usize,
-    flag: StoredChannelFlag,
-    data: StoredChannelData,
-}
-
-impl StoredChannelSlot {
-    pub(crate) const fn new(
-        physical_index: usize,
-        flag: StoredChannelFlag,
-        data: StoredChannelData,
-    ) -> Self {
-        Self {
-            physical_index,
-            flag,
-            data,
-        }
-    }
-
-    /// Number of the record, 0 to 1151.
-    #[must_use]
-    pub const fn physical_index(&self) -> usize {
-        self.physical_index
-    }
-
-    /// The flag of the channel.
-    #[must_use]
-    pub const fn flag(&self) -> StoredChannelFlag {
-        self.flag
-    }
-
-    /// The settings of the channel.
-    #[must_use]
-    pub const fn data(&self) -> &StoredChannelData {
-        &self.data
-    }
-
-    /// Whether the channel is used.
-    #[must_use]
-    pub const fn is_programmed(&self) -> bool {
-        self.flag.is_programmed()
-    }
-
-    /// Number of the record, flag and settings.
-    #[must_use]
-    pub const fn into_parts(self) -> (usize, StoredChannelFlag, StoredChannelData) {
-        (self.physical_index, self.flag, self.data)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
     use crate::error::ValidationError;
 
@@ -1447,6 +1483,36 @@ mod tests {
         StoredChannel::from_bytes(&wire).unwrap_or_else(|error| {
             unreachable!("fixed all-zero synthetic channel record must decode: {error}")
         })
+    }
+
+    fn to_test_err<E: fmt::Debug>(error: E) -> TestCaseError {
+        TestCaseError::fail(format!("{error:?}"))
+    }
+
+    proptest! {
+        #[test]
+        fn reverse_exchanges_both_frequencies_and_a_second_time_restores_them(
+            receive in 1..u32::MAX,
+            transmit_value in any::<u32>(),
+            shift in 0_u8..4,
+            split in any::<bool>(),
+            is_reversed in any::<bool>(),
+        ) {
+            let mut channel = synthetic_stored_channel(Frequency::new(receive));
+            channel.transmit_offset_or_frequency = Frequency::new(transmit_value);
+            channel.shift = ShiftDirection::try_from(shift).map_err(to_test_err)?;
+            channel.split = split;
+            channel.reverse = is_reversed && !split;
+            let before = channel.clone();
+            if channel.set_reverse(!before.reverse).is_ok() {
+                let transmitted = before.transmit_frequency().map_err(to_test_err)?;
+                prop_assert_eq!(channel.receive_frequency, transmitted);
+                let transmits = channel.transmit_frequency().map_err(to_test_err)?;
+                prop_assert_eq!(transmits, before.receive_frequency);
+                channel.set_reverse(before.reverse).map_err(to_test_err)?;
+            }
+            prop_assert_eq!(channel, before);
+        }
     }
 
     #[test]
@@ -1546,8 +1612,8 @@ mod tests {
             byte_0e_bits_3_to_2: ChannelByte0eBits3To2::new(2)?,
             digital_squelch: DigitalSquelchType::CallsignSquelch,
             ur_call: DstarCallsign::new("CQCQCQ")?,
-            rpt1: DstarCallsign::new("KQ4NIT B")?,
-            rpt2: DstarCallsign::new("KQ4NIT G")?,
+            rpt1: DstarCallsign::new("W1AW   B")?,
+            rpt2: DstarCallsign::new("W1AW   G")?,
             digital_squelch_code: DigitalSquelchCode::new(99)?,
             unidentified_code_bits: ChannelCodeUnidentifiedBits::new(3, true, true)?,
         })
@@ -1569,8 +1635,8 @@ mod tests {
         assert_eq!(bytes[0x0D], 0xAA);
         assert_eq!(bytes[0x0E], 0x9A);
         assert_eq!(&bytes[0x0F..0x17], b"CQCQCQ\0\0");
-        assert_eq!(&bytes[0x17..0x1F], b"KQ4NIT B");
-        assert_eq!(&bytes[0x1F..0x27], b"KQ4NIT G");
+        assert_eq!(&bytes[0x17..0x1F], b"W1AW   B");
+        assert_eq!(&bytes[0x1F..0x27], b"W1AW   G");
         assert_eq!(bytes[0x27], 0xE3);
         assert_eq!(StoredChannel::from_bytes(&bytes)?, channel);
         assert_eq!(

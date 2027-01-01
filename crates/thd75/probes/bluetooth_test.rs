@@ -1,7 +1,7 @@
 //! Bluetooth SPP transport test: verifies CAT commands work over BT.
 //!
-//! Requires TH-D75 paired via Bluetooth (Menu 934).
-//! Run: cargo test --test bluetooth_test -- --ignored --nocapture --test-threads=1
+//! Requires TH-D75 paired via Bluetooth (Menu 934). Run: cargo test --test
+//! bluetooth_test -- --ignored --nocapture --test-threads=1
 
 use kenwood_thd75::radio::Radio;
 use kenwood_thd75::transport::SerialTransport;

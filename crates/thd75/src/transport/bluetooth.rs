@@ -72,8 +72,8 @@ impl BluetoothTransport {
 
     /// Connects like [`open`](Self::open), with another executable as the helper.
     ///
-    /// An app in the App Sandbox needs this. The [same
-    /// function](kenwood_transport::bluetooth::BluetoothTransport::open_with_helper_executable)
+    /// An app in the App Sandbox needs this. The
+    /// [same function](kenwood_transport::bluetooth::BluetoothTransport::open_with_helper_executable)
     /// in `kenwood-transport` says which executable can serve.
     ///
     /// # Errors
@@ -338,6 +338,7 @@ const fn fixed_channel_retry_eligible(error: &TransportError) -> bool {
         stage,
         BluetoothOpenStage::ContextAllocation
             | BluetoothOpenStage::SdpStart
+            | BluetoothOpenStage::ConnectDeadline
             | BluetoothOpenStage::SdpCompletion
             | BluetoothOpenStage::SdpDeadline
             | BluetoothOpenStage::RfcommStart
@@ -441,6 +442,7 @@ exit 0
         for stage in [
             BluetoothOpenStage::ContextAllocation,
             BluetoothOpenStage::SdpStart,
+            BluetoothOpenStage::ConnectDeadline,
             BluetoothOpenStage::SdpCompletion,
             BluetoothOpenStage::SdpDeadline,
             BluetoothOpenStage::RfcommStart,

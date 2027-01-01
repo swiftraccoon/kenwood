@@ -14,8 +14,8 @@
 //! its menu, its offset in the memory image, its bytes in hexadecimal and the
 //! value that they mean.
 //!
-//! Ctrl+C and other signals first end programming mode. If the program is
-//! killed or the computer loses power meanwhile, switch the radio off and on.
+//! Ctrl-C ends programming mode after the page. If the program is killed or the
+//! computer loses power meanwhile, switch the radio off and on.
 
 // `unused_crate_dependencies` wants a use of every dependency.
 use aprs_station as _;
@@ -37,18 +37,20 @@ use tracing as _;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::future::Future;
 use std::io;
 
+use cli_console::Signal;
+use cli_console::signals::EndSignals;
 use kenwood_schema::{
     ChoiceError, CodecError, CodecSpec, DecodedFieldValue, FieldCodec, FieldValue, ValueKind,
 };
 use kenwood_thd75::memory::{
-    MCP_D75_MENU_FIELDS, MCP_D75_SCHEMA_FIRMWARE, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES,
-    MCP_D75_SCHEMA_MODEL, MCP_D75_SCHEMA_VERSION, MCP_D75_SOURCE_SHA256, MenuField, MenuNumber,
-    PatchPlanner, PatchSet, SchemaError, is_supported_mcp_d75_schema_target, menu_field,
+    MCP_D75_MENU_FIELDS, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES, MCP_D75_SCHEMA_MODEL,
+    MCP_D75_SCHEMA_VERSION, MCP_D75_SOURCE_SHA256, MenuField, MenuNumber, PatchPlanner, PatchSet,
+    SchemaError, is_supported_mcp_d75_schema_target, menu_field,
 };
 use kenwood_thd75::protocol::programming;
+use kenwood_thd75::radio::programming::McpStop;
 #[cfg(target_os = "macos")]
 use kenwood_thd75::transport::BluetoothTransport;
 use kenwood_thd75::transport::{EitherTransport, SerialEndpoint, SerialTransport};
@@ -56,7 +58,10 @@ use kenwood_thd75::types::{FirmwareIdentity, PcOutputInterface, RadioModel};
 use kenwood_thd75::{McpPage, Radio};
 use kenwood_transport::Transport;
 
-type BoxError = Box<dyn std::error::Error>;
+mod common;
+use common::until_signal;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Result<T = ()> = std::result::Result<T, BoxError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,10 +106,9 @@ fn invalid_input(message: impl Into<String>) -> BoxError {
 fn validate_schema_target(model: RadioModel, firmware: &FirmwareIdentity) -> Result {
     if !is_supported_mcp_d75_schema_target(model, firmware) {
         return Err(invalid_input(format!(
-            "refusing MCP-D75 schema access to model {model} firmware {firmware}; \
-             validated target is {MCP_D75_SCHEMA_MODEL} vendor firmware \
-             {MCP_D75_SCHEMA_FIRMWARE}; accepted exact CAT FV identities are \
-             {MCP_D75_SCHEMA_FIRMWARE_IDENTITIES:?}"
+            "the addresses of the menu settings are known only for a {MCP_D75_SCHEMA_MODEL} with \
+             the firmware {}, and this is a {model} with {firmware}",
+            MCP_D75_SCHEMA_FIRMWARE_IDENTITIES.join(" or ")
         )));
     }
     Ok(())
@@ -676,158 +680,42 @@ fn json_snapshot(
     })
 }
 
-async fn read_sparse_with_interrupt_recovery<T: Transport>(
+/// Reads the pages. After `signal` this ends programming mode after the page.
+async fn read_pages<T: Transport>(
     radio: &mut Radio<T>,
     pages: &[u16],
+    signal: impl Future<Output = Signal>,
 ) -> Result<Vec<(u16, [u8; programming::PAGE_SIZE])>> {
-    read_sparse_with_interrupt(radio, pages, termination_signal()).await
-}
-
-#[cfg(unix)]
-async fn termination_signal() -> io::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result,
-        _ = terminate.recv() => Ok(()),
-        _ = hangup.recv() => Ok(()),
-    }
-}
-
-#[cfg(windows)]
-async fn termination_signal() -> io::Result<()> {
-    use tokio::signal::windows;
-
-    let mut ctrl_break = windows::ctrl_break()?;
-    let mut ctrl_close = windows::ctrl_close()?;
-    let mut ctrl_logoff = windows::ctrl_logoff()?;
-    let mut ctrl_shutdown = windows::ctrl_shutdown()?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result,
-        _ = ctrl_break.recv() => Ok(()),
-        _ = ctrl_close.recv() => Ok(()),
-        _ = ctrl_logoff.recv() => Ok(()),
-        _ = ctrl_shutdown.recv() => Ok(()),
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-async fn termination_signal() -> io::Result<()> {
-    tokio::signal::ctrl_c().await
-}
-
-async fn read_sparse_with_interrupt<T, I>(
-    radio: &mut Radio<T>,
-    pages: &[u16],
-    interrupt: I,
-) -> Result<Vec<(u16, [u8; programming::PAGE_SIZE])>>
-where
-    T: Transport,
-    I: Future<Output = io::Result<()>>,
-{
     let pages: Vec<McpPage> = pages
         .iter()
         .copied()
         .map(McpPage::new)
         .collect::<std::result::Result<_, _>>()?;
-    let interrupt_result = {
-        let read = radio.read_sparse_memory_pages(&pages);
-        tokio::pin!(read);
-        tokio::pin!(interrupt);
-        tokio::select! {
-            result = &mut read => {
-                return Ok(result?
-                    .into_iter()
-                    .map(|(page, data)| (page.as_raw(), data))
-                    .collect());
-            }
-            signal = &mut interrupt => signal,
-        }
-    };
-
-    let interruption = interrupt_result.map_or_else(
-        |error| {
-            format!(
-                "snapshot interrupt listener failed ({error}); the in-progress snapshot was \
-                 cancelled"
-            )
-        },
-        |()| "snapshot interrupted".to_owned(),
-    );
-
-    Err(recover_interrupted_mcp(radio, interruption).await)
+    let stop = McpStop::default();
+    radio.set_mcp_stop(stop.clone());
+    let pages = until_signal(&stop, signal, radio.read_memory_pages(&pages)).await?;
+    Ok(pages
+        .into_iter()
+        .map(|(page, data)| (page.as_raw(), data))
+        .collect())
 }
 
-async fn apply_patches_with_interrupt_recovery<T: Transport>(
+/// Writes the settings, and prints how many pages changed. After `signal` this
+/// ends programming mode after the page, and the error names the pages that
+/// changed.
+async fn write_patches<T: Transport>(
     radio: &mut Radio<T>,
     patches: &PatchSet,
-) -> Result<Vec<u16>> {
-    apply_patches_with_interrupt(radio, patches, termination_signal()).await
-}
-
-async fn apply_patches_with_interrupt<T, I>(
-    radio: &mut Radio<T>,
-    patches: &PatchSet,
-    interrupt: I,
-) -> Result<Vec<u16>>
-where
-    T: Transport,
-    I: Future<Output = io::Result<()>>,
-{
-    let interrupt_result = {
-        let write = radio.apply_menu_patches_via_mcp(patches);
-        tokio::pin!(write);
-        tokio::pin!(interrupt);
-        tokio::select! {
-            result = &mut write => {
-                return Ok(result?
-                    .into_iter()
-                    .map(kenwood_thd75::WritableMcpPage::as_raw)
-                    .collect());
-            }
-            signal = &mut interrupt => signal,
-        }
-    };
-
-    let interruption = interrupt_result.map_or_else(
-        |error| {
-            format!(
-                "write interrupt listener failed ({error}); the in-progress write was cancelled; \
-                 one or more earlier pages may already have changed"
-            )
-        },
-        |()| "write interrupted; one or more earlier pages may already have changed".to_owned(),
-    );
-
-    Err(recover_interrupted_mcp(radio, interruption).await)
-}
-
-async fn recover_interrupted_mcp<T: Transport>(
-    radio: &mut Radio<T>,
-    interruption: String,
-) -> BoxError {
-    match radio.recover_from_interrupted_mcp().await {
-        Ok(()) => invalid_input(format!(
-            "{interruption}; MCP exit and normal CAT recovery completed"
-        )),
-        Err(recovery_error) => match radio.identify().await {
-            Ok(info) if info.model == RadioModel::ThD75 => invalid_input(format!(
-                "{interruption}; normal CAT is restored, but MCP exit reported: \
-                 {recovery_error}"
-            )),
-            Ok(info) => invalid_input(format!(
-                "{interruption}; recovery reconnected to unexpected model `{}` after: \
-                 {recovery_error}",
-                info.model
-            )),
-            Err(probe_error) => invalid_input(format!(
-                "{interruption} and recovery is unconfirmed: {recovery_error}; \
-                 CAT probe also failed: {probe_error}; fully power-cycle the radio"
-            )),
-        },
-    }
+    signal: impl Future<Output = Signal>,
+) -> Result {
+    let stop = McpStop::default();
+    radio.set_mcp_stop(stop.clone());
+    until_signal(&stop, signal, async {
+        let changed = radio.apply_menu_patches(patches).await?;
+        println!("Wrote and compared {} page(s).", changed.len());
+        Ok(())
+    })
+    .await
 }
 
 /// Whether `raw` is one of the choices of the field, or the field has none.
@@ -1068,7 +956,8 @@ async fn main() -> Result {
                 return Err(error);
             }
 
-            let page_data = read_sparse_with_interrupt_recovery(&mut radio, &pages).await?;
+            let mut signals = EndSignals::with_hangup()?;
+            let page_data = read_pages(&mut radio, &pages, signals.recv()).await?;
             radio.disconnect().await?;
             let image = assemble_sparse_image(&page_data)?;
             if json {
@@ -1110,8 +999,8 @@ async fn main() -> Result {
                 return Err(error);
             }
 
-            let changed = apply_patches_with_interrupt_recovery(&mut radio, &patches).await?;
-            println!("Wrote and compared {} page(s).", changed.len());
+            let mut signals = EndSignals::with_hangup()?;
+            write_patches(&mut radio, &patches, signals.recv()).await?;
             radio.disconnect().await?;
             Ok(())
         }
@@ -1120,18 +1009,21 @@ async fn main() -> Result {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
-        Endpoint, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES, Operation, Result, add_assignment,
-        apply_patches_with_interrupt, json_field, json_snapshot, menu_column, parse_arguments,
-        read_sparse_with_interrupt, render_field, required_pages, select_fields,
-        validate_schema_target,
+        BoxError, Endpoint, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES, Operation, Result, add_assignment,
+        json_field, json_snapshot, menu_column, parse_arguments, read_pages, render_field,
+        required_pages, select_fields, validate_schema_target, write_patches,
     };
+    use cli_console::Signal;
     use kenwood_schema::{CodecSpec, FieldCodec, MenuOption, StringEncoding};
-    use kenwood_thd75::Radio;
     use kenwood_thd75::memory::{FieldDescriptor, MenuField, PatchPlanner, menu_field};
     use kenwood_thd75::protocol::programming;
     use kenwood_thd75::types::{FirmwareIdentity, RadioModel};
-    use kenwood_transport::MockTransport;
+    use kenwood_thd75::{Radio, WritableMcpPage};
+    use kenwood_transport::{MockTransport, Transport, TransportError};
+    use tokio::sync::Notify;
 
     const NO_OPTIONS: &[MenuOption] = &[];
     const ENUM_OPTIONS: &[MenuOption] = &[MenuOption {
@@ -1141,10 +1033,7 @@ mod tests {
         resource_key: None,
     }];
 
-    fn require_error<T>(
-        result: Result<T>,
-        message: &'static str,
-    ) -> Result<Box<dyn std::error::Error>> {
+    fn require_error<T>(result: Result<T>, message: &'static str) -> Result<BoxError> {
         match result {
             Ok(_) => Err(super::invalid_input(message)),
             Err(error) => Ok(error),
@@ -1572,7 +1461,7 @@ mod tests {
             json_at(boolean_decoded, &["validation_error"])?
                 .as_str()
                 .is_some_and(|error| {
-                    error == "field test.b_bool: boolean byte 2 is not canonical zero or one"
+                    error == "setting test.b_bool: boolean byte 2 is not canonical zero or one"
                 }),
             "noncanonical JSON lost the strict schema error: {boolean_decoded}"
         );
@@ -1599,86 +1488,138 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn signal_listener_failure_closes_an_ambiguous_snapshot_without_sending_exit() -> Result {
-        let mut mock = MockTransport::new();
-        mock.expect(programming::ENTER_PROGRAMMING, b"0M\r");
-
-        let page = 0x0010;
-        let read = programming::build_read_command(programming::McpPage::new(page)?);
-        mock.expect_hang(&read);
-        let mut radio = Radio::new(mock);
-        let result = read_sparse_with_interrupt(&mut radio, &[page], async {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            Err(std::io::Error::other("signal backend unavailable"))
-        })
-        .await;
-
-        let error = require_error(result, "listener failure unexpectedly returned a snapshot")?;
-        let message = error.to_string();
-        assert!(
-            message.contains("interrupt listener failed")
-                && message.contains("signal backend unavailable")
-                && message.contains("MCP wire boundary is ambiguous")
-                && message.contains("fully power-cycle the radio"),
-            "listener error or fail-closed recovery guidance was lost: {message}"
-        );
-
-        assert!(
-            radio.identify().await.is_err(),
-            "an ambiguous MCP boundary must not leave a reusable CAT connection"
-        );
-        Ok(())
+    /// A radio on which Ctrl-C comes with the command `at`.
+    #[derive(Debug)]
+    struct Interrupted {
+        radio: MockTransport,
+        at: Vec<u8>,
+        ctrl_c: Arc<Notify>,
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn interrupted_write_fails_closed_and_warns_about_partial_changes() -> Result {
+    impl Transport for Interrupted {
+        async fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), TransportError> {
+            if bytes == self.at {
+                self.ctrl_c.notify_one();
+            }
+            self.radio.write(bytes).await
+        }
+
+        async fn read(&mut self, buffer: &mut [u8]) -> std::result::Result<usize, TransportError> {
+            self.radio.read(buffer).await
+        }
+
+        async fn close(&mut self) -> std::result::Result<(), TransportError> {
+            self.radio.close().await
+        }
+
+        async fn reopen(&mut self) -> std::result::Result<(), TransportError> {
+            self.radio.reopen().await
+        }
+    }
+
+    /// The radio sends the page.
+    fn expect_page(
+        mock: &mut MockTransport,
+        page: WritableMcpPage,
+        data: &[u8; programming::PAGE_SIZE],
+    ) {
+        // The reply to a read has the form of a write.
+        mock.expect(
+            &programming::build_read_command(page.page()),
+            programming::build_write_command(page, data),
+        );
+        mock.expect(&[programming::ACK], &[programming::ACK]);
+    }
+
+    /// Writes two settings that are on two pages. Ctrl-C comes while the radio
+    /// gets the first page; it then answers with `reply`, or not at all. Returns
+    /// the message of the program, and whether the radio answers commands.
+    async fn stopped_write(reply: Option<u8>) -> Result<(String, bool)> {
         let mut planner = PatchPlanner::new();
         add_assignment(&mut planner, "radio.Beep=on")?;
+        add_assignment(&mut planner, "gps.TrackLog=on")?;
         let patches = planner.finish()?;
+        let [first, second] = [WritableMcpPage::new(0x10)?, WritableMcpPage::new(0x11)?];
+        let old = [0; programming::PAGE_SIZE];
+        let mut new = old;
+        new[0x71] = 1;
+        let write = programming::build_write_command(first, &new);
 
         let mut mock = MockTransport::new();
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"FV\r", b"FV 1.03.000\r");
         mock.expect(b"AE\r", b"AE SYN00001,K01\r");
-        mock.expect(programming::ENTER_PROGRAMMING, b"0M\r");
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        expect_page(&mut mock, first, &old);
+        expect_page(&mut mock, second, &old);
+        if let Some(reply) = reply {
+            mock.expect(&write, vec![reply]);
+            expect_page(&mut mock, first, &new);
+            mock.expect(&[programming::EXIT], &[programming::ACK]);
+        } else {
+            mock.expect_hang(&write);
+        }
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
 
-        let page = 0x0010;
-        let read = programming::build_read_command(programming::McpPage::new(page)?);
-        let original = [0u8; programming::PAGE_SIZE];
-        let mut read_response = Vec::with_capacity(programming::W_RESPONSE_SIZE);
-        let [page_hi, page_lo] = page.to_be_bytes();
-        read_response.extend_from_slice(&[b'W', page_hi, page_lo, 0, 0]);
-        read_response.extend_from_slice(&original);
-        mock.expect(&read, &read_response);
-        mock.expect(&[programming::ACK], &[programming::ACK]);
+        let ctrl_c = Arc::new(Notify::new());
+        let mut radio = Radio::new(Interrupted {
+            radio: mock,
+            at: write.clone(),
+            ctrl_c: Arc::clone(&ctrl_c),
+        });
+        let signal = async {
+            ctrl_c.notified().await;
+            Signal::Interrupt
+        };
+        let result = write_patches(&mut radio, &patches, signal).await;
+        let error = require_error(result, "the program did not stop")?;
+        Ok((error.to_string(), !radio.cat_recovery_required()))
+    }
 
-        let mut modified = original;
-        modified[0x71] = 1;
-        let write =
-            programming::build_write_command(programming::WritableMcpPage::new(page)?, &modified);
-        mock.expect_hang(&write);
+    #[tokio::test(start_paused = true)]
+    async fn after_ctrl_c_the_radio_completes_the_page_and_leaves_programming_mode() -> Result {
+        let (message, answers) = stopped_write(Some(programming::ACK)).await?;
+        assert_eq!(
+            message,
+            "the program was stopped (signal interrupt); programming mode was ended early; memory \
+             pages that may have changed: 0x0010 (read back: 0x0010)"
+        );
+        assert!(answers, "commands are not blocked");
+        Ok(())
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn if_the_radio_falls_silent_it_must_be_switched_off() -> Result {
+        let (message, answers) = stopped_write(None).await?;
+        assert!(
+            message.contains("may have changed: 0x0010 (read back: none)")
+                && message.contains("switch the radio off and on"),
+            "{message}"
+        );
+        assert!(!answers, "it may still be in programming mode");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ctrl_c_ends_a_read_and_programming_mode() -> Result {
+        let mut mock = MockTransport::new();
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        mock.expect(&[programming::EXIT], &[programming::ACK]);
+        mock.expect(b"ID\r", b"ID TH-D75\r");
         let mut radio = Radio::new(mock);
-        let result = apply_patches_with_interrupt(&mut radio, &patches, async {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            Ok(())
-        })
-        .await;
+        let signal = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Signal::Interrupt
+        };
 
-        let error = require_error(result, "interrupted write unexpectedly completed")?;
-        let message = error.to_string();
+        let result = read_pages(&mut radio, &[0x10], signal).await;
+        let message = require_error(result, "the program did not stop")?.to_string();
         assert!(
-            message.contains("one or more earlier pages may already have changed")
-                && message.contains("MCP wire boundary is ambiguous")
-                && message.contains("fully power-cycle the radio"),
-            "partial-write warning or fail-closed guidance was lost: {message}"
+            message.contains("the radio is not in programming mode"),
+            "{message}"
         );
-
-        assert!(
-            radio.identify().await.is_err(),
-            "an interrupted page write must not leave a reusable CAT connection"
-        );
+        assert!(!radio.cat_recovery_required(), "it answers commands");
         Ok(())
     }
 }

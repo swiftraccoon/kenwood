@@ -7,6 +7,8 @@ use super::{
     Band, DirectTuneError, DirectTuneReceipt, DirectVfo, Frequency, Interval, OperatingMode, Radio,
     StepSize,
 };
+use crate::Error;
+use crate::protocol::Command;
 use crate::protocol::programming::{PAGE_SIZE, WritableMcpPage};
 use crate::radio::programming::McpPageExchange;
 use crate::types::BatteryLevel;
@@ -132,7 +134,7 @@ impl<T: Transport> Radio<T> {
             return Err(DirectTuneError::InsufficientPower);
         }
         let page = WritableMcpPage::new(MODE_PAGE)?;
-        let original = self.read_page(page.page()).await?;
+        let original = self.read_memory_page(page.page()).await?;
         let _validated = restoration(original)?;
         self.check_current(current).await?;
         Ok(original)
@@ -144,24 +146,33 @@ impl<T: Transport> Radio<T> {
         expected: &DirectVfo,
         page: [u8; PAGE_SIZE],
     ) -> Result<(), DirectTuneError> {
-        if let Some(exchange) = restoration(page)? {
-            self.select_dv_and_tune(current, expected, exchange)
-                .await
-                .map_err(|source| DirectTuneError::ModeMemoryRecovery {
-                    source: Box::new(source),
-                })
-        } else {
-            self.write_direct_vfo(current, expected).await
-        }
+        let Some(exchange) = restoration(page)? else {
+            return self.write_direct_vfo(current, expected).await;
+        };
+        // The band is in DV already. The command is for the saved mode, which the
+        // radio loads with the next frequency.
+        let select_dv = Command::SetOperatingMode {
+            band: Band::B,
+            mode: OperatingMode::Dv,
+        };
+        let result = match self.execute(select_dv).await {
+            Ok(_echo) => self.tune_and_restore(current, expected, exchange).await,
+            Err(
+                source @ (Error::CommandRejected { .. } | Error::NotAvailableInCurrentMode { .. }),
+            ) => return Err(DirectTuneError::DvRefused { source }),
+            Err(source) => Err(source.into()),
+        };
+        result.map_err(|source| DirectTuneError::ModeMemoryRecovery {
+            source: Box::new(source),
+        })
     }
 
-    async fn select_dv_and_tune(
+    async fn tune_and_restore(
         &mut self,
         current: &DirectVfo,
         expected: &DirectVfo,
         exchange: McpPageExchange,
     ) -> Result<(), DirectTuneError> {
-        self.set_operating_mode(Band::B, OperatingMode::Dv).await?;
         self.check_current(current).await?;
         self.write_direct_vfo(current, expected).await?;
         self.restore_dv_page(expected, exchange).await
@@ -175,7 +186,7 @@ impl<T: Transport> Radio<T> {
         let _pages = self
             .compare_exchange_memory_pages(&[exchange])
             .await
-            .map_err(crate::Error::from)?;
+            .map_err(Error::from)?;
         self.check_current(expected).await
     }
 }

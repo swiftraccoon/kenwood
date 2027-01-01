@@ -1,5 +1,5 @@
-//! Scan memory channels to check for programmed data.
-//! Run: cargo test --test channel_scan -- --ignored --nocapture --test-threads=1
+//! Scan memory channels to check for programmed data. Run: cargo test --test
+//! channel_scan -- --ignored --nocapture --test-threads=1
 
 use kenwood_thd75::protocol::Codec;
 use kenwood_thd75::transport::SerialTransport;

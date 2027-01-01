@@ -11,6 +11,8 @@
 #[cfg(test)]
 use aprs_station as _;
 #[cfg(test)]
+use cli_console as _;
+#[cfg(test)]
 use proptest as _;
 #[cfg(test)]
 use serde_json as _;
@@ -24,8 +26,11 @@ pub use radio::if_tap::{
 pub use radio::kiss::{KissModeError, KissSession};
 pub use radio::monitor::{CatMonitor, MonitorEvent, MonitorSubscription};
 pub use radio::programming::{McpPage, McpSession, McpWriteProgress, WritableMcpPage};
+pub use radio::raw_protocol_session::{RawProtocolSession, RawSessionError};
 pub use radio::state_monitor::{BandState, StateChange, StateMonitor};
-pub use radio::terminal_mode::{TerminalModeTransition, TerminalModeTransitionError};
+pub use radio::terminal_mode::{
+    TerminalModeError, TerminalModeTransition, TerminalModeTransitionError,
+};
 pub use radio::{FirmwareProfile, Radio};
 #[cfg(target_os = "macos")]
 pub use transport::BluetoothTransport;
@@ -40,11 +45,7 @@ pub use memory::{MemoryError, MemoryImage};
 pub use session::ReconnectPolicy;
 
 #[cfg(feature = "dstar")]
-pub use dstar_gateway::{DstarGateway, PersistentMmdvm, TransientMmdvm};
-#[cfg(feature = "dstar")]
-pub use radio::DesyncedRadio;
-#[cfg(feature = "dstar")]
-pub use radio::mmdvm_session::{MmdvmSession, MmdvmShutdown};
+pub use dstar_gateway::{DstarGateway, StoppedGateway};
 
 #[cfg(feature = "dstar")]
 pub mod dstar_gateway;

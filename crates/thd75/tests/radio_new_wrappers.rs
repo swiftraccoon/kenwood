@@ -15,6 +15,7 @@ use kenwood_transport::MockTransport;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -117,6 +118,29 @@ async fn set_operating_mode_preserves_rejection_after_nonmatching_readback() -> 
         &result,
         Err(Error::CommandRejected { mnemonic }) if mnemonic == "MD"
     ));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_mode_that_cannot_be_read_tells_whether_commands_are_blocked() -> TestResult {
+    for answers in [true, false] {
+        let mut mock = MockTransport::new();
+        mock.expect(b"MD 0,7\r", b"N\r");
+        if answers {
+            mock.expect(b"MD 0\r", b"N\r");
+        } else {
+            mock.expect_hang(b"MD 0\r");
+        }
+        let mut radio = Radio::new(mock);
+
+        let result = radio.set_operating_mode(Band::A, OperatingMode::Dr).await;
+        let Err(error @ Error::OperatingModeWriteUnconfirmed { .. }) = result else {
+            return Err(format!("the mode is unknown: {result:?}").into());
+        };
+        assert_eq!(error.is_link_lost(), !answers, "{error:?}");
+        assert_eq!(error.requires_recovery(), !answers, "{error:?}");
+        assert_eq!(radio.cat_recovery_required(), !answers, "{error:?}");
+    }
     Ok(())
 }
 
@@ -286,6 +310,18 @@ async fn get_antenna_input() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn set_antenna_input() -> TestResult {
+    let mut mock = MockTransport::new();
+    mock.expect(b"BS 0\r", b"BS 0\r");
+    mock.expect(b"BS 1\r", b"BS 1\r");
+    let mut radio = Radio::new(mock);
+    radio.set_antenna_input(AntennaInput::Connector).await?;
+    radio.set_antenna_input(AntennaInput::InternalBar).await?;
+    assert_eq!(radio.link_health().exchanges, 2, "one command for each");
+    Ok(())
+}
+
 // ---- SD: get_sd_status ----
 
 #[tokio::test]
@@ -311,6 +347,7 @@ async fn get_sd_status_present() -> TestResult {
 #[tokio::test]
 async fn set_gps_settings() -> TestResult {
     let mut mock = MockTransport::new();
+    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
     mock.expect(b"GP 1,0\r", b"GP 1,0\r");
     let mut radio = Radio::new(mock);
     radio
@@ -322,6 +359,7 @@ async fn set_gps_settings() -> TestResult {
 #[tokio::test]
 async fn set_gps_settings_both_on() -> TestResult {
     let mut mock = MockTransport::new();
+    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
     mock.expect(b"GP 1,1\r", b"GP 1,1\r");
     let mut radio = Radio::new(mock);
     radio
@@ -335,6 +373,7 @@ async fn set_gps_settings_both_on() -> TestResult {
 #[tokio::test]
 async fn set_gps_sentences() -> TestResult {
     let mut mock = MockTransport::new();
+    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
     mock.expect(b"GS 1,0,1,0,1,0\r", b"GS 1,0,1,0,1,0\r");
     let mut radio = Radio::new(mock);
     radio
@@ -346,6 +385,7 @@ async fn set_gps_sentences() -> TestResult {
 #[tokio::test]
 async fn set_gps_sentences_all_on() -> TestResult {
     let mut mock = MockTransport::new();
+    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
     mock.expect(b"GS 1,1,1,1,1,1\r", b"GS 1,1,1,1,1,1\r");
     let mut radio = Radio::new(mock);
     radio.set_gps_sentences(NmeaSentences::all()).await?;

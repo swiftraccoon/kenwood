@@ -11,15 +11,15 @@
 //! [`crate::transport`] opens the serial port. Linux pairs while it connects;
 //! on macOS the radio must be paired already.
 //!
-//! | Menu | Setting |
-//! |------|---------|
-//! | 930 | Bluetooth on or off, default off |
-//! | 931 | connect to a device of the list |
-//! | 932 | search for a headset and pair it |
-//! | 933 | disconnect |
-//! | 934 | pairing with a computer, for 60 seconds |
-//! | 935 | name of the radio, up to 19 characters |
-//! | 936 | connect again after power-on, default on; never to a computer |
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 930 | Bluetooth | `radio.BluetoothOnOff` | off |
+//! | 931 | connect to a device of the list | | |
+//! | 932 | search for a headset and pair it | | |
+//! | 933 | disconnect | | |
+//! | 934 | pairing with a computer, for 60 seconds | | |
+//! | 935 | name of the radio, up to 19 characters | `radio.BluetoothDeviceName` | |
+//! | 936 | connect again after power-on; never to a computer | `radio.BluetoothAutoConnect` | on |
 //!
 //! - The answer `BT 1` says that Bluetooth is on, not that a computer is
 //!   connected. [`Radio::identify`](crate::Radio::identify) checks the

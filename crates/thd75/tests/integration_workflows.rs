@@ -1,4 +1,5 @@
-//! Multi-step workflow integration tests exercising Radio -> Transport -> Protocol -> Types.
+//! Multi-step workflow integration tests exercising Radio -> Transport ->
+//! Protocol -> Types.
 
 use kenwood_thd75::radio::Radio;
 use kenwood_thd75::types::*;
@@ -12,6 +13,7 @@ use std::path::Path;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -139,8 +141,8 @@ async fn system_settings_workflow() -> TestResult {
 async fn aprs_callsign_workflow() -> TestResult {
     let mut mock = MockTransport::new();
     mock.expect(b"CS\r", b"CS N0CALL-7\r");
-    mock.expect(b"CS KQ4NIT-7\r", b"CS KQ4NIT-7\r");
-    mock.expect(b"CS\r", b"CS KQ4NIT-7\r");
+    mock.expect(b"CS W1AW-7\r", b"CS W1AW-7\r");
+    mock.expect(b"CS\r", b"CS W1AW-7\r");
 
     let mut radio = Radio::new(mock);
     assert_eq!(
@@ -151,7 +153,7 @@ async fn aprs_callsign_workflow() -> TestResult {
             .to_string(),
         "N0CALL-7"
     );
-    let callsign = AprsCallsign::new("KQ4NIT-7")?;
+    let callsign = AprsCallsign::new("W1AW-7")?;
     radio.set_aprs_callsign(callsign).await?;
     assert_eq!(
         radio
@@ -159,7 +161,7 @@ async fn aprs_callsign_workflow() -> TestResult {
             .await?
             .ok_or("radio returned an empty APRS callsign slot")?
             .to_string(),
-        "KQ4NIT-7"
+        "W1AW-7"
     );
     Ok(())
 }

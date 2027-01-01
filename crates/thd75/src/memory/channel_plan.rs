@@ -9,7 +9,7 @@
 //! use kenwood_transport::Transport;
 //!
 //! # async fn rename<T: Transport>(radio: &mut Radio<T>) -> Result<(), Box<dyn std::error::Error>> {
-//! let mut image = radio.read_configuration().await?;
+//! let mut image = radio.read_memory_image().await?;
 //! let channel = image.channels().get(RegularChannel::new(42)?)?;
 //! let renamed = channel.with_name(ChannelDisplayName::new("LOCAL")?);
 //!
@@ -31,6 +31,7 @@
 //! | add a channel | [`ChannelDraft::new`], [`ChannelPlan::create`] |
 //! | change a channel | [`ChannelDraft::from_entry`], [`ChannelPlan::edit`] |
 //! | add or change channels with words such as `shift=minus` | [`ChannelFields`] |
+//! | do any of this with words such as `copy 42 43` | [`ChannelOperation`] |
 //! | copy or delete | [`ChannelPlan::copy`], [`ChannelPlan::delete`], [`ChannelPlan::delete_many`] |
 //! | move, swap or sort | [`ChannelPlan::reorder`], [`ChannelPlan::sort`] |
 //! | remove duplicates | [`ChannelAccess::duplicate_groups`](super::ChannelAccess::duplicate_groups), [`ChannelPlan::resolve_duplicates`] |
@@ -73,9 +74,11 @@ use super::{ChannelEntry, MemoryError, MemoryImage};
 mod batch;
 mod draft;
 mod fields;
+mod operation;
 mod transfer;
 pub use draft::ChannelDraft;
 pub use fields::{ChannelFieldError, ChannelFields, ChannelKey, unescape_word};
+pub use operation::{ChannelEdit, ChannelEditError, ChannelOperation, ChannelOperationError};
 pub use transfer::{ChannelProgramError, ChannelReceipt, ChannelWriteFailure};
 
 #[cfg(test)]
@@ -96,10 +99,10 @@ pub enum ChannelPlanError {
     Empty(RegularChannel),
     /// The new entry of a channel is empty. To delete it, use
     /// [`ChannelPlan::delete`].
-    #[error("supply a programmed replacement for channel {0}")]
+    #[error("the new channel {0} is empty; delete it instead")]
     EmptyReplacement(RegularChannel),
     /// [`ChannelFields::create`] lacks a setting that a new channel needs.
-    #[error("creating channel {channel} needs {key} ({})", key.accepts())]
+    #[error("the new channel {channel} needs {key} ({})", key.accepts())]
     MissingField {
         /// Number of the new channel.
         channel: RegularChannel,
@@ -110,6 +113,11 @@ pub enum ChannelPlanError {
     /// odd split. Such a channel has a transmit frequency instead of an offset.
     #[error("channel {0} has its own transmit frequency, so shift needs offset")]
     OffsetRequired(RegularChannel),
+    /// [`ChannelFields::edit`] has `shift`, `offset` or `tx` without `reverse` for
+    /// a channel with reverse on. These settings describe a channel without
+    /// reverse.
+    #[error("channel {0} has reverse on, so shift, offset and tx need reverse")]
+    ReverseRequired(RegularChannel),
     /// The same channel is named twice.
     #[error("channel {0} appears twice in the selection")]
     RepeatedChannel(RegularChannel),
@@ -129,7 +137,7 @@ pub enum ChannelPlanError {
         remove: RegularChannel,
     },
     /// A page of the plan has changed since the plan was made.
-    #[error("channel page 0x{0:04X} changed, refresh the snapshot")]
+    #[error("memory page 0x{0:04X} has changed since the plan was made; read the memory again")]
     StalePage(WritableMcpPage),
 }
 
@@ -368,7 +376,7 @@ impl ChannelPlan {
 }
 
 /// The pages of the flag, the settings and the name of a channel.
-fn channel_pages(number: RegularChannel) -> [WritableMcpPage; 3] {
+pub(crate) fn channel_pages(number: RegularChannel) -> [WritableMcpPage; 3] {
     [
         (CHANNEL_FLAGS_START, PAGE_SIZE / FLAG_RECORD_SIZE),
         (CHANNEL_DATA_START, CHANNELS_PER_MEMGROUP),

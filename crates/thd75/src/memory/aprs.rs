@@ -66,12 +66,6 @@ impl<'a> AprsAccess<'a> {
         }
         self.image.get(offset..end)
     }
-
-    /// Number of bytes from [`APRS_STATUS_OFFSET`] to [`APRS_END_OFFSET`].
-    #[must_use]
-    pub const fn region_size(&self) -> usize {
-        APRS_END_OFFSET - APRS_STATUS_OFFSET
-    }
 }
 
 #[cfg(test)]
@@ -106,16 +100,6 @@ mod tests {
 
         let expected_size = APRS_END_OFFSET - APRS_DATA_OFFSET;
         assert_eq!(data.len(), expected_size);
-        Ok(())
-    }
-
-    #[test]
-    fn aprs_region_size() -> TestResult {
-        let image = vec![0u8; TOTAL_SIZE];
-        let mi = crate::memory::MemoryImage::from_raw(image)?;
-        let aprs = mi.aprs();
-
-        assert!(aprs.region_size() > 1000);
         Ok(())
     }
 }

@@ -4,6 +4,7 @@
 //! |------|---------|------|
 //! | 400 | receiver on or off; default on | [`GpsSettings`] |
 //! | 401 | position that the radio sends; default GPS | [`MyPositionSelection`](crate::types::MyPositionSelection) |
+//! | 401 | five own positions with name, coordinates and altitude | [`MyPositionSlot`], [`PositionName`], [`PositionAltitudeMeters`] |
 //! | 403 | transceiver or GPS receiver; default transceiver | [`GpsRadioMode`](crate::types::GpsRadioMode) |
 //! | 404 | battery saver of the receiver; default automatic | [`GpsBatterySaver`] |
 //! | 405 | output to a computer; default off | [`GpsSettings`] |
@@ -12,10 +13,15 @@
 //! | 973 | how the radio shows coordinates | [`CoordinateFormat`] |
 //! | 974 | how the radio shows a grid square | [`GridSquareFormat`] |
 //!
+//! [`memory::gps`](crate::memory::gps) reads the settings from a backup and has
+//! their names, such as `gps.TrackLog`.
+//!
 //! Menu 981 sends the output to USB or Bluetooth.
+//!
+//! The radio also has 100 position memories with time and icon. On the radio,
+//! one of them can be copied to an own position or to an APRS object.
 
 use checked_newtype::checked_integer_traits;
-use nmea_codec::Position;
 
 use crate::error::ValidationError;
 
@@ -489,52 +495,6 @@ impl MyPositionSlot {
 
 checked_integer_traits!(MyPositionSlot, u8, index, ValidationError);
 
-/// One of the five stored own positions, `My Position 1` to `My Position 5`.
-/// The radio can send it instead of the position from GPS.
-///
-/// The radio also has 100 position memories with time and icon. On the radio,
-/// one of them can be copied to an own position or to an APRS object.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MyPosition {
-    name: PositionName,
-    position: Position,
-    altitude: PositionAltitudeMeters,
-}
-
-impl MyPosition {
-    /// A position from its parts.
-    #[must_use]
-    pub const fn new(
-        name: PositionName,
-        position: Position,
-        altitude: PositionAltitudeMeters,
-    ) -> Self {
-        Self {
-            name,
-            position,
-            altitude,
-        }
-    }
-
-    /// The name.
-    #[must_use]
-    pub const fn name(&self) -> &PositionName {
-        &self.name
-    }
-
-    /// Latitude and longitude.
-    #[must_use]
-    pub const fn position(&self) -> Position {
-        self.position
-    }
-
-    /// The altitude.
-    #[must_use]
-    pub const fn altitude(&self) -> PositionAltitudeMeters {
-        self.altitude
-    }
-}
-
 /// Name of a stored position: up to 8 ASCII characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct PositionName(String);
@@ -833,15 +793,8 @@ mod tests {
     }
 
     #[test]
-    fn position_memory_reuses_validated_coordinates_and_altitude()
+    fn an_altitude_is_at_least_minus_500_and_at_most_15000_meters()
     -> Result<(), Box<dyn std::error::Error>> {
-        let position = Position::new(35.6762, 139.6503)?;
-        let altitude = PositionAltitudeMeters::new(40)?;
-        let memory = MyPosition::new(PositionName::new(" Tokyo ")?, position, altitude);
-
-        assert_eq!(memory.name().as_str(), " Tokyo ");
-        assert_eq!(memory.position(), position, "position");
-        assert_eq!(memory.altitude(), altitude);
         assert!(PositionAltitudeMeters::new(-501).is_err());
         assert_eq!(PositionAltitudeMeters::new(-500)?.as_meters(), -500);
         assert_eq!(PositionAltitudeMeters::new(15_000)?.as_meters(), 15_000);

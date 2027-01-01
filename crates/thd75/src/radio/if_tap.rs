@@ -109,6 +109,83 @@ impl IfTapSavedState {
     pub const fn band_b_frequency(&self) -> Frequency {
         self.band_b_frequency
     }
+
+    /// Returns how to set an old value at the radio, for a step that
+    /// [`Radio::restore_if_tap`] could not do.
+    ///
+    /// The sentence names the keys or the menu and the value, such as `Select Band
+    /// B, press [F], then [MONI], choose 2, and press [ENT].` For several steps
+    /// keep the order of [`IfTapRestoreStep`].
+    ///
+    /// `None` means that this step sets no old value: the check of the settings,
+    /// and the received sound if another output was selected before.
+    #[must_use]
+    pub fn by_hand(&self, step: IfTapRestoreStep) -> Option<String> {
+        let sentence = match step {
+            IfTapRestoreStep::MatchSnapshot => return None,
+            IfTapRestoreStep::ForceAudioOutput if self.output != UsbAudioOutput::Audio => {
+                return None;
+            }
+            IfTapRestoreStep::ForceAudioOutput | IfTapRestoreStep::SavedOutput => {
+                let item = match self.output {
+                    UsbAudioOutput::Audio => "AF",
+                    UsbAudioOutput::IntermediateFrequency => "IF",
+                    UsbAudioOutput::Detect => "Detect",
+                };
+                format!("Set Menu 102 to {item}.")
+            }
+            IfTapRestoreStep::StepSize => format!(
+                "Select Band B, press [VFO], [F], then [PF2], choose {}, and press [A/B].",
+                self.step
+            ),
+            IfTapRestoreStep::Frequency => format!(
+                "Select Band B, press [VFO], then [ENT], and enter {}.",
+                self.band_b_frequency
+            ),
+            IfTapRestoreStep::Squelch => format!(
+                "Select Band B, press [F], then [MONI], choose {}, and press [ENT].",
+                self.squelch.as_raw()
+            ),
+            // `[MODE]` leads to CW, and Menu 171 chooses the sideband.
+            IfTapRestoreStep::OperatingMode if self.operating_mode == OperatingMode::CwReverse => {
+                "Select Band B, press [MODE] until the display shows CW, and set Menu 171 to \
+                 Reverse."
+                    .to_owned()
+            }
+            IfTapRestoreStep::OperatingMode => format!(
+                "Select Band B, and press [MODE] until the display shows {}.",
+                self.operating_mode
+            ),
+            IfTapRestoreStep::BandMode => {
+                let shown = match self.band_mode {
+                    BandMode::Dual => "both bands are",
+                    BandMode::Single => "one band is",
+                };
+                format!("Press [F], then [A/B], until {shown} shown.")
+            }
+            IfTapRestoreStep::ActiveBand => {
+                format!("Press [A/B] until Band {} is selected.", self.active_band)
+            }
+        };
+        Some(sentence)
+    }
+
+    /// The steps that set the radio back to these settings, in their order.
+    fn restore_steps(&self) -> Vec<IfTapRestoreStep> {
+        let mut steps = vec![
+            IfTapRestoreStep::ForceAudioOutput,
+            IfTapRestoreStep::StepSize,
+            IfTapRestoreStep::Frequency,
+            IfTapRestoreStep::Squelch,
+            IfTapRestoreStep::OperatingMode,
+            IfTapRestoreStep::BandMode,
+            IfTapRestoreStep::ActiveBand,
+        ];
+        if self.output != UsbAudioOutput::Audio {
+            steps.push(IfTapRestoreStep::SavedOutput);
+        }
+        steps
+    }
 }
 
 /// The steps of [`Radio::restore_if_tap`], in the order in which they run.
@@ -138,15 +215,15 @@ pub enum IfTapRestoreStep {
 impl std::fmt::Display for IfTapRestoreStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::MatchSnapshot => "matching the pending IF-tap snapshot",
-            Self::ForceAudioOutput => "USB audio output to the audio path",
-            Self::StepSize => "Band B tuning step",
-            Self::Frequency => "Band B frequency",
-            Self::Squelch => "Band B squelch level",
-            Self::OperatingMode => "Band B operating mode",
-            Self::BandMode => "single/dual band selection",
+            Self::MatchSnapshot => "check of the saved settings",
+            Self::ForceAudioOutput => "received sound on the USB audio output",
+            Self::StepSize => "step of Band B",
+            Self::Frequency => "frequency of Band B",
+            Self::Squelch => "squelch level of Band B",
+            Self::OperatingMode => "mode of Band B",
+            Self::BandMode => "display of one band or both",
             Self::ActiveBand => "active band",
-            Self::SavedOutput => "saved USB audio output selection",
+            Self::SavedOutput => "old USB audio output",
         })
     }
 }
@@ -167,6 +244,14 @@ impl IfTapRestoreReport {
         Self {
             failures: Vec::new(),
             not_attempted: Vec::new(),
+        }
+    }
+
+    /// The report if `error` stopped everything before the first command.
+    pub(super) fn refused(saved: &IfTapSavedState, error: Error) -> Self {
+        Self {
+            failures: vec![(IfTapRestoreStep::MatchSnapshot, error)],
+            not_attempted: saved.restore_steps(),
         }
     }
 
@@ -191,7 +276,7 @@ impl IfTapRestoreReport {
 
 /// Why [`Radio::enter_if_tap`] failed, and what is not set back.
 #[derive(Debug, thiserror::Error)]
-#[error("entering the IF tap failed: {source}")]
+#[error("the IF output could not be selected: {source}")]
 pub struct IfTapEnterError {
     /// The first error.
     #[source]
@@ -205,6 +290,17 @@ pub struct IfTapEnterError {
     /// If an earlier session was still open, this is `None`, and
     /// [`Radio::pending_if_tap_state`] has its settings.
     pub snapshot: Option<IfTapSavedState>,
+}
+
+impl IfTapEnterError {
+    /// The error if nothing was changed.
+    pub(super) fn refused(source: Error) -> Self {
+        Self {
+            source: Box::new(source),
+            rollback: IfTapRestoreReport::empty(),
+            snapshot: None,
+        }
+    }
 }
 
 /// A radio that sends the IF or the detector signal of Band B.
@@ -323,21 +419,6 @@ async fn engage_output<T: Transport>(
     }
 }
 
-fn verify_if_tap_value<Value: std::fmt::Debug + PartialEq>(
-    setting: &'static str,
-    requested: &Value,
-    actual: &Value,
-) -> Result<(), Error> {
-    if actual == requested {
-        Ok(())
-    } else {
-        Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-            expected: format!("IF-tap {setting} readback {requested:?}"),
-            actual: format!("{actual:?}").into_bytes(),
-        }))
-    }
-}
-
 impl<T: Transport> Radio<T> {
     /// Returns the settings from before [`enter_if_tap`](Self::enter_if_tap), as
     /// long as they are not all set back.
@@ -354,6 +435,7 @@ impl<T: Transport> Radio<T> {
             .as_ref()
             .is_some_and(|pending| Arc::ptr_eq(&pending.lease, &saved.lease))
     }
+
     /// Sends the IF or the detector signal of Band B to the USB audio output.
     ///
     /// Band B must be in VFO mode. This saves the settings that it is about to
@@ -404,35 +486,10 @@ impl<T: Transport> Radio<T> {
         &mut self,
         config: IfTapConfig,
     ) -> Result<IfTapSession<'_, T>, IfTapEnterError> {
-        let preflight = |source: Error| IfTapEnterError {
-            source: Box::new(source),
-            rollback: IfTapRestoreReport::empty(),
-            snapshot: None,
-        };
-
-        if self.if_tap_saved.is_some() {
-            return Err(preflight(Error::IfTapRestorePending));
-        }
-
-        let tuning_mode = self.get_tuning_mode(Band::B).await.map_err(preflight)?;
-        if tuning_mode != TuningMode::Vfo {
-            return Err(preflight(Error::VfoTuningRequired {
-                band: Band::B,
-                current: tuning_mode,
-            }));
-        }
-
-        let saved = IfTapSavedState {
-            lease: Arc::new(()),
-            active_band: self.get_band().await.map_err(preflight)?,
-            band_mode: self.get_band_mode().await.map_err(preflight)?,
-            output: self.get_usb_audio_output().await.map_err(preflight)?,
-            squelch: self.get_squelch(Band::B).await.map_err(preflight)?,
-            operating_mode: self.get_operating_mode(Band::B).await.map_err(preflight)?,
-            band_b_frequency: self.get_frequency(Band::B).await.map_err(preflight)?,
-            step: self.get_step_size(Band::B).await.map_err(preflight)?,
-        };
-
+        let saved = self
+            .read_if_tap_state()
+            .await
+            .map_err(IfTapEnterError::refused)?;
         self.if_tap_saved = Some(saved.clone());
 
         if let Err(source) = self.configure_if_tap(config).await {
@@ -453,6 +510,30 @@ impl<T: Transport> Radio<T> {
             radio: self,
             saved,
             config,
+        })
+    }
+
+    /// Reads the settings that [`enter_if_tap`](Self::enter_if_tap) will change.
+    async fn read_if_tap_state(&mut self) -> Result<IfTapSavedState, Error> {
+        if self.if_tap_saved.is_some() {
+            return Err(Error::IfTapRestorePending);
+        }
+        let tuning_mode = self.get_tuning_mode(Band::B).await?;
+        if tuning_mode != TuningMode::Vfo {
+            return Err(Error::VfoTuningRequired {
+                band: Band::B,
+                current: tuning_mode,
+            });
+        }
+        Ok(IfTapSavedState {
+            lease: Arc::new(()),
+            active_band: self.get_band().await?,
+            band_mode: self.get_band_mode().await?,
+            output: self.get_usb_audio_output().await?,
+            squelch: self.get_squelch(Band::B).await?,
+            operating_mode: self.get_operating_mode(Band::B).await?,
+            band_b_frequency: self.get_frequency(Band::B).await?,
+            step: self.get_step_size(Band::B).await?,
         })
     }
 
@@ -528,30 +609,12 @@ impl<T: Transport> Radio<T> {
     /// sent, and the report has the step [`IfTapRestoreStep::MatchSnapshot`] with
     /// [`Error::IfTapSnapshotMismatch`].
     pub async fn restore_if_tap(&mut self, saved: IfTapSavedState) -> IfTapRestoreReport {
-        let mut report = IfTapRestoreReport::empty();
-        let mut steps = vec![
-            IfTapRestoreStep::ForceAudioOutput,
-            IfTapRestoreStep::StepSize,
-        ];
-        steps.push(IfTapRestoreStep::Frequency);
-        steps.push(IfTapRestoreStep::Squelch);
-        steps.push(IfTapRestoreStep::OperatingMode);
-        steps.push(IfTapRestoreStep::BandMode);
-        steps.push(IfTapRestoreStep::ActiveBand);
-        if saved.output != UsbAudioOutput::Audio {
-            steps.push(IfTapRestoreStep::SavedOutput);
-        }
-
         if !self.matches_if_tap_state(&saved) {
-            report.failures.push((
-                IfTapRestoreStep::MatchSnapshot,
-                Error::IfTapSnapshotMismatch,
-            ));
-            report.not_attempted = steps;
-            return report;
+            return IfTapRestoreReport::refused(&saved, Error::IfTapSnapshotMismatch);
         }
 
-        let mut remaining = steps.into_iter();
+        let mut report = IfTapRestoreReport::empty();
+        let mut remaining = saved.restore_steps().into_iter();
         for step in remaining.by_ref() {
             let outcome = match step {
                 IfTapRestoreStep::MatchSnapshot => {
@@ -617,7 +680,12 @@ impl<T: Transport> Radio<T> {
     async fn write_and_verify_if_tap_band(&mut self, requested: Band) -> Result<(), Error> {
         let semantic_rejection = semantic_set_rejection(self.set_band(requested).await)?;
         let actual = self.get_band().await?;
-        verify_if_tap_write("active band", &requested, &actual, semantic_rejection)
+        verify_if_tap_write(
+            IfTapRestoreStep::ActiveBand,
+            &requested,
+            &actual,
+            semantic_rejection,
+        )
     }
 
     async fn write_and_verify_if_tap_band_mode(
@@ -626,7 +694,12 @@ impl<T: Transport> Radio<T> {
     ) -> Result<(), Error> {
         let semantic_rejection = semantic_set_rejection(self.set_band_mode(requested).await)?;
         let actual = self.get_band_mode().await?;
-        verify_if_tap_write("band mode", &requested, &actual, semantic_rejection)
+        verify_if_tap_write(
+            IfTapRestoreStep::BandMode,
+            &requested,
+            &actual,
+            semantic_rejection,
+        )
     }
 
     async fn write_and_verify_if_tap_step(&mut self, requested: StepSize) -> Result<(), Error> {
@@ -634,7 +707,7 @@ impl<T: Transport> Radio<T> {
             semantic_set_rejection(self.set_step_size(Band::B, requested).await)?;
         let actual = self.get_step_size(Band::B).await?;
         verify_if_tap_write(
-            "Band B tuning step",
+            IfTapRestoreStep::StepSize,
             &requested,
             &actual,
             semantic_rejection,
@@ -649,7 +722,7 @@ impl<T: Transport> Radio<T> {
             semantic_set_rejection(self.set_operating_mode(Band::B, requested).await)?;
         let actual = self.get_operating_mode(Band::B).await?;
         verify_if_tap_write(
-            "Band B operating mode",
+            IfTapRestoreStep::OperatingMode,
             &requested,
             &actual,
             semantic_rejection,
@@ -663,7 +736,12 @@ impl<T: Transport> Radio<T> {
         let semantic_rejection =
             semantic_set_rejection(self.set_squelch(Band::B, requested).await)?;
         let actual = self.get_squelch(Band::B).await?;
-        verify_if_tap_write("Band B squelch", &requested, &actual, semantic_rejection)
+        verify_if_tap_write(
+            IfTapRestoreStep::Squelch,
+            &requested,
+            &actual,
+            semantic_rejection,
+        )
     }
 }
 
@@ -677,8 +755,10 @@ fn semantic_set_rejection(result: Result<(), Error>) -> Result<Option<Error>, Er
     }
 }
 
-fn verify_if_tap_write<Value: std::fmt::Debug + PartialEq>(
-    setting: &'static str,
+/// Compares a setting with the value that was sent. If they differ, the refusal
+/// of the radio is the error, or else the value that it has.
+fn verify_if_tap_write<Value: std::fmt::Display + PartialEq>(
+    setting: IfTapRestoreStep,
     requested: &Value,
     actual: &Value,
     semantic_rejection: Option<Error>,
@@ -688,7 +768,10 @@ fn verify_if_tap_write<Value: std::fmt::Debug + PartialEq>(
     } else if let Some(error) = semantic_rejection {
         Err(error)
     } else {
-        verify_if_tap_value(setting, requested, actual)
+        Err(Error::Protocol(ProtocolError::UnexpectedResponse {
+            expected: format!("{requested} as {setting}"),
+            actual: actual.to_string().into_bytes(),
+        }))
     }
 }
 
@@ -762,6 +845,51 @@ mod tests {
                 "digital mode {mode} must fail before I/O"
             );
         }
+    }
+
+    fn all_by_hand(saved: &IfTapSavedState) -> Vec<String> {
+        let steps = saved.restore_steps().into_iter();
+        steps.filter_map(|step| saved.by_hand(step)).collect()
+    }
+
+    #[test]
+    fn every_old_value_can_be_set_at_the_radio() -> TestResult {
+        let mut saved =
+            detached_saved_state_with_step(Frequency::new(145_012_500), StepSize::Hz12500)?;
+        assert_eq!(
+            all_by_hand(&saved),
+            [
+                "Set Menu 102 to AF.",
+                "Select Band B, press [VFO], [F], then [PF2], choose 12.5 kHz, and press [A/B].",
+                "Select Band B, press [VFO], then [ENT], and enter 145.0125 MHz.",
+                "Select Band B, press [F], then [MONI], choose 2, and press [ENT].",
+                "Select Band B, and press [MODE] until the display shows FM.",
+                "Press [F], then [A/B], until both bands are shown.",
+                "Press [A/B] until Band A is selected.",
+            ]
+        );
+
+        saved.active_band = Band::B;
+        saved.band_mode = BandMode::Single;
+        saved.output = UsbAudioOutput::Detect;
+        saved.squelch = SquelchLevel::OPEN;
+        saved.operating_mode = OperatingMode::CwReverse;
+        assert_eq!(
+            all_by_hand(&saved),
+            [
+                "Select Band B, press [VFO], [F], then [PF2], choose 12.5 kHz, and press [A/B].",
+                "Select Band B, press [VFO], then [ENT], and enter 145.0125 MHz.",
+                "Select Band B, press [F], then [MONI], choose 0, and press [ENT].",
+                "Select Band B, press [MODE] until the display shows CW, and set Menu 171 to \
+                 Reverse.",
+                "Press [F], then [A/B], until one band is shown.",
+                "Press [A/B] until Band B is selected.",
+                "Set Menu 102 to Detect.",
+            ],
+            "the received sound was not selected before"
+        );
+        assert_eq!(saved.by_hand(IfTapRestoreStep::MatchSnapshot), None);
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -916,6 +1044,35 @@ mod tests {
         let saved = session.into_saved_state();
         assert_eq!(saved.band_b_frequency().as_hz(), 145_000_000);
         assert_eq!(saved.step, StepSize::Hz12500);
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_squelch_level_and_the_detector_signal_can_be_chosen() -> TestResult {
+        let mut mock = MockTransport::new();
+        queue_snapshot(&mut mock);
+        for exchange in [
+            [b"BC 1\r".as_slice(), b"BC 1\r"],
+            [b"BC\r", b"BC 1\r"],
+            [b"DL 1\r", b"DL 1\r"],
+            [b"DL\r", b"DL 1\r"],
+            [b"MD 1,4\r", b"MD 1,4\r"],
+            [b"MD 1\r", b"MD 1,4\r"],
+            [b"SQ 1,3\r", b"SQ 1,3\r"],
+            [b"SQ 1\r", b"SQ 1,3\r"],
+            [b"IO 2\r", b"IO 2\r"],
+            [b"IO\r", b"IO 2\r"],
+        ] {
+            let [command, reply] = exchange;
+            mock.expect(command, reply);
+        }
+        let mut radio = Radio::new(mock);
+        let config = IfTapConfig::new(OperatingMode::Usb)?
+            .with_squelch(SquelchLevel::new(3)?)
+            .with_detect_output();
+        assert_eq!(config.output(), UsbAudioOutput::Detect, "the output");
+        let _saved = radio.enter_if_tap(config).await?.into_saved_state();
         radio.transport.assert_complete();
         Ok(())
     }
@@ -1327,15 +1484,13 @@ mod tests {
         let session = radio.enter_if_tap(usb_if_config()).await?;
         let report = session.exit().await;
 
-        assert!(
-            matches!(
-                report.failures(),
-                [(
-                    IfTapRestoreStep::StepSize,
-                    Error::Protocol(ProtocolError::UnexpectedResponse { .. })
-                )]
-            ),
-            "an echoed but unapplied step write must be reported exactly: {report:?}"
+        let [(IfTapRestoreStep::StepSize, error)] = report.failures() else {
+            return Err(format!("only the step has another value: {report:?}").into());
+        };
+        assert_eq!(
+            error.to_string(),
+            "expected 12.5 kHz as step of Band B, got \"5.0 kHz\"",
+            "the message names both values and the setting"
         );
         assert!(
             report.not_attempted().is_empty(),

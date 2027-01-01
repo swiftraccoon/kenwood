@@ -89,7 +89,7 @@ mod tests {
         let error = not_offered("radio.AutoWeatherScan", 3);
         assert_eq!(
             error.to_string(),
-            "field radio.AutoWeatherScan: raw value 3 is not an allowed choice",
+            "setting radio.AutoWeatherScan: raw value 3 is not an allowed choice",
             "the message names the field and the value"
         );
         assert_eq!(

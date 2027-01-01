@@ -1,15 +1,15 @@
 //! Memory channels, one CAT command each.
 //!
-//! A record holds frequencies, tones, shift, split and lockout, but no name. To
-//! write channels, or to read their names, use programming mode:
-//! [`Radio::read_all_channels`] and [`crate::memory`].
+//! A record holds frequencies, tones, shift, split and lockout, but no name.
+//! [`Radio::read_channels`] reads the names too, in programming mode, and
+//! [`channel_plan`](crate::memory::channel_plan) writes channels.
 
-use crate::error::{Error, ProtocolError};
+use crate::error::Error;
 use crate::protocol::{Command, Response};
 use crate::types::{CatMemoryChannelRecord, MemoryChannelAddress, RegularChannel};
 use kenwood_transport::Transport;
 
-use super::Radio;
+use super::{Radio, other_reply};
 
 impl<T: Transport> Radio<T> {
     /// Returns the record of a regular channel, 0 to 999 (`ME`).
@@ -43,10 +43,7 @@ impl<T: Transport> Radio<T> {
                 selector: response_selector,
                 record,
             } if response_selector == selector => Ok(record),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: format!("MemoryChannel {{ selector: {selector} }}"),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("ME", &other)),
         }
     }
 

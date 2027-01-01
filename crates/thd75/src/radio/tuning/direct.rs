@@ -63,34 +63,47 @@ impl DirectTuneReceipt {
 
 /// Why a direct tune, or the way back, failed.
 ///
-/// [`UnsupportedTarget`](Self::UnsupportedTarget) and
-/// [`StaleReceipt`](Self::StaleReceipt) mean that nothing was changed. After
-/// any other error the frequency can be a new one.
+/// [`UnsupportedTarget`](Self::UnsupportedTarget),
+/// [`DvRefused`](Self::DvRefused) and [`StaleReceipt`](Self::StaleReceipt) mean
+/// that nothing was changed. After any other error the frequency can be a new
+/// one.
 #[derive(Debug, thiserror::Error)]
 pub enum DirectTuneError {
     /// The new frequency is not in the range of the present one, or not on its step
     /// grid.
-    #[error("keep both frequencies on the selected VFO step grid within one supported interval")]
+    #[error(
+        "one jump works only inside a known range of the band, and from step to step of its \
+         receive step"
+    )]
     UnsupportedTarget,
     /// The transport does not tell whether it uses USB or Bluetooth.
-    #[error("direct tuning requires an identified USB serial or Bluetooth connection")]
+    #[error("a jump needs a connection over USB or Bluetooth")]
     UnsupportedTransport,
     /// The radio has another firmware or model code.
-    #[error("direct tuning requires a K01 radio running 1.03.AZM")]
+    #[error("a jump needs a radio with the model code K01 and the firmware 1.03.AZM")]
     UnsupportedRadio,
     /// The saved mode can be checked only over USB.
-    #[error("use a USB serial connection for Band B DV tuning at 223 MHz")]
+    #[error("a jump of Band B in DV at 223 MHz needs a connection over USB")]
     ProgrammingConnectionRequired,
     /// The battery is below two thirds, and the radio does not charge over USB.
-    #[error("charge the radio before the Band B mode check")]
+    #[error("the battery is too low to check the saved mode of Band B; charge the radio first")]
     InsufficientPower,
     /// The saved step of Band B at 223 MHz is not 20 kHz, or its saved mode is
     /// neither FM nor DV.
-    #[error("check the saved Band B step and mode before tuning at 223 MHz")]
+    #[error("at 223 MHz the saved step of Band B must be 20 kHz, and its saved mode FM or DV")]
     UnsupportedModeMemory,
+    /// The radio refused the command that selects DV, so its saved mode is still
+    /// FM. The frequency was not changed.
+    #[error("the radio did not select DV for Band B, so nothing was changed: {source}")]
+    DvRefused {
+        /// How it refused the command.
+        #[source]
+        source: Error,
+    },
     /// An operation failed after the saved mode was changed.
     #[error(
-        "check the VFO and compare page 7 with the original backup before further tuning: {source}"
+        "{source}; the saved mode of Band B had been changed, so check the band and compare \
+         memory page 0x0007 with a backup"
     )]
     ModeMemoryRecovery {
         /// The first operation that failed.
@@ -99,17 +112,23 @@ pub enum DirectTuneError {
     },
     /// The TNC, the beacon mode, the reports or the USB audio output have other
     /// settings than [`Radio::direct_tune`] needs.
-    #[error("direct tuning requires TNC off, manual beaconing, AI off and USB audio")]
+    #[error(
+        "a jump needs the TNC off, beacons sent by hand, no automatic reports and received sound \
+         on the USB audio output"
+    )]
     IncompatibleSettings,
     /// The other band is the active one.
-    #[error("select the requested band before direct tuning")]
+    #[error("the other band is the active one")]
     InactiveBand,
     /// The band is not in VFO mode, or its mode, steps, shift, tone or fine tuning
     /// do not fit.
-    #[error("check the selected VFO mode, shift, reverse and step settings")]
+    #[error(
+        "the band is not in VFO mode, or its mode, steps, shift, tone or fine tuning do not fit \
+         this range"
+    )]
     IncompatibleVfo,
     /// The two commands returned different frequencies.
-    #[error("FQ reported {short} and FO reported {full}")]
+    #[error("the radio reported two frequencies for the band: {short} (FQ) and {full} (FO)")]
     InconsistentFrequency {
         /// What `FQ` returned.
         short: Frequency,
@@ -117,11 +136,12 @@ pub enum DirectTuneError {
         full: Frequency,
     },
     /// This is another radio, or its settings have changed since the direct tune.
-    #[error("radio identity or band settings changed since direct tuning, restore skipped")]
+    #[error("this is another radio, or it was changed after the jump; nothing was set back")]
     StaleReceipt,
     /// After the change, the settings of the band are not as expected.
     #[error(
-        "verification failed for {requested}, read back {actual}. Check FO and both tuning modes"
+        "after the jump to {requested} the radio is at {actual}, or has another setting that is \
+         not as before; check the band"
     )]
     VerificationFailed {
         /// The frequency that was requested.

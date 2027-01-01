@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::{ChannelDraft, ChannelPlan, ChannelPlanError, MemoryError, MemoryImage};
+use crate::error::ValidationError;
 use crate::memory::repeaterbook::AccessTone;
 use crate::types::{
     ChannelDisplayName, ChannelMode, CrossToneType, CtcssCode, DcsCode, DigitalSquelchCode,
@@ -79,7 +80,9 @@ pub enum ChannelKey {
     /// `fine-step`: the step of fine tuning: `20`, `100`, `500` or `1000`.
     FineStep,
     /// `reverse`: whether receive and transmit frequency change places, `on` or
-    /// `off`.
+    /// `off`. Beside it, `hz`, `shift`, `offset` and `tx` describe the channel
+    /// without reverse, so the same words always give the same channel. An odd
+    /// split has no reverse.
     Reverse,
     /// `shift`: the direction of the repeater offset: `simplex`, `plus`, `minus` or
     /// `minus7.6`.
@@ -352,7 +355,8 @@ impl ChannelFields {
     ///
     /// [`ChannelPlanError::MissingField`] without `hz` or `band`,
     /// [`ChannelPlanError::Occupied`] if the number is in use and
-    /// [`ChannelPlanError::Memory`] for a malformed channel.
+    /// [`ChannelPlanError::Memory`] for a malformed channel and for one that
+    /// [cannot have reverse](crate::types::StoredChannel::set_reverse).
     pub fn create(
         &self,
         current: &MemoryImage,
@@ -380,8 +384,10 @@ impl ChannelFields {
     /// [`ChannelPlanError::Empty`] if there is no channel under one of the numbers,
     /// [`ChannelPlanError::RepeatedChannel`] if one comes twice,
     /// [`ChannelPlanError::OffsetRequired`] for `shift` without `offset` on a
-    /// channel with an odd split and [`ChannelPlanError::Memory`] for a malformed
-    /// channel.
+    /// channel with an odd split, [`ChannelPlanError::ReverseRequired`] for
+    /// `shift`, `offset` or `tx` without `reverse` on a channel with reverse on,
+    /// and [`ChannelPlanError::Memory`] for a malformed channel and for one that
+    /// [cannot have reverse](crate::types::StoredChannel::set_reverse).
     pub fn edit(
         &self,
         current: &MemoryImage,
@@ -444,10 +450,28 @@ impl ChannelFields {
         Some(())
     }
 
-    fn apply(&self, draft: &mut ChannelDraft) -> Result<(), ChannelPlanError> {
+    /// Sets the frequencies and the way between them. Reverse comes last, because
+    /// the other words beside it describe the channel without reverse.
+    fn set_frequencies(&self, draft: &mut ChannelDraft) -> Result<(), ChannelPlanError> {
+        let channel = draft.number;
         let record = &mut draft.record;
+        let refused = |error: ValidationError| MemoryError::InvalidChannelEntry {
+            channel,
+            detail: error.to_string(),
+        };
         if record.split && self.shift.is_some() && self.offset.is_none() {
-            return Err(ChannelPlanError::OffsetRequired(draft.number));
+            return Err(ChannelPlanError::OffsetRequired(channel));
+        }
+        let transmit = self.shift.is_some() || self.offset.is_some() || self.tx.is_some();
+        if self.reverse.is_none() {
+            if record.reverse && transmit {
+                return Err(ChannelPlanError::ReverseRequired(channel));
+            }
+        } else if self.hz.is_some() {
+            // `hz` takes the place of the receive frequency, so none is exchanged.
+            record.reverse = false;
+        } else if transmit {
+            record.set_reverse(false).map_err(refused)?;
         }
         if let Some(offset) = self.offset {
             record.split = false;
@@ -460,12 +484,20 @@ impl ChannelFields {
         }
         replace(&mut record.shift, self.shift.as_ref());
         replace(&mut record.receive_frequency, self.hz.as_ref());
+        if let Some(reverse) = self.reverse {
+            record.set_reverse(reverse).map_err(refused)?;
+        }
+        Ok(())
+    }
+
+    fn apply(&self, draft: &mut ChannelDraft) -> Result<(), ChannelPlanError> {
+        self.set_frequencies(draft)?;
+        let record = &mut draft.record;
         replace(&mut record.mode, self.mode.as_ref());
         replace(&mut record.receive_step, self.rx_step.as_ref());
         replace(&mut record.transmit_step, self.tx_step.as_ref());
         replace(&mut record.fine_tuning, self.fine.as_ref());
         replace(&mut record.fine_step, self.fine_step.as_ref());
-        replace(&mut record.reverse, self.reverse.as_ref());
         replace(&mut record.tone_mode, self.signaling.as_ref());
         replace(&mut record.tone_code, self.tone.as_ref());
         replace(&mut record.ctcss_code, self.ctcss.as_ref());

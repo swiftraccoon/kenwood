@@ -7,7 +7,7 @@
 //! | [`Radio::direct_tune`] | a frequency in the same range, on one tested model and firmware |
 //! | [`Radio::direct_tune_223`] | a frequency from 223.000 to 223.060 MHz, for Band B in DV |
 
-use crate::error::{Error, ProtocolError};
+use crate::error::Error;
 use crate::types::{
     Band, ChannelDisplayName, Frequency, OperatingMode, RegularChannel, StepSize, TuningMode,
 };
@@ -211,55 +211,38 @@ impl<T: Transport> Radio<T> {
         self.recall_channel(band, channel).await
     }
 
-    /// Returns the number of the first memory channel with this name.
+    /// Returns the first memory channel with this name, or `None`.
     ///
-    /// This does not tune; pass the number to [`tune_channel`](Self::tune_channel).
-    /// It reads all names in [programming
-    /// mode](super::programming#programming-mode): the radio restarts its USB
-    /// connection, and CAT works again when this returns.
+    /// Capital and small letters are different. An empty name finds nothing, and
+    /// then nothing is read.
+    ///
+    /// This does not tune; pass the channel to
+    /// [`tune_channel`](Self::tune_channel). It reads all names in
+    /// [programming mode](super::programming#programming-mode): the radio restarts
+    /// its USB connection, and CAT works again when this returns.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] if no channel has this name, and the
-    /// [errors of a session](super::programming#errors-of-a-session).
-    pub async fn find_channel_by_name_via_mcp(
+    /// Returns the [errors of a session](super::programming#errors-of-a-session).
+    pub async fn find_channel_by_name(
         &mut self,
         name: &ChannelDisplayName,
-    ) -> Result<RegularChannel, Error> {
-        tracing::info!(name = %name, "searching for regular channel by name");
-
+    ) -> Result<Option<RegularChannel>, Error> {
+        if name.is_empty() {
+            return Ok(None);
+        }
         let names = self.read_channel_names().await?;
-
-        let found = names
-            .iter()
-            .enumerate()
-            .find(|(_, candidate)| !candidate.is_empty() && *candidate == name);
-
-        let (channel_num, _) = found.ok_or_else(|| {
-            Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: format!("channel named {name:?}"),
-                actual: b"no matching channel found".to_vec(),
-            })
-        })?;
-
-        let channel_number = u16::try_from(channel_num).map_err(|_| {
-            Error::Protocol(ProtocolError::FieldParse {
-                command: "find_channel_by_name_via_mcp".into(),
-                field: "channel".into(),
-                detail: format!("channel index {channel_num} exceeds u16 range"),
-            })
-        })?;
-        let channel = RegularChannel::new(channel_number)?;
-
-        tracing::info!(channel = channel.as_raw(), name = %name, "found channel by name");
-
-        Ok(channel)
+        let found = RegularChannel::all()
+            .zip(&names)
+            .find(|(_, stored)| *stored == name);
+        Ok(found.map(|(channel, _)| channel))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radio::programming::tests::expect_channel_names;
     use kenwood_transport::MockTransport;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -299,6 +282,34 @@ mod tests {
         let mut radio = Radio::new(mock);
         assert_eq!(radio.get_tuning_mode(Band::A).await?, TuningMode::Vfo);
         radio.tune_channel(Band::A, RegularChannel::new(5)?).await?;
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channel_is_found_by_its_name() -> TestResult {
+        for (name, expected) in [
+            ("W1AW/R", Some(1)),
+            ("w1aw/r", None),
+            ("W1AW", None),
+            ("CALLING", Some(3)),
+        ] {
+            let mut mock = MockTransport::new();
+            expect_channel_names(&mut mock, &["", "W1AW/R", "W1AW/R", "CALLING"])?;
+            let mut radio = Radio::new(mock);
+            let found = radio
+                .find_channel_by_name(&ChannelDisplayName::new(name)?)
+                .await?;
+            assert_eq!(found.map(RegularChannel::as_raw), expected, "{name}");
+            radio.transport.assert_complete();
+        }
+
+        // Most channels have no name, so an empty one would find the first of them.
+        let mut radio = Radio::new(MockTransport::new());
+        let found = radio
+            .find_channel_by_name(&ChannelDisplayName::new("")?)
+            .await?;
+        assert_eq!(found, None, "an empty name");
         radio.transport.assert_complete();
         Ok(())
     }

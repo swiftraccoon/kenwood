@@ -3,12 +3,12 @@
 //! These are the settings for the APRS mode that runs on the radio. To send and
 //! receive APRS with the computer, use [`kiss`](super::kiss).
 
-use crate::error::{Error, ProtocolError};
+use crate::error::Error;
 use crate::protocol::{Command, Response};
 use crate::types::{AprsCallsign, BeaconMode, MyPositionSelection, PacketDataRate};
 use kenwood_transport::Transport;
 
-use super::Radio;
+use super::{Radio, other_reply};
 
 impl<T: Transport> Radio<T> {
     /// Sends one APRS beacon (`BE`).
@@ -25,10 +25,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::TransmitAprsBeacon).await?;
         match response {
             Response::AprsBeaconTransmitAck => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "AprsBeaconTransmitAck".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("BE", &other)),
         }
     }
 
@@ -46,10 +43,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetAprsCallsign).await?;
         match response {
             Response::AprsCallsign { callsign } => Ok(callsign),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "AprsCallsign".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("CS", &other)),
         }
     }
 
@@ -65,10 +59,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetAprsCallsign { callsign }).await?;
         match response {
             Response::AprsCallsign { callsign: Some(_) } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "AprsCallsign".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("CS", &other)),
         }
     }
 
@@ -82,10 +73,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetPacketDataRate).await?;
         match response {
             Response::PacketDataRate { data_rate } => Ok(data_rate),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "PacketDataRate".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("AS", &other)),
         }
     }
 
@@ -99,10 +87,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetBeaconMode).await?;
         match response {
             Response::BeaconMode { mode } => Ok(mode),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "BeaconMode".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("PT", &other)),
         }
     }
 
@@ -117,10 +102,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetMyPositionSelection).await?;
         match response {
             Response::MyPositionSelection { selection } => Ok(selection),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "MyPositionSelection".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("MS", &other)),
         }
     }
 
@@ -136,10 +118,7 @@ impl<T: Transport> Radio<T> {
             .await?;
         match response {
             Response::PacketDataRate { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "PacketDataRate".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("AS", &other)),
         }
     }
 
@@ -156,10 +135,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetBeaconMode { mode }).await?;
         match response {
             Response::BeaconMode { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "BeaconMode".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("PT", &other)),
         }
     }
 
@@ -179,10 +155,7 @@ impl<T: Transport> Radio<T> {
             .await?;
         match response {
             Response::MyPositionSelection { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "MyPositionSelection".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("MS", &other)),
         }
     }
 }

@@ -1,5 +1,5 @@
-//! Write channel-name data through the MCP memory-page interface.
-//! Run: cargo test --test write_channels -- --ignored --nocapture --test-threads=1
+//! Write channel-name data through the MCP memory-page interface. Run: cargo
+//! test --test write_channels -- --ignored --nocapture --test-threads=1
 
 use kenwood_thd75::protocol::programming;
 use kenwood_thd75::radio::Radio;

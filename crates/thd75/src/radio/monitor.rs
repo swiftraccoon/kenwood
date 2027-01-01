@@ -18,9 +18,8 @@
 //! }
 //! ```
 //!
-//! Before this, call [`Radio::get_serial_information`] once, and note what
-//! [`Radio::get_auto_info`] returns. If it was `false`, call
-//! [`Radio::disable_auto_info_after_monitor`] at the end.
+//! Before this, note what [`Radio::get_auto_info`] returns. If it was `false`,
+//! call [`Radio::disable_auto_info_after_monitor`] at the end.
 //!
 //! A monitor borrows the radio. To send other commands in between, use
 //! [`CatMonitor::pause`] and [`Radio::resume_monitor`].
@@ -34,7 +33,7 @@ use std::collections::HashSet;
 use kenwood_transport::Transport;
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
-use super::{CatState, LinkState, McpPhase, Radio};
+use super::{CatState, LinkState, Radio};
 use crate::protocol::{self, Response};
 use crate::types::Band;
 use crate::{BandState, Error, StateChange, StateMonitor};
@@ -135,23 +134,18 @@ impl<T: Transport> Radio<T> {
     ///
     /// Call this at the end of a monitor if [`get_auto_info`](Self::get_auto_info)
     /// was `false` before it. If a report arrived only in part, or a command has
-    /// failed, this first opens the connection again and checks the model and the
-    /// serial number.
+    /// failed, this first opens the connection again and checks the model and, if
+    /// it is known, the serial number.
     ///
     /// # Errors
     ///
-    /// - [`Error::RecoveryIdentityRequired`]: the connection must be opened again,
-    ///   but [`get_serial_information`](Self::get_serial_information) was never
-    ///   called.
+    /// - [`Error::OtherModel`]: the radio is no TH-D75.
     /// - [`Error::RadioIdentityMismatch`]: another radio answered.
     /// - The [errors of a CAT command](Self#errors-of-a-cat-command).
     ///
     /// After an error the radio may still report.
     pub async fn disable_auto_info_after_monitor(&mut self) -> Result<(), Error> {
-        if self.mcp_phase != McpPhase::Inactive {
-            return Err(Error::McpInterrupted);
-        }
-        self.require_unpoisoned_gm_stream()?;
+        self.require_completed_sessions()?;
         if self.cat_state == CatState::Ready
             && !self.desynced
             && let Err(error) = self.finish_idle_frames().await
@@ -160,9 +154,6 @@ impl<T: Transport> Radio<T> {
         }
         let recovering = self.cat_state == CatState::RecoveryRequired;
         if recovering {
-            if self.serial_information.is_none() {
-                return Err(Error::RecoveryIdentityRequired);
-            }
             self.reopen_and_identify().await?;
         }
         self.set_auto_info(false).await?;
@@ -269,14 +260,11 @@ impl<T: Transport> CatMonitor<'_, T> {
     ///
     /// - [`Error::Transport`]: the connection failed or was closed.
     /// - [`Error::Protocol`]: a line was too long.
-    /// - [`Error::CatRecoveryRequired`], [`Error::MemoryReadStreamPoisoned`] or
+    /// - [`Error::CatRecoveryRequired`], [`Error::MemoryReadUnfinished`] or
     ///   [`Error::McpInterrupted`]: an earlier exchange was not completed.
     ///
     /// [`Radio::recover_cat`] repairs all of them.
     pub async fn next_event(&mut self) -> Result<MonitorEvent, Error> {
-        if self.radio.mcp_phase != McpPhase::Inactive {
-            return Err(Error::McpInterrupted);
-        }
         self.radio.require_cat_ready()?;
         loop {
             match self.subscription.notifications.try_recv() {
@@ -370,7 +358,6 @@ mod tests {
                 mock.expect(b"AE\r", b"AE SYN00002,K01\r");
             }
             let mut radio = Radio::new(mock);
-            let _identity = radio.get_serial_information().await?;
             radio.monitor().enable_auto_info().await?;
             let result = radio.disable_auto_info_after_monitor().await;
             if same_radio {
@@ -398,23 +385,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn shutdown_requires_prior_identity_after_link_loss() {
+    async fn the_reports_end_after_a_lost_connection_without_a_serial_number() -> TestResult {
         let mut mock = MockTransport::new();
         mock.queue_read(b"");
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"AI 0\r", b"AI 0\r");
         let mut radio = Radio::new(mock);
         let event = radio.monitor().next_event().await;
         assert!(event.is_err(), "{event:?}");
-        let result = radio.disable_auto_info_after_monitor().await;
-        assert!(
-            matches!(result, Err(Error::RecoveryIdentityRequired)),
-            "{result:?}"
-        );
-        assert!(
-            radio.transport.writes().is_empty(),
-            "no identity for recovery"
-        );
+        radio.disable_auto_info_after_monitor().await?;
+        assert!(!radio.cat_recovery_required(), "it takes commands");
         radio.transport.assert_complete();
         radio.transport.assert_reopen_script_complete();
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -567,6 +551,7 @@ mod tests {
     #[tokio::test]
     async fn meter_sample_follows_interleaved_close_and_stays_zero() -> TestResult {
         let mut mock = MockTransport::new();
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
         mock.expect(b"AI 1\r", b"BY 1,1\rAI 1\rBY 1,1\r");
         mock.expect(b"SM 1\r", b"BY 1,0\rSM 1,0004\r");
         let mut radio = Radio::new(mock);
@@ -608,6 +593,7 @@ mod tests {
         mock.queue_read(b"BY 0,1\rBY 1,0\r");
         let mut burst = b"BY 1,0\r".repeat(65);
         burst.extend_from_slice(b"AI 1\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
         mock.expect(b"AI 1\r", burst);
         let mut radio = Radio::new(mock);
         let mut monitor = radio.monitor();

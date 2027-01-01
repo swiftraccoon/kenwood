@@ -3,7 +3,7 @@
 //! In this mode the radio is a D-STAR modem. On the interface that Menu 985
 //! selects, it speaks the MMDVM protocol instead of CAT.
 //! [`Radio::enter_reflector_terminal_mode`] sets both menus, waits, and returns
-//! a radio that is ready for a `DstarGateway` or an `MmdvmSession`.
+//! a radio that is ready for a `DstarGateway`.
 //!
 //! The mode stays on until Menu 650 is `Off`. Set it in the menu of the radio,
 //! or call [`Radio::disable_dv_gateway_detached`] over the interface that still
@@ -15,6 +15,7 @@
 //! after a write that may have reached the radio, an error closes the
 //! connection instead of returning the radio.
 
+use std::fmt;
 use std::time::Duration;
 
 use crate::error::Error;
@@ -109,15 +110,15 @@ pub struct AprsCurrentModeRecoveryUpdate {
 #[non_exhaustive]
 pub enum TerminalModeTransitionError {
     /// The clock of this computer cannot represent the time limit.
-    #[error("terminal-mode transition window {window:?} cannot form an absolute deadline")]
+    #[error("the time limit {window:?} is too long for the clock of this computer")]
     UnrepresentableWindow {
         /// The time limit.
         window: Duration,
     },
     /// The pause is zero, or longer than the time limit.
     #[error(
-        "terminal-mode poll interval {poll_interval:?} must be nonzero and no longer than the \
-         transition window {window:?}"
+        "the pause {poll_interval:?} must be longer than zero, and not longer than the time limit \
+         {window:?}"
     )]
     InvalidPollInterval {
         /// The pause.
@@ -125,6 +126,67 @@ pub enum TerminalModeTransitionError {
         /// The time limit.
         window: Duration,
     },
+}
+
+/// The radio did not become a D-STAR modem. Holds the error, and the radio if
+/// its connection can still be used.
+///
+/// Its text is that of the error. In a function that returns [`enum@Error`],
+/// `?` keeps the error and drops the radio.
+pub struct TerminalModeError<T: Transport>(Box<(Option<Radio<T>>, Error)>);
+
+impl<T: Transport> TerminalModeError<T> {
+    pub(crate) fn new(radio: Option<Radio<T>>, error: Error) -> Self {
+        Self(Box::new((radio, error)))
+    }
+
+    /// Returns what went wrong.
+    #[must_use]
+    pub const fn error(&self) -> &Error {
+        &self.0.1
+    }
+
+    /// Returns the radio, to go on with it. `None` means that the connection is
+    /// closed.
+    #[must_use]
+    pub fn into_radio(self) -> Option<Radio<T>> {
+        self.into_parts().0
+    }
+
+    /// Returns the radio and the error.
+    #[must_use]
+    pub fn into_parts(self) -> (Option<Radio<T>>, Error) {
+        *self.0
+    }
+}
+
+impl<T: Transport> From<TerminalModeError<T>> for Error {
+    fn from(failed: TerminalModeError<T>) -> Self {
+        failed.into_parts().1
+    }
+}
+
+/// Writes the message too, because a `main` function that returns the error
+/// prints this form.
+impl<T: Transport> fmt::Debug for TerminalModeError<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("TerminalModeError")
+            .field(&self.to_string())
+            .finish()
+    }
+}
+
+impl<T: Transport> fmt::Display for TerminalModeError<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error().fmt(formatter)
+    }
+}
+
+impl<T: Transport> std::error::Error for TerminalModeError<T> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error().source()
+    }
 }
 
 /// How long [`Radio::enter_reflector_terminal_mode`] waits for the radio.
@@ -193,32 +255,14 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpUnsupportedSchemaTarget`], before anything is written,
-    /// for a radio or a firmware that this library does not know, and otherwise the
-    /// [errors of a session](super::programming#errors-of-a-session).
+    /// Returns [`Error::MemoryLayoutUnknown`], before anything is written, for a
+    /// firmware that this library does not know, and otherwise the [errors of a
+    /// session](super::programming#errors-of-a-session).
     pub async fn set_reflector_terminal_mode_detached(
         &mut self,
         interface: PcOutputInterface,
     ) -> Result<DetachedMcpPageUpdate, Error> {
-        self.verify_mcp_schema_target().await?;
-        self.set_reflector_terminal_mode_detached_unverified(interface)
-            .await
-    }
-
-    /// Does the same as
-    /// [`set_reflector_terminal_mode_detached`](Self::set_reflector_terminal_mode_detached),
-    /// without a check of the radio and its firmware.
-    ///
-    /// Call [`verify_mcp_schema_target`](Self::verify_mcp_schema_target) on this
-    /// connection before.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](super::programming#errors-of-a-session).
-    pub async fn set_reflector_terminal_mode_detached_unverified(
-        &mut self,
-        interface: PcOutputInterface,
-    ) -> Result<DetachedMcpPageUpdate, Error> {
+        self.require_mcp_schema_target().await?;
         let interface_value = u8::from(interface);
         let mode_value = u8::from(DvGatewayMode::ReflectorTerminal);
         tracing::info!(
@@ -231,12 +275,13 @@ impl<T: Transport> Radio<T> {
         );
         let interface_page = WritableMcpPage::new(GATEWAY_INTERFACE_PAGE)?;
         let mode_page = WritableMcpPage::new(GATEWAY_MODE_PAGE)?;
-        self.modify_memory_pages_detached_if_changed(&[interface_page, mode_page], |page, data| {
+        self.modify_memory_pages_detached(&[interface_page, mode_page], |page, data| {
             match page.as_raw() {
                 GATEWAY_INTERFACE_PAGE => data[GATEWAY_INTERFACE_BYTE] = interface_value,
                 GATEWAY_MODE_PAGE => data[GATEWAY_MODE_BYTE] = mode_value,
                 _ => unreachable!("only the two terminal-mode pages were requested"),
             }
+            Ok(())
         })
         .await
         .map_err(Error::from)
@@ -251,27 +296,11 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpUnsupportedSchemaTarget`], before anything is written,
-    /// for a radio or a firmware that this library does not know, and otherwise the
-    /// [errors of a session](super::programming#errors-of-a-session).
+    /// Returns [`Error::MemoryLayoutUnknown`], before anything is written, for a
+    /// firmware that this library does not know, and otherwise the [errors of a
+    /// session](super::programming#errors-of-a-session).
     pub async fn disable_dv_gateway_detached(&mut self) -> Result<DetachedMcpPageUpdate, Error> {
-        self.verify_mcp_schema_target().await?;
-        self.disable_dv_gateway_detached_unverified().await
-    }
-
-    /// Does the same as
-    /// [`disable_dv_gateway_detached`](Self::disable_dv_gateway_detached), without
-    /// a check of the radio and its firmware.
-    ///
-    /// Call [`verify_mcp_schema_target`](Self::verify_mcp_schema_target) on this
-    /// connection before.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](super::programming#errors-of-a-session).
-    pub async fn disable_dv_gateway_detached_unverified(
-        &mut self,
-    ) -> Result<DetachedMcpPageUpdate, Error> {
+        self.require_mcp_schema_target().await?;
         tracing::info!(
             field = GATEWAY_MODE_FIELD_NAME,
             offset = GATEWAY_MODE_OFFSET,
@@ -279,8 +308,9 @@ impl<T: Transport> Radio<T> {
         );
         let page = WritableMcpPage::new(GATEWAY_MODE_PAGE)?;
         let off = u8::from(DvGatewayMode::Off);
-        self.modify_memory_pages_detached_if_changed(&[page], |_, data| {
+        self.modify_memory_pages_detached(&[page], |_, data| {
             data[GATEWAY_MODE_BYTE] = off;
+            Ok(())
         })
         .await
         .map_err(Error::from)
@@ -294,8 +324,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// - [`Error::McpUnsupportedSchemaTarget`]: this library does not know the
-    ///   radio or its firmware.
+    /// - [`Error::MemoryLayoutUnknown`]: this library does not know the firmware.
     /// - [`Error::KissInterfaceMismatch`]: KISS uses the other interface.
     /// - [`Error::InvalidTncDataBand`]: Menu 506 has neither band.
     /// - The [errors of a session](super::programming#errors-of-a-session).
@@ -307,25 +336,7 @@ impl<T: Transport> Radio<T> {
         &mut self,
         expected_interface: PcOutputInterface,
     ) -> Result<AprsCurrentModeRecoveryUpdate, Error> {
-        self.verify_mcp_schema_target().await?;
-        self.disable_dv_gateway_for_kiss_interface_detached_unverified(expected_interface)
-            .await
-    }
-
-    /// Does the same as
-    /// [`disable_dv_gateway_for_kiss_interface_detached`](Self::disable_dv_gateway_for_kiss_interface_detached),
-    /// without a check of the radio and its firmware.
-    ///
-    /// Call [`verify_mcp_schema_target`](Self::verify_mcp_schema_target) on this
-    /// connection before.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of that method, except the first.
-    pub async fn disable_dv_gateway_for_kiss_interface_detached_unverified(
-        &mut self,
-        expected_interface: PcOutputInterface,
-    ) -> Result<AprsCurrentModeRecoveryUpdate, Error> {
+        self.require_mcp_schema_target().await?;
         tracing::info!(
             interface_field = KISS_INTERFACE_FIELD_NAME,
             interface_offset = KISS_INTERFACE_OFFSET,
@@ -334,16 +345,16 @@ impl<T: Transport> Radio<T> {
             data_band_offset = TNC_DATA_BAND_OFFSET,
             mode_field = GATEWAY_MODE_FIELD_NAME,
             mode_offset = GATEWAY_MODE_OFFSET,
-            "proving KISS routing before disabling DV Gateway"
+            "disabling DV gateway mode if KISS uses the expected interface"
         );
         let interface_page = WritableMcpPage::new(KISS_INTERFACE_PAGE)?;
         let data_band_page = WritableMcpPage::new(TNC_DATA_BAND_PAGE)?;
         let mode_page = WritableMcpPage::new(GATEWAY_MODE_PAGE)?;
         let expected_raw = u8::from(expected_interface);
-        let mut proved_data_band = None;
+        let mut stored_data_band = None;
         let off = u8::from(DvGatewayMode::Off);
         let update = self
-            .try_modify_memory_pages_detached_if_changed(
+            .modify_memory_pages_detached(
                 &[interface_page, data_band_page, mode_page],
                 |page, data| match page.as_raw() {
                     KISS_INTERFACE_PAGE => {
@@ -361,7 +372,7 @@ impl<T: Transport> Radio<T> {
                         let actual = data[TNC_DATA_BAND_BYTE];
                         let data_band = TncDataBand::try_from(actual)
                             .map_err(|_error| Error::InvalidTncDataBand { actual })?;
-                        proved_data_band = Some(data_band);
+                        stored_data_band = Some(data_band);
                         Ok(())
                     }
                     GATEWAY_MODE_PAGE => {
@@ -373,8 +384,8 @@ impl<T: Transport> Radio<T> {
             )
             .await
             .map_err(Error::from)?;
-        let Some(data_band) = proved_data_band else {
-            unreachable!("the requested Menu 506 page must run its callback before success")
+        let Some(data_band) = stored_data_band else {
+            unreachable!("the page of Menu 506 was requested, so its bytes were seen")
         };
         Ok(AprsCurrentModeRecoveryUpdate { update, data_band })
     }
@@ -386,9 +397,8 @@ impl<T: Transport> Radio<T> {
     /// and again, as `transition` says. It also waits if both menus had these
     /// values already.
     ///
-    /// The returned radio takes no CAT commands. Pass it to a `DstarGateway`, or
-    /// call `into_mmdvm_session`. The mode stays on afterwards; the [module](self)
-    /// tells how to switch it off.
+    /// The returned radio takes no CAT commands. Pass it to `DstarGateway::start`.
+    /// The mode stays on afterwards; the [module](self) tells how to switch it off.
     ///
     /// # Examples
     ///
@@ -406,8 +416,7 @@ impl<T: Transport> Radio<T> {
     ///         PcOutputInterface::Usb,
     ///         TerminalModeTransition::RECOMMENDED,
     ///     )
-    ///     .await
-    ///     .map_err(|failure| failure.1)?;
+    ///     .await?;
     /// # drop(modem);
     /// # Ok(())
     /// # }
@@ -415,48 +424,45 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns the error with the radio, if CAT commands still work, or with
-    /// `None`.
+    /// The error holds the radio, if CAT commands still work
+    /// ([`TerminalModeError::into_radio`]).
     ///
-    /// - [`Error::McpUnsupportedSchemaTarget`]: this library does not know the
-    ///   radio or its firmware. Nothing was written.
+    /// - [`Error::MemoryLayoutUnknown`]: this library does not know the firmware.
+    ///   Nothing was written.
     /// - [`Error::TerminalModeNotEngaged`]: the menus are set, but the radio did
     ///   not speak MMDVM in time. Do not write them again: this only restarts the
     ///   radio.
     /// - The [errors of a CAT command](Self#errors-of-a-cat-command) and the
     ///   [errors of a session](super::programming#errors-of-a-session).
     ///
-    /// Once the menus may have been written, the radio is `None` and the connection
-    /// is closed.
+    /// Once the menus may have been written, the connection is closed, and the
+    /// error holds no radio.
     pub async fn enter_reflector_terminal_mode(
         mut self,
         interface: PcOutputInterface,
         transition: TerminalModeTransition,
-    ) -> Result<Self, Box<(Option<Self>, Error)>> {
+    ) -> Result<Self, TerminalModeError<T>> {
         if tokio::time::Instant::now()
             .checked_add(transition.window())
             .is_none()
         {
-            return Err(Box::new((
+            return Err(TerminalModeError::new(
                 Some(self),
                 crate::error::ValidationError::UnrepresentableDuration {
                     duration: transition.window(),
                 }
                 .into(),
-            )));
+            ));
         }
         if let Err(error) = self.verify_mcp_schema_target().await {
             if self.cat_recovery_required() || error.requires_recovery() {
                 drop(self.disconnect().await);
-                return Err(Box::new((None, error)));
+                return Err(TerminalModeError::new(None, error));
             }
-            return Err(Box::new((Some(self), error)));
+            return Err(TerminalModeError::new(Some(self), error));
         }
 
-        match self
-            .set_reflector_terminal_mode_detached_unverified(interface)
-            .await
-        {
+        match self.set_reflector_terminal_mode_detached(interface).await {
             Ok(DetachedMcpPageUpdate::ChangedRadioRebooting) => {
                 tracing::info!(
                     %interface,
@@ -473,22 +479,30 @@ impl<T: Transport> Radio<T> {
                 );
             }
             Err(error) => {
-                // The menus may be written. The radio can then leave CAT at any moment, so do
-                // not return it.
+                let unchanged = matches!(
+                    &error,
+                    Error::DetachedMcpPageUpdate(update)
+                        if update.possibly_written_pages().is_empty()
+                );
+                if unchanged && !self.cat_recovery_required() {
+                    return Err(TerminalModeError::new(Some(self), error));
+                }
+                // If a menu may be written, the radio can leave CAT at any moment, although
+                // CAT works now. So do not return it.
                 drop(self.disconnect().await);
-                return Err(Box::new((None, error)));
+                return Err(TerminalModeError::new(None, error));
             }
         }
 
         let Some(deadline) = tokio::time::Instant::now().checked_add(transition.window()) else {
             drop(self.disconnect().await);
-            return Err(Box::new((
+            return Err(TerminalModeError::new(
                 None,
                 crate::error::ValidationError::UnrepresentableDuration {
                     duration: transition.window(),
                 }
                 .into(),
-            )));
+            ));
         };
         loop {
             // This block ends the borrow of `self` by `step`, so that `self` can be
@@ -521,12 +535,12 @@ impl<T: Transport> Radio<T> {
         }
 
         drop(self.disconnect().await);
-        Err(Box::new((
+        Err(TerminalModeError::new(
             None,
             Error::TerminalModeNotEngaged {
                 window: transition.window(),
             },
-        )))
+        ))
     }
 }
 
@@ -534,6 +548,7 @@ impl<T: Transport> Radio<T> {
 mod tests {
     use super::*;
     use crate::memory::menu_fields::menu_field;
+    use crate::radio::programming::DetachedMcpPageUpdateError;
     use kenwood_transport::MockTransport;
     use mmdvm_core::{Command, MMDVM_FRAME_START};
 
@@ -609,7 +624,7 @@ mod tests {
                 "an unrepresentable transition did not preserve its untouched radio".into(),
             );
         };
-        let (radio, error) = *failure;
+        let (radio, error) = failure.into_parts();
         let radio = radio.ok_or("preflight failure did not retain the untouched radio")?;
         assert!(
             matches!(
@@ -629,56 +644,79 @@ mod tests {
         Ok(())
     }
 
-    /// Expects the check of the firmware, and a session that sets Menu 985 from
-    /// `USB` to `Bluetooth` and Menu 650 from `Off` to `Reflector TERM Mode`.
+    /// Expects the check of the firmware, the entry, and that the radio shows two
+    /// pages of zeros: Menu 985 is `USB` and Menu 650 is `Off`.
+    fn queue_gateway_reads(mock: &mut MockTransport) -> TestResult {
+        let zeros = [0_u8; programming::PAGE_SIZE];
+        queue_reads(
+            mock,
+            &[(GATEWAY_INTERFACE_PAGE, zeros), (GATEWAY_MODE_PAGE, zeros)],
+        )
+    }
+
+    /// Expects a session that sets Menu 985 from `USB` to `Bluetooth` and Menu 650
+    /// from `Off` to `Reflector TERM Mode`.
     fn queue_changed_gateway_write(mock: &mut MockTransport) -> TestResult {
+        queue_gateway_reads(mock)?;
+        queue_write(
+            mock,
+            GATEWAY_INTERFACE_PAGE,
+            &page_with(
+                GATEWAY_INTERFACE_BYTE,
+                u8::from(PcOutputInterface::Bluetooth),
+            ),
+        )?;
+        queue_write(mock, GATEWAY_MODE_PAGE, &page_with(GATEWAY_MODE_BYTE, 1))?;
+        mock.expect(&[programming::EXIT], &[programming::ACK]);
+        Ok(())
+    }
+
+    /// A page of zeros with `value` at `byte`.
+    fn page_with(byte: usize, value: u8) -> [u8; programming::PAGE_SIZE] {
+        std::array::from_fn(|index| if index == byte { value } else { 0 })
+    }
+
+    /// Expects the check of the firmware, the entry, and that these pages are read.
+    fn queue_reads(
+        mock: &mut MockTransport,
+        pages: &[(u16, [u8; programming::PAGE_SIZE])],
+    ) -> TestResult {
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"FV\r", b"FV 1.03\r");
         mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        for (page, bytes) in pages {
+            expect_page(mock, *page, bytes)?;
+        }
+        Ok(())
+    }
 
-        let interface_original = [0_u8; programming::PAGE_SIZE];
-        let mut interface_modified = interface_original;
-        interface_modified[GATEWAY_INTERFACE_BYTE] = u8::from(PcOutputInterface::Bluetooth);
-        let mode_original = [0_u8; programming::PAGE_SIZE];
-        let mut mode_modified = mode_original;
-        mode_modified[GATEWAY_MODE_BYTE] = 1;
+    /// Expects that a page is written and read back.
+    fn queue_write(
+        mock: &mut MockTransport,
+        page: u16,
+        bytes: &[u8; programming::PAGE_SIZE],
+    ) -> TestResult {
+        let write = programming::build_write_command(WritableMcpPage::new(page)?, bytes);
+        mock.expect(&write, &[programming::ACK]);
+        expect_page(mock, page, bytes)
+    }
 
-        let interface_read =
-            programming::build_read_command(programming::McpPage::new(GATEWAY_INTERFACE_PAGE)?);
-        mock.expect(
-            &interface_read,
-            build_w_response(GATEWAY_INTERFACE_PAGE, &interface_original),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let mode_read =
-            programming::build_read_command(programming::McpPage::new(GATEWAY_MODE_PAGE)?);
-        mock.expect(
-            &mode_read,
-            build_w_response(GATEWAY_MODE_PAGE, &mode_original),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-
-        let interface_write = programming::build_write_command(
-            WritableMcpPage::new(GATEWAY_INTERFACE_PAGE)?,
-            &interface_modified,
-        );
-        mock.expect(&interface_write, &[programming::ACK]);
-        mock.expect(
-            &interface_read,
-            build_w_response(GATEWAY_INTERFACE_PAGE, &interface_modified),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let mode_write = programming::build_write_command(
-            WritableMcpPage::new(GATEWAY_MODE_PAGE)?,
-            &mode_modified,
-        );
-        mock.expect(&mode_write, &[programming::ACK]);
-        mock.expect(
-            &mode_read,
-            build_w_response(GATEWAY_MODE_PAGE, &mode_modified),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
+    /// Expects the end of a session that has written nothing.
+    fn queue_end_with_cat(mock: &mut MockTransport) {
         mock.expect(&[programming::EXIT], &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+    }
+
+    /// Expects that `page` is read, and answers with `data`.
+    fn expect_page(
+        mock: &mut MockTransport,
+        page: u16,
+        data: &[u8; programming::PAGE_SIZE],
+    ) -> TestResult {
+        let read = programming::build_read_command(programming::McpPage::new(page)?);
+        mock.expect(&read, build_w_response(page, data));
+        mock.expect(&[programming::ACK], &[programming::ACK]);
         Ok(())
     }
 
@@ -733,7 +771,7 @@ mod tests {
         let Err(failure) = result else {
             return Err("an unanswered transition window must fail".into());
         };
-        let (returned, error) = *failure;
+        let (returned, error) = failure.into_parts();
         assert!(
             returned.is_none(),
             "after the terminal-mode update the radio must never be handed back for CAT"
@@ -742,6 +780,72 @@ mod tests {
             matches!(error, Error::TerminalModeNotEngaged { window } if window == transition.window()),
             "unexpected transition error: {error:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_failed_write_the_radio_does_not_come_back() -> TestResult {
+        let mut mock = MockTransport::new();
+        queue_gateway_reads(&mut mock)?;
+        // The radio confirms the first write, but the page is as before.
+        let mut modified = [0_u8; programming::PAGE_SIZE];
+        modified[GATEWAY_INTERFACE_BYTE] = u8::from(PcOutputInterface::Bluetooth);
+        let write = programming::build_write_command(
+            WritableMcpPage::new(GATEWAY_INTERFACE_PAGE)?,
+            &modified,
+        );
+        mock.expect(&write, &[programming::ACK]);
+        let zeros = [0_u8; programming::PAGE_SIZE];
+        expect_page(&mut mock, GATEWAY_INTERFACE_PAGE, &zeros)?;
+        // CAT works again after the session. It could end at any moment.
+        mock.expect(&[programming::EXIT], &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+
+        let failure = Radio::new(mock)
+            .enter_reflector_terminal_mode(
+                PcOutputInterface::Bluetooth,
+                TerminalModeTransition::RECOMMENDED,
+            )
+            .await
+            .err()
+            .ok_or("a page that was not written passed")?;
+        let (radio, error) = failure.into_parts();
+        assert!(radio.is_none(), "a menu may be written: {error:?}");
+        assert!(!error.requires_recovery(), "CAT works: {error:?}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn before_the_first_write_the_radio_comes_back() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03\r");
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        // The radio sends another page twice.
+        let read =
+            programming::build_read_command(programming::McpPage::new(GATEWAY_INTERFACE_PAGE)?);
+        let zeros = [0_u8; programming::PAGE_SIZE];
+        for _ in 0..2 {
+            mock.expect(&read, build_w_response(GATEWAY_MODE_PAGE, &zeros));
+            mock.expect(&[programming::ACK], &[programming::ACK]);
+        }
+        mock.expect(&[programming::EXIT], &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+
+        let failure = Radio::new(mock)
+            .enter_reflector_terminal_mode(
+                PcOutputInterface::Bluetooth,
+                TerminalModeTransition::RECOMMENDED,
+            )
+            .await
+            .err()
+            .ok_or("the wrong page passed")?;
+        let (radio, error) = failure.into_parts();
+        let radio = radio.ok_or_else(|| format!("no radio, although CAT works: {error:?}"))?;
+        assert!(!radio.cat_recovery_required(), "CAT works: {error:?}");
+        radio.transport.assert_complete();
         Ok(())
     }
 
@@ -761,10 +865,17 @@ mod tests {
         let Err(failure) = result else {
             return Err("an unqualified schema target must be refused".into());
         };
-        let (returned, error) = *failure;
+        let text = failure.to_string();
+        assert_eq!(
+            format!("{failure:?}"),
+            format!("TerminalModeError({text:?})"),
+            "both forms show the message"
+        );
+        let (returned, error) = failure.into_parts();
+        assert_eq!(text, error.to_string(), "the message is that of the error");
         let radio = returned.ok_or("a preflight failure must return the radio")?;
         assert!(
-            matches!(error, Error::McpUnsupportedSchemaTarget { .. }),
+            matches!(error, Error::MemoryLayoutUnknown { .. }),
             "unexpected preflight error: {error:?}"
         );
         radio.transport.assert_complete();
@@ -786,7 +897,7 @@ mod tests {
         let Err(failure) = result else {
             return Err("an unanswered identity exchange must fail".into());
         };
-        let (returned, error) = *failure;
+        let (returned, error) = failure.into_parts();
         assert!(
             returned.is_none(),
             "a timed-out CAT identity exchange must not return a poisoned handle"
@@ -796,30 +907,23 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_radio_is_checked_once_on_each_connection() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"FV\r", b"FV 1.03\r");
-        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
-        let mut interface = [0_u8; programming::PAGE_SIZE];
-        interface[GATEWAY_INTERFACE_BYTE] = u8::from(PcOutputInterface::Bluetooth);
-        let interface_read =
-            programming::build_read_command(programming::McpPage::new(GATEWAY_INTERFACE_PAGE)?);
-        mock.expect(
-            &interface_read,
-            build_w_response(GATEWAY_INTERFACE_PAGE, &interface),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let mut mode = [0_u8; programming::PAGE_SIZE];
-        mode[GATEWAY_MODE_BYTE] = 1;
-        let mode_read =
-            programming::build_read_command(programming::McpPage::new(GATEWAY_MODE_PAGE)?);
-        mock.expect(&mode_read, build_w_response(GATEWAY_MODE_PAGE, &mode));
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        mock.expect(&[programming::EXIT], &[programming::ACK]);
-        mock.expect_reopen(Ok(()));
-        mock.expect(b"ID\r", b"ID TH-D75\r");
+        queue_reads(
+            &mut mock,
+            &[
+                (
+                    GATEWAY_INTERFACE_PAGE,
+                    page_with(
+                        GATEWAY_INTERFACE_BYTE,
+                        u8::from(PcOutputInterface::Bluetooth),
+                    ),
+                ),
+                (GATEWAY_MODE_PAGE, page_with(GATEWAY_MODE_BYTE, 1)),
+            ],
+        )?;
+        queue_end_with_cat(&mut mock);
         // The exit replaced the connection, so the next update asks again.
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"FV\r", b"FV 1.04\r");
@@ -827,22 +931,14 @@ mod tests {
 
         radio.verify_mcp_schema_target().await?;
         let update = radio
-            .set_reflector_terminal_mode_detached_unverified(PcOutputInterface::Bluetooth)
+            .set_reflector_terminal_mode_detached(PcOutputInterface::Bluetooth)
             .await?;
-        assert!(
-            matches!(update, DetachedMcpPageUpdate::UnchangedCatReady),
-            "the radio passed the check on this connection: {update:?}"
-        );
+        assert_eq!(update, DetachedMcpPageUpdate::UnchangedCatReady);
         let refused = radio
-            .set_reflector_terminal_mode_detached_unverified(PcOutputInterface::Bluetooth)
+            .set_reflector_terminal_mode_detached(PcOutputInterface::Bluetooth)
             .await;
         assert!(
-            matches!(
-                refused,
-                Err(Error::DetachedMcpPageUpdate(
-                    crate::radio::programming::DetachedMcpPageUpdateError::Entry { ref source }
-                )) if matches!(**source, Error::McpUnsupportedSchemaTarget { .. })
-            ),
+            matches!(refused, Err(Error::MemoryLayoutUnknown { .. })),
             "a new connection must be checked again: {refused:?}"
         );
         radio.transport.assert_complete();
@@ -850,179 +946,156 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kiss_route_mismatch_exits_cat_ready_with_zero_writes() -> TestResult {
-        let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"FV\r", b"FV 1.03\r");
-        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
-        let kiss_page = programming::McpPage::new(KISS_INTERFACE_PAGE)?;
-        let mut interface = [0_u8; programming::PAGE_SIZE];
-        interface[KISS_INTERFACE_BYTE] = u8::from(PcOutputInterface::Usb);
-        let interface_read = programming::build_read_command(kiss_page);
-        mock.expect(
-            &interface_read,
-            build_w_response(KISS_INTERFACE_PAGE, &interface),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let mut data_band = [0_u8; programming::PAGE_SIZE];
-        data_band[TNC_DATA_BAND_BYTE] = u8::from(TncDataBand::A);
-        let data_band_read =
-            programming::build_read_command(programming::McpPage::new(TNC_DATA_BAND_PAGE)?);
-        mock.expect(
-            &data_band_read,
-            build_w_response(TNC_DATA_BAND_PAGE, &data_band),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let mode_page = programming::McpPage::new(GATEWAY_MODE_PAGE)?;
-        let mut mode = [0_u8; programming::PAGE_SIZE];
-        mode[GATEWAY_MODE_BYTE] = u8::from(DvGatewayMode::ReflectorTerminal);
-        let mode_read = programming::build_read_command(mode_page);
-        mock.expect(&mode_read, build_w_response(GATEWAY_MODE_PAGE, &mode));
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        mock.expect(&[programming::EXIT], &[programming::ACK]);
-        mock.expect_reopen(Ok(()));
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-        let mut radio = Radio::new(mock);
-
-        let result = radio
-            .disable_dv_gateway_for_kiss_interface_detached_unverified(PcOutputInterface::Bluetooth)
-            .await;
-
-        assert!(matches!(
-            result,
-            Err(Error::DetachedMcpPageUpdate(
-                crate::radio::programming::DetachedMcpPageUpdateError::Operation {
-                    possibly_written_pages,
-                    verified_written_pages,
-                    source,
-                }
-            )) if possibly_written_pages.is_empty()
-                && verified_written_pages.is_empty()
-                && matches!(
-                    *source,
-                    Error::KissInterfaceMismatch {
-                        expected: PcOutputInterface::Bluetooth,
-                        actual: 0,
-                    }
-                )
-        ));
-        assert!(!radio.cat_recovery_required());
-        radio.transport.assert_complete();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn invalid_tnc_data_band_exits_cat_ready_with_zero_writes() -> TestResult {
-        for invalid_band in [2_u8, 3_u8] {
+    async fn a_radio_with_other_firmware_keeps_its_menus() -> TestResult {
+        for method in 0..3 {
             let mut mock = MockTransport::new();
             mock.expect(b"ID\r", b"ID TH-D75\r");
-            mock.expect(b"FV\r", b"FV 1.03\r");
-            mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
-            let mut interface = [0_u8; programming::PAGE_SIZE];
-            interface[KISS_INTERFACE_BYTE] = u8::from(PcOutputInterface::Bluetooth);
-            let interface_read =
-                programming::build_read_command(programming::McpPage::new(KISS_INTERFACE_PAGE)?);
-            mock.expect(
-                &interface_read,
-                build_w_response(KISS_INTERFACE_PAGE, &interface),
-            );
-            mock.expect(&[programming::ACK], &[programming::ACK]);
-            let mut data_band = [0_u8; programming::PAGE_SIZE];
-            data_band[TNC_DATA_BAND_BYTE] = invalid_band;
-            let data_band_read =
-                programming::build_read_command(programming::McpPage::new(TNC_DATA_BAND_PAGE)?);
-            mock.expect(
-                &data_band_read,
-                build_w_response(TNC_DATA_BAND_PAGE, &data_band),
-            );
-            mock.expect(&[programming::ACK], &[programming::ACK]);
-            let mut mode = [0_u8; programming::PAGE_SIZE];
-            mode[GATEWAY_MODE_BYTE] = u8::from(DvGatewayMode::ReflectorTerminal);
-            let mode_read =
-                programming::build_read_command(programming::McpPage::new(GATEWAY_MODE_PAGE)?);
-            mock.expect(&mode_read, build_w_response(GATEWAY_MODE_PAGE, &mode));
-            mock.expect(&[programming::ACK], &[programming::ACK]);
-            mock.expect(&[programming::EXIT], &[programming::ACK]);
-            mock.expect_reopen(Ok(()));
-            mock.expect(b"ID\r", b"ID TH-D75\r");
+            mock.expect(b"FV\r", b"FV 1.04\r");
             let mut radio = Radio::new(mock);
-
-            let result = radio
-                .disable_dv_gateway_for_kiss_interface_detached_unverified(
-                    PcOutputInterface::Bluetooth,
-                )
-                .await;
-
-            let Err(Error::DetachedMcpPageUpdate(
-                crate::radio::programming::DetachedMcpPageUpdateError::Operation {
-                    possibly_written_pages,
-                    verified_written_pages,
-                    source,
-                },
-            )) = result
-            else {
-                return Err(format!(
-                    "raw Menu 506 value {invalid_band} did not produce the typed zero-write error"
-                )
-                .into());
+            let interface = PcOutputInterface::Usb;
+            let result = match method {
+                0 => radio
+                    .set_reflector_terminal_mode_detached(interface)
+                    .await
+                    .map(drop),
+                1 => radio.disable_dv_gateway_detached().await.map(drop),
+                _ => radio
+                    .disable_dv_gateway_for_kiss_interface_detached(interface)
+                    .await
+                    .map(drop),
             };
-            assert_eq!(possibly_written_pages, []);
-            assert_eq!(verified_written_pages, []);
-            assert!(matches!(
-                *source,
-                Error::InvalidTncDataBand { actual } if actual == invalid_band
-            ));
-            assert!(!radio.cat_recovery_required());
+            assert!(
+                matches!(result, Err(Error::MemoryLayoutUnknown { .. })),
+                "method {method}: {result:?}"
+            );
             radio.transport.assert_complete();
         }
         Ok(())
     }
 
-    #[tokio::test]
-    async fn matching_kiss_route_changes_only_menu_650() -> TestResult {
+    #[tokio::test(start_paused = true)]
+    async fn without_kiss_on_the_expected_interface_nothing_is_written() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"FV\r", b"FV 1.03\r");
-        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
-        let mut interface = [0_u8; programming::PAGE_SIZE];
-        interface[KISS_INTERFACE_BYTE] = u8::from(PcOutputInterface::Bluetooth);
-        let interface_read =
-            programming::build_read_command(programming::McpPage::new(KISS_INTERFACE_PAGE)?);
-        mock.expect(
-            &interface_read,
-            build_w_response(KISS_INTERFACE_PAGE, &interface),
+        queue_reads(
+            &mut mock,
+            &[
+                (
+                    KISS_INTERFACE_PAGE,
+                    page_with(KISS_INTERFACE_BYTE, u8::from(PcOutputInterface::Usb)),
+                ),
+                (
+                    TNC_DATA_BAND_PAGE,
+                    page_with(TNC_DATA_BAND_BYTE, u8::from(TncDataBand::A)),
+                ),
+                (GATEWAY_MODE_PAGE, page_with(GATEWAY_MODE_BYTE, 1)),
+            ],
+        )?;
+        queue_end_with_cat(&mut mock);
+        let mut radio = Radio::new(mock);
+
+        let result = radio
+            .disable_dv_gateway_for_kiss_interface_detached(PcOutputInterface::Bluetooth)
+            .await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(Error::DetachedMcpPageUpdate(
+                    DetachedMcpPageUpdateError::Operation {
+                        possibly_written_pages,
+                        verified_written_pages,
+                        source,
+                    }
+                )) if possibly_written_pages.is_empty()
+                    && verified_written_pages.is_empty()
+                    && matches!(
+                        **source,
+                        Error::KissInterfaceMismatch {
+                            expected: PcOutputInterface::Bluetooth,
+                            actual: 0,
+                        }
+                    )
+            ),
+            "{result:?}"
         );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let mut data_band = [0_u8; programming::PAGE_SIZE];
-        data_band[TNC_DATA_BAND_BYTE] = u8::from(TncDataBand::A);
-        let data_band_read =
-            programming::build_read_command(programming::McpPage::new(TNC_DATA_BAND_PAGE)?);
-        mock.expect(
-            &data_band_read,
-            build_w_response(TNC_DATA_BAND_PAGE, &data_band),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let mut mode_before = [0_u8; programming::PAGE_SIZE];
-        mode_before[GATEWAY_MODE_BYTE] = u8::from(DvGatewayMode::ReflectorTerminal);
-        let mut mode_after = mode_before;
-        mode_after[GATEWAY_MODE_BYTE] = u8::from(DvGatewayMode::Off);
-        let mode_read =
-            programming::build_read_command(programming::McpPage::new(GATEWAY_MODE_PAGE)?);
-        mock.expect(
-            &mode_read,
-            build_w_response(GATEWAY_MODE_PAGE, &mode_before),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let mode_write =
-            programming::build_write_command(WritableMcpPage::new(GATEWAY_MODE_PAGE)?, &mode_after);
-        mock.expect(&mode_write, &[programming::ACK]);
-        mock.expect(&mode_read, build_w_response(GATEWAY_MODE_PAGE, &mode_after));
-        mock.expect(&[programming::ACK], &[programming::ACK]);
+        assert!(!radio.cat_recovery_required(), "CAT works");
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_band_of_the_tnc_is_an_error_and_nothing_is_written() -> TestResult {
+        for unknown in [2_u8, 3_u8] {
+            let mut mock = MockTransport::new();
+            queue_reads(
+                &mut mock,
+                &[
+                    (
+                        KISS_INTERFACE_PAGE,
+                        page_with(KISS_INTERFACE_BYTE, u8::from(PcOutputInterface::Bluetooth)),
+                    ),
+                    (TNC_DATA_BAND_PAGE, page_with(TNC_DATA_BAND_BYTE, unknown)),
+                    (GATEWAY_MODE_PAGE, page_with(GATEWAY_MODE_BYTE, 1)),
+                ],
+            )?;
+            queue_end_with_cat(&mut mock);
+            let mut radio = Radio::new(mock);
+
+            let result = radio
+                .disable_dv_gateway_for_kiss_interface_detached(PcOutputInterface::Bluetooth)
+                .await;
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::DetachedMcpPageUpdate(
+                        DetachedMcpPageUpdateError::Operation {
+                            possibly_written_pages,
+                            verified_written_pages,
+                            source,
+                        }
+                    )) if possibly_written_pages.is_empty()
+                        && verified_written_pages.is_empty()
+                        && matches!(
+                            **source,
+                            Error::InvalidTncDataBand { actual } if actual == unknown
+                        )
+                ),
+                "{result:?}"
+            );
+            assert!(!radio.cat_recovery_required(), "CAT works");
+            radio.transport.assert_complete();
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_kiss_on_the_expected_interface_only_menu_650_changes() -> TestResult {
+        let mut mock = MockTransport::new();
+        queue_reads(
+            &mut mock,
+            &[
+                (
+                    KISS_INTERFACE_PAGE,
+                    page_with(KISS_INTERFACE_BYTE, u8::from(PcOutputInterface::Bluetooth)),
+                ),
+                (
+                    TNC_DATA_BAND_PAGE,
+                    page_with(TNC_DATA_BAND_BYTE, u8::from(TncDataBand::A)),
+                ),
+                (GATEWAY_MODE_PAGE, page_with(GATEWAY_MODE_BYTE, 1)),
+            ],
+        )?;
+        queue_write(
+            &mut mock,
+            GATEWAY_MODE_PAGE,
+            &page_with(GATEWAY_MODE_BYTE, 0),
+        )?;
         mock.expect(&[programming::EXIT], &[programming::ACK]);
         let mut radio = Radio::new(mock);
 
         let result = radio
-            .disable_dv_gateway_for_kiss_interface_detached_unverified(PcOutputInterface::Bluetooth)
+            .disable_dv_gateway_for_kiss_interface_detached(PcOutputInterface::Bluetooth)
             .await?;
 
         assert_eq!(
@@ -1036,87 +1109,87 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn qualified_setter_skips_writes_when_both_bytes_match() -> TestResult {
+    #[tokio::test(start_paused = true)]
+    async fn menu_650_is_switched_off_or_was_off_already() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"FV\r", b"FV 1.03\r");
-        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
-        let interface = [0_u8; programming::PAGE_SIZE];
-        let interface_read =
-            programming::build_read_command(programming::McpPage::new(GATEWAY_INTERFACE_PAGE)?);
-        mock.expect(
-            &interface_read,
-            build_w_response(GATEWAY_INTERFACE_PAGE, &interface),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let mut mode = [0_u8; programming::PAGE_SIZE];
-        mode[GATEWAY_MODE_BYTE] = 1;
-        let mode_read =
-            programming::build_read_command(programming::McpPage::new(GATEWAY_MODE_PAGE)?);
-        mock.expect(&mode_read, build_w_response(GATEWAY_MODE_PAGE, &mode));
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        // Nothing changed, so this must connect again.
+        queue_reads(
+            &mut mock,
+            &[(GATEWAY_MODE_PAGE, page_with(GATEWAY_MODE_BYTE, 1))],
+        )?;
+        queue_write(
+            &mut mock,
+            GATEWAY_MODE_PAGE,
+            &page_with(GATEWAY_MODE_BYTE, 0),
+        )?;
         mock.expect(&[programming::EXIT], &[programming::ACK]);
-        mock.expect_reopen(Ok(()));
-        mock.expect(b"ID\r", b"ID TH-D75\r");
         let mut radio = Radio::new(mock);
+        assert_eq!(
+            radio.disable_dv_gateway_detached().await?,
+            DetachedMcpPageUpdate::ChangedRadioRebooting
+        );
+        radio.transport.assert_complete();
 
-        let update = radio
-            .set_reflector_terminal_mode_detached(PcOutputInterface::Usb)
-            .await?;
-        assert!(
-            matches!(update, DetachedMcpPageUpdate::UnchangedCatReady),
-            "a matching byte must skip the write: {update:?}"
+        let mut mock = MockTransport::new();
+        queue_reads(
+            &mut mock,
+            &[(GATEWAY_MODE_PAGE, page_with(GATEWAY_MODE_BYTE, 0))],
+        )?;
+        queue_end_with_cat(&mut mock);
+        let mut radio = Radio::new(mock);
+        assert_eq!(
+            radio.disable_dv_gateway_detached().await?,
+            DetachedMcpPageUpdate::UnchangedCatReady
         );
         radio.transport.assert_complete();
         Ok(())
     }
 
-    #[tokio::test]
-    async fn qualified_setter_corrects_route_when_mode_is_already_enabled() -> TestResult {
+    #[tokio::test(start_paused = true)]
+    async fn menus_that_fit_already_are_not_written() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"FV\r", b"FV 1.03\r");
-        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
-
-        let interface_original = [0_u8; programming::PAGE_SIZE];
-        let mut interface_modified = interface_original;
-        interface_modified[GATEWAY_INTERFACE_BYTE] = u8::from(PcOutputInterface::Bluetooth);
-        let mut mode = [0_u8; programming::PAGE_SIZE];
-        mode[GATEWAY_MODE_BYTE] = 1;
-        let interface_read =
-            programming::build_read_command(programming::McpPage::new(GATEWAY_INTERFACE_PAGE)?);
-        mock.expect(
-            &interface_read,
-            build_w_response(GATEWAY_INTERFACE_PAGE, &interface_original),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        let mode_read =
-            programming::build_read_command(programming::McpPage::new(GATEWAY_MODE_PAGE)?);
-        mock.expect(&mode_read, build_w_response(GATEWAY_MODE_PAGE, &mode));
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-
-        let interface_write = programming::build_write_command(
-            WritableMcpPage::new(GATEWAY_INTERFACE_PAGE)?,
-            &interface_modified,
-        );
-        mock.expect(&interface_write, &[programming::ACK]);
-        mock.expect(
-            &interface_read,
-            build_w_response(GATEWAY_INTERFACE_PAGE, &interface_modified),
-        );
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        mock.expect(&[programming::EXIT], &[programming::ACK]);
-
+        queue_reads(
+            &mut mock,
+            &[
+                (GATEWAY_INTERFACE_PAGE, page_with(GATEWAY_INTERFACE_BYTE, 0)),
+                (GATEWAY_MODE_PAGE, page_with(GATEWAY_MODE_BYTE, 1)),
+            ],
+        )?;
+        queue_end_with_cat(&mut mock);
         let mut radio = Radio::new(mock);
+
+        let update = radio
+            .set_reflector_terminal_mode_detached(PcOutputInterface::Usb)
+            .await?;
+        assert_eq!(update, DetachedMcpPageUpdate::UnchangedCatReady);
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_interface_changes_although_the_mode_is_on_already() -> TestResult {
+        let mut mock = MockTransport::new();
+        queue_reads(
+            &mut mock,
+            &[
+                (GATEWAY_INTERFACE_PAGE, page_with(GATEWAY_INTERFACE_BYTE, 0)),
+                (GATEWAY_MODE_PAGE, page_with(GATEWAY_MODE_BYTE, 1)),
+            ],
+        )?;
+        queue_write(
+            &mut mock,
+            GATEWAY_INTERFACE_PAGE,
+            &page_with(
+                GATEWAY_INTERFACE_BYTE,
+                u8::from(PcOutputInterface::Bluetooth),
+            ),
+        )?;
+        mock.expect(&[programming::EXIT], &[programming::ACK]);
+        let mut radio = Radio::new(mock);
+
         let update = radio
             .set_reflector_terminal_mode_detached(PcOutputInterface::Bluetooth)
             .await?;
-        assert!(
-            matches!(update, DetachedMcpPageUpdate::ChangedRadioRebooting),
-            "a route-only correction must use the detached reboot path: {update:?}"
-        );
+        assert_eq!(update, DetachedMcpPageUpdate::ChangedRadioRebooting);
         radio.transport.assert_complete();
         Ok(())
     }

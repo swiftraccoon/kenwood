@@ -53,17 +53,17 @@ pub enum PairingDisplay {
 #[derive(Debug, thiserror::Error)]
 pub enum PairingError {
     /// This link runs over Bluetooth. Use USB.
-    #[error("Use USB control to request Menu 934")]
+    #[error("this connection uses Bluetooth; connect over USB to open Menu 934")]
     BluetoothControlActive,
     /// The radio does not show the top level of the English menu, or its screen
     /// changes.
-    #[error("Show the English top-level Menu and keep the screen steady")]
+    #[error("the radio must show the top level of its English menu, and keep showing it")]
     MenuRequired,
     /// The screen changed before the first digit. Nothing was entered.
-    #[error("The Menu changed before input. Check the radio")]
+    #[error("the screen changed before the first digit of 934, so nothing was entered")]
     ContextChanged,
     /// The radio got the number 934 but shows no countdown. Look at the radio.
-    #[error("Menu 934 was sent. Check the radio before any further input")]
+    #[error("934 was entered, but the radio shows no countdown; look at the radio")]
     CountdownUnverified,
     /// The screen could not be captured.
     #[error(transparent)]

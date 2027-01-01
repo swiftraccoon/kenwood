@@ -1288,10 +1288,10 @@ mod tests {
     #[test]
     fn serialize_set_tnc_mode() {
         let bytes = serialize(&Command::SetTncMode {
-            mode: TncMode::Mmdvm,
+            mode: TncMode::Kiss,
             data_band: TncDataBand::A,
         });
-        assert_eq!(bytes, b"TN 3,0\r");
+        assert_eq!(bytes, b"TN 2,0\r");
     }
 
     #[test]

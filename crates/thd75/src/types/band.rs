@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::error::ValidationError;
+use crate::types::OperatingMode;
 
 /// One of the two receivers, which the display shows as an upper and a lower
 /// line.
@@ -56,6 +57,23 @@ impl Band {
 
     /// Both bands.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::A, Self::B];
+
+    /// The modes of this band, in the order of their stored numbers.
+    ///
+    /// The radio does not take each of them in every state: see
+    /// [`Radio::set_operating_mode`](crate::Radio::set_operating_mode).
+    #[must_use]
+    pub const fn operating_modes(self) -> &'static [OperatingMode] {
+        match self {
+            Self::A => &[
+                OperatingMode::Fm,
+                OperatingMode::Dv,
+                OperatingMode::Nfm,
+                OperatingMode::Dr,
+            ],
+            Self::B => &OperatingMode::ALL,
+        }
+    }
 }
 
 impl fmt::Display for Band {
@@ -103,6 +121,16 @@ mod tests {
                 "Band({wire_value}) should be valid"
             );
         }
+    }
+
+    #[test]
+    fn band_a_has_fm_and_dstar_and_band_b_every_mode() {
+        let names = |band: Band| {
+            let modes = band.operating_modes().iter();
+            modes.map(|mode| mode.name()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(Band::A), ["FM", "DV", "NFM", "DR"], "Band A");
+        assert_eq!(Band::B.operating_modes(), OperatingMode::ALL, "Band B");
     }
 
     #[test]

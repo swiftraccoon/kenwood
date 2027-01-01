@@ -5,45 +5,6 @@ use kenwood_transport::Transport;
 
 use super::{CatState, LinkState, McpPhase, Radio};
 
-/// A radio that has just left MMDVM mode.
-///
-/// Bytes of that protocol can still arrive, so it takes no CAT commands yet.
-/// [`restore`](Self::restore) checks the connection and returns the [`Radio`].
-#[cfg(feature = "dstar")]
-#[must_use = "restore the CAT stream (or take the radio explicitly unproven) before further use"]
-#[derive(Debug)]
-pub struct DesyncedRadio<T: Transport>(Radio<T>);
-
-#[cfg(feature = "dstar")]
-impl<T: Transport> DesyncedRadio<T> {
-    /// Wraps the radio that an MMDVM session returns.
-    pub(crate) const fn new(radio: Radio<T>) -> Self {
-        Self(radio)
-    }
-
-    /// Makes the radio answer CAT commands, see
-    /// [`Radio::restore_cat_after_mode_exit`].
-    ///
-    /// # Errors
-    ///
-    /// Returns this value with the error, so that you can try again.
-    pub async fn restore(mut self) -> Result<Radio<T>, Box<(Self, Error)>> {
-        match self.0.restore_cat_after_mode_exit().await {
-            Ok(()) => Ok(self.0),
-            Err(error) => Err(Box::new((self, error))),
-        }
-    }
-
-    /// Returns the radio without a check.
-    ///
-    /// It refuses CAT commands until [`Radio::recover_cat`] or [`Radio::reconnect`]
-    /// succeeds.
-    #[must_use]
-    pub fn into_radio_unproven(self) -> Radio<T> {
-        self.0
-    }
-}
-
 impl<T: Transport> Radio<T> {
     /// Makes the radio accept CAT commands again, whatever has blocked them.
     ///
@@ -51,7 +12,7 @@ impl<T: Transport> Radio<T> {
     /// | --- | --- |
     /// | a programming session | [`recover_from_interrupted_mcp`](Self::recover_from_interrupted_mcp) |
     /// | a memory read or an identity check | [`reconnect`](Self::reconnect) |
-    /// | any other command, or a KISS or MMDVM session | [`restore_cat_after_mode_exit`](Self::restore_cat_after_mode_exit) |
+    /// | any other command, KISS mode, or Reflector Terminal mode | [`restore_cat_after_mode_exit`](Self::restore_cat_after_mode_exit) |
     ///
     /// If nothing is blocked, this does nothing.
     ///
@@ -61,7 +22,7 @@ impl<T: Transport> Radio<T> {
     /// [`cat_recovery_required`](Self::cat_recovery_required) tells whether CAT
     /// commands are still blocked.
     pub async fn recover_cat(&mut self) -> Result<(), Error> {
-        if self.mcp_phase != McpPhase::Inactive || self.mcp_pending_exit_error.is_some() {
+        if self.is_mcp_unfinished() {
             self.recover_from_interrupted_mcp().await?;
         }
 
@@ -77,8 +38,8 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Makes the radio answer CAT commands after a KISS or MMDVM session, or after
-    /// a command without a complete reply.
+    /// Makes the radio answer CAT commands after KISS mode, after Menu 650 was set
+    /// to `Off`, or after a command without a complete reply.
     ///
     /// First this checks `ID`, and only if that fails it ends KISS mode, as
     /// [`connect_with_tnc_exit`](Self::connect_with_tnc_exit) does. A radio that
@@ -92,25 +53,17 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// - [`Error::CatRestorationFailed`]: the radio did not answer before and after
-    ///   the connection was opened again. It holds both errors.
+    /// - [`Error::OtherModel`]: the radio is no TH-D75.
     /// - [`Error::RadioIdentityMismatch`]: another radio answered.
-    /// - [`Error::McpInterrupted`] or [`Error::MemoryReadStreamPoisoned`]: a
+    /// - [`Error::CatRestorationFailed`]: the radio did not answer, and the new
+    ///   connection failed too. It holds both errors. If another radio answered on
+    ///   the new connection, one of the two above is its `reconnect`.
+    /// - [`Error::McpInterrupted`] or [`Error::MemoryReadUnfinished`]: a
     ///   programming session or a memory read was not completed. Use
     ///   [`recover_cat`](Self::recover_cat).
     pub async fn restore_cat_after_mode_exit(&mut self) -> Result<(), Error> {
-        if self.mcp_phase != McpPhase::Inactive {
-            return Err(Error::McpInterrupted);
-        }
-        self.require_unpoisoned_gm_stream()?;
-
-        // Set before the first `await`, so that CAT stays blocked if this fails or is
-        // cancelled.
-        self.cat_state = CatState::RecoveryRequired;
-        self.desynced = true;
-        self.live_gps.clear();
-        self.codec.clear();
-        let _previous = self.link_state_tx.send_replace(LinkState::Down);
+        self.require_completed_sessions()?;
+        self.block_commands();
 
         match self.prove_cat_or_recover_packet_mode().await {
             Ok(()) => {
@@ -118,6 +71,8 @@ impl<T: Transport> Radio<T> {
                 self.finish_cat_recovery();
                 Ok(())
             }
+            // It would answer the same on a new connection.
+            Err(error @ Error::OtherModel { .. }) => Err(error),
             Err(error) => self.reopen_and_restore_cat(error).await,
         }
     }
@@ -155,8 +110,38 @@ impl<T: Transport> Radio<T> {
 
     pub(super) async fn prove_isolated_cat_identity(&mut self) -> Result<(), Error> {
         self.require_strict_quiet().await?;
-        self.strict_expect(b"ID\r", b"ID TH-D75\r").await?;
+        self.require_model().await?;
         self.require_strict_quiet().await
+    }
+
+    /// Refuses to go on while a programming session or a memory read is not
+    /// completed.
+    pub(super) const fn require_completed_sessions(&self) -> Result<(), Error> {
+        if self.is_mcp_unfinished() {
+            Err(Error::McpInterrupted)
+        } else if self.gm_poisoned {
+            Err(Error::MemoryReadUnfinished)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Returns whether a programming session was not completed, or has an error
+    /// that no caller has got yet.
+    const fn is_mcp_unfinished(&self) -> bool {
+        !matches!(self.mcp_phase, McpPhase::Inactive) || self.mcp_pending_exit_error.is_some()
+    }
+
+    /// Blocks CAT commands until the radio has answered.
+    ///
+    /// Call this before the first `await` of a check, so that they stay blocked if
+    /// it fails or is cancelled.
+    pub(super) fn block_commands(&mut self) {
+        self.cat_state = CatState::RecoveryRequired;
+        self.desynced = true;
+        self.live_gps.clear();
+        self.codec.clear();
+        let _previous = self.link_state_tx.send_replace(LinkState::Down);
     }
 
     pub(super) fn finish_cat_recovery(&mut self) {
@@ -253,28 +238,25 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "dstar")]
     #[tokio::test(start_paused = true)]
-    async fn a_radio_after_another_mode_comes_back_or_can_be_tried_again() -> TestResult {
+    async fn a_failed_recovery_can_be_tried_again() -> TestResult {
         let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID OTHER\r");
+        transport.expect(b"ID\r", b"N\r");
         expect_end_of_kiss_mode(&mut transport);
-        transport.expect(b"ID\r", b"ID OTHER\r");
+        transport.expect(b"ID\r", b"N\r");
         transport.expect_reopen(Err(TransportError::NotFound));
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.pend_when_empty();
         let mut radio = Radio::new(transport);
         radio.cat_state = CatState::RecoveryRequired;
 
-        let Err(failure) = DesyncedRadio::new(radio).restore().await else {
-            return Err("a radio with another identity was returned".into());
-        };
-        let (radio, error) = *failure;
+        let first = radio.recover_cat().await;
         assert!(
-            matches!(error, Error::CatRestorationFailed { .. }),
-            "{error:?}"
+            matches!(first, Err(Error::CatRestorationFailed { .. })),
+            "{first:?}"
         );
-        let radio = radio.restore().await.map_err(|failure| failure.1)?;
+        assert!(radio.cat_recovery_required(), "no commands yet");
+        radio.recover_cat().await?;
         assert!(!radio.cat_recovery_required(), "it takes commands");
         radio.transport.assert_complete();
         Ok(())
@@ -283,9 +265,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reopens_once_when_the_in_place_identity_is_invalid() -> TestResult {
         let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID OTHER\r");
+        transport.expect(b"ID\r", b"N\r");
         expect_end_of_kiss_mode(&mut transport);
-        transport.expect(b"ID\r", b"ID OTHER\r");
+        transport.expect(b"ID\r", b"N\r");
         transport.expect_reopen(Ok(()));
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.pend_when_empty();
@@ -306,9 +288,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn retains_both_failures_when_reopening_cannot_restore_cat() -> TestResult {
         let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID OTHER\r");
+        transport.expect(b"ID\r", b"N\r");
         expect_end_of_kiss_mode(&mut transport);
-        transport.expect(b"ID\r", b"ID OTHER\r");
+        transport.expect(b"ID\r", b"N\r");
         transport.expect_reopen(Err(TransportError::ReopenUnsupported));
         transport.pend_when_empty();
         let mut radio = Radio::new(transport);
@@ -343,9 +325,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn another_model_ends_the_recovery_at_once() {
+        let mut transport = MockTransport::new();
+        transport.expect(b"ID\r", b"ID TM-D750\r");
+        transport.pend_when_empty();
+        let mut radio = Radio::new(transport);
+        radio.cat_state = CatState::RecoveryRequired;
+
+        let result = radio.recover_cat().await;
+
+        assert!(
+            matches!(&result, Err(Error::OtherModel { model }) if model == "TM-D750"),
+            "{result:?}"
+        );
+        assert_eq!(
+            radio.transport.writes(),
+            [b"ID\r".to_vec()],
+            "KISS mode is not ended, and the connection is not opened again"
+        );
+        assert!(radio.cat_recovery_required(), "commands stay blocked");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cancellation_keeps_ordinary_cat_blocked() -> TestResult {
         let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID OTHER\r");
+        transport.expect(b"ID\r", b"N\r");
         expect_end_of_kiss_mode(&mut transport);
         transport.expect_partial_then_hang(b"ID\r", b"ID TH-");
         transport.pend_when_empty();
@@ -385,7 +389,7 @@ mod tests {
         );
         transport.expect(b"ID\r", b"");
         expect_end_of_kiss_mode(&mut transport);
-        transport.expect(b"ID\r", b"ID OTHER\r");
+        transport.expect(b"ID\r", b"N\r");
         transport.expect_reopen(Ok(()));
         transport.expect(b"ID\r", b"N\r");
         expect_silence_after_kiss_mode(&mut transport);

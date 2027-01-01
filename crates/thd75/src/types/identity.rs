@@ -420,10 +420,12 @@ mod tests {
         assert_eq!(RadioModel::try_from("TH-D75")?, RadioModel::ThD75);
         assert_eq!(RadioModel::ThD75.to_string(), "TH-D75");
 
-        for rejected in ["", "TH-D74", "TH-D75 ", "th-d75"] {
-            assert!(
-                RadioModel::try_from(rejected).is_err(),
-                "accepted non-TH-D75 identity {rejected:?}"
+        for other in ["", "TH-D74", "TH-D75 ", "th-d75"] {
+            let result = RadioModel::try_from(other).map_err(|error| error.to_string());
+            assert_eq!(
+                result,
+                Err(format!("the radio is a {other:?}, not a TH-D75")),
+                "{other:?} is another model"
             );
         }
         Ok(())
@@ -442,10 +444,31 @@ mod tests {
 
     #[test]
     fn firmware_identity_rejects_malformed_wire_values() {
-        for rejected in ["", "123456789", " 1.03", "1.03 ", "1\n03", "1.0é"] {
-            assert!(
-                FirmwareIdentity::new(rejected).is_err(),
-                "accepted malformed firmware identity {rejected:?}"
+        for (version, fault) in [
+            ("", "is 0 bytes long (must be 1-8)"),
+            ("123456789", "is 9 bytes long (must be 1-8)"),
+            (
+                " 1.03",
+                "has 0x20 at offset 0 (must be printable ASCII without a space)",
+            ),
+            (
+                "1.03 ",
+                "has 0x20 at offset 4 (must be printable ASCII without a space)",
+            ),
+            (
+                "1\n03",
+                "has 0x0A at offset 1 (must be printable ASCII without a space)",
+            ),
+            (
+                "1.0é",
+                "has 0xC3 at offset 3 (must be printable ASCII without a space)",
+            ),
+        ] {
+            let result = FirmwareIdentity::new(version).map_err(|error| error.to_string());
+            assert_eq!(
+                result,
+                Err(format!("the firmware version {fault}")),
+                "{version:?} is refused"
             );
         }
     }

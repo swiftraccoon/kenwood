@@ -8,12 +8,17 @@
 //! | Squelch, volume, filter, VOX, battery, TNC and other values of CAT commands | [`radio_params`] |
 //! | Menus for display, sound, keys, units and interfaces | [`settings`] |
 //! | Clock and identity of the radio | [`system`], [`identity`] |
-//! | APRS | [`aprs`], [`aprs_icon`] |
+//! | APRS | [`aprs`] |
 //! | D-STAR | [`dstar`] |
 //! | GPS receiver, saved positions, track log | [`gps`] |
-//! | CW, DTMF, `EchoLink`, broadcast FM | [`cw`], [`dtmf`], [`echolink`], [`fm`] |
+//! | CW, DTMF and `EchoLink`, broadcast FM | [`cw`], [`dtmf`], [`fm`] |
 //! | Voice messages, weather alert, remote control | [`voice`], [`weather`], [`wireless`] |
 //! | What Bluetooth offers | [`bluetooth`] |
+//!
+//! The tables at the top of the modules list the settings of the menus with
+//! their names, such as `aprs.MyCallsign`.
+//! [`memory::schema`](crate::memory::schema) reads and changes a setting by its
+//! name, also one that has no type here.
 //!
 //! # How the types work
 //!
@@ -37,47 +42,31 @@
 //! Menu numbers are those of the radio, 100 to 999.
 
 pub use aprs::{
-    AltnetAddress, AprsCallsign, AprsLock, AprsNetwork, AprsNetworkType, AprsSettings,
-    AutoReplyCallsignPrefix, AutoReplyDelay, AutoReplySettings, AutoReplyTarget, BeaconControl,
-    BeaconInterval, BulletinGroupCode, BulletinGroupCodes, DcdSense, DigipeaterFunction,
-    DisplayArea, FloodAlias, InterruptTime, MessageGroupCode, MessageGroupCodes, NavitraGroupCode,
-    NavitraGroupMode, NavitraMessage, NavitraMessageSlot, NavitraSettings, NewNPacketPath,
-    NotificationSettings, Others1PacketPath, Others2PacketPath, Others3PacketPath, PacketFilter,
-    PacketFilterDistance, PacketFilterFlags, PacketFilterPositionLimit, PacketPath,
-    PacketPathAbbreviation, PacketPathHops, PositionAmbiguity, PositionComment, QsyDistance,
-    QsyLimitDistance, QsySettings, RegionPacketPath, RelayPacketPath, ReplyMessage, RxBeep,
-    StatusTextSlot, StoredAprsMessage, StoredDigipeaterSettings, StoredFastRateSeconds,
+    AprsCallsign, BeaconControl, BeaconInterval, DcdSense, NewNPacketPath, Others1PacketPath,
+    Others2PacketPath, Others3PacketPath, PacketPath, PacketPathAbbreviation, PacketPathHops,
+    PositionAmbiguity, RegionPacketPath, RelayPacketPath, StatusTextSlot, StoredFastRateSeconds,
     StoredHighSpeed, StoredLowSpeed, StoredSlowRateMinutes, StoredSmartBeaconingSettings,
     StoredStatusText, StoredTurnAngleDegrees, StoredTurnSlope, StoredTurnTimeSeconds, TncDataBand,
-    TraceAlias, TxDelay, UiCheckSeconds, UiDigiAlias, UiFloodSubstitution, UserPhrase,
-    VoiceAlertMode, VoiceAlertSettings, WaypointFormat, WaypointNameLength, WaypointOutput,
-    WaypointSettings,
+    TxDelay, WaypointFormat, WaypointNameLength, WaypointOutput, WaypointSettings,
 };
-pub use aprs_icon::{AprsIcon, AprsSymbolCode, AprsSymbolTable};
 pub use band::Band;
 pub use channel::{
     CatChannelRecord, CatMemoryChannelRecord, ChannelByte0eBits3To2, ChannelCodeUnidentifiedBits,
     ChannelTransmitValue, CrossToneField, CrossToneType, CurrentMemorySelector, FineStep,
     MemoryChannelAddress, MemoryChannelBand, MemoryGroup, StoredChannel, StoredChannelData,
-    StoredChannelFlag, StoredChannelSlot,
+    StoredChannelFlag,
 };
 pub use channel_display_name::{ChannelDisplayName, RegularChannel};
-pub use cw::{CwDelay, CwPitch, CwSettings};
+pub use cw::CwPitch;
 pub use dstar::{
-    DigitalSquelch, DigitalSquelchCode, DigitalSquelchType, DstarCallsign, DstarCallsignEntry,
-    DstarGpsAutoTxInterval, DstarGpsDataTxSentence, DstarGpsDataTxSentences,
-    DstarGpsDataTxSettings, DstarMemo, DstarMessage, EmrVolume,
+    DigitalSquelchCode, DigitalSquelchType, DstarCallsign, DstarCallsignEntry, DstarMemo, EmrVolume,
 };
-pub use dtmf::{
-    DtmfDigits, DtmfMemory, DtmfName, DtmfPause, DtmfSettings, DtmfSlot, is_valid_dtmf,
-};
-pub use echolink::{EchoLinkCode, EchoLinkMemory, EchoLinkName, EchoLinkSlot};
-pub use fm::{FM_RADIO_CHANNEL_COUNT, FM_RADIO_MAX, FM_RADIO_MIN, FmRadioChannel, FmRadioMode};
+pub use dtmf::DtmfPause;
 pub use frequency::Frequency;
 pub use gps::{
-    CoordinateFormat, GpsBatterySaver, GpsSettings, GridSquareFormat, MyPosition, NmeaSentence,
-    NmeaSentences, PositionAltitudeMeters, PositionName, TrackDistanceHundredths,
-    TrackIntervalSeconds, TrackLogSettings, TrackRecordMethod,
+    CoordinateFormat, GpsBatterySaver, GpsSettings, GridSquareFormat, NmeaSentence, NmeaSentences,
+    PositionAltitudeMeters, PositionName, TrackDistanceHundredths, TrackIntervalSeconds,
+    TrackLogSettings, TrackRecordMethod,
 };
 pub use identity::{
     FirmwareIdentity, HardwareVariant, ModelCode, RadioModel, RadioRegion, RadioType,
@@ -90,27 +79,19 @@ pub use radio_params::{
     MemoryReadTarget, MyPositionSelection, PacketDataRate, ReadLen, SMeterReading, SquelchLevel,
     TncControlMode, TncMode, TncState, TuningMode, UsbAudioOutput, VoxDelay, VoxGain,
 };
-pub use repeater::{RepeaterSettings, ToneBurstHold};
-pub use scan::{ScanResumeMethod, ScanType, VisualRange, VisualScanRange};
+pub use scan::ScanResumeMethod;
 pub use settings::{
-    AltitudeRainUnit, AmHighCut, AudioBalance, AudioSettings, AutoMuteReturnDelay, AutoPowerOff,
-    BackgroundColor, BacklightControl, BacklightTimer, BatterySaverInterval, BeatShift,
-    CallsignReadout, CursorShift, CwFilterWidth, DisplaySettings, DisplayUnits, DtmfToneDuration,
-    FrontPanelPfFunction, InformationBacklight, KeyLockSelection, Language, LcdBrightness,
-    LedControl, LinkedVolumeLevel, MeterType, MicSensitivity, MicrophonePfFunction, OffMenuPfCode,
-    PcOutputInterface, PowerOnMessage, RepeaterCallKey, RxEqLevel, RxEqualizer, ScanRestartDelay,
-    SingleBandDisplay, SpeedDistanceUnit, SsbHighCut, StoredFrontPanelPfAssignment, StoredTimeZone,
-    SystemSettings, TemperatureUnit, TransmitTimeout, TxEqLevel, TxEqualizer, UsbAudioOutputLevel,
-    UsbFunction, VoiceAnnounceMode, VoiceGuideSpeed,
+    AltitudeRainUnit, AmHighCut, AutoMuteReturnDelay, AutoPowerOff, BacklightControl,
+    BacklightTimer, BatterySaverInterval, BeatShift, CwFilterWidth, DisplayUnits, DtmfToneDuration,
+    FrontPanelPfFunction, Language, LinkedVolumeLevel, MicSensitivity, OffMenuPfCode,
+    PcOutputInterface, PowerOnMessage, RepeaterCallKey, ScanRestartDelay, SpeedDistanceUnit,
+    SsbHighCut, StoredFrontPanelPfAssignment, TemperatureUnit, TransmitTimeout, VoiceAnnounceMode,
+    VoiceGuideSpeed,
 };
 pub use system::{RADIO_CLOCK_UNAVAILABLE_WIRE, RadioClock, RadioDateTime};
 pub use tone::{CtcssCode, DcsCode, ToneCode, ToneMode};
-pub use voice::{RepeatInterval, VoiceChannel, VoiceMessage, VoiceMessageName};
-pub use weather::{WeatherAutoScan, WeatherSettings};
-pub use wireless::RemoteControlCode;
 
 pub mod aprs;
-pub mod aprs_icon;
 pub mod band;
 pub mod bluetooth;
 pub mod channel;
@@ -118,7 +99,6 @@ pub mod channel_display_name;
 pub mod cw;
 pub mod dstar;
 pub mod dtmf;
-pub mod echolink;
 pub mod fm;
 pub mod frequency;
 pub mod gps;
@@ -133,3 +113,122 @@ pub mod tone;
 pub mod voice;
 pub mod weather;
 pub mod wireless;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use crate::memory::{MCP_D75_MENU_FIELDS, MenuField, MenuNumber, menu_field};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The files of these modules with their text.
+    fn modules() -> std::io::Result<Vec<(PathBuf, String)>> {
+        std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/types"))?
+            .map(|file| {
+                let path = file?.path();
+                let text = std::fs::read_to_string(&path)?;
+                Ok((path, text))
+            })
+            .collect()
+    }
+
+    /// The settings that comments name in backticks. After `List[0].Name`, a
+    /// `[4]` stands for `List[4].Name`.
+    fn settings_in(comments: &str) -> Vec<String> {
+        let mut settings: Vec<String> = Vec::new();
+        let words = comments
+            .lines()
+            .filter(|line| line.trim_start().starts_with("//"))
+            .flat_map(|line| line.split('`').skip(1).step_by(2));
+        for word in words {
+            if ["aprs.", "dv.", "gps.", "radio."]
+                .iter()
+                .any(|menu| word.starts_with(menu))
+            {
+                settings.push(word.to_owned());
+            } else if word.starts_with('[')
+                && word.ends_with(']')
+                && let Some(first) = settings.last()
+            {
+                let last = first.replace("[0]", word);
+                settings.push(last);
+            }
+        }
+        settings
+    }
+
+    /// The first cell of a table row about menus, such as `105`, `91A`,
+    /// `940, 941` or `410, 412-414`.
+    fn menu_cell(line: &str) -> Option<&str> {
+        let (cell, _rest) = line.strip_prefix("//! | ")?.split_once(" |")?;
+        cell.split([',', '-'])
+            .map(str::trim)
+            .all(|menu| menu.len() == 3 && menu.starts_with(|c: char| c.is_ascii_digit()))
+            .then_some(cell)
+    }
+
+    /// Whether such a cell names this menu.
+    fn names_menu(cell: &str, menu: &str) -> bool {
+        cell.split(", ").any(|part| {
+            let (first, last) = part.split_once('-').unwrap_or((part, part));
+            (first..=last).contains(&menu)
+        })
+    }
+
+    #[test]
+    fn a_setting_stands_beside_its_menu() -> TestResult {
+        let mut wrong = Vec::new();
+        for (_path, text) in modules()? {
+            for (cell, line) in text
+                .lines()
+                .filter_map(|line| Some((menu_cell(line)?, line)))
+            {
+                for name in settings_in(line) {
+                    let field = menu_field(&name).ok_or("no such setting")?;
+                    let menu = field.menu_number().ok_or("in no menu")?;
+                    if !names_menu(cell, menu.as_str()) {
+                        wrong.push(format!("{name} is in Menu {menu}, not {cell}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_tables_have_every_menu_that_holds_a_setting() -> TestResult {
+        let modules = modules()?;
+        let cells: Vec<_> = modules
+            .iter()
+            .flat_map(|(_path, text)| text.lines().filter_map(menu_cell))
+            .collect();
+        let missing: BTreeSet<_> = MCP_D75_MENU_FIELDS
+            .iter()
+            .filter_map(MenuField::menu_number)
+            .filter(|menu| !cells.iter().any(|cell| names_menu(cell, menu.as_str())))
+            .map(MenuNumber::as_str)
+            .collect();
+        assert!(missing.is_empty(), "no table has {missing:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn every_setting_that_the_tables_name_exists() -> TestResult {
+        let mut found = 0;
+        for (path, text) in modules()? {
+            for name in settings_in(&text) {
+                assert!(
+                    menu_field(&name).is_some(),
+                    "{} names the setting {name}, which does not exist",
+                    path.display()
+                );
+                found += 1;
+            }
+        }
+        assert!(found > 200, "only {found} names of settings were found");
+        Ok(())
+    }
+}

@@ -30,8 +30,8 @@
 //! # }
 //! ```
 //!
-//! [`Radio::apply_menu_patches_via_mcp`](crate::Radio::apply_menu_patches_via_mcp)
-//! makes the same change in a connected radio, and
+//! [`Radio::apply_menu_patches`](crate::Radio::apply_menu_patches) makes the
+//! same change in a connected radio, and
 //! [`Radio::read_menu_snapshot`](crate::Radio::read_menu_snapshot) reads
 //! settings from it. [`MenuRestore`](super::backup::MenuRestore) takes the
 //! values from a backup.
@@ -244,7 +244,7 @@ impl FieldDescriptor {
 #[non_exhaustive]
 pub enum SchemaError {
     /// The value does not fit the format of the setting.
-    #[error("field {field}: {source}")]
+    #[error("setting {field}: {source}")]
     Codec {
         /// Name of the setting.
         field: &'static str,
@@ -256,7 +256,7 @@ pub enum SchemaError {
     #[error(transparent)]
     Patch(#[from] PatchError),
     /// The menu does not offer the value.
-    #[error("field {field}: {source}")]
+    #[error("setting {field}: {source}")]
     Choice {
         /// Name of the setting.
         field: &'static str,
@@ -265,8 +265,8 @@ pub enum SchemaError {
     },
     /// The list has a setting of this name with another address or format.
     #[error(
-        "field {field} descriptor does not match the generated catalog \
-         (offset 0x{offset:X}, expected 0x{expected_offset:X})"
+        "the setting {field} is not as in the menu list (its address is 0x{offset:X}, in the \
+         list 0x{expected_offset:X})"
     )]
     CatalogDescriptorMismatch {
         /// Name of the setting.
@@ -277,7 +277,10 @@ pub enum SchemaError {
         expected_offset: usize,
     },
     /// The setting ends outside of the image or of the memory of the radio.
-    #[error("field {field} range 0x{offset:X}..+{len} exceeds image length {image_len}")]
+    #[error(
+        "the setting {field} has {len} bytes at 0x{offset:X}, which are not in an image of \
+         {image_len} bytes"
+    )]
     OutOfBounds {
         /// Name of the setting.
         field: &'static str,
@@ -290,7 +293,7 @@ pub enum SchemaError {
     },
     /// The [`MenuFieldSnapshot`](crate::radio::menu::MenuFieldSnapshot) lacks a
     /// page of the setting.
-    #[error("field {field} requires MCP page 0x{page:04X}, which was not fetched")]
+    #[error("the setting {field} is in memory page 0x{page:04X}, which was not read")]
     SnapshotPageMissing {
         /// Name of the setting.
         field: &'static str,
@@ -298,7 +301,7 @@ pub enum SchemaError {
         page: McpPage,
     },
     /// The address is above all pages.
-    #[error("field {field} offset 0x{offset:X} exceeds MCP addressing")]
+    #[error("the setting {field} has the address 0x{offset:X}, which is above all memory pages")]
     OffsetTooLarge {
         /// Name of the setting.
         field: &'static str,
@@ -307,7 +310,10 @@ pub enum SchemaError {
     },
     /// The setting stands in the factory calibration, which this crate never
     /// writes.
-    #[error("field {field} touches write-protected factory calibration page 0x{page:04X}")]
+    #[error(
+        "the setting {field} is in memory page 0x{page:04X}, which holds the factory calibration \
+         and is never written"
+    )]
     WriteProtected {
         /// Name of the setting.
         field: &'static str,

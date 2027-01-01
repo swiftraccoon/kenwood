@@ -351,20 +351,28 @@ fn page_session(mock: &mut MockTransport, mode: u8, restore: bool) -> TestResult
     Ok(())
 }
 
-fn dv_plan(mock: &mut MockTransport, saved: u8, readback: u8) -> TestResult {
-    let profile = Profile {
-        band: Band::B,
-        start: 223_020_000,
-        receive: StepSize::Hz20000,
-        transmit: StepSize::Hz20000,
-        mode: OperatingMode::Dv,
-    };
-    profile.snapshot(mock, profile.start);
+const DV_223: Profile = Profile {
+    band: Band::B,
+    start: 223_020_000,
+    receive: StepSize::Hz20000,
+    transmit: StepSize::Hz20000,
+    mode: OperatingMode::Dv,
+};
+
+/// All that a jump at 223 MHz reads before its first change.
+fn dv_preparation(mock: &mut MockTransport, hz: u32, saved: u8) -> TestResult {
+    DV_223.snapshot(mock, hz);
     mock.expect(b"ID\r", b"ID TH-D75\r");
     mock.expect(b"FV\r", b"FV 1.03.AZM\r");
     mock.expect(b"BL\r", b"BL 3\r");
     page_session(mock, saved, false)?;
-    profile.snapshot(mock, profile.start);
+    DV_223.snapshot(mock, hz);
+    Ok(())
+}
+
+fn dv_plan(mock: &mut MockTransport, saved: u8, readback: u8) -> TestResult {
+    let profile = DV_223;
+    dv_preparation(mock, profile.start, saved)?;
     if saved == 0 {
         mock.expect(b"MD 1,1\r", b"MD 1,1\r");
         profile.snapshot(mock, profile.start);
@@ -398,6 +406,84 @@ async fn band_b_dv_reselects_only_for_saved_fm_and_refuses_a_stale_page() -> Tes
         radio.transport.0.assert_complete();
         radio.transport.0.assert_reopen_script_complete();
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn if_the_radio_refuses_dv_the_frequency_stays_and_no_journal_is_left() -> TestResult {
+    let target = Frequency::new(223_040_000);
+    for refusal in [b"N\r", b"?\r"] {
+        let mut mock = MockTransport::new();
+        for _attempt in 0..2 {
+            dv_preparation(&mut mock, DV_223.start, 0)?;
+            mock.expect(b"MD 1,1\r", refusal);
+        }
+        let mut radio = Radio::new(Script(mock, PcOutputInterface::Usb));
+        let result = radio.direct_tune_223(target).await;
+        assert!(
+            matches!(result, Err(DirectTuneError::DvRefused { .. })),
+            "{result:?}"
+        );
+        let journal = crate::recovery::test_journal()?;
+        let result = radio.direct_tune_223_journaled(target, &journal).await;
+        assert!(
+            matches!(
+                result,
+                Err(crate::recovery::RecoveryError::DirectTune(
+                    DirectTuneError::DvRefused { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(journal.inspect()?, None, "nothing was changed");
+        assert!(!radio.cat_recovery_required(), "a refusal is an answer");
+        radio.transport.0.assert_complete();
+        radio.transport.0.assert_reopen_script_complete();
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn if_the_radio_refuses_dv_the_way_back_can_be_tried_again() -> TestResult {
+    use crate::recovery::{RecoveryError, RecoveryKind, RecoveryOutcome, test_journal};
+    let journal = test_journal()?;
+    let mut mock = MockTransport::new();
+    dv_plan(&mut mock, 0, 1)?;
+    dv_preparation(&mut mock, 223_040_000, 0)?;
+    mock.expect(b"MD 1,1\r", b"N\r");
+    dv_preparation(&mut mock, 223_040_000, 0)?;
+    mock.expect(b"MD 1,1\r", b"MD 1,1\r");
+    DV_223.snapshot(&mut mock, 223_040_000);
+    mock.expect(b"FQ 1,0223020000\r", b"FQ 1,0223020000\r");
+    DV_223.snapshot(&mut mock, DV_223.start);
+    page_session(&mut mock, 1, true)?;
+    DV_223.snapshot(&mut mock, DV_223.start);
+
+    let mut radio = Radio::new(Script(mock, PcOutputInterface::Usb));
+    let _receipt = radio
+        .direct_tune_223_journaled(Frequency::new(223_040_000), &journal)
+        .await?;
+    let refused = journal.recover(&mut radio).await;
+    assert!(
+        matches!(
+            refused,
+            Err(RecoveryError::DirectTune(DirectTuneError::DvRefused { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        journal.inspect()?,
+        Some(RecoveryKind::DirectTune),
+        "the old frequency is not back"
+    );
+    assert_eq!(
+        journal.recover(&mut radio).await?,
+        RecoveryOutcome::Restored,
+        "the second attempt"
+    );
+    assert_eq!(journal.inspect()?, None, "the old frequency is back");
+    radio.transport.0.assert_complete();
+    radio.transport.0.assert_reopen_script_complete();
     Ok(())
 }
 
@@ -843,22 +929,10 @@ async fn journal_restores_leftover_page_seven_at_original_frequency() -> TestRes
     radio.transport.0.assert_complete();
     radio.transport.0.assert_reopen_script_complete();
 
-    let profile = Profile {
-        band: Band::B,
-        start: 223_020_000,
-        receive: StepSize::Hz20000,
-        transmit: StepSize::Hz20000,
-        mode: OperatingMode::Dv,
-    };
     let mut mock = MockTransport::new();
-    profile.snapshot(&mut mock, profile.start);
-    mock.expect(b"ID\r", b"ID TH-D75\r");
-    mock.expect(b"FV\r", b"FV 1.03.AZM\r");
-    mock.expect(b"BL\r", b"BL 3\r");
-    page_session(&mut mock, 1, false)?;
-    profile.snapshot(&mut mock, profile.start);
+    dv_preparation(&mut mock, DV_223.start, 1)?;
     page_session(&mut mock, 1, true)?;
-    profile.snapshot(&mut mock, profile.start);
+    DV_223.snapshot(&mut mock, DV_223.start);
     let mut radio = Radio::new(Script(mock, PcOutputInterface::Usb));
     assert_eq!(file.recover(&mut radio).await?, RecoveryOutcome::Restored);
     assert_eq!(file.inspect()?, None);

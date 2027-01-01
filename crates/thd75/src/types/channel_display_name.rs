@@ -10,9 +10,8 @@ use crate::error::ValidationError;
 /// The number of a regular memory channel, 0 to 999.
 ///
 /// [`parse_selection`](Self::parse_selection) reads a list such as `20-25,30`.
-/// The scan limits, the priority, weather and call channels are not regular;
-/// [`MemoryChannelAddress`](crate::types::MemoryChannelAddress) has them as
-/// well.
+/// The scan limits and the priority, weather and call channels are not regular
+/// but [special](crate::memory::SpecialChannel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RegularChannel(u16);
 

@@ -1,13 +1,38 @@
 //! D-STAR: callsigns, messages, digital squelch and GPS data.
 //!
-//! | Menu | Setting | Type |
-//! |------|---------|------|
-//! | 610 | up to six own callsigns, each with a memo | [`DstarCallsignEntry`] |
-//! | 611 | five messages, or off | [`DstarMessage`] |
-//! | 615 | volume of emergency calls | [`EmrVolume`] |
-//! | 620, 621 | digital squelch | [`DigitalSquelch`] |
-//! | 630-632 | GPS data in a transmission | [`DstarGpsDataTxSettings`] |
-//! | 650 | Reflector Terminal Mode | [`DvGatewayMode`](crate::types::DvGatewayMode) |
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 610 | up to six own callsigns, each with a memo, [`DstarCallsignEntry`] | command `DC` | |
+//! | 611 | five messages of up to 20 printable ASCII characters | `dv.MyDvMessageList[0].MyDvMessage` to `[4]` | |
+//! | 611 | which of them goes with a transmission: none, or 1 to 5 | `dv.MyDvMessageSelect` | none |
+//! | 612 | Direct Reply | `dv.DirectReplyTxRx` | on |
+//! | 613 | how long the radio waits before it answers a call by itself, 0 to 60 seconds | `dv.AutoReplyTimingTxRx` | 0 |
+//! | 614 | Data TX End Timing, 0 to 2 seconds | `dv.DataTxEndTimingTxRx` | off |
+//! | 615 | volume of emergency calls, [`EmrVolume`] | `dv.EmrVolumeLevelTxRx` | 25 |
+//! | 616 | automatic frequency control of the receiver | `dv.RxAfcTxRx` | off |
+//! | 617 | whether the radio recognizes an FM signal in DV mode | `dv.FmAutoDetOnDvTxRx` | off |
+//! | 618 | which received data a computer gets: all, what the digital squelch lets through, or that of the data mode | `dv.DataFrameOutputTxRx` | all |
+//! | 620, 621 | digital squelch, [`DigitalSquelchType`] and [`DigitalSquelchCode`] | commands `FO`, `ME` | off, 00 |
+//! | 630 | whether a transmission contains GPS data | `dv.GpsInfoInFrameGpsDataTx` | off |
+//! | 631 | which sentences it contains | `dv.SentenceGpsDataTx_Gpgga` and others | GGA and RMC |
+//! | 632 | how often the radio sends them by itself in DV and DR, every 12 seconds to 60 minutes | `dv.AutoTxGpsDataTx` | never |
+//! | 640 | which received calls the display shows: none, all, those that the digital squelch lets through, or those to this station | `dv.DisplayMethodRxNotification` | all |
+//! | 641, 642 | whether it shows a call on half of the display or all of it, with one band and with two | `dv.SingleDisplaySizeRxNotification`, `dv.DualDisplaySizeRxNotification` | all of it |
+//! | 643 | for how long: 0 to 60 seconds, or without an end | `dv.DisplayHoldTimeRxNotification` | 10 seconds |
+//! | 644 | of which received calls the radio says the callsign: none, short ones (`Kerchunk`), all but these, those to this station, or all | `dv.CallsignAnnounceRxNotification` | none |
+//! | 645 | Standby Beep | `dv.StandbyBeepRxNotification` | off |
+//! | 650 | Reflector Terminal Mode, [`DvGatewayMode`](crate::types::DvGatewayMode) | `dv.DvGatewayModeDvGateway` | off |
+//! | 651 | six own callsigns for this mode, each with a memo | `dv.MyCallsignDvGatewayList[0].MyCallsignDvGateway` to `[5]`, `dv.MyCallsignDvGatewayList[0].MemoDvGateway` to `[5]` | |
+//! | 651 | which of them it uses, 0 to 5 for 1 to 6 | `dv.MyCallsignSelectDvGateway` | |
+//! | 652, 653 | its repeater callsigns RPT1 and RPT2 | `dv.RPT1DvGateway`, `dv.RPT2DvGateway` | |
+//! | 654 | its device name of up to 16 characters | `dv.DeviceNameDvGateway` | |
+//!
+//! `dv.MyDvMessageSelect` takes 0 to 5. That 0 means none is unverified.
+//!
+//! Menu 631 takes up to four of the sentences in
+//! [`NmeaSentence`](crate::types::NmeaSentence), or the position in the format
+//! of APRS (D-PRS, `dv.SentenceGpsDataTx_Aprs`) alone. Whether it takes none is
+//! unverified.
 //!
 //! Before you use D-STAR:
 //!
@@ -29,7 +54,7 @@
 //! `BlueDV` Connect (Android, over Bluetooth).
 
 use checked_newtype::checked_integer_traits;
-use dstar_gateway_core::{Callsign, SlowDataTextMessage, Suffix, TextFieldError};
+use dstar_gateway_core::{Callsign, Suffix};
 
 use crate::error::ValidationError;
 
@@ -377,255 +402,6 @@ fn validate_dstar_identity_bytes(value: &[u8], field: &'static str) -> Result<()
     Ok(())
 }
 
-/// A sentence that the radio can send with a D-STAR transmission (Menu 631).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DstarGpsDataTxSentence {
-    /// `$GPGGA`: position, altitude and quality of the fix. Bit 0.
-    Gga,
-    /// `$GPGLL`: position. Bit 1.
-    Gll,
-    /// `$GPGSA`: accuracy and the satellites in use. Bit 2.
-    Gsa,
-    /// `$GPGSV`: satellites in view. Bit 3.
-    Gsv,
-    /// `$GPRMC`: position, time, speed and direction. Bit 4.
-    Rmc,
-    /// `$GPVTG`: direction and speed. Bit 5.
-    Vtg,
-    /// The position in the format of APRS (D-PRS). Bit 6.
-    Aprs,
-}
-
-impl DstarGpsDataTxSentence {
-    const fn bit(self) -> u8 {
-        match self {
-            Self::Gga => 1 << 0,
-            Self::Gll => 1 << 1,
-            Self::Gsa => 1 << 2,
-            Self::Gsv => 1 << 3,
-            Self::Rmc => 1 << 4,
-            Self::Vtg => 1 << 5,
-            Self::Aprs => 1 << 6,
-        }
-    }
-
-    /// The name in the menu without `$GP`, such as `GGA`.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Gga => "GGA",
-            Self::Gll => "GLL",
-            Self::Gsa => "GSA",
-            Self::Gsv => "GSV",
-            Self::Rmc => "RMC",
-            Self::Vtg => "VTG",
-            Self::Aprs => "APRS",
-        }
-    }
-}
-
-/// The sentences that the radio sends with a D-STAR transmission (Menu 631): up
-/// to four NMEA sentences, or the APRS sentence alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DstarGpsDataTxSentences(u8);
-
-impl DstarGpsDataTxSentences {
-    const VALID_BITS: u8 = 0x7F;
-    const APRS_BIT: u8 = 1 << 6;
-
-    /// The sentences of a new radio: GGA and RMC.
-    #[must_use]
-    pub const fn factory_default() -> Self {
-        Self(DstarGpsDataTxSentence::Gga.bit() | DstarGpsDataTxSentence::Rmc.bit())
-    }
-
-    /// The stored number, with one bit for each sentence.
-    #[must_use]
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
-    /// Whether the radio sends `sentence`.
-    #[must_use]
-    pub const fn contains(self, sentence: DstarGpsDataTxSentence) -> bool {
-        self.0 & sentence.bit() != 0
-    }
-
-    /// Adds a sentence.
-    ///
-    /// # Errors
-    ///
-    /// [`ValidationError::SettingOutOfRange`] for a fifth NMEA sentence and for the
-    /// APRS sentence beside another one.
-    pub fn with(self, sentence: DstarGpsDataTxSentence) -> Result<Self, ValidationError> {
-        Self::try_from(self.0 | sentence.bit())
-    }
-
-    /// Removes a sentence. The result can be empty; whether the radio allows that
-    /// is unverified.
-    #[must_use]
-    pub const fn without(self, sentence: DstarGpsDataTxSentence) -> Self {
-        Self(self.0 & !sentence.bit())
-    }
-}
-
-impl TryFrom<u8> for DstarGpsDataTxSentences {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        let has_reserved_bits = value & !Self::VALID_BITS != 0;
-        let combines_aprs = value & Self::APRS_BIT != 0 && value != Self::APRS_BIT;
-        let too_many_nmea = value & Self::APRS_BIT == 0 && value.count_ones() > 4;
-        if has_reserved_bits || combines_aprs || too_many_nmea {
-            Err(ValidationError::SettingOutOfRange {
-                name: "D-STAR GPS Data TX sentence selection",
-                value,
-                detail: "bits 0-5 allow at most four NMEA sentences; bit 6 APRS is exclusive",
-            })
-        } else {
-            Ok(Self(value))
-        }
-    }
-}
-
-impl From<DstarGpsDataTxSentences> for u8 {
-    fn from(sentences: DstarGpsDataTxSentences) -> Self {
-        sentences.bits()
-    }
-}
-
-/// How often the radio sends its GPS data by itself in DV and DR (Menu 632,
-/// default `Off`).
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DstarGpsAutoTxInterval {
-    /// Never. Stored number 0.
-    Off = 0,
-    /// Every 12 seconds, 0.2 min in the menu. Stored number 1.
-    Seconds12 = 1,
-    /// Every 30 seconds, 0.5 min in the menu. Stored number 2.
-    Seconds30 = 2,
-    /// Every minute. Stored number 3.
-    OneMinute = 3,
-    /// Every 2 minutes. Stored number 4.
-    TwoMinutes = 4,
-    /// Every 3 minutes. Stored number 5.
-    ThreeMinutes = 5,
-    /// Every 5 minutes. Stored number 6.
-    FiveMinutes = 6,
-    /// Every 10 minutes. Stored number 7.
-    TenMinutes = 7,
-    /// Every 20 minutes. Stored number 8.
-    TwentyMinutes = 8,
-    /// Every 30 minutes. Stored number 9.
-    ThirtyMinutes = 9,
-    /// Every 60 minutes. Stored number 10.
-    SixtyMinutes = 10,
-}
-
-impl DstarGpsAutoTxInterval {
-    /// The interval in seconds, `None` for `Off`.
-    #[must_use]
-    pub const fn as_seconds(self) -> Option<u16> {
-        match self {
-            Self::Off => None,
-            Self::Seconds12 => Some(12),
-            Self::Seconds30 => Some(30),
-            Self::OneMinute => Some(60),
-            Self::TwoMinutes => Some(120),
-            Self::ThreeMinutes => Some(180),
-            Self::FiveMinutes => Some(300),
-            Self::TenMinutes => Some(600),
-            Self::TwentyMinutes => Some(1200),
-            Self::ThirtyMinutes => Some(1800),
-            Self::SixtyMinutes => Some(3600),
-        }
-    }
-}
-
-impl TryFrom<u8> for DstarGpsAutoTxInterval {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::Off),
-            1 => Ok(Self::Seconds12),
-            2 => Ok(Self::Seconds30),
-            3 => Ok(Self::OneMinute),
-            4 => Ok(Self::TwoMinutes),
-            5 => Ok(Self::ThreeMinutes),
-            6 => Ok(Self::FiveMinutes),
-            7 => Ok(Self::TenMinutes),
-            8 => Ok(Self::TwentyMinutes),
-            9 => Ok(Self::ThirtyMinutes),
-            10 => Ok(Self::SixtyMinutes),
-            _ => Err(ValidationError::SettingOutOfRange {
-                name: "D-STAR GPS Auto TX interval",
-                value,
-                detail: "must be raw index 0-10",
-            }),
-        }
-    }
-}
-
-impl From<DstarGpsAutoTxInterval> for u8 {
-    fn from(interval: DstarGpsAutoTxInterval) -> Self {
-        interval as Self
-    }
-}
-
-/// GPS data in D-STAR transmissions (Menus 630, 631 and 632).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DstarGpsDataTxSettings {
-    enabled: bool,
-    sentences: DstarGpsDataTxSentences,
-    auto_tx: DstarGpsAutoTxInterval,
-}
-
-impl DstarGpsDataTxSettings {
-    /// Settings from their three parts.
-    #[must_use]
-    pub const fn new(
-        enabled: bool,
-        sentences: DstarGpsDataTxSentences,
-        auto_tx: DstarGpsAutoTxInterval,
-    ) -> Self {
-        Self {
-            enabled,
-            sentences,
-            auto_tx,
-        }
-    }
-
-    /// Whether a transmission contains GPS data (Menu 630).
-    #[must_use]
-    pub const fn enabled(self) -> bool {
-        self.enabled
-    }
-
-    /// Which sentences it contains (Menu 631).
-    #[must_use]
-    pub const fn sentences(self) -> DstarGpsDataTxSentences {
-        self.sentences
-    }
-
-    /// How often the radio sends them by itself (Menu 632).
-    #[must_use]
-    pub const fn auto_tx(self) -> DstarGpsAutoTxInterval {
-        self.auto_tx
-    }
-
-    /// The settings of a new radio: off, GGA and RMC, no transmission by itself.
-    #[must_use]
-    pub const fn factory_default() -> Self {
-        Self::new(
-            false,
-            DstarGpsDataTxSentences::factory_default(),
-            DstarGpsAutoTxInterval::Off,
-        )
-    }
-}
-
 /// Code of the digital squelch, 0 to 99, shown as `00` to `99` (Menu 621).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct DigitalSquelchCode(u8);
@@ -663,27 +439,6 @@ checked_integer_traits!(DigitalSquelchCode, u8, as_raw, ValidationError);
 impl std::fmt::Display for DigitalSquelchCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:02}", self.0)
-    }
-}
-
-/// Digital squelch: which D-STAR transmissions the radio lets the user hear.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct DigitalSquelch {
-    /// What a transmission must match (Menu 620).
-    pub squelch_type: DigitalSquelchType,
-    /// The code for [`DigitalSquelchType::CodeSquelch`] (Menu 621).
-    pub code: DigitalSquelchCode,
-    /// The callsign for [`DigitalSquelchType::CallsignSquelch`].
-    pub callsign: DstarCallsign,
-}
-
-impl Default for DigitalSquelch {
-    fn default() -> Self {
-        Self {
-            squelch_type: DigitalSquelchType::Off,
-            code: DigitalSquelchCode::default(),
-            callsign: DstarCallsign::default(),
-        }
     }
 }
 
@@ -725,61 +480,6 @@ impl TryFrom<u8> for DigitalSquelchType {
 impl From<DigitalSquelchType> for u8 {
     fn from(squelch_type: DigitalSquelchType) -> Self {
         squelch_type as Self
-    }
-}
-
-/// Text that goes with a D-STAR transmission (Menu 611): up to 20 printable
-/// ASCII characters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DstarMessage(SlowDataTextMessage);
-
-impl DstarMessage {
-    /// Most characters of a message.
-    pub const MAX_LEN: usize = SlowDataTextMessage::LEN;
-
-    /// Checks a message.
-    ///
-    /// # Errors
-    ///
-    /// [`TextFieldError::TooLong`] above 20 bytes, not counting spaces at the
-    /// end, [`TextFieldError::NonPrintable`] at the first byte that is not
-    /// printable ASCII.
-    pub fn new(text: &str) -> Result<Self, TextFieldError> {
-        text.parse().map(Self)
-    }
-
-    /// The message without the spaces at its end.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.0.text().unwrap_or_else(|error| {
-            unreachable!("validated D-STAR transmit message became invalid: {error}")
-        })
-    }
-
-    /// The message with spaces up to 20 characters, as the radio sends it.
-    #[must_use]
-    pub const fn as_wire_bytes(&self) -> &[u8; Self::MAX_LEN] {
-        self.0.as_bytes()
-    }
-}
-
-impl Default for DstarMessage {
-    fn default() -> Self {
-        Self(SlowDataTextMessage::from_wire_bytes([b' '; Self::MAX_LEN]))
-    }
-}
-
-impl TryFrom<&str> for DstarMessage {
-    type Error = TextFieldError;
-
-    fn try_from(text: &str) -> Result<Self, Self::Error> {
-        Self::new(text)
-    }
-}
-
-impl From<DstarMessage> for SlowDataTextMessage {
-    fn from(message: DstarMessage) -> Self {
-        message.0
     }
 }
 
@@ -1041,58 +741,6 @@ mod tests {
     }
 
     #[test]
-    fn dstar_gps_data_tx_sentences_enforce_menu_constraints() -> TestResult {
-        let factory = DstarGpsDataTxSentences::factory_default();
-        assert_eq!(factory.bits(), 0x11);
-        assert!(factory.contains(DstarGpsDataTxSentence::Gga));
-        assert!(factory.contains(DstarGpsDataTxSentence::Rmc));
-
-        assert_eq!(DstarGpsDataTxSentences::try_from(0)?.bits(), 0);
-        assert_eq!(DstarGpsDataTxSentences::try_from(0x0F)?.bits(), 0x0F);
-        assert!(DstarGpsDataTxSentences::try_from(0x1F).is_err());
-        assert_eq!(DstarGpsDataTxSentences::try_from(0x40)?.bits(), 0x40);
-        assert!(DstarGpsDataTxSentences::try_from(0x41).is_err());
-        assert!(DstarGpsDataTxSentences::try_from(0x80).is_err());
-        assert!(factory.with(DstarGpsDataTxSentence::Aprs).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn dstar_gps_auto_tx_uses_documented_discrete_domain() -> TestResult {
-        let intervals = [
-            (DstarGpsAutoTxInterval::Off, None),
-            (DstarGpsAutoTxInterval::Seconds12, Some(12)),
-            (DstarGpsAutoTxInterval::Seconds30, Some(30)),
-            (DstarGpsAutoTxInterval::OneMinute, Some(60)),
-            (DstarGpsAutoTxInterval::TwoMinutes, Some(120)),
-            (DstarGpsAutoTxInterval::ThreeMinutes, Some(180)),
-            (DstarGpsAutoTxInterval::FiveMinutes, Some(300)),
-            (DstarGpsAutoTxInterval::TenMinutes, Some(600)),
-            (DstarGpsAutoTxInterval::TwentyMinutes, Some(1200)),
-            (DstarGpsAutoTxInterval::ThirtyMinutes, Some(1800)),
-            (DstarGpsAutoTxInterval::SixtyMinutes, Some(3600)),
-        ];
-        for (raw, (expected, seconds)) in (0_u8..=10).zip(intervals) {
-            assert_eq!(DstarGpsAutoTxInterval::try_from(raw)?, expected);
-            assert_eq!(u8::from(expected), raw);
-            assert_eq!(expected.as_seconds(), seconds);
-        }
-        assert!(DstarGpsAutoTxInterval::try_from(11).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn dstar_gps_data_tx_factory_default_models_all_three_fields() {
-        let data_tx = DstarGpsDataTxSettings::factory_default();
-        assert!(!data_tx.enabled());
-        assert_eq!(
-            data_tx.sentences(),
-            DstarGpsDataTxSentences::factory_default()
-        );
-        assert_eq!(data_tx.auto_tx(), DstarGpsAutoTxInterval::Off);
-    }
-
-    #[test]
     fn emr_volume_valid_range() -> Result<(), ValidationError> {
         for i in EmrVolume::MIN..=EmrVolume::MAX {
             assert!(EmrVolume::new(i).is_ok());
@@ -1115,82 +763,5 @@ mod tests {
             EmrVolume::factory_default().as_raw(),
             EmrVolume::FACTORY_DEFAULT_LEVEL
         );
-    }
-
-    #[test]
-    fn dstar_message_accepts_printable_ascii() -> TestResult {
-        let msg = DstarMessage::new(" A B~")?;
-        assert_eq!(msg.as_str(), " A B~");
-        assert_eq!(
-            msg.as_wire_bytes(),
-            b" A B~               ",
-            "short text must use exact space padding"
-        );
-        let core_message: SlowDataTextMessage = msg.into();
-        assert_eq!(core_message.as_bytes(), b" A B~               ");
-        Ok(())
-    }
-
-    #[test]
-    fn dstar_message_accepts_exact_twenty_byte_boundary() -> TestResult {
-        let msg = DstarMessage::try_from("ABCDEFGHIJKLMNOPQRST")?;
-        assert_eq!(msg.as_str(), "ABCDEFGHIJKLMNOPQRST");
-        assert_eq!(msg.as_wire_bytes(), b"ABCDEFGHIJKLMNOPQRST");
-        Ok(())
-    }
-
-    #[test]
-    fn dstar_message_default_is_empty_transmit_text() {
-        let msg = DstarMessage::default();
-        assert_eq!(msg.as_str(), "");
-        assert_eq!(msg.as_wire_bytes(), b"                    ");
-    }
-
-    #[test]
-    fn dstar_message_rejects_overlength_without_truncation() {
-        let text = "a".repeat(DstarMessage::MAX_LEN + 1);
-        assert_eq!(
-            DstarMessage::new(&text),
-            Err(TextFieldError::TooLong {
-                got: 21,
-                max: DstarMessage::MAX_LEN,
-            })
-        );
-    }
-
-    #[test]
-    fn dstar_message_rejects_control_bytes_at_exact_offset() {
-        assert_eq!(
-            DstarMessage::new("A\nB"),
-            Err(TextFieldError::NonPrintable {
-                offset: 1,
-                byte: b'\n',
-            })
-        );
-    }
-
-    #[test]
-    fn dstar_message_rejects_non_ascii_at_first_utf8_byte() {
-        assert_eq!(
-            DstarMessage::new("Aé"),
-            Err(TextFieldError::NonPrintable {
-                offset: 1,
-                byte: 0xC3,
-            })
-        );
-    }
-
-    #[test]
-    fn dstar_message_try_from_uses_the_same_validation() -> TestResult {
-        let msg = DstarMessage::try_from("Hello D-STAR")?;
-        assert_eq!(msg.as_str(), "Hello D-STAR");
-        Ok(())
-    }
-
-    #[test]
-    fn digital_squelch_default() {
-        let sq = DigitalSquelch::default();
-        assert_eq!(sq.squelch_type, DigitalSquelchType::Off);
-        assert_eq!(sq.code.as_raw(), 0);
     }
 }

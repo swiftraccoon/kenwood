@@ -13,15 +13,13 @@ const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(30);
 #[non_exhaustive]
 pub enum ReconnectPolicyError {
     /// The longest pause is too long for the clock of this computer.
-    #[error("maximum reconnect delay {maximum_delay:?} cannot form an absolute deadline")]
+    #[error("the pause {maximum_delay:?} is too long for the clock of this computer")]
     UnrepresentableDelay {
         /// The longest pause.
         maximum_delay: Duration,
     },
     /// The first pause is longer than the longest one.
-    #[error(
-        "initial reconnect delay {initial_delay:?} exceeds maximum reconnect delay {maximum_delay:?}"
-    )]
+    #[error("the first pause {initial_delay:?} is longer than the longest one, {maximum_delay:?}")]
     InitialDelayExceedsMaximum {
         /// The first pause.
         initial_delay: Duration,

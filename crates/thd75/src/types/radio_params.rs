@@ -434,7 +434,7 @@ impl VoxDelay {
             Err(ValidationError::SettingOutOfRange {
                 name: "VOX delay",
                 value,
-                detail: "raw index must be 0-6",
+                detail: "must be 0-6",
             })
         } else {
             Ok(Self(value))
@@ -891,14 +891,11 @@ pub enum TncMode {
     /// A program sends and receives packets with the KISS protocol, see
     /// [`radio::kiss`](crate::radio::kiss). The display shows `KISS 12`. Number 2.
     Kiss = 2,
-    /// MMDVM protocol. Number 3. Whether firmware `1.03.AZM` accepts it is
-    /// unverified.
-    Mmdvm = 3,
 }
 
 impl TncMode {
     /// Number of modes.
-    pub const COUNT: u8 = 4;
+    pub const COUNT: u8 = 3;
 }
 
 impl fmt::Display for TncMode {
@@ -907,7 +904,6 @@ impl fmt::Display for TncMode {
             Self::Off => f.write_str("off"),
             Self::Aprs => f.write_str("APRS"),
             Self::Kiss => f.write_str("KISS"),
-            Self::Mmdvm => f.write_str("MMDVM"),
         }
     }
 }
@@ -920,11 +916,10 @@ impl TryFrom<u8> for TncMode {
             0 => Ok(Self::Off),
             1 => Ok(Self::Aprs),
             2 => Ok(Self::Kiss),
-            3 => Ok(Self::Mmdvm),
             _ => Err(ValidationError::SettingOutOfRange {
                 name: "TNC mode",
                 value,
-                detail: "must be 0-3",
+                detail: "must be 0-2",
             }),
         }
     }
@@ -938,8 +933,7 @@ impl From<TncMode> for u8 {
 
 /// The TNC modes in which the radio still answers commands.
 ///
-/// [`Radio::enter_kiss`](crate::Radio::enter_kiss) and
-/// [`Radio::enter_mmdvm`](crate::Radio::enter_mmdvm) enter the other two.
+/// [`Radio::enter_kiss`](crate::Radio::enter_kiss) switches to the third one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TncControlMode {
     /// The TNC does nothing.
@@ -1083,16 +1077,15 @@ impl fmt::Display for GpsRadioMode {
 /// digits for the offset. The last byte of a read must lie below it.
 pub const MEMORY_READ_WIRE_BOUND: u32 = 0x0100_0000;
 
-/// Memory that a patched firmware 1.03 reads with the command `GM`.
+/// Memory that one of two modified builds of firmware 1.03 reads with the
+/// command `GM`; see [`memory_read`](crate::radio::memory_read).
 ///
-/// There are two patches with the same command. The installed patch determines
-/// which memory answers; the command does not name it.
+/// The command does not say which memory it reads: that depends on the build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryReadTarget {
-    /// Patch `normal-gm-ddr-read`: the DDR memory, from address `0xC0000000`.
+    /// The working memory (DDR), from address `0xC0000000`.
     DdrV103,
-    /// Patch `normal-gm-nor-read`: the flash memory (NOR), from address
-    /// `0x60000000`.
+    /// The flash memory (NOR), from address `0x60000000`.
     ///
     /// The first 2 MiB were checked on a radio. The library refuses reads beyond
     /// them.

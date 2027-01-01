@@ -6,8 +6,8 @@
 //! uses the same files.
 //!
 //! [`MemoryImage::open`] reads a backup, whether it is such a file or only the
-//! bytes that [`Radio::read_memory_image`](crate::Radio::read_memory_image)
-//! returns:
+//! [bytes](MemoryImage::as_raw) of an image that
+//! [`Radio::read_memory_image`](crate::Radio::read_memory_image) returned:
 //!
 //! ```rust,no_run
 //! use kenwood_thd75::MemoryImage;

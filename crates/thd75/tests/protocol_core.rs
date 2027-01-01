@@ -13,6 +13,7 @@ use kenwood_thd75::types::*;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -437,8 +438,8 @@ fn parse_fq_rejects_fo_shaped_response() {
 
 #[test]
 fn parse_fo_vfo_mode_extended_shift() -> TestResult {
-    // VFO mode can return non-zero values at field[3] (tx_step) and field[12] (shift).
-    // This response has tx_step=8, shift=2 as seen on real hardware.
+    // VFO mode can return non-zero values at field[3] (tx_step) and field[12]
+    // (shift). This response has tx_step=8, shift=2 as seen on real hardware.
     let raw = b"FO 0,0145190000,0000600000,0,8,0,0,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00";
     let r = protocol::parse(raw)?;
     let Response::FrequencyFull { band, channel } = r else {

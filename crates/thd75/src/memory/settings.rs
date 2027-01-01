@@ -63,7 +63,7 @@ pub enum StoredMenuError {
     #[error(transparent)]
     Schema(#[from] super::SchemaError),
     /// The type of the setting refuses the stored value.
-    #[error("invalid stored setting {field}: {source}")]
+    #[error("the memory has an unknown value for the setting {field}: {source}")]
     InvalidValue {
         /// Name of the setting, such as `aprs.PacketPathAbbr`.
         field: String,
@@ -72,7 +72,7 @@ pub enum StoredMenuError {
     },
     /// [`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS) has no such field, or
     /// one of another kind.
-    #[error("unexpected MCP-D75 menu definition for {field}")]
+    #[error("the menu list has no setting {field}, or one with another kind of value")]
     RegistryMismatch {
         /// Name of the setting.
         field: String,
@@ -136,7 +136,10 @@ impl std::fmt::Display for SettingsValueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingByte { setting, offset } => {
-                write!(f, "{setting} byte is missing at MCP offset 0x{offset:04X}")
+                write!(
+                    f,
+                    "the image ends before {setting} (address 0x{offset:04X})"
+                )
             }
             Self::InvalidValue {
                 setting,
@@ -145,7 +148,7 @@ impl std::fmt::Display for SettingsValueError {
                 detail,
             } => write!(
                 f,
-                "{setting} has invalid value {value} at MCP offset 0x{offset:04X} ({detail})"
+                "{setting} has the value {value} at address 0x{offset:04X} ({detail})"
             ),
         }
     }
@@ -372,7 +375,7 @@ impl<'a> SettingsAccess<'a> {
                     setting: "radio.PowerOnMessage",
                     offset: POWER_ON_MESSAGE_OFFSET + offset,
                     value,
-                    detail: "text bytes must be printable ASCII 0x20-0x7E",
+                    detail: "must be printable ASCII, 32-126",
                 }
             }
             ValidationError::PowerOnMessageDataAfterNul { offset, value, .. } => {
@@ -380,20 +383,14 @@ impl<'a> SettingsAccess<'a> {
                     setting: "radio.PowerOnMessage",
                     offset: POWER_ON_MESSAGE_OFFSET + offset,
                     value,
-                    detail: "bytes after the first NUL must be NUL padding",
+                    detail: "must be 0 after the end of the text",
                 }
             }
-            ValidationError::PowerOnMessageTooLong { .. } => SettingsValueError::InvalidValue {
-                setting: "radio.PowerOnMessage",
-                offset: POWER_ON_MESSAGE_OFFSET,
-                value: 0,
-                detail: "text exceeds the fixed 16-byte field",
-            },
             _ => SettingsValueError::InvalidValue {
                 setting: "radio.PowerOnMessage",
                 offset: POWER_ON_MESSAGE_OFFSET,
                 value: 0,
-                detail: "text is outside the power-on message domain",
+                detail: "must be a text of at most 16 characters",
             },
         })
     }
@@ -631,7 +628,7 @@ impl<'a> SettingsAccess<'a> {
             setting: "radio.VoxDelay",
             offset: VOX_DELAY_OFFSET,
             value: raw,
-            detail: "raw index must be 0-6",
+            detail: "must be 0-6",
         })
     }
 
@@ -2263,6 +2260,30 @@ mod tests {
     }
 
     #[test]
+    fn an_error_names_the_setting_its_value_and_the_address() {
+        for (error, text) in [
+            (
+                SettingsValueError::MissingByte {
+                    setting: "radio.Beep",
+                    offset: KEY_BEEP_OFFSET,
+                },
+                "the image ends before radio.Beep (address 0x1071)",
+            ),
+            (
+                SettingsValueError::InvalidValue {
+                    setting: "radio.Beep",
+                    offset: KEY_BEEP_OFFSET,
+                    value: 7,
+                    detail: "must be 0 or 1",
+                },
+                "radio.Beep has the value 7 at address 0x1071 (must be 0 or 1)",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text, "{error:?}");
+        }
+    }
+
+    #[test]
     fn settings_power_on_message() -> TestResult {
         let image = make_settings_image()?;
         let mi = crate::memory::MemoryImage::from_raw(image)?;
@@ -2326,7 +2347,7 @@ mod tests {
                 setting: "radio.PowerOnMessage",
                 offset,
                 value: b'X',
-                detail: "bytes after the first NUL must be NUL padding",
+                detail: "must be 0 after the end of the text",
             }) if offset == POWER_ON_MESSAGE_OFFSET + 4
         ));
         Ok(())
@@ -2344,7 +2365,7 @@ mod tests {
                     setting: "radio.PowerOnMessage",
                     offset,
                     value: actual_value,
-                    detail: "text bytes must be printable ASCII 0x20-0x7E",
+                    detail: "must be printable ASCII, 32-126",
                 }) if offset == POWER_ON_MESSAGE_OFFSET + relative_offset
                     && actual_value == value
             ));
@@ -2465,7 +2486,7 @@ mod tests {
                 setting: "radio.VoxDelay",
                 offset: VOX_DELAY_OFFSET,
                 value: 0xFF,
-                detail: "raw index must be 0-6",
+                detail: "must be 0-6",
             })
         ));
         Ok(())

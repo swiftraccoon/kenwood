@@ -2,7 +2,7 @@
 //!
 //! This test reads the complete 500 KB memory image from a connected TH-D75
 //! and writes it to `tests/fixtures/memory_dump.bin`. The raw image can then
-//! be loaded into a [`MemoryImage`] for offline analysis, or compared against
+//! be loaded into a `MemoryImage` for offline analysis, or compared against
 //! a second dump with the `memory_diff` test to map settings to offsets.
 //!
 //! **WARNING:** Takes approximately 55 seconds at 9600 baud. The USB
@@ -15,7 +15,6 @@
 //! ```
 
 use kenwood_thd75::RegularChannel;
-use kenwood_thd75::memory::MemoryImage;
 use kenwood_thd75::radio::Radio;
 use kenwood_thd75::transport::SerialTransport;
 
@@ -33,7 +32,7 @@ fn connect() -> Radio<SerialTransport> {
 
 /// Dump the full 500 KB radio memory to `tests/fixtures/memory_dump.bin`.
 ///
-/// Also parses the dump with [`MemoryImage`] and prints a summary of
+/// Also parses the dump with `MemoryImage` and prints a summary of
 /// populated channels, the power-on message, and the model name.
 #[tokio::test]
 #[ignore = "requires TH-D75 connected via USB; takes ~55 seconds"]
@@ -42,9 +41,9 @@ async fn dump_full_memory() {
 
     eprintln!("Starting full memory dump (1955 pages at 9600 baud)...");
 
-    let image = radio
+    let mem = radio
         .read_memory_image_with_progress(|current, total| {
-            if current % 100 == 0 || current == total - 1 {
+            if current % 100 == 0 || current == total {
                 eprintln!("  Progress: {current}/{total} pages");
             }
         })
@@ -53,11 +52,8 @@ async fn dump_full_memory() {
 
     // Save raw binary.
     let raw_path = "tests/fixtures/memory_dump.bin";
-    std::fs::write(raw_path, &image).expect("Failed to write dump file");
-    eprintln!("Saved {} bytes to {raw_path}", image.len());
-
-    // Parse and summarise.
-    let mem = MemoryImage::from_raw(image).expect("Invalid memory image");
+    std::fs::write(raw_path, mem.as_raw()).expect("Failed to write dump file");
+    eprintln!("Saved {} bytes to {raw_path}", mem.as_raw().len());
 
     let settings = mem.settings();
     eprintln!("Power-on message : {:?}", settings.power_on_message());

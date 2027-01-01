@@ -15,14 +15,13 @@ use crate::protocol::{self, Codec, Command, Response, command_name};
 use crate::types::{
     Band, FirmwareIdentity, RadioModel, SerialInformation, TncDataBand, TncState, TuningMode,
 };
-#[cfg(feature = "dstar")]
-pub use recovery::DesyncedRadio;
+use recovery_identity::other_model;
 use response_correlation::correlate;
 
 pub mod aprs;
 pub mod audio;
 pub mod automation;
-mod cat_restore_state;
+pub(crate) mod cat_restore_state;
 pub mod diagnostics;
 pub mod dstar;
 pub mod freq;
@@ -30,12 +29,9 @@ pub mod gps;
 pub mod if_tap;
 pub mod kiss;
 pub mod live_gps;
-mod mcp_offsets;
 pub mod memory;
 pub mod memory_read;
 pub mod menu;
-#[cfg(feature = "dstar")]
-pub mod mmdvm_session;
 pub mod monitor;
 pub mod packet;
 #[cfg(target_os = "macos")]
@@ -146,7 +142,8 @@ pub enum LinkState {
     Unverified,
     /// The radio answered. [`Radio::identify`] checks that it is a TH-D75.
     Up,
-    /// A command got no complete reply, or the connection is being restored.
+    /// A command got no complete reply, the radio restarts, or the connection is
+    /// being restored.
     Down,
 }
 
@@ -184,8 +181,8 @@ pub(crate) enum CatState {
     /// No, because the radio runs this binary protocol. The session type for it may
     /// take the connection over.
     BinaryProven(BinaryProtocolProof),
-    /// No, because an earlier command got no complete reply, and the reply could
-    /// still come.
+    /// No, because an earlier command got no complete reply, which could still
+    /// come, or because the radio restarts.
     RecoveryRequired,
 }
 
@@ -194,12 +191,8 @@ pub(crate) enum CatState {
 /// A session type accepts only its own protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BinaryProtocolProof {
-    /// The radio sent a complete MMDVM reply, or repeated `TN 3,x`.
-    Mmdvm {
-        /// The band in `TN 3,x`. `None` if a probe found the protocol, because then
-        /// Menu 650 selected it.
-        data_band: Option<TncDataBand>,
-    },
+    /// The radio sent a complete MMDVM reply. Menu 650 has made it a D-STAR modem.
+    Mmdvm,
     /// The radio repeated `TN 2,x`, and this connection has the packets.
     Kiss {
         /// The band in `TN 2,x`.
@@ -270,8 +263,8 @@ impl Drop for CatExchangeGuard {
 /// | [`Timeout`](Error::Timeout) | The write or the reply took too long, see [`set_timeout`](Self::set_timeout). |
 /// | [`Transport`](Error::Transport) | The connection failed. |
 /// | [`Protocol`](Error::Protocol) | The reply is not one that this command can have. |
-/// | [`CatRecoveryRequired`](Error::CatRecoveryRequired) | An earlier command got no complete reply. This one was not sent. |
-/// | [`MemoryReadStreamPoisoned`](Error::MemoryReadStreamPoisoned) | An earlier memory read or identity check was not completed. This command was not sent. |
+/// | [`CatRecoveryRequired`](Error::CatRecoveryRequired) | An earlier command got no complete reply, or the radio restarts or speaks another protocol. This command was not sent. |
+/// | [`MemoryReadUnfinished`](Error::MemoryReadUnfinished) | An earlier memory read or identity check was not completed. This command was not sent. |
 /// | [`McpInterrupted`](Error::McpInterrupted) | A programming session was interrupted. This command was not sent. |
 ///
 /// After `?` or `N` the next command can follow. After a timeout, a failure of
@@ -321,6 +314,8 @@ pub struct Radio<T: Transport> {
     pub(crate) mcp_saved_timeout: Option<Duration>,
     /// The error of a failed exit, until the connection is restored.
     pub(crate) mcp_pending_exit_error: Option<Error>,
+    /// Ends a programming session between two pages.
+    pub(crate) mcp_stop: programming::McpStop,
     /// Sends what [`Radio::link_state`] receives.
     link_state_tx: tokio::sync::watch::Sender<LinkState>,
     /// Whether [`Radio::reconnect`] switches auto-info on again.
@@ -379,6 +374,7 @@ impl<T: Transport> Radio<T> {
             mcp_wire_boundary: McpWireBoundary::Quiescent,
             mcp_saved_timeout: None,
             mcp_pending_exit_error: None,
+            mcp_stop: programming::McpStop::default(),
             link_state_tx: link_tx,
             auto_info_enabled: false,
             gps_settings: None,
@@ -421,8 +417,10 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the radio does not answer after that, if a write fails,
-    /// or if the line does not get silent within 5 seconds or 64 KiB.
+    /// Returns [`Error::Transport`] at once if the connection fails, and
+    /// [`Error::OtherModel`] if the radio is no TH-D75. Returns an error too if the
+    /// radio does not answer after all this, or if the line does not get silent
+    /// within 5 seconds or 64 KiB.
     pub async fn connect_with_tnc_exit(transport: T) -> Result<Self, Error> {
         tracing::info!("creating radio with read-only CAT proof and packet-mode fallback");
         let mut radio = Self::new(transport);
@@ -443,26 +441,12 @@ impl<T: Transport> Radio<T> {
     /// Returns the errors of `connect_with_tnc_exit`, and
     /// [`Error::RadioIdentityMismatch`] if the serial number is not the one that
     /// was read before. Returns [`Error::McpInterrupted`] or
-    /// [`Error::MemoryReadStreamPoisoned`], without I/O, if a programming session
+    /// [`Error::MemoryReadUnfinished`], without I/O, if a programming session
     /// or a memory read was interrupted; use [`recover_cat`](Self::recover_cat)
     /// then.
     pub async fn prepare_cat_or_retain_for_diagnosis(&mut self) -> Result<(), Error> {
-        if self.mcp_phase != McpPhase::Inactive
-            || self.mcp_saved_timeout.is_some()
-            || self.mcp_pending_exit_error.is_some()
-        {
-            return Err(Error::McpInterrupted);
-        }
-        self.require_unpoisoned_gm_stream()?;
-
-        // Set before the first `await`, so that CAT stays blocked if this fails or is
-        // cancelled.
-        self.cat_state = CatState::RecoveryRequired;
-        self.desynced = true;
-        self.live_gps.clear();
-        self.codec.clear();
-        self.last_cmd_time = None;
-        let _previous = self.link_state_tx.send_replace(LinkState::Down);
+        self.require_completed_sessions()?;
+        self.block_commands();
 
         self.prove_cat_or_recover_packet_mode().await?;
         self.prove_retained_serial_information().await?;
@@ -478,6 +462,11 @@ impl<T: Transport> Radio<T> {
         .await;
         match fast_path {
             Ok(Ok(())) => return Ok(()),
+            // Nothing more can be sent on a connection that has failed, and nothing
+            // more is sent to a radio that is no TH-D75.
+            Ok(Err(error @ (Error::Transport(_) | Error::OtherModel { .. }))) => {
+                return Err(error);
+            }
             Ok(Err(error)) => {
                 tracing::debug!(%error, "read-only CAT identity fast path failed; ending KISS mode");
             }
@@ -510,18 +499,23 @@ impl<T: Transport> Radio<T> {
 
     async fn drain_cat_recovery_residue(&mut self) -> Result<(), Error> {
         let started = tokio::time::Instant::now();
-        let mut drained = 0_usize;
+        let mut drained = Vec::new();
         let mut buffer = [0_u8; 4096];
 
         loop {
             let elapsed = started.elapsed();
             let Some(remaining) = CAT_RECOVERY_DRAIN_LIMIT.checked_sub(elapsed) else {
-                return Err(cat_recovery_drain_limit_error(drained));
+                return Err(still_sending(drained));
             };
             let wait = remaining.min(CAT_RECOVERY_QUIET_WINDOW);
-            match tokio::time::timeout(wait, self.transport.read(&mut buffer)).await {
+            let read = read_some(
+                &mut self.transport,
+                &mut buffer,
+                "the connection ended after the radio was told to leave KISS mode",
+            );
+            match tokio::time::timeout(wait, read).await {
                 Err(_elapsed) if wait == CAT_RECOVERY_QUIET_WINDOW => return Ok(()),
-                Err(_elapsed) => return Err(cat_recovery_drain_limit_error(drained)),
+                Err(_elapsed) => return Err(still_sending(drained)),
                 Ok(Err(TransportError::Read(source)))
                     if source.kind() == std::io::ErrorKind::WouldBlock =>
                 {
@@ -531,29 +525,10 @@ impl<T: Transport> Radio<T> {
                     let _previous = self.link_state_tx.send_replace(LinkState::Down);
                     return Err(Error::Transport(error));
                 }
-                Ok(Ok(0)) => {
-                    let _previous = self.link_state_tx.send_replace(LinkState::Down);
-                    return Err(Error::Transport(TransportError::Disconnected(
-                        std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "radio disconnected while draining packet-mode recovery residue",
-                        ),
-                    )));
-                }
-                Ok(Ok(count)) => {
-                    if count > buffer.len() {
-                        let _previous = self.link_state_tx.send_replace(LinkState::Down);
-                        return Err(Error::Transport(TransportError::Read(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "transport reported {count} bytes for a {}-byte CAT recovery buffer",
-                                buffer.len()
-                            ),
-                        ))));
-                    }
-                    drained = drained.saturating_add(count);
-                    if drained > CAT_RECOVERY_DRAIN_BYTE_LIMIT {
-                        return Err(cat_recovery_drain_limit_error(drained));
+                Ok(Ok(bytes)) => {
+                    drained.extend_from_slice(bytes);
+                    if drained.len() > CAT_RECOVERY_DRAIN_BYTE_LIMIT {
+                        return Err(still_sending(drained));
                     }
                 }
             }
@@ -575,8 +550,8 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
-    /// [`Error::Protocol`] also stands for another model.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command), and
+    /// [`Error::OtherModel`] if the radio is no TH-D75.
     pub async fn identify(&mut self) -> Result<RadioInfo, Error> {
         tracing::info!("identifying radio");
         let response = self.execute(Command::GetRadioId).await?;
@@ -585,10 +560,7 @@ impl<T: Transport> Radio<T> {
                 tracing::info!(model = %model, "radio identified");
                 Ok(RadioInfo { model })
             }
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "RadioId".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("ID", &other)),
         }
     }
 
@@ -655,16 +627,11 @@ impl<T: Transport> Radio<T> {
         let cmd_name = command_name(&cmd);
         tracing::debug!(cmd = %cmd_name, "executing command");
 
-        // The radio may be in programming mode, where it does not know CAT.
-        if self.mcp_phase != McpPhase::Inactive {
-            return Err(Error::McpInterrupted);
-        }
-
         self.require_cat_ready()?;
 
         // Only a `MemoryReader` may send this, after it has checked the firmware.
         if matches!(cmd, Command::ReadMemory { .. }) {
-            return Err(Error::MemoryReadNotQualified);
+            return Err(Error::MemoryReaderRequired);
         }
 
         // On other firmware `GM` and `GW` do something else.
@@ -791,25 +758,7 @@ impl<T: Transport> Radio<T> {
     /// Waits for bytes from the connection and adds them to the codec.
     async fn read_cat_chunk(&mut self) -> Result<(), Error> {
         let mut buf = [0u8; 1024];
-        let n = self
-            .transport
-            .read(&mut buf)
-            .await
-            .map_err(Error::Transport)?;
-        if n == 0 {
-            return Err(Error::Transport(TransportError::Disconnected(
-                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"),
-            )));
-        }
-        let chunk = buf.get(..n).ok_or_else(|| {
-            Error::Transport(TransportError::Read(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "transport reported {n} bytes for a {}-byte CAT response buffer",
-                    buf.len()
-                ),
-            )))
-        })?;
+        let chunk = read_some(&mut self.transport, &mut buf, "the connection ended").await?;
         self.codec.feed(chunk).map_err(Error::Protocol)
     }
 
@@ -866,6 +815,9 @@ impl<T: Transport> Radio<T> {
                     continue;
                 }
 
+                if let Some(error) = other_model(&frame) {
+                    return Err(error);
+                }
                 let response = protocol::parse(&frame).map_err(Error::Protocol)?;
 
                 let correlation = correlate(cmd, &response);
@@ -890,29 +842,13 @@ impl<T: Transport> Radio<T> {
     async fn drain_stale_input(&mut self) -> Result<(), Error> {
         let mut buf = [0u8; 1024];
         loop {
-            match tokio::time::timeout(Duration::from_millis(2), self.transport.read(&mut buf))
-                .await
-            {
-                Ok(Ok(0)) => {
-                    let _previous = self.link_state_tx.send_replace(LinkState::Down);
-                    return Err(Error::Transport(TransportError::Disconnected(
-                        std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "radio disconnected while draining stale CAT input",
-                        ),
-                    )));
-                }
-                Ok(Ok(n)) => {
-                    let Some(chunk) = buf.get(..n) else {
-                        let _previous = self.link_state_tx.send_replace(LinkState::Down);
-                        return Err(Error::Transport(TransportError::Read(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "transport reported {n} bytes for a {}-byte stale-input buffer",
-                                buf.len()
-                            ),
-                        ))));
-                    };
+            let read = read_some(
+                &mut self.transport,
+                &mut buf,
+                "the connection ended before the next command",
+            );
+            match tokio::time::timeout(Duration::from_millis(2), read).await {
+                Ok(Ok(chunk)) => {
                     if let Err(error) = self.codec.feed(chunk) {
                         let _previous = self.link_state_tx.send_replace(LinkState::Down);
                         return Err(Error::Protocol(error));
@@ -1009,8 +945,12 @@ impl<T: Transport> Radio<T> {
 
     /// Returns an error if an earlier exchange must be recovered first.
     pub(crate) const fn require_cat_ready(&self) -> Result<(), Error> {
+        // In programming mode the radio does not know CAT.
+        if !matches!(self.mcp_phase, McpPhase::Inactive) {
+            return Err(Error::McpInterrupted);
+        }
         if self.gm_poisoned {
-            return Err(Error::MemoryReadStreamPoisoned);
+            return Err(Error::MemoryReadUnfinished);
         }
         match self.cat_state {
             CatState::BinaryProven(_) | CatState::RecoveryRequired => {
@@ -1033,15 +973,6 @@ impl<T: Transport> Radio<T> {
             || !matches!(self.mcp_wire_boundary, McpWireBoundary::Quiescent)
     }
 
-    /// Returns an error if a memory read or an identity check was not completed.
-    pub(crate) const fn require_unpoisoned_gm_stream(&self) -> Result<(), Error> {
-        if self.gm_poisoned {
-            Err(Error::MemoryReadStreamPoisoned)
-        } else {
-            Ok(())
-        }
-    }
-
     /// Closes the connection but keeps `T`, which can open it again.
     async fn close_transport(&mut self) -> Result<(), Error> {
         tracing::info!("closing transport for reconnect");
@@ -1062,14 +993,16 @@ impl<T: Transport> Radio<T> {
     ///
     /// This closes the connection, lets the transport
     /// [`reopen`](kenwood_transport::Transport::reopen) it, and checks the model
-    /// (`ID`). If [`get_serial_information`](Self::get_serial_information) was
-    /// called before, the serial number must be the same. Then it writes again what
-    /// this `Radio` had set: auto-info, the GPS settings and the NMEA sentences.
-    /// The command that was interrupted is not sent again.
+    /// (`ID`). If the serial number (`AE`) was read before, it must be the same:
+    /// then this writes again what this `Radio` had set, which is auto-info, the
+    /// GPS settings and the NMEA sentences. The command that was interrupted is not
+    /// sent again.
     ///
-    /// A write after the reconnect must not reach another radio. If one of these
-    /// settings was made, or auto-info was read as on, the serial number must
-    /// therefore be known: call `get_serial_information` once after you connect.
+    /// If the serial number is not known, this writes nothing, because it could be
+    /// another radio. The methods that set these values read the number first. So
+    /// only reports that were on before are lost: call
+    /// [`get_serial_information`](Self::get_serial_information) once after you
+    /// connect to keep them.
     ///
     /// On Linux, a TH-D75 on USB sometimes stays silent after it was opened. If the
     /// serial number is known and `ID` gets no reply at all, this method tries up
@@ -1080,9 +1013,8 @@ impl<T: Transport> Radio<T> {
     /// # Errors
     ///
     /// - [`Error::Transport`]: the connection could not be closed or opened.
+    /// - [`Error::OtherModel`]: the radio is no TH-D75.
     /// - [`Error::RadioIdentityMismatch`]: another radio answered.
-    /// - [`Error::RecoveryIdentityRequired`]: settings must be written again, but
-    ///   the serial number was never read.
     /// - [`Error::McpInterrupted`]: a programming session was interrupted. Use
     ///   [`recover_cat`](Self::recover_cat).
     ///
@@ -1108,24 +1040,19 @@ impl<T: Transport> Radio<T> {
             return Err(Error::McpInterrupted);
         }
         self.health.reconnects = self.health.reconnects.saturating_add(1);
-        self.live_gps.clear();
         // CAT stays blocked across every `await`. If this future is dropped, the reply
         // to an identity check cannot reach a later command.
         self.gm_poisoned = true;
-        self.desynced = true;
-        self.cat_state = CatState::RecoveryRequired;
-        let _ = self.link_state_tx.send_replace(LinkState::Down);
+        self.block_commands();
         // The radio may be another one, or have new firmware.
         self.forget_connection();
         self.close_transport().await?;
         self.transport.reopen().await.map_err(Error::Transport)?;
-        self.codec.clear();
         self.desynced = false;
         self.last_cmd_time = None;
 
         self.prove_reopened_thd75_identity(policy).await?;
         self.prove_retained_serial_information().await?;
-        self.require_restore_identity()?;
 
         // No `await` may stand between the check and this.
         self.desynced = false;
@@ -1142,18 +1069,25 @@ impl<T: Transport> Radio<T> {
         self.tuning_mode_b = None;
     }
 
-    /// Writes auto-info, GPS settings and NMEA sentences again.
+    /// Writes auto-info, GPS settings and NMEA sentences again, if the serial
+    /// number shows that it is the same radio.
     ///
     /// The link state becomes `Up` only after all of them succeeded.
     async fn restore_state_after_reconnect(&mut self) -> Result<(), Error> {
-        if self.auto_info_enabled {
-            self.set_auto_info(true).await?;
-        }
-        if let Some(settings) = self.gps_settings {
-            self.set_gps_settings(settings).await?;
-        }
-        if let Some(sentences) = self.gps_sentences {
-            self.set_gps_sentences(sentences).await?;
+        if self.serial_information.is_some() {
+            if self.auto_info_enabled {
+                self.set_auto_info(true).await?;
+            }
+            if let Some(settings) = self.gps_settings {
+                self.set_gps_settings(settings).await?;
+            }
+            if let Some(sentences) = self.gps_sentences {
+                self.set_gps_sentences(sentences).await?;
+            }
+        } else {
+            // This `Radio` has set none of them, but it can have read that the reports
+            // were on.
+            self.auto_info_enabled = false;
         }
         let _ = self.link_state_tx.send_replace(LinkState::Up);
         self.health.restored = self.health.restored.saturating_add(1);
@@ -1162,17 +1096,47 @@ impl<T: Transport> Radio<T> {
     }
 }
 
-fn cat_recovery_drain_limit_error(drained: usize) -> Error {
+/// Reads at least one byte, and returns what has come.
+///
+/// If the connection has ended, the error says so with the text `ended`.
+async fn read_some<'buffer, T: Transport>(
+    transport: &mut T,
+    buffer: &'buffer mut [u8],
+    ended: &'static str,
+) -> Result<&'buffer [u8], TransportError> {
+    let capacity = buffer.len();
+    let count = transport.read(buffer).await?;
+    if count == 0 {
+        let source = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, ended);
+        return Err(TransportError::Disconnected(source));
+    }
+    buffer.get(..count).ok_or_else(|| {
+        TransportError::Read(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the connection reports {count} bytes in a buffer of {capacity}"),
+        ))
+    })
+}
+
+/// The error for a reply that was read as one to another command.
+///
+/// [`Radio::execute`] accepts only a reply that has the name of its command, so
+/// this points at a mistake in this library.
+fn other_reply(command: &str, reply: &Response) -> Error {
+    Error::Protocol(ProtocolError::UnexpectedResponse {
+        expected: format!("a reply to {command}"),
+        actual: format!("{reply:?}").into_bytes(),
+    })
+}
+
+/// The error if the radio does not stop sending after the end of KISS mode.
+fn still_sending(received: Vec<u8>) -> Error {
     Error::Protocol(ProtocolError::UnexpectedResponse {
         expected: format!(
-            "a quiet CAT line for {} ms after packet-mode recovery",
+            "silence for {} ms after the end of KISS mode",
             CAT_RECOVERY_QUIET_WINDOW.as_millis()
         ),
-        actual: format!(
-            "recovery residue remained active after draining {drained} bytes within {} ms",
-            CAT_RECOVERY_DRAIN_LIMIT.as_millis()
-        )
-        .into_bytes(),
+        actual: received,
     })
 }
 
@@ -1184,6 +1148,15 @@ mod tests {
     use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Checks that an error says whether its radio still takes commands.
+    pub(super) fn assert_tells_recovery<T: Transport>(error: &Error, radio: &Radio<T>) {
+        assert_eq!(
+            error.requires_recovery(),
+            radio.cat_recovery_required(),
+            "whether commands are blocked: {error:?}"
+        );
+    }
 
     pub(super) struct BluetoothMock(pub(super) MockTransport);
 
@@ -1210,14 +1183,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_bluetooth_refuses_cat_and_mcp_shutdown_before_io() -> TestResult {
+    async fn a_bluetooth_connection_is_not_switched_off() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect(b"BT 1\r", b"BT 1\r");
         let mut radio = Radio::new(BluetoothMock(mock));
         let cat = radio.set_bluetooth(false).await;
         assert!(matches!(cat, Err(Error::BluetoothControlActive)), "{cat:?}");
-        let mcp = radio.set_bluetooth_via_mcp(false).await;
-        assert!(matches!(mcp, Err(Error::BluetoothControlActive)), "{mcp:?}");
         assert!(
             radio.transport.0.writes().is_empty(),
             "shutdown reached the wire"
@@ -1356,6 +1327,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_model_is_an_error_that_names_it() {
+        let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        let mut radio = Radio::new(mock);
+
+        let result = radio.identify().await;
+
+        assert!(
+            matches!(&result, Err(Error::OtherModel { model }) if model == "TM-D750"),
+            "{result:?}"
+        );
+        if let Err(error) = result {
+            assert_eq!(error.to_string(), "the radio is a TM-D750, not a TH-D75");
+            assert_tells_recovery(&error, &radio);
+        }
+        assert!(radio.cat_recovery_required(), "it takes no other command");
+    }
+
+    #[tokio::test]
     async fn radio_execute_raw_command() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect(b"FV\r", b"FV 1.03.000\r");
@@ -1405,15 +1395,20 @@ mod tests {
     #[tokio::test]
     async fn set_auto_info_sends_command() -> TestResult {
         let mut mock = MockTransport::new();
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
         mock.expect(b"AI 1\r", b"AI 1\r");
+        mock.expect(b"AI 0\r", b"AI 0\r");
         let mut radio = Radio::new(mock);
         radio.set_auto_info(true).await?;
+        radio.set_auto_info(false).await?;
+        radio.transport.assert_complete();
         Ok(())
     }
 
     #[tokio::test]
     async fn state_free_auto_info_ack_requires_exact_readback() -> TestResult {
         let mut mock = MockTransport::new();
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
         mock.expect(b"AI 1\r", b"AI\r");
         mock.expect(b"AI\r", b"AI 1\r");
         let mut radio = Radio::new(mock);
@@ -1428,6 +1423,7 @@ mod tests {
     #[tokio::test]
     async fn state_free_auto_info_ack_rejects_wrong_readback() -> TestResult {
         let mut mock = MockTransport::new();
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
         mock.expect(b"AI 1\r", b"AI\r");
         mock.expect(b"AI\r", b"AI 0\r");
         let mut radio = Radio::new(mock);
@@ -1537,6 +1533,50 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn nothing_more_is_sent_to_another_model() {
+        let mut mock = MockTransport::new();
+        mock.pend_when_empty();
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        let mut radio = Radio::new(mock);
+
+        let result = radio.prepare_cat_or_retain_for_diagnosis().await;
+
+        assert!(
+            matches!(&result, Err(Error::OtherModel { model }) if model == "TM-D750"),
+            "{result:?}"
+        );
+        assert_eq!(
+            radio.transport.writes(),
+            [b"ID\r".to_vec()],
+            "the end of KISS mode is not sent"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_on_a_connection_that_has_ended() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.pend_when_empty();
+        mock.expect_eof(b"ID\r");
+        let mut radio = Radio::new(mock);
+
+        let result = radio.prepare_cat_or_retain_for_diagnosis().await;
+
+        assert!(
+            matches!(
+                result,
+                Err(Error::Transport(TransportError::Disconnected(_)))
+            ),
+            "the error tells that the connection has ended: {result:?}"
+        );
+        assert_eq!(
+            radio.transport.writes(),
+            [b"ID\r".to_vec()],
+            "the end of KISS mode is not sent"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn connect_with_tnc_exit_drains_every_queued_residue_chunk() -> TestResult {
         let mut mock = MockTransport::new();
@@ -1553,6 +1593,26 @@ mod tests {
         assert_eq!(identity.model, RadioModel::ThD75);
         radio.transport.assert_complete();
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_radio_that_does_not_stop_sending_is_an_error() {
+        let mut flood = MockTransport::new();
+        for _ in 0..=CAT_RECOVERY_DRAIN_BYTE_LIMIT / 4096 {
+            flood.queue_read(vec![0x55; 4096]);
+        }
+        let mut trickle = MockTransport::new();
+        for _ in 0..13 {
+            trickle.queue_read_delayed([0x55].as_slice(), Duration::from_millis(400));
+        }
+        for (name, mut mock) in [("many bytes", flood), ("a byte now and then", trickle)] {
+            mock.pend_when_empty();
+            let result = Radio::new(mock).drain_cat_recovery_residue().await;
+            assert!(
+                matches!(&result, Err(error) if error.to_string().contains("silence for 500 ms")),
+                "{name}: {result:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1808,11 +1868,11 @@ mod tests {
         );
         assert!(matches!(
             radio.identify().await,
-            Err(Error::MemoryReadStreamPoisoned)
+            Err(Error::MemoryReadUnfinished)
         ));
         assert!(matches!(
             radio.transport_write(b"ID\r").await,
-            Err(Error::MemoryReadStreamPoisoned)
+            Err(Error::MemoryReadUnfinished)
         ));
 
         radio.reconnect().await?;
@@ -1829,18 +1889,21 @@ mod tests {
     async fn reconnect_rejects_the_wrong_radio_and_keeps_gm_poisoned() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect_reopen(Ok(()));
-        mock.expect(b"ID\r", b"ID OTHER\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
         let mut radio = Radio::new(mock);
 
         let result = radio.reconnect().await;
-        assert!(matches!(result, Err(Error::Protocol(_))));
+        assert!(
+            matches!(&result, Err(Error::OtherModel { model }) if model == "TM-D750"),
+            "{result:?}"
+        );
         assert!(
             radio.gm_poisoned,
             "wrong reconnect identity must retain the hard poison"
         );
         assert!(matches!(
             radio.identify().await,
-            Err(Error::MemoryReadStreamPoisoned)
+            Err(Error::MemoryReadUnfinished)
         ));
         radio.transport.assert_complete();
         Ok(())
@@ -1861,7 +1924,7 @@ mod tests {
         );
         assert!(matches!(
             radio.identify().await,
-            Err(Error::MemoryReadStreamPoisoned)
+            Err(Error::MemoryReadUnfinished)
         ));
         radio.transport.assert_complete();
         Ok(())

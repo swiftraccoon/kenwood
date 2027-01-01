@@ -85,7 +85,7 @@ int32_t thd75_vision_recognize_rgb888(
         THD75VisionWriteError(
             error_buffer,
             error_capacity,
-            @"invalid RGB888 buffer, geometry, callback, context, or error capacity");
+            @"the library passed a picture of the wrong size");
         return THD75VisionStatusInvalidArguments;
     }
 
@@ -104,7 +104,7 @@ int32_t thd75_vision_recognize_rgb888(
                     (CFIndex)rgb_len);
                 if (pixelData == NULL) {
                     THD75VisionWriteError(
-                        error_buffer, error_capacity, @"could not copy RGB888 pixels");
+                        error_buffer, error_capacity, @"the picture could not be copied");
                     status = THD75VisionStatusImageCreation;
                 }
 
@@ -115,7 +115,7 @@ int32_t thd75_vision_recognize_rgb888(
                         THD75VisionWriteError(
                             error_buffer,
                             error_capacity,
-                            @"could not create CoreGraphics RGB resources");
+                            @"the picture could not be prepared");
                         status = THD75VisionStatusImageCreation;
                     }
                 }
@@ -139,7 +139,7 @@ int32_t thd75_vision_recognize_rgb888(
                         THD75VisionWriteError(
                             error_buffer,
                             error_capacity,
-                            @"CoreGraphics rejected the fixed RGB888 image");
+                            @"the picture was refused");
                         status = THD75VisionStatusImageCreation;
                     }
                 }
@@ -160,7 +160,7 @@ int32_t thd75_vision_recognize_rgb888(
                         THD75VisionWriteError(
                             error_buffer,
                             error_capacity,
-                            detail != nil ? detail : @"Vision text request failed");
+                            detail != nil ? detail : @"macOS gave no reason");
                         status = THD75VisionStatusRequest;
                     }
 
@@ -184,7 +184,7 @@ int32_t thd75_vision_recognize_rgb888(
                                 THD75VisionWriteError(
                                     error_buffer,
                                     error_capacity,
-                                    @"Vision returned non-finite observation geometry");
+                                    @"the place of a text is infinite or no number");
                                 status = THD75VisionStatusInvalidObservation;
                                 break;
                             }
@@ -201,7 +201,7 @@ int32_t thd75_vision_recognize_rgb888(
                                 THD75VisionWriteError(
                                     error_buffer,
                                     error_capacity,
-                                    @"Vision returned an empty observation rectangle");
+                                    @"the place of a text has no size");
                                 status = THD75VisionStatusInvalidObservation;
                                 break;
                             }
@@ -212,7 +212,7 @@ int32_t thd75_vision_recognize_rgb888(
                                 THD75VisionWriteError(
                                     error_buffer,
                                     error_capacity,
-                                    @"Vision text could not be encoded as UTF-8");
+                                    @"a text could not be converted to UTF-8");
                                 status = THD75VisionStatusInvalidObservation;
                                 break;
                             }
@@ -231,9 +231,9 @@ int32_t thd75_vision_recognize_rgb888(
                 }
             } @catch (NSException *exception) {
                 NSString *detail = [NSString stringWithFormat:
-                    @"%@ exception: %@",
+                    @"%@: %@",
                     exception.name,
-                    exception.reason != nil ? exception.reason : @"no reason"];
+                    exception.reason != nil ? exception.reason : @"macOS gave no reason"];
                 THD75VisionWriteError(error_buffer, error_capacity, detail);
                 status = THD75VisionStatusException;
             } @finally {
@@ -257,6 +257,6 @@ int32_t thd75_vision_recognize_rgb888(
     THD75VisionWriteError(
         error_buffer,
         error_capacity,
-        @"macOS Vision text recognition requires macOS 10.15 or newer");
+        @"macOS 10.15 or later is needed");
     return THD75VisionStatusUnsupported;
 }

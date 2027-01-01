@@ -356,12 +356,12 @@ fn a_new_channel_needs_a_frequency_and_a_band() -> TestResult {
         (
             &["band=vhf"][..],
             ChannelKey::Hz,
-            "creating channel 7 needs hz (1 to 4294967294 hertz)",
+            "the new channel 7 needs hz (1 to 4294967294 hertz)",
         ),
         (
             &["hz=145240000", "name=NEW"],
             ChannelKey::Band,
-            "creating channel 7 needs band (vhf, 220, uhf or 50)",
+            "the new channel 7 needs band (vhf, 220, uhf or 50)",
         ),
     ] {
         let error = ChannelPlanError::MissingField {

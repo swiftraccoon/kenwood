@@ -16,15 +16,8 @@ use std::time::Duration;
 use ::mmdvm::probe::probe_version;
 use kenwood_transport::Transport;
 
-use super::FirmwareProfile;
-use super::automation::{AutomationAbi, AutomationSession};
-use super::{
-    BinaryProtocolProof, CAT_IDENTITY_FAST_PATH_LIMIT, CatState, LinkState, McpPhase,
-    McpWireBoundary, Radio,
-};
-use crate::types::{
-    BatteryLevel, FirmwareIdentity, RadioModel, SerialInformation, TncDataBand, TncMode, TncState,
-};
+use super::{BinaryProtocolProof, CAT_IDENTITY_FAST_PATH_LIMIT, CatState, LinkState, Radio};
+use crate::types::{BatteryLevel, FirmwareIdentity, RadioModel, SerialInformation, TncState};
 
 /// Time limit for the wait, the reconnect and its check together.
 const BATTERY_RECOVERY_LIMIT: Duration = Duration::from_secs(20);
@@ -97,56 +90,14 @@ impl LinkHealth {
     }
 }
 
-/// What the firmware of a radio can do, as far as it was checked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FirmwareCapabilities {
-    profile: FirmwareProfile,
-    automation: Option<AutomationAbi>,
-}
-
-impl FirmwareCapabilities {
-    /// Returns what the version alone tells.
-    #[must_use]
-    pub fn from_identity(version: &FirmwareIdentity) -> Self {
-        Self {
-            profile: FirmwareProfile::from_identity(version),
-            automation: None,
-        }
-    }
-
-    /// Returns what the commands `GM` and `GW` do.
-    #[must_use]
-    pub const fn profile(self) -> FirmwareProfile {
-        self.profile
-    }
-
-    /// Returns the version of the automation commands, or `None` if no
-    /// [`AutomationSession`] has checked them.
-    #[must_use]
-    pub const fn verified_automation(self) -> Option<AutomationAbi> {
-        self.automation
-    }
-}
-
-impl<T: Transport> AutomationSession<'_, T> {
-    /// Returns what was found when this session was opened.
-    ///
-    /// [`is_valid`](Self::is_valid) tells whether the session still works.
-    #[must_use]
-    pub const fn capabilities(&self) -> FirmwareCapabilities {
-        FirmwareCapabilities {
-            profile: FirmwareProfile::AzimuthAutomation,
-            automation: Some(self.abi()),
-        }
-    }
-}
-
 /// What [`Radio::inspect_cat`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatInspection {
     /// The model (`ID`).
     pub model: RadioModel,
     /// The firmware version (`FV`).
+    /// [`FirmwareProfile::from_identity`](super::FirmwareProfile::from_identity)
+    /// tells what the commands `GM` and `GW` do in it.
     pub firmware: FirmwareIdentity,
     /// The serial number and the model code (`AE`).
     pub identity: SerialInformation,
@@ -160,28 +111,11 @@ pub struct CatInspection {
 }
 
 impl CatInspection {
-    /// Returns what the firmware version tells. Whether the automation commands
-    /// work is checked by [`Radio::qualify_automation`].
-    #[must_use]
-    pub fn firmware_capabilities(&self) -> FirmwareCapabilities {
-        FirmwareCapabilities::from_identity(&self.firmware)
-    }
-
     /// Returns whether this library knows the menu settings of this firmware. The
     /// methods that read or write them check it again.
     #[must_use]
     pub fn supports_menu_schema(&self) -> bool {
         crate::memory::is_supported_mcp_d75_schema_target(self.model, &self.firmware)
-    }
-
-    /// Returns the data band if the TNC is in the APRS mode of the radio, and
-    /// `None` in any other mode.
-    #[must_use]
-    pub const fn active_aprs_band(&self) -> Option<TncDataBand> {
-        match self.tnc.mode {
-            TncMode::Aprs => Some(self.tnc.data_band),
-            TncMode::Off | TncMode::Kiss | TncMode::Mmdvm => None,
-        }
     }
 }
 
@@ -189,19 +123,19 @@ impl CatInspection {
 #[derive(Debug, thiserror::Error)]
 pub enum InspectionError {
     /// `ID`, the model.
-    #[error("ID model check failed: {0}")]
+    #[error("the model cannot be read (ID): {0}")]
     Model(#[source] crate::Error),
     /// `FV`, the firmware version.
-    #[error("FV firmware check failed: {0}")]
+    #[error("the firmware version cannot be read (FV): {0}")]
     Firmware(#[source] crate::Error),
     /// `AE`, the serial number.
-    #[error("AE identity check failed: {0}")]
+    #[error("the serial number cannot be read (AE): {0}")]
     Identity(#[source] crate::Error),
     /// `BT`, the Bluetooth setting.
-    #[error("BT state unavailable: {0}")]
+    #[error("the Bluetooth setting cannot be read (BT): {0}")]
     Bluetooth(#[source] crate::Error),
     /// `TN`, the mode of the TNC.
-    #[error("TN state unavailable: {0}")]
+    #[error("the mode of the TNC cannot be read (TN): {0}")]
     Tnc(#[source] crate::Error),
 }
 
@@ -218,8 +152,8 @@ pub enum LinkDiagnosis {
     /// An earlier memory read, identity check or programming session was not
     /// completed. Nothing was sent. Use [`Radio::recover_cat`].
     ReconnectRequired,
-    /// The radio runs the MMDVM protocol on this connection, for example because
-    /// Menu 650 is at `Reflector TERM Mode`.
+    /// The radio runs the MMDVM protocol on this connection, because Menu 650 is at
+    /// `Reflector TERM Mode`.
     MmdvmMode,
     /// No TH-D75 answered the MMDVM query either. The cause is unknown. This is
     /// also the result if another modem answered.
@@ -233,27 +167,28 @@ impl LinkDiagnosis {
         match self {
             Self::ReconnectRequired => {
                 "\
-An incomplete memory-read, recovery identity, or MCP exchange left the command stream untrusted.\n\
+An earlier exchange with the radio was not completed, so nothing was sent.\n\
 \n\
-Reconnect the transport before sending any more commands."
+Close the connection and connect again."
             }
             Self::MmdvmMode => {
                 "\
-The connection returned an MMDVM version reply.\n\
+The radio is a D-STAR modem on this connection.\n\
 \n\
-Exit the active binary session, then reconnect and identify the radio.\n\
-If Menu No. 650 enables DV Gateway, select [Off] before reconnecting."
+For CAT control, set Menu 650 (DV Gateway) to [Off] at the radio, then connect\n\
+again."
             }
             Self::Unresponsive => {
                 "\
-The radio did not respond to CAT control or to an MMDVM probe.\n\
+The radio answers neither CAT commands nor as a D-STAR modem.\n\
 \n\
 Check that:\n\
-  - The USB-C cable is seated, or the Bluetooth radio is paired.\n\
-  - The radio is powered on and awake.\n\
+  - The radio is on. If its display shows PROG MCP, switch it off and on.\n\
+  - The USB cable is plugged in, or the radio is paired over Bluetooth.\n\
   - The port is that of a TH-D75. The answer of another modem does not count.\n\
-  - No other application (BlueDV, a hotspot client) holds the port.\n\
-  - KISS TNC routing (Menu No. 983) is not pointed at this port."
+  - No other program, such as BlueDV, uses the port.\n\
+  - The radio is not in KISS mode with Menu 983 set to this connection. If its\n\
+    display shows KISS 12 or KISS 96, press [F], then [LIST]: that ends it."
             }
         }
     }
@@ -289,13 +224,7 @@ impl<T: Transport> Radio<T> {
     /// [`Error::Timeout`](crate::Error::Timeout) after the 20 seconds, or the error
     /// of the second query.
     pub async fn get_battery_level_reconnecting(&mut self) -> Result<BatteryLevel, crate::Error> {
-        if self.mcp_phase != McpPhase::Inactive
-            || self.mcp_wire_boundary != McpWireBoundary::Quiescent
-            || self.mcp_saved_timeout.is_some()
-            || self.mcp_pending_exit_error.is_some()
-        {
-            return Err(crate::Error::McpInterrupted);
-        }
+        self.require_completed_sessions()?;
         self.require_cat_ready()?;
         let usb = self.transport.uses_usb_serial();
         let eligible = usb != self.transport.uses_bluetooth()
@@ -380,8 +309,9 @@ impl<T: Transport> Radio<T> {
     /// | [`Error::Timeout`](crate::Error::Timeout) | The radio did not answer in time. |
     /// | [`Error::Protocol`](crate::Error::Protocol) | Something else arrived, or more than the answer. |
     /// | [`Error::Transport`](crate::Error::Transport) | The connection failed or ended. |
+    /// | [`Error::OtherModel`](crate::Error::OtherModel) | The radio is no TH-D75. |
     /// | [`Error::RadioIdentityMismatch`](crate::Error::RadioIdentityMismatch) | Another radio answered. |
-    /// | [`Error::McpInterrupted`](crate::Error::McpInterrupted), [`Error::MemoryReadStreamPoisoned`](crate::Error::MemoryReadStreamPoisoned) | A programming session or a memory read was not completed. Nothing was sent; use [`recover_cat`](Self::recover_cat). |
+    /// | [`Error::McpInterrupted`](crate::Error::McpInterrupted), [`Error::MemoryReadUnfinished`](crate::Error::MemoryReadUnfinished) | A programming session or a memory read was not completed. Nothing was sent; use [`recover_cat`](Self::recover_cat). |
     pub async fn probe_cat(&mut self) -> Result<(), crate::Error> {
         self.require_completed_sessions()?;
         self.block_commands();
@@ -402,8 +332,8 @@ impl<T: Transport> Radio<T> {
     /// Call this only after a CAT command failed. It sends the MMDVM query for the
     /// version and waits up to 2 seconds. Only the modem of a TH-D75 counts, which
     /// gives its name as `TH-D75 RTM1.00`. CAT commands are blocked afterwards.
-    /// After [`LinkDiagnosis::MmdvmMode`] use `into_mmdvm_session`, after any other
-    /// result [`recover_cat`](Self::recover_cat).
+    /// After [`LinkDiagnosis::MmdvmMode`] use `DstarGateway::start`, after any
+    /// other result [`recover_cat`](Self::recover_cat).
     pub async fn probe_silent_link(&mut self) -> LinkDiagnosis {
         if self.require_completed_sessions().is_err() {
             tracing::warn!("refusing link probe across an unresolved protocol boundary");
@@ -433,7 +363,7 @@ impl<T: Transport> Radio<T> {
             self.codec.clear();
             self.last_cmd_time = None;
             self.desynced = false;
-            self.cat_state = CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None });
+            self.cat_state = CatState::BinaryProven(BinaryProtocolProof::Mmdvm);
         }
         tracing::info!(?diagnosis, "link diagnosis complete");
         diagnosis
@@ -450,7 +380,7 @@ impl<T: Transport> Radio<T> {
     /// Returns [`Error::Transport`](crate::Error::Transport) if the connection
     /// cannot be closed or opened. Returns
     /// [`Error::McpInterrupted`](crate::Error::McpInterrupted) or
-    /// [`Error::MemoryReadStreamPoisoned`](crate::Error::MemoryReadStreamPoisoned),
+    /// [`Error::MemoryReadUnfinished`](crate::Error::MemoryReadUnfinished),
     /// without I/O, if an earlier exchange was not completed.
     pub async fn reopen_for_link_diagnosis(&mut self) -> Result<(), crate::Error> {
         self.require_completed_sessions()?;
@@ -466,36 +396,13 @@ impl<T: Transport> Radio<T> {
         self.codec.clear();
         Ok(())
     }
-
-    /// Refuses to go on while a memory read or a programming session is not
-    /// completed.
-    fn require_completed_sessions(&self) -> Result<(), crate::Error> {
-        self.require_unpoisoned_gm_stream()?;
-        if self.mcp_phase != McpPhase::Inactive
-            || self.mcp_saved_timeout.is_some()
-            || self.mcp_pending_exit_error.is_some()
-        {
-            return Err(crate::Error::McpInterrupted);
-        }
-        Ok(())
-    }
-
-    /// Blocks CAT commands until the radio has answered.
-    ///
-    /// Call this before the first `await` of a check, so that they stay blocked if
-    /// it fails or is cancelled.
-    fn block_commands(&mut self) {
-        self.cat_state = CatState::RecoveryRequired;
-        self.desynced = true;
-        self.live_gps.clear();
-        self.codec.clear();
-        let _previous = self.link_state_tx.send_replace(LinkState::Down);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radio::McpPhase;
+    use crate::types::{TncDataBand, TncMode};
     use kenwood_transport::MockTransport;
     use mmdvm_core::MMDVM_FRAME_START;
 
@@ -686,15 +593,14 @@ mod tests {
         #[tokio::test]
         async fn binary_and_ambiguous_boundaries_block_even_the_first_query() {
             let mut radio = Radio::new(Usb(MockTransport::new()));
-            radio.cat_state =
-                CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None });
+            radio.cat_state = CatState::BinaryProven(BinaryProtocolProof::Mmdvm);
             let binary = radio.get_battery_level_reconnecting().await;
             assert!(
                 matches!(binary, Err(Error::CatRecoveryRequired)),
                 "{binary:?}"
             );
             radio.cat_state = CatState::Ready;
-            radio.mcp_wire_boundary = McpWireBoundary::Ambiguous;
+            radio.mcp_phase = McpPhase::Active;
             let ambiguous = radio.get_battery_level_reconnecting().await;
             assert!(
                 matches!(ambiguous, Err(Error::McpInterrupted)),
@@ -768,8 +674,7 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn only_the_whole_answer_alone_counts() {
             for reads in [
-                vec![b"ID TM-D750\r".as_slice()],
-                vec![b"?\r"],
+                vec![b"?\r".as_slice()],
                 vec![b"N\r"],
                 vec![b"\r"],
                 vec![b"?\rID TH-D75\r"],
@@ -789,6 +694,19 @@ mod tests {
                 assert_eq!(radio.transport.writes(), [ID], "only the question");
                 assert!(radio.cat_recovery_required(), "commands are not blocked");
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn another_model_is_named() {
+            let mut script = MockTransport::new();
+            script.expect(ID, b"ID TM-D750\r");
+            let (radio, result) = ask(script).await;
+            assert!(
+                matches!(&result, Err(Error::OtherModel { model }) if model == "TM-D750"),
+                "{result:?}"
+            );
+            assert_eq!(radio.transport.writes(), [ID], "only the question");
+            assert!(radio.cat_recovery_required(), "commands are not blocked");
         }
 
         #[tokio::test(start_paused = true)]
@@ -867,11 +785,11 @@ mod tests {
             radio.gm_poisoned = true;
             let poisoned = radio.probe_cat().await;
             assert!(
-                matches!(poisoned, Err(Error::MemoryReadStreamPoisoned)),
+                matches!(poisoned, Err(Error::MemoryReadUnfinished)),
                 "{poisoned:?}"
             );
             radio.gm_poisoned = false;
-            radio.mcp_saved_timeout = Some(Duration::from_secs(7));
+            radio.mcp_phase = McpPhase::ExitSent;
             let interrupted = radio.probe_cat().await;
             assert!(
                 matches!(interrupted, Err(Error::McpInterrupted)),
@@ -898,22 +816,19 @@ mod tests {
         );
         let report = radio.inspect_cat().await?;
         assert_eq!(*state.borrow(), LinkState::Up, "inspection established CAT");
-        let features = report.firmware_capabilities();
-        assert!(report.supports_menu_schema(), "qualified firmware");
+        assert!(report.supports_menu_schema(), "firmware 1.03");
         assert!(
             report.bluetooth_enabled && !report.bluetooth_control,
             "power and control are independent"
         );
-        assert_eq!(report.active_aprs_band(), None);
+        assert_eq!(report.firmware.as_str(), "1.03.AZM", "the version of FV");
         assert_eq!(
-            features.profile(),
-            FirmwareProfile::AzimuthAutomation,
-            "wrong profile"
-        );
-        assert_eq!(
-            features.verified_automation(),
-            None,
-            "FV cannot verify runtime"
+            report.tnc,
+            TncState {
+                mode: TncMode::Off,
+                data_band: TncDataBand::B
+            },
+            "the state of TN"
         );
         radio.transport.assert_complete();
         let mut silent = MockTransport::new();
@@ -942,7 +857,14 @@ mod tests {
         let report = radio.inspect_cat().await?;
         assert!(report.bluetooth_control, "the transport reports Bluetooth");
         assert!(!report.supports_menu_schema(), "unrecognized firmware");
-        assert_eq!(report.active_aprs_band(), Some(TncDataBand::B));
+        assert_eq!(
+            report.tnc,
+            TncState {
+                mode: TncMode::Aprs,
+                data_band: TncDataBand::B
+            },
+            "the state of TN"
+        );
         assert_eq!(radio.link_health().exchanges, 5);
         radio.transport.0.assert_complete();
         Ok(())
@@ -1039,11 +961,11 @@ mod tests {
         );
         assert_eq!(
             radio.cat_state,
-            CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None })
+            CatState::BinaryProven(BinaryProtocolProof::Mmdvm)
         );
         assert_eq!(*radio.link_state().borrow(), LinkState::Down);
         let (transport, _restore) = radio
-            .into_binary_mode_parts(BinaryProtocolProof::Mmdvm { data_band: None })
+            .into_binary_mode_parts(BinaryProtocolProof::Mmdvm)
             .map_err(|failure| failure.1)?;
         transport.assert_complete();
         Ok(())
@@ -1201,7 +1123,7 @@ mod tests {
         );
         assert_eq!(
             radio.cat_state,
-            CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None })
+            CatState::BinaryProven(BinaryProtocolProof::Mmdvm)
         );
         radio.transport.assert_complete();
         Ok(())
@@ -1232,12 +1154,12 @@ mod tests {
         mock.expect(&MMDVM_GET_VERSION_PROBE, VERSION_REPLY);
         let mut radio = Radio::new(mock);
 
-        radio.mcp_saved_timeout = Some(Duration::from_secs(7));
+        radio.mcp_phase = McpPhase::ExitSent;
         assert_eq!(
             radio.probe_silent_link().await,
             LinkDiagnosis::ReconnectRequired
         );
-        radio.mcp_saved_timeout = None;
+        radio.mcp_phase = McpPhase::Inactive;
 
         radio.mcp_pending_exit_error = Some(crate::Error::CommandRejected {
             mnemonic: "0M".to_string(),
@@ -1289,5 +1211,25 @@ mod tests {
             text.contains("cable"),
             "Unresponsive guidance should mention the cable: {text:?}"
         );
+    }
+
+    /// What a program that did not end can leave behind, with what the display
+    /// shows then.
+    #[test]
+    fn unresponsive_guidance_names_the_way_out_of_each_mode() {
+        let text = LinkDiagnosis::Unresponsive.guidance();
+        for (display, way_out) in [
+            ("PROG MCP", "switch it off and on"),
+            ("KISS 12", "press [F], then [LIST]"),
+        ] {
+            let after = text.split_once(display).map(|(_, after)| after);
+            assert!(
+                after.is_some_and(|after| after.contains(way_out)),
+                "{display} without {way_out:?}: {text}"
+            );
+        }
+        for line in text.lines() {
+            assert!(line.len() <= 80, "too long for a terminal: {line}");
+        }
     }
 }

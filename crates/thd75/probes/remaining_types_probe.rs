@@ -1,7 +1,8 @@
 //! Hardware probe for remaining untyped CAT command parameters.
 //!
-//! Tests SH, MS, SF, BL, US, TY to determine actual wire formats and value ranges.
-//! Run with radio connected via USB: cargo run --bin remaining_types_probe
+//! Tests SH, MS, SF, BL, US, TY to determine actual wire formats and value
+//! ranges. Run with radio connected via USB: cargo run --bin
+//! remaining_types_probe
 use kenwood_thd75::protocol::Codec;
 use kenwood_thd75::transport::{EitherTransport, SerialTransport};
 use kenwood_transport::Transport;

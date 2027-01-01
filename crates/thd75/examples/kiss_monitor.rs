@@ -12,6 +12,7 @@
 // `unused_crate_dependencies` wants a use of every dependency.
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;

@@ -1,5 +1,6 @@
 #![no_main]
-//! Checks that CAT notifications retain their band, value and order across read boundaries.
+//! Checks that CAT notifications retain their band, value and order across read
+//! boundaries.
 
 use kenwood_thd75::protocol::{Codec, Response, parse};
 use kenwood_thd75::types::{Band, SMeterReading};

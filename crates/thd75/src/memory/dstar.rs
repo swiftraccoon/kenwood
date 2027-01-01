@@ -1,5 +1,5 @@
-//! The D-STAR lists in a copy of the memory: repeaters, callsigns, and the own
-//! callsigns of the DV Gateway mode.
+//! The D-STAR lists in a copy of the memory: repeaters, hotspots, callsigns,
+//! and the own callsigns of the DV Gateway mode.
 //!
 //! [`MemoryImage::dstar`](super::MemoryImage::dstar) reads them; nothing here
 //! changes them. To change the repeater or the callsign list of a radio, export
@@ -14,15 +14,16 @@
 //! | `0x01CA1` | which own callsign the DV Gateway mode uses, 0 to 5 |
 //! | `0x01CA8` | six own callsigns for the DV Gateway mode (Menu 651), 12 bytes each |
 //! | `0x25000` | callsign list (Menu 220): 300 records of 64 bytes, whose layout is unknown |
-//! | `0x2A000` | repeater list (Menu 210): 1,500 records of 80 bytes; a page of 256 bytes holds three and 16 unused bytes |
-//! | `0x49400` | end of the repeater list |
+//! | `0x2A000` | repeater list (Menu 210): 1,500 records of 80 bytes; a page of 256 bytes holds three and 16 other bytes |
+//! | `0x49400` | hotspot list (Menu 230): 30 records like those of the repeater list |
+//! | `0x49E00` | end of the hotspot list |
 //!
 //! An own callsign has 8 characters, filled up with spaces, and a memo of 4,
 //! filled up with zero bytes. An unused record begins with 8 zero bytes or 8
 //! spaces. Where the own callsigns of Menu 610 stand, which DV and DR mode use,
 //! is unknown.
 //!
-//! A repeater:
+//! A repeater or hotspot:
 //!
 //! | Byte | Content |
 //! |---|---|
@@ -35,7 +36,9 @@
 //! | `0x38` | 24 bytes of unknown meaning |
 //!
 //! An unused record is all `0xFF`, or has zero bytes up to `0x2F` and `0xFF` in
-//! the frequency and the offset.
+//! the frequency and the offset. The unused records of the hotspot list are
+//! like that too. No radio with a hotspot in its list was read yet, so the form
+//! of a used one is unverified.
 
 use crate::error::ValidationError;
 use crate::protocol::programming;
@@ -51,12 +54,6 @@ const DSTAR_CHANNEL_INFO_SIZE: usize = 16;
 const DSTAR_CALLSIGN_OFFSET: usize =
     programming::DSTAR_CALLSIGN_START as usize * programming::PAGE_SIZE;
 
-/// Address of the repeater list.
-const DSTAR_RPT_OFFSET: usize = programming::DSTAR_RPT_START as usize * programming::PAGE_SIZE;
-
-/// Where [`DstarAccess::repeater_callsign_region`] ends.
-const DSTAR_END_OFFSET: usize = programming::BT_START as usize * programming::PAGE_SIZE;
-
 /// Bytes of a repeater.
 const REPEATER_RECORD_SIZE: usize = 80;
 
@@ -65,11 +62,6 @@ const CALLSIGN_LIST_RECORD_SIZE: usize = 64;
 
 /// Repeaters in a page.
 const REPEATER_RECORDS_PER_PAGE: usize = 3;
-
-/// Unused bytes at the end of a page of the repeater list.
-#[cfg(test)]
-const REPEATER_PAGE_PADDING: usize =
-    programming::PAGE_SIZE - REPEATER_RECORD_SIZE * REPEATER_RECORDS_PER_PAGE;
 
 /// Address of `dv.MyCallsignSelectDvGateway`, 0 to 5.
 const DV_MY_CALLSIGN_SELECT_OFFSET: usize = 0x1CA1;
@@ -170,7 +162,7 @@ pub enum DstarReadError {
     InvalidRepeaterFrequency {
         /// Which of the two.
         field: &'static str,
-        /// Place of the repeater in the list.
+        /// The entry.
         index: DstarRepeaterIndex,
         /// Address of the number.
         offset: usize,
@@ -184,11 +176,12 @@ impl std::fmt::Display for DstarReadError {
         match self {
             Self::MissingRange { field, offset, len } => write!(
                 formatter,
-                "{field} needs {len} byte(s) at MCP offset 0x{offset:05X}, but the range is missing"
+                "the image ends before {field} ({len} byte(s) at address 0x{offset:05X})"
             ),
             Self::InvalidMyCallsignSelector { offset, value } => write!(
                 formatter,
-                "D-STAR MY-callsign selector has invalid value {value} at MCP offset 0x{offset:04X} (expected 0-5)"
+                "dv.MyCallsignSelectDvGateway has the value {value} at address 0x{offset:05X} \
+                 (must be 0-5)"
             ),
             Self::InvalidCallsign {
                 field,
@@ -196,23 +189,22 @@ impl std::fmt::Display for DstarReadError {
                 bytes,
             } => write!(
                 formatter,
-                "{field} contains invalid D-STAR callsign bytes {bytes:02X?} at MCP offset 0x{offset:05X}"
+                "{field} at address 0x{offset:05X} is no callsign: \"{}\"",
+                bytes.escape_ascii()
             ),
             Self::EmptyRequiredCallsign { field, offset } => write!(
                 formatter,
-                "{field} is empty at MCP offset 0x{offset:05X}, but the field is required for an occupied repeater record"
+                "{field} at address 0x{offset:05X} is empty, but the entry is in use"
             ),
             Self::InvalidMemoPadding { offset, value } => write!(
                 formatter,
-                "D-STAR MY-callsign memo has non-NUL padding byte 0x{value:02X} at MCP offset 0x{offset:04X}"
+                "the memo of an own callsign goes on after its end, with 0x{value:02X} at address \
+                 0x{offset:05X}"
             ),
-            Self::InvalidMemoUtf8 {
-                offset,
-                valid_up_to,
-                bytes,
-            } => write!(
+            Self::InvalidMemoUtf8 { offset, bytes, .. } => write!(
                 formatter,
-                "D-STAR MY-callsign memo bytes {bytes:02X?} are not UTF-8 at MCP offset 0x{offset:04X} (valid prefix length {valid_up_to})"
+                "the memo of an own callsign at address 0x{offset:05X} is no UTF-8 text: \"{}\"",
+                bytes.escape_ascii()
             ),
             Self::InvalidRepeaterFrequency {
                 field,
@@ -221,8 +213,8 @@ impl std::fmt::Display for DstarReadError {
                 value,
             } => write!(
                 formatter,
-                "D-STAR repeater slot {} {field} has invalid sentinel {value} Hz at MCP offset 0x{offset:05X}",
-                index.as_raw()
+                "the {field} of D-STAR {index} is {value} Hz at address 0x{offset:05X}, which is \
+                 no valid value"
             ),
         }
     }
@@ -295,35 +287,92 @@ impl DstarCallsignListIndex {
     }
 }
 
-/// An entry of the repeater list (Menu 210), 0 to 1,499.
+/// One of the two lists with repeaters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DstarRepeaterIndex(u16);
+pub enum DstarRepeaterList {
+    /// The repeater list (Menu 210).
+    Repeaters,
+    /// The hotspot list (Menu 230).
+    Hotspots,
+}
+
+impl DstarRepeaterList {
+    /// Number of entries that the list has, used or not.
+    #[must_use]
+    pub const fn capacity(self) -> u16 {
+        match self {
+            Self::Repeaters => 1500,
+            Self::Hotspots => 30,
+        }
+    }
+
+    /// All entries of the list, in the order of the memory.
+    pub fn entries(
+        self,
+    ) -> impl ExactSizeIterator<Item = DstarRepeaterIndex> + DoubleEndedIterator {
+        (0..self.capacity()).map(move |index| DstarRepeaterIndex { list: self, index })
+    }
+
+    /// Address of the list.
+    const fn offset(self) -> usize {
+        let page = match self {
+            Self::Repeaters => programming::DSTAR_RPT_START,
+            Self::Hotspots => programming::DSTAR_HOTSPOT_START,
+        };
+        page as usize * programming::PAGE_SIZE
+    }
+}
+
+/// An entry of the repeater list or of the hotspot list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DstarRepeaterIndex {
+    list: DstarRepeaterList,
+    index: u16,
+}
 
 impl DstarRepeaterIndex {
-    /// Number of entries.
-    pub const COUNT: u16 = 1500;
-
-    /// Checks a number.
+    /// Checks a number, 0 to 1,499 for a repeater and 0 to 29 for a hotspot.
     ///
     /// # Errors
     ///
-    /// [`ValidationError::IntegerOutOfRange`] above 1,499.
-    pub fn new(index: u16) -> Result<Self, ValidationError> {
-        if index < Self::COUNT {
-            Ok(Self(index))
+    /// [`ValidationError::IntegerOutOfRange`] for a higher number.
+    pub fn new(list: DstarRepeaterList, index: u16) -> Result<Self, ValidationError> {
+        if index < list.capacity() {
+            Ok(Self { list, index })
         } else {
+            let (name, detail) = match list {
+                DstarRepeaterList::Repeaters => ("D-STAR repeater-list index", "must be 0-1499"),
+                DstarRepeaterList::Hotspots => ("D-STAR hotspot-list index", "must be 0-29"),
+            };
             Err(ValidationError::IntegerOutOfRange {
-                name: "D-STAR repeater-list index",
+                name,
                 value: i64::from(index),
-                detail: "must be 0-1499",
+                detail,
             })
         }
     }
 
-    /// The number.
+    /// The list.
+    #[must_use]
+    pub const fn list(self) -> DstarRepeaterList {
+        self.list
+    }
+
+    /// The number in the list.
     #[must_use]
     pub const fn as_raw(self) -> u16 {
-        self.0
+        self.index
+    }
+}
+
+/// The list and the number, such as `repeater 12`.
+impl std::fmt::Display for DstarRepeaterIndex {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = match self.list {
+            DstarRepeaterList::Repeaters => "repeater",
+            DstarRepeaterList::Hotspots => "hotspot",
+        };
+        write!(formatter, "{list} {}", self.index)
     }
 }
 
@@ -338,19 +387,6 @@ impl DstarChannelInfo<'_> {
     /// The bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 16] {
-        self.0
-    }
-}
-
-/// The bytes of the callsign list, the repeater list and what lies between and
-/// behind them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DstarRepeaterCallsignRegion<'a>(&'a [u8]);
-
-impl DstarRepeaterCallsignRegion<'_> {
-    /// The bytes.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8] {
         self.0
     }
 }
@@ -370,7 +406,7 @@ impl DstarCallsignListRecordBytes<'_> {
     }
 }
 
-/// The 80 bytes of an entry of the repeater list.
+/// The 80 bytes of an entry of the repeater list or the hotspot list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarRepeaterRecordBytes<'a>(&'a [u8; REPEATER_RECORD_SIZE]);
 
@@ -450,11 +486,13 @@ impl std::fmt::Display for DstarRepeaterLabelError {
         match self {
             Self::InvalidPadding { offset, value } => write!(
                 formatter,
-                "repeater label has non-NUL padding byte 0x{value:02X} at field offset {offset}"
+                "the name or area of a repeater goes on after its end, with 0x{value:02X} at byte \
+                 {offset}"
             ),
-            Self::InvalidUtf8 { valid_up_to, bytes } => write!(
+            Self::InvalidUtf8 { bytes, .. } => write!(
                 formatter,
-                "repeater label bytes {bytes:02X?} are not UTF-8 (valid prefix length {valid_up_to})"
+                "the name or area of a repeater is no UTF-8 text: \"{}\"",
+                bytes.escape_ascii()
             ),
         }
     }
@@ -510,7 +548,8 @@ impl DstarRepeaterMetadata {
     }
 }
 
-/// A repeater of the repeater list (Menu 210).
+/// A repeater of the repeater list (Menu 210) or of the hotspot list (Menu
+/// 230).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DstarRepeaterRecord {
     index: DstarRepeaterIndex,
@@ -524,7 +563,7 @@ pub struct DstarRepeaterRecord {
 }
 
 impl DstarRepeaterRecord {
-    /// Its place in the list.
+    /// The list that it is in, and its place there.
     #[must_use]
     pub const fn index(&self) -> DstarRepeaterIndex {
         self.index
@@ -578,13 +617,12 @@ impl DstarRepeaterRecord {
 /// This prints the repeater list of a backup:
 ///
 /// ```rust,no_run
-/// use kenwood_thd75::{MemoryImage, memory::dstar::DstarRepeaterIndex};
+/// use kenwood_thd75::{MemoryImage, memory::dstar::DstarRepeaterList};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let backup = MemoryImage::open("radio.d75")?;
-/// let lists = backup.dstar();
-/// for number in 0..DstarRepeaterIndex::COUNT {
-///     if let Some(repeater) = lists.repeater_record(DstarRepeaterIndex::new(number)?)? {
+/// for entry in DstarRepeaterList::Repeaters.entries() {
+///     if let Some(repeater) = backup.dstar().repeater_record(entry)? {
 ///         println!("{} {}", repeater.callsign_rpt1().as_str(), repeater.frequency());
 ///     }
 /// }
@@ -612,32 +650,6 @@ impl<'a> DstarAccess<'a> {
             .map(DstarChannelInfo)
     }
 
-    /// The bytes from the callsign list, at `0x25000`, up to the paired Bluetooth
-    /// devices, at `0x4D000`.
-    ///
-    /// # Errors
-    ///
-    /// [`DstarReadError::MissingRange`] if the image is too short.
-    pub fn repeater_callsign_region(
-        &self,
-    ) -> Result<DstarRepeaterCallsignRegion<'_>, DstarReadError> {
-        self.image
-            .get(DSTAR_CALLSIGN_OFFSET..DSTAR_END_OFFSET)
-            .map(DstarRepeaterCallsignRegion)
-            .ok_or(DstarReadError::MissingRange {
-                field: "D-STAR repeater/callsign region",
-                offset: DSTAR_CALLSIGN_OFFSET,
-                len: DSTAR_END_OFFSET - DSTAR_CALLSIGN_OFFSET,
-            })
-    }
-
-    /// Number of bytes that
-    /// [`repeater_callsign_region`](Self::repeater_callsign_region) returns.
-    #[must_use]
-    pub const fn region_size(&self) -> usize {
-        DSTAR_END_OFFSET - DSTAR_CALLSIGN_OFFSET
-    }
-
     /// The bytes of an entry of the callsign list.
     ///
     /// # Errors
@@ -652,7 +664,7 @@ impl<'a> DstarAccess<'a> {
             .map(DstarCallsignListRecordBytes)
     }
 
-    /// The bytes of an entry of the repeater list, also of an unused one.
+    /// The bytes of a repeater or hotspot, also of an unused entry.
     /// [`repeater_record`](Self::repeater_record) reads them.
     ///
     /// # Errors
@@ -733,7 +745,7 @@ impl<'a> DstarAccess<'a> {
         Ok(self.my_callsign_record(selected)?.callsign)
     }
 
-    /// An entry of the repeater list, or `None` if it is unused.
+    /// A repeater or hotspot, or `None` if the entry is unused.
     ///
     /// # Errors
     ///
@@ -823,17 +835,16 @@ impl<'a> DstarAccess<'a> {
         }))
     }
 
-    /// Number of entries of the repeater list that are in use.
+    /// Number of entries of a list that are in use.
     ///
     /// # Errors
     ///
     /// [`DstarReadError`] as [`repeater_record`](Self::repeater_record), for the
     /// first malformed entry.
-    pub fn repeater_count(&self) -> Result<u16, DstarReadError> {
+    pub fn repeater_count(&self, list: DstarRepeaterList) -> Result<u16, DstarReadError> {
         let mut count: u16 = 0;
-        for raw_index in 0..DstarRepeaterIndex::COUNT {
-            let index = DstarRepeaterIndex(raw_index);
-            if self.repeater_record(index)?.is_some() {
+        for entry in list.entries() {
+            if self.repeater_record(entry)?.is_some() {
                 count += 1;
             }
         }
@@ -860,11 +871,11 @@ fn callsign_list_record_offset(index: DstarCallsignListIndex) -> usize {
     DSTAR_CALLSIGN_OFFSET + usize::from(index.as_raw()) * CALLSIGN_LIST_RECORD_SIZE
 }
 
-fn repeater_record_offset(index: DstarRepeaterIndex) -> usize {
-    let index = usize::from(index.as_raw());
+fn repeater_record_offset(entry: DstarRepeaterIndex) -> usize {
+    let index = usize::from(entry.index);
     let page = index / REPEATER_RECORDS_PER_PAGE;
     let slot_in_page = index % REPEATER_RECORDS_PER_PAGE;
-    DSTAR_RPT_OFFSET + page * programming::PAGE_SIZE + slot_in_page * REPEATER_RECORD_SIZE
+    entry.list.offset() + page * programming::PAGE_SIZE + slot_in_page * REPEATER_RECORD_SIZE
 }
 
 fn decode_optional_callsign(
@@ -924,6 +935,9 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     type BoxErr = Box<dyn std::error::Error>;
 
+    /// Address of the repeater list.
+    const REPEATER_LIST: usize = 0x2A000;
+
     fn write_slice(image: &mut [u8], offset: usize, data: &[u8]) -> Result<(), BoxErr> {
         let end = offset + data.len();
         let img_len = image.len();
@@ -949,7 +963,7 @@ mod tests {
     }
 
     fn repeater_index(index: u16) -> Result<DstarRepeaterIndex, BoxErr> {
-        DstarRepeaterIndex::new(index).map_err(Into::into)
+        DstarRepeaterIndex::new(DstarRepeaterList::Repeaters, index).map_err(Into::into)
     }
 
     fn write_repeater(
@@ -987,9 +1001,12 @@ mod tests {
         )
     }
 
+    /// Leaves both lists empty.
     fn initialize_empty_repeater_directory(image: &mut [u8]) -> Result<(), BoxErr> {
-        for raw_index in 0..DstarRepeaterIndex::COUNT {
-            write_initialized_empty_repeater(image, repeater_index(raw_index)?)?;
+        for list in [DstarRepeaterList::Repeaters, DstarRepeaterList::Hotspots] {
+            for entry in list.entries() {
+                write_initialized_empty_repeater(image, entry)?;
+            }
         }
         Ok(())
     }
@@ -1011,17 +1028,6 @@ mod tests {
             info.as_bytes().get(..4).ok_or("info too short")?,
             &[0xDE, 0xAD, 0xBE, 0xEF]
         );
-        Ok(())
-    }
-
-    #[test]
-    fn dstar_repeater_region_accessible() -> TestResult {
-        let image = make_dstar_image();
-        let mi = crate::memory::MemoryImage::from_raw(image)?;
-        let dstar = mi.dstar();
-        let region = dstar.repeater_callsign_region()?;
-        assert_ne!(region.as_bytes(), [0_u8; 0]);
-        assert_eq!(region.as_bytes().len(), dstar.region_size());
         Ok(())
     }
 
@@ -1052,14 +1058,6 @@ mod tests {
                 len: DstarCallsign::WIRE_LEN,
             })
         );
-        assert_eq!(
-            empty.repeater_callsign_region(),
-            Err(DstarReadError::MissingRange {
-                field: "D-STAR repeater/callsign region",
-                offset: DSTAR_CALLSIGN_OFFSET,
-                len: DSTAR_END_OFFSET - DSTAR_CALLSIGN_OFFSET,
-            })
-        );
 
         let callsign_index = callsign_list_index(0)?;
         assert_eq!(
@@ -1076,7 +1074,7 @@ mod tests {
             empty.repeater_record_bytes(index),
             Err(DstarReadError::MissingRange {
                 field: "D-STAR repeater record",
-                offset: DSTAR_RPT_OFFSET,
+                offset: REPEATER_LIST,
                 len: DstarRepeaterRecordBytes::SIZE,
             })
         );
@@ -1084,7 +1082,7 @@ mod tests {
             empty.repeater_record(index),
             Err(DstarReadError::MissingRange {
                 field: "D-STAR repeater record",
-                offset: DSTAR_RPT_OFFSET,
+                offset: REPEATER_LIST,
                 len: DstarRepeaterRecordBytes::SIZE,
             })
         );
@@ -1104,9 +1102,8 @@ mod tests {
         let mi = crate::memory::MemoryImage::from_raw(image)?;
         let dstar = mi.dstar();
 
-        assert_eq!(REPEATER_PAGE_PADDING, 16);
-        assert_eq!(record_2_offset, DSTAR_RPT_OFFSET + 2 * REPEATER_RECORD_SIZE);
-        assert_eq!(record_3_offset, DSTAR_RPT_OFFSET + programming::PAGE_SIZE);
+        assert_eq!(record_2_offset, REPEATER_LIST + 2 * REPEATER_RECORD_SIZE);
+        assert_eq!(record_3_offset, REPEATER_LIST + programming::PAGE_SIZE);
         assert_eq!(
             record_3_offset - (record_2_offset + REPEATER_RECORD_SIZE),
             16
@@ -1132,7 +1129,7 @@ mod tests {
         assert_eq!(first_offset, 0x25000);
         assert_eq!(last_offset, 0x29AC0);
         assert_eq!(last_offset + CALLSIGN_LIST_RECORD_SIZE, 0x29B00);
-        assert!(last_offset + CALLSIGN_LIST_RECORD_SIZE <= DSTAR_RPT_OFFSET);
+        assert!(last_offset + CALLSIGN_LIST_RECORD_SIZE <= REPEATER_LIST);
         assert!(DstarCallsignListIndex::new(DstarCallsignListIndex::COUNT).is_err());
 
         let mut image = make_dstar_image();
@@ -1146,55 +1143,36 @@ mod tests {
     }
 
     #[test]
-    fn dstar_final_repeater_record_fits_before_page_padding() -> TestResult {
-        let final_index = repeater_index(DstarRepeaterIndex::COUNT - 1)?;
-        let offset = repeater_record_offset(final_index);
-        let repeater_allocation_end = DSTAR_RPT_OFFSET + 500 * programming::PAGE_SIZE;
+    fn the_last_repeater_and_the_last_hotspot_can_be_read() -> TestResult {
+        for (list, last, offset) in [
+            (DstarRepeaterList::Repeaters, 1499, 0x493A0),
+            (DstarRepeaterList::Hotspots, 29, 0x49DA0),
+        ] {
+            let entry = DstarRepeaterIndex::new(list, last)?;
+            assert_eq!((entry.list(), entry.as_raw()), (list, last));
+            assert_eq!(list.entries().last(), Some(entry), "{list:?}");
+            let refused = DstarRepeaterIndex::new(list, last + 1);
+            assert!(refused.is_err(), "{refused:?}");
+            assert_eq!(repeater_record_offset(entry), offset, "{list:?}");
 
-        assert_eq!(
-            offset,
-            repeater_allocation_end - REPEATER_PAGE_PADDING - REPEATER_RECORD_SIZE
-        );
-        assert_eq!(offset + REPEATER_RECORD_SIZE, repeater_allocation_end - 16);
-        assert!(DstarRepeaterIndex::new(DstarRepeaterIndex::COUNT).is_err());
-
-        let mut image = make_dstar_image();
-        write_repeater(
-            &mut image,
-            final_index,
-            b"Final repeater",
-            b"Last area",
-            *b"N0CALL A",
-            *b"N0CALL G",
-            439_990_000,
-            5_000_000,
-        )?;
-        let mi = crate::memory::MemoryImage::from_raw(image)?;
-        assert_eq!(
-            mi.dstar()
-                .repeater_record_bytes(final_index)?
-                .as_bytes()
-                .len(),
-            REPEATER_RECORD_SIZE
-        );
-        let record = mi
-            .dstar()
-            .repeater_record(final_index)?
-            .ok_or("final repeater slot must be occupied")?;
-        assert_eq!(record.index(), final_index);
-        assert_eq!(record.name().decode_utf8()?, "Final repeater");
-        assert_eq!(record.callsign_rpt1().as_str(), "N0CALL A");
-        assert_eq!(record.frequency().as_hz(), 439_990_000);
-        Ok(())
-    }
-
-    #[test]
-    fn dstar_region_size_positive() -> TestResult {
-        let image = make_dstar_image();
-        let mi = crate::memory::MemoryImage::from_raw(image)?;
-        let dstar = mi.dstar();
-
-        assert!(dstar.region_size() > 100_000);
+            let mut image = make_dstar_image();
+            write_repeater(
+                &mut image,
+                entry,
+                b"Last one",
+                b"Last area",
+                *b"N0CALL A",
+                *b"N0CALL G",
+                439_990_000,
+                5_000_000,
+            )?;
+            let mi = crate::memory::MemoryImage::from_raw(image)?;
+            let record = mi.dstar().repeater_record(entry)?.ok_or("no record")?;
+            assert_eq!(record.index(), entry);
+            assert_eq!(record.name().decode_utf8()?, "Last one");
+            assert_eq!(record.callsign_rpt1().as_str(), "N0CALL A");
+            assert_eq!(record.frequency().as_hz(), 439_990_000);
+        }
         Ok(())
     }
 
@@ -1402,14 +1380,14 @@ mod tests {
             mi.dstar().repeater_record(index),
             Err(DstarReadError::EmptyRequiredCallsign {
                 field: "D-STAR repeater RPT1",
-                offset: DSTAR_RPT_OFFSET + RPT_RPT1_OFFSET,
+                offset: REPEATER_LIST + RPT_RPT1_OFFSET,
             })
         );
 
         let mut partial_frequency_sentinel = make_dstar_image();
         write_slice(
             &mut partial_frequency_sentinel,
-            DSTAR_RPT_OFFSET + RPT_FREQ_OFFSET,
+            REPEATER_LIST + RPT_FREQ_OFFSET,
             &u32::MAX.to_le_bytes(),
         )?;
         let mi = crate::memory::MemoryImage::from_raw(partial_frequency_sentinel)?;
@@ -1417,7 +1395,7 @@ mod tests {
             mi.dstar().repeater_record(index),
             Err(DstarReadError::EmptyRequiredCallsign {
                 field: "D-STAR repeater RPT1",
-                offset: DSTAR_RPT_OFFSET + RPT_RPT1_OFFSET,
+                offset: REPEATER_LIST + RPT_RPT1_OFFSET,
             })
         );
         Ok(())
@@ -1432,8 +1410,8 @@ mod tests {
             index,
             b"Test Rptr",
             b"Test Area",
-            *b"JR6YPR B",
-            *b"JR6YPR G",
+            *b"W1AW   B",
+            *b"W1AW   G",
             439_010_000,
             5_000_000,
         )?;
@@ -1452,10 +1430,10 @@ mod tests {
         assert_eq!(record.index(), index);
         assert_eq!(record.name().decode_utf8()?, "Test Rptr");
         assert_eq!(record.area().decode_utf8()?, "Test Area");
-        assert_eq!(record.callsign_rpt1().as_str(), "JR6YPR B");
+        assert_eq!(record.callsign_rpt1().as_str(), "W1AW   B");
         assert_eq!(
             record.gateway_rpt2().map(DstarCallsign::as_str),
-            Some("JR6YPR G")
+            Some("W1AW   G")
         );
         assert_eq!(record.frequency().as_hz(), 439_010_000);
         assert_eq!(record.tx_offset().as_hz(), 5_000_000);
@@ -1506,7 +1484,7 @@ mod tests {
             mi.dstar().repeater_record(index),
             Err(DstarReadError::InvalidCallsign {
                 field: "D-STAR repeater RPT1",
-                offset: DSTAR_RPT_OFFSET + RPT_RPT1_OFFSET,
+                offset: REPEATER_LIST + RPT_RPT1_OFFSET,
                 bytes: *b"N0\0CALL ",
             })
         );
@@ -1528,7 +1506,7 @@ mod tests {
             Err(DstarReadError::InvalidRepeaterFrequency {
                 field: "frequency",
                 index,
-                offset: DSTAR_RPT_OFFSET + RPT_FREQ_OFFSET,
+                offset: REPEATER_LIST + RPT_FREQ_OFFSET,
                 value: u32::MAX,
             })
         );
@@ -1550,11 +1528,110 @@ mod tests {
             Err(DstarReadError::InvalidRepeaterFrequency {
                 field: "TX offset",
                 index,
-                offset: DSTAR_RPT_OFFSET + RPT_TX_OFFSET_OFFSET,
+                offset: REPEATER_LIST + RPT_TX_OFFSET_OFFSET,
                 value: u32::MAX,
             })
         );
         Ok(())
+    }
+
+    #[test]
+    fn an_error_names_the_list_and_the_entry() -> TestResult {
+        assert_eq!(repeater_index(12)?.to_string(), "repeater 12");
+        let hotspot = DstarRepeaterIndex::new(DstarRepeaterList::Hotspots, 29)?;
+        let mut image = make_dstar_image();
+        write_repeater(
+            &mut image,
+            hotspot,
+            b"Broken",
+            b"Area",
+            *b"N0CALL A",
+            *b"N0CALL G",
+            0,
+            0,
+        )?;
+        let mi = crate::memory::MemoryImage::from_raw(image)?;
+        let error = mi
+            .dstar()
+            .repeater_record(hotspot)
+            .err()
+            .ok_or("no error")?;
+        assert_eq!(
+            error.to_string(),
+            "the frequency of D-STAR hotspot 29 is 0 Hz at address 0x49DD0, which is no valid value"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_error_names_the_address_and_shows_the_bytes() {
+        for (error, text) in [
+            (
+                DstarReadError::MissingRange {
+                    field: "D-STAR repeater record",
+                    offset: REPEATER_LIST,
+                    len: 80,
+                },
+                "the image ends before D-STAR repeater record (80 byte(s) at address 0x2A000)",
+            ),
+            (
+                DstarReadError::InvalidMyCallsignSelector {
+                    offset: DV_MY_CALLSIGN_SELECT_OFFSET,
+                    value: 6,
+                },
+                "dv.MyCallsignSelectDvGateway has the value 6 at address 0x01CA1 (must be 0-5)",
+            ),
+            (
+                DstarReadError::InvalidCallsign {
+                    field: "D-STAR repeater RPT1",
+                    offset: REPEATER_LIST + RPT_RPT1_OFFSET,
+                    bytes: *b"N0CALL\xFF ",
+                },
+                r#"D-STAR repeater RPT1 at address 0x2A020 is no callsign: "N0CALL\xff ""#,
+            ),
+            (
+                DstarReadError::EmptyRequiredCallsign {
+                    field: "D-STAR repeater RPT1",
+                    offset: REPEATER_LIST + RPT_RPT1_OFFSET,
+                },
+                "D-STAR repeater RPT1 at address 0x2A020 is empty, but the entry is in use",
+            ),
+            (
+                DstarReadError::InvalidMemoPadding {
+                    offset: 0x1CB3,
+                    value: b'5',
+                },
+                "the memo of an own callsign goes on after its end, with 0x35 at address 0x01CB3",
+            ),
+            (
+                DstarReadError::InvalidMemoUtf8 {
+                    offset: 0x1CB0,
+                    valid_up_to: 1,
+                    bytes: *b"D\xE8 5",
+                },
+                r#"the memo of an own callsign at address 0x01CB0 is no UTF-8 text: "D\xe8 5""#,
+            ),
+        ] {
+            assert_eq!(error.to_string(), text, "{error:?}");
+        }
+        for (error, text) in [
+            (
+                DstarRepeaterLabelError::InvalidPadding {
+                    offset: 5,
+                    value: b'x',
+                },
+                "the name or area of a repeater goes on after its end, with 0x78 at byte 5",
+            ),
+            (
+                DstarRepeaterLabelError::InvalidUtf8 {
+                    valid_up_to: 2,
+                    bytes: *b"Li\xE8ge           ",
+                },
+                r#"the name or area of a repeater is no UTF-8 text: "Li\xe8ge           ""#,
+            ),
+        ] {
+            assert_eq!(error.to_string(), text, "{error:?}");
+        }
     }
 
     #[test]
@@ -1591,10 +1668,18 @@ mod tests {
     fn dstar_repeater_count_is_strict() -> TestResult {
         let mut image = make_dstar_image();
         initialize_empty_repeater_directory(&mut image)?;
-        for raw_index in [0, 2, 3] {
+        let used = [
+            (DstarRepeaterList::Repeaters, 0),
+            (DstarRepeaterList::Repeaters, 2),
+            (DstarRepeaterList::Repeaters, 29),
+            (DstarRepeaterList::Repeaters, 1499),
+            (DstarRepeaterList::Hotspots, 0),
+            (DstarRepeaterList::Hotspots, 29),
+        ];
+        for (list, index) in used {
             write_repeater(
                 &mut image,
-                repeater_index(raw_index)?,
+                DstarRepeaterIndex::new(list, index)?,
                 b"Repeater",
                 b"Area",
                 *b"N0CALL A",
@@ -1605,7 +1690,9 @@ mod tests {
         }
 
         let mi = crate::memory::MemoryImage::from_raw(image)?;
-        assert_eq!(mi.dstar().repeater_count()?, 3);
+        let dstar = mi.dstar();
+        assert_eq!(dstar.repeater_count(DstarRepeaterList::Repeaters)?, 4);
+        assert_eq!(dstar.repeater_count(DstarRepeaterList::Hotspots)?, 2);
 
         let mut malformed = make_dstar_image();
         write_repeater(
@@ -1619,10 +1706,11 @@ mod tests {
             600_000,
         )?;
         let mi = crate::memory::MemoryImage::from_raw(malformed)?;
-        assert!(matches!(
-            mi.dstar().repeater_count(),
-            Err(DstarReadError::EmptyRequiredCallsign { .. })
-        ));
+        let refused = mi.dstar().repeater_count(DstarRepeaterList::Repeaters);
+        assert!(
+            matches!(refused, Err(DstarReadError::EmptyRequiredCallsign { .. })),
+            "{refused:?}"
+        );
         Ok(())
     }
 }

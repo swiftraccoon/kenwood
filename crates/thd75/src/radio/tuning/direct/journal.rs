@@ -118,7 +118,8 @@ impl<T: Transport> Radio<T> {
     /// Returns the errors of
     /// [`direct_tune_journaled`](Self::direct_tune_journaled). An error of
     /// [`direct_tune_223`](Self::direct_tune_223) comes as
-    /// [`RecoveryError::DirectTune`].
+    /// [`RecoveryError::DirectTune`]. After [`DirectTuneError::DvRefused`] the file
+    /// is removed again.
     pub async fn direct_tune_223_journaled(
         &mut self,
         target: Frequency,
@@ -129,8 +130,15 @@ impl<T: Transport> Radio<T> {
         if receipt.original().receive_frequency != target {
             let page = self.read_dv_223_page(&receipt.original).await?;
             let _lock = journal.create(&receipt.record(Some(Box::new(page))))?;
-            self.apply_dv_223(&receipt.original, &receipt.tuned(), page)
-                .await?;
+            match self
+                .apply_dv_223(&receipt.original, &receipt.tuned(), page)
+                .await
+            {
+                Err(refused @ DirectTuneError::DvRefused { .. }) => {
+                    return Err(journal.remove_after(refused.into()));
+                }
+                result => result?,
+            }
         }
         Ok(receipt)
     }

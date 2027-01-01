@@ -1,16 +1,15 @@
 //! Settings and state of the radio as a whole: clock, serial number, battery,
-//! display, Bluetooth, attenuator, reports, USB audio and beep.
+//! display, Bluetooth, attenuator, reports and USB audio.
 
 use crate::error::{Error, ProtocolError};
-use crate::protocol::programming;
 use crate::protocol::{Command, Response};
 use crate::types::{
-    BacklightControl, Band, BandMode, BatteryLevel, LinkedVolumeLevel, RadioClock, RadioType,
-    SerialInformation, UsbAudioOutput,
+    BacklightControl, Band, BandMode, BatteryLevel, RadioClock, RadioType, SerialInformation,
+    UsbAudioOutput,
 };
 use kenwood_transport::Transport;
 
-use super::Radio;
+use super::{Radio, other_reply};
 
 impl<T: Transport> Radio<T> {
     /// Returns the date and time of the radio, or [`RadioClock::Unavailable`] if it
@@ -24,18 +23,15 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetRealTimeClock).await?;
         match response {
             Response::RealTimeClock { clock } => Ok(clock),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "RealTimeClock".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("RT", &other)),
         }
     }
 
     /// Returns the serial number and the model code (`AE`).
     ///
-    /// Call this once after you connect. The library keeps the first reply and
-    /// compares it whenever it opens the connection again, so that nothing is
-    /// written to another radio.
+    /// The library keeps the first reply and compares it whenever it opens the
+    /// connection again. Call this once after you connect, so that no later command
+    /// goes to another radio.
     ///
     /// # Errors
     ///
@@ -50,10 +46,7 @@ impl<T: Transport> Radio<T> {
                 self.retain_serial_information(&information)?;
                 Ok(information)
             }
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "SerialInformation".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("AE", &other)),
         }
     }
 
@@ -88,10 +81,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetBatteryLevel).await?;
         match response {
             Response::BatteryLevel { level } => Ok(level),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "BatteryLevel".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("BL", &other)),
         }
     }
 
@@ -105,10 +95,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetBacklightControl).await?;
         match response {
             Response::BacklightControl { mode } => Ok(mode),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "BacklightControl".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("LC", &other)),
         }
     }
 
@@ -122,10 +109,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetBacklightControl { mode }).await?;
         match response {
             Response::BacklightControl { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "BacklightControl".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("LC", &other)),
         }
     }
 
@@ -139,10 +123,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetBandMode).await?;
         match response {
             Response::BandMode { mode } => Ok(mode),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "BandMode".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("DL", &other)),
         }
     }
 
@@ -156,10 +137,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetBandMode { mode }).await?;
         match response {
             Response::BandMode { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "BandMode".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("DL", &other)),
         }
     }
 
@@ -175,21 +153,14 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetBluetooth).await?;
         match response {
             Response::Bluetooth { enabled } => Ok(enabled),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Bluetooth".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("BT", &other)),
         }
-    }
-
-    fn check_bluetooth_power(&self, enabled: bool) -> Result<(), Error> {
-        if !enabled && self.transport.uses_bluetooth() {
-            return Err(Error::BluetoothControlActive);
-        }
-        Ok(())
     }
 
     /// Switches Bluetooth on or off (`BT`, Menu 930).
+    ///
+    /// If the radio refuses the command, write the setting `radio.BluetoothOnOff`
+    /// with [`apply_menu_patches`](Self::apply_menu_patches).
     ///
     /// # Errors
     ///
@@ -198,15 +169,14 @@ impl<T: Transport> Radio<T> {
     /// Use USB then. Also returns the [errors of a CAT
     /// command](Self#errors-of-a-cat-command).
     pub async fn set_bluetooth(&mut self, enabled: bool) -> Result<(), Error> {
-        self.check_bluetooth_power(enabled)?;
+        if !enabled && self.transport.uses_bluetooth() {
+            return Err(Error::BluetoothControlActive);
+        }
         tracing::info!(enabled, "setting Bluetooth state");
         let response = self.execute(Command::SetBluetooth { enabled }).await?;
         match response {
             Response::Bluetooth { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Bluetooth".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("BT", &other)),
         }
     }
 
@@ -220,10 +190,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetAttenuator { band }).await?;
         match response {
             Response::Attenuator { enabled, .. } => Ok(enabled),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Attenuator".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("RA", &other)),
         }
     }
 
@@ -239,16 +206,14 @@ impl<T: Transport> Radio<T> {
             .await?;
         match response {
             Response::Attenuator { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Attenuator".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("RA", &other)),
         }
     }
 
     /// Returns whether the radio reports changes by itself (`AI`).
     ///
-    /// If it does, [`reconnect`](Self::reconnect) switches the reports on again.
+    /// If it does, and the serial number is known,
+    /// [`reconnect`](Self::reconnect) switches the reports on again.
     ///
     /// # Errors
     ///
@@ -261,10 +226,7 @@ impl<T: Transport> Radio<T> {
                 self.auto_info_enabled = enabled;
                 Ok(enabled)
             }
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "AutoInfo".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("AI", &other)),
         }
     }
 
@@ -276,13 +238,18 @@ impl<T: Transport> Radio<T> {
     /// `SM` and `VM`. What makes it send each of them is unverified, and no report
     /// of the squelch level (`SQ`) was seen.
     ///
-    /// [`reconnect`](Self::reconnect) switches the reports on again.
+    /// [`reconnect`](Self::reconnect) switches the reports on again, but not of
+    /// another radio. So `true` first reads the serial number (`AE`), unless it is
+    /// known.
     ///
     /// # Errors
     ///
     /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_auto_info(&mut self, enabled: bool) -> Result<(), Error> {
         tracing::info!(enabled, "setting auto-info mode");
+        if enabled {
+            self.require_serial_information().await?;
+        }
         let response = self.execute(Command::SetAutoInfo { enabled }).await?;
         match response {
             Response::AutoInfo {
@@ -294,17 +261,12 @@ impl<T: Transport> Radio<T> {
                 let observed = self.get_auto_info().await?;
                 if observed != enabled {
                     return Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                        expected: format!("AutoInfo {{ enabled: {enabled} }}"),
-                        actual: format!("AutoInfo {{ enabled: {observed} }}").into_bytes(),
+                        expected: format!("AI {} after it was set", u8::from(enabled)),
+                        actual: format!("AI {}", u8::from(observed)).into_bytes(),
                     }));
                 }
             }
-            other => {
-                return Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                    expected: format!("AutoInfo {{ enabled: {enabled} }}"),
-                    actual: format!("{other:?}").into_bytes(),
-                }));
-            }
+            other => return Err(other_reply("AI", &other)),
         }
         // `reconnect` sets this again, so it must be the state of the radio.
         self.auto_info_enabled = enabled;
@@ -324,10 +286,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetRadioType).await?;
         match response {
             Response::RadioType(radio_type) => Ok(radio_type),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "RadioType".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("TY", &other)),
         }
     }
 
@@ -343,10 +302,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetUsbAudioOutput).await?;
         match response {
             Response::UsbAudioOutput { output } => Ok(output),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "UsbAudioOutput".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("IO", &other)),
         }
     }
 
@@ -366,10 +322,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetUsbAudioOutput { output }).await?;
         match response {
             Response::UsbAudioOutput { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "UsbAudioOutput".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("IO", &other)),
         }
     }
 
@@ -383,128 +336,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetSdCard).await?;
         match response {
             Response::SdCard { present } => Ok(present),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "SdCard".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("SD", &other)),
         }
-    }
-
-    /// Switches the beep on or off (Menu 914).
-    ///
-    /// Writes the setting in [programming
-    /// mode](super::programming#programming-mode): the radio restarts its USB
-    /// connection, and CAT works again when this returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](super::programming#errors-of-a-session).
-    pub async fn set_beep_via_mcp(&mut self, enabled: bool) -> Result<(), Error> {
-        use super::mcp_offsets;
-
-        tracing::info!(
-            enabled,
-            offset = mcp_offsets::BEEP,
-            "setting key beep via MCP"
-        );
-        self.modify_memory_page(
-            programming::WritableMcpPage::new(mcp_offsets::page(mcp_offsets::BEEP))?,
-            |data| {
-                data[const { mcp_offsets::byte_index(mcp_offsets::BEEP) }] = u8::from(enabled);
-            },
-        )
-        .await
-    }
-
-    /// Sets the volume of the beep (Menu 915): a level from 1 to 7, or
-    /// [`LinkedVolumeLevel::VOLUME_LINK`] to follow the volume of the radio.
-    ///
-    /// Writes the setting in [programming
-    /// mode](super::programming#programming-mode): the radio restarts its USB
-    /// connection, and CAT works again when this returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](super::programming#errors-of-a-session).
-    pub async fn set_beep_volume_via_mcp(
-        &mut self,
-        volume: LinkedVolumeLevel,
-    ) -> Result<(), Error> {
-        use super::mcp_offsets;
-
-        let raw_volume = u8::from(volume);
-
-        tracing::info!(
-            volume = raw_volume,
-            offset = mcp_offsets::BEEP_VOLUME,
-            "setting beep volume via MCP"
-        );
-        self.modify_memory_page(
-            programming::WritableMcpPage::new(mcp_offsets::page(mcp_offsets::BEEP_VOLUME))?,
-            |data| {
-                data[const { mcp_offsets::byte_index(mcp_offsets::BEEP_VOLUME) }] = raw_volume;
-            },
-        )
-        .await
-    }
-
-    /// Switches VOX on or off (Menu 150), if the radio refuses
-    /// [`set_vox`](Self::set_vox).
-    ///
-    /// With VOX on, **the radio transmits by itself** when its microphone picks up
-    /// a sound.
-    ///
-    /// Writes the setting in [programming
-    /// mode](super::programming#programming-mode): the radio restarts its USB
-    /// connection, and CAT works again when this returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](super::programming#errors-of-a-session).
-    pub async fn set_vox_via_mcp(&mut self, enabled: bool) -> Result<(), Error> {
-        use super::mcp_offsets;
-
-        tracing::info!(
-            enabled,
-            offset = mcp_offsets::VOX,
-            "setting VOX enable via MCP"
-        );
-        self.modify_memory_page(
-            programming::WritableMcpPage::new(mcp_offsets::page(mcp_offsets::VOX))?,
-            |data| {
-                data[const { mcp_offsets::byte_index(mcp_offsets::VOX) }] = u8::from(enabled);
-            },
-        )
-        .await
-    }
-
-    /// Switches Bluetooth on or off (Menu 930), if the radio refuses
-    /// [`set_bluetooth`](Self::set_bluetooth).
-    ///
-    /// Writes the setting in [programming
-    /// mode](super::programming#programming-mode): the radio restarts its USB
-    /// connection, and CAT works again when this returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::BluetoothControlActive`], without sending anything, if this
-    /// would switch off the connection in use, and the
-    /// [errors of a session](super::programming#errors-of-a-session).
-    pub async fn set_bluetooth_via_mcp(&mut self, enabled: bool) -> Result<(), Error> {
-        use super::mcp_offsets;
-
-        self.check_bluetooth_power(enabled)?;
-        tracing::info!(
-            enabled,
-            offset = mcp_offsets::BLUETOOTH,
-            "setting Bluetooth via MCP"
-        );
-        self.modify_memory_page(
-            programming::WritableMcpPage::new(mcp_offsets::page(mcp_offsets::BLUETOOTH))?,
-            |data| {
-                data[const { mcp_offsets::byte_index(mcp_offsets::BLUETOOTH) }] = u8::from(enabled);
-            },
-        )
-        .await
     }
 }

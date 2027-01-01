@@ -128,12 +128,12 @@ async fn follow(radio: &mut Radio<SerialTransport>) -> Result<(), Error> {
 ## Read and change menu settings
 
 Everyday settings have methods, such as `Radio::set_squelch`. The 400 settings
-of the menu have names, such as `radio.Beep`. These commands list names, read a
-setting, show what a change would write, and write it:
+of the menu have names, such as `radio.Beep`. These commands list names, read
+the settings of Menu 506, show what a change would write, and write it:
 
 ```sh
 cargo run -p kenwood-thd75 --example mcp_menu -- --list beep
-cargo run -p kenwood-thd75 --example mcp_menu -- --read radio.Beep
+cargo run -p kenwood-thd75 --example mcp_menu -- --read 506
 cargo run -p kenwood-thd75 --example mcp_menu -- radio.Beep=off
 cargo run -p kenwood-thd75 --example mcp_menu -- --write radio.Beep=off
 ```
@@ -153,7 +153,7 @@ use kenwood_thd75::file::{ConfigFileModel, ConfigHeader, RadioConfig};
 use kenwood_thd75::{MemoryImage, Radio, SerialTransport};
 
 async fn back_up(radio: &mut Radio<SerialTransport>) -> Result<(), Box<dyn std::error::Error>> {
-    let image = radio.read_configuration().await?;
+    let image = radio.read_memory_image().await?;
     std::fs::write("radio.bin", image.as_raw())?;
     // The same as a file for Menu 810 and for Kenwood's program MCP-D75.
     let config = RadioConfig::new(ConfigHeader::new(ConfigFileModel::ThD75A), image);
@@ -164,7 +164,7 @@ async fn back_up(radio: &mut Radio<SerialTransport>) -> Result<(), Box<dyn std::
 /// Replaces every setting and channel of the radio.
 async fn restore(radio: &mut Radio<SerialTransport>) -> Result<(), Box<dyn std::error::Error>> {
     let image = MemoryImage::open("radio.bin")?;
-    radio.write_configuration(&image).await?;
+    radio.write_memory_image(&image).await?;
     Ok(())
 }
 ```
@@ -251,11 +251,9 @@ use mmdvm::dstar::DstarModemConfig;
 async fn listen(radio: Radio<SerialTransport>) -> Result<(), Box<dyn std::error::Error>> {
     let radio = radio
         .enter_reflector_terminal_mode(PcOutputInterface::Usb, TerminalModeTransition::RECOMMENDED)
-        .await
-        .map_err(|failure| failure.1)?;
+        .await?;
     let config = DstarModemConfig::new("N0CALL")?;
-    let mut gateway =
-        DstarGateway::start_gateway_mode(radio, config).await.map_err(|failure| failure.1)?;
+    let mut gateway = DstarGateway::start(radio, config).await?;
     loop {
         if let Some(event) = gateway.next_event().await? {
             println!("{event:?}");
@@ -283,7 +281,7 @@ screen and takes key presses. The module `radio::automation` has an example.
 
 ## Cargo features
 
-`dstar` adds `DstarGateway` and `MmdvmSession`. It is on by default.
+`dstar` adds `DstarGateway`. It is on by default.
 
 ## Limits
 

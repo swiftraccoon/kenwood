@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -102,7 +103,7 @@ fn channel(entry: &ChannelEntry) -> Value {
         "transmit_offset_or_frequency_hz": record.transmit_offset_or_frequency.as_hz(),
         "shift": record.shift.to_string(),
         "split": record.split,
-        "reverse": record.reverse,
+        "reverse": record.reverse(),
         "receive_step_hz": record.receive_step.as_hz(),
         "transmit_step_hz": record.transmit_step.as_hz(),
         "fine_tuning": record.fine_tuning,

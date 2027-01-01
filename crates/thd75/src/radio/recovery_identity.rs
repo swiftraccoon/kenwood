@@ -1,13 +1,71 @@
-//! Checks that a connection leads to the same radio when it is opened again.
+//! Checks which radio answers.
+
+use std::time::Duration;
 
 use crate::error::Error;
 use crate::protocol::{self, Response};
-use crate::types::{ModelCode, SerialInformation, SerialNumber};
+use crate::types::{ModelCode, RadioModel, SerialInformation, SerialNumber};
 use kenwood_transport::Transport;
 
-use super::{CatState, LinkState, Radio};
+use super::Radio;
+
+/// The reply of a TH-D75 to `ID`.
+const MODEL_REPLY: &[u8] = b"ID TH-D75\r";
+
+/// Most bytes in a reply to `ID`. Another model can have a longer name.
+const MAX_MODEL_REPLY_LEN: usize = 32;
+
+/// Returns the error for a reply to `ID` that names another model.
+///
+/// Every other line gives `None`, also a damaged one: a name has only visible
+/// ASCII.
+pub(super) fn other_model(line: &[u8]) -> Option<Error> {
+    let name = line.strip_prefix(b"ID ")?;
+    let name = str::from_utf8(name.strip_suffix(b"\r").unwrap_or(name)).ok()?;
+    let is_name = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_graphic());
+    (is_name && RadioModel::try_from(name).is_err()).then(|| Error::OtherModel {
+        model: name.to_owned(),
+    })
+}
 
 impl<T: Transport> Radio<T> {
+    /// Asks for the model (`ID`), and accepts only a TH-D75.
+    ///
+    /// The caller keeps CAT blocked meanwhile.
+    pub(super) async fn require_model(&mut self) -> Result<(), Error> {
+        if self.model_answers(self.timeout).await? {
+            Ok(())
+        } else {
+            Err(Error::Timeout(self.timeout))
+        }
+    }
+
+    /// Does the same, and returns `false` if no byte came back within
+    /// `reply_timeout`.
+    pub(super) async fn model_answers(&mut self, reply_timeout: Duration) -> Result<bool, Error> {
+        let Some(reply) = self
+            .strict_cat_reply(b"ID\r", MAX_MODEL_REPLY_LEN, reply_timeout)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if let Some(error) = other_model(&reply) {
+            return Err(error);
+        }
+        Self::check_strict_reply(reply, MODEL_REPLY)?;
+        Ok(true)
+    }
+
+    /// Reads the serial number (`AE`), unless it is known.
+    ///
+    /// Call this before a setting that [`reconnect`](Self::reconnect) writes again.
+    pub(super) async fn require_serial_information(&mut self) -> Result<(), Error> {
+        if self.serial_information.is_none() {
+            let _information = self.get_serial_information().await?;
+        }
+        Ok(())
+    }
+
     /// Keeps the first serial number and model code, and refuses any other.
     pub(super) fn retain_serial_information(
         &mut self,
@@ -20,9 +78,7 @@ impl<T: Transport> Radio<T> {
                     actual: Box::new(information.clone()),
                 };
                 self.gm_poisoned = true;
-                self.desynced = true;
-                self.cat_state = CatState::RecoveryRequired;
-                let _previous = self.link_state_tx.send_replace(LinkState::Down);
+                self.block_commands();
                 return Err(error);
             }
         } else {
@@ -44,30 +100,14 @@ impl<T: Transport> Radio<T> {
                 3 + SerialNumber::WIRE_LEN + 1 + ModelCode::WIRE_LEN + 1,
             )
             .await?;
-        let payload = frame.strip_suffix(b"\r").ok_or_else(|| {
-            Self::strict_protocol_error("a CR-terminated AE response", frame.clone())
-        })?;
-        match protocol::parse(payload)? {
+        match protocol::parse(frame.strip_suffix(b"\r").unwrap_or(&frame))? {
             Response::SerialInformation(information) => {
                 self.retain_serial_information(&information)
             }
             _ => Err(Self::strict_protocol_error(
-                "an AE serial/model response",
+                "the serial number and the model code",
                 frame,
             )),
-        }
-    }
-
-    /// Refuses to write settings again if the serial number was never read.
-    pub(super) const fn require_restore_identity(&self) -> Result<(), Error> {
-        if self.serial_information.is_none()
-            && (self.auto_info_enabled
-                || self.gps_settings.is_some()
-                || self.gps_sentences.is_some())
-        {
-            Err(Error::RecoveryIdentityRequired)
-        } else {
-            Ok(())
         }
     }
 }
@@ -75,12 +115,37 @@ impl<T: Transport> Radio<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::radio::{McpPhase, McpWireBoundary, ReopenPolicy};
+    use crate::radio::{CatState, LinkState, McpPhase, McpWireBoundary, ReopenPolicy};
     use crate::types::{GpsSettings, NmeaSentences};
     use kenwood_transport::{MockTransport, TransportError};
     use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn only_a_whole_name_is_another_model() {
+        for line in [b"ID TM-D750\r".as_slice(), b"ID TM-D750"] {
+            let error = other_model(line);
+            assert!(
+                matches!(&error, Some(Error::OtherModel { model }) if model == "TM-D750"),
+                "{line:?}: {error:?}"
+            );
+        }
+        for line in [
+            b"ID TH-D75\r".as_slice(),
+            b"ID TH-D75",
+            b"ID \r",
+            b"ID\r",
+            b"ID TM D750\r",
+            b"ID TM-\xC0750\r",
+            b"ID TM-D750\r\r",
+            b"FV 1.03\r",
+            b"N\r",
+        ] {
+            let error = other_model(line);
+            assert!(error.is_none(), "{line:?}: {error:?}");
+        }
+    }
 
     #[derive(Default)]
     struct UsbLink {
@@ -461,20 +526,63 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn unpinned_cached_streaming_state_is_not_replayed() -> TestResult {
+    async fn a_reconnect_writes_nothing_if_the_radio_is_not_known() -> TestResult {
         let mut transport = MockTransport::new();
+        transport.expect(b"AI\r", b"AI 1\r");
         transport.expect_reopen(Ok(()));
         transport.expect(b"ID\r", b"ID TH-D75\r");
         let mut radio = Radio::new(transport);
-        cache_streaming_state(&mut radio);
-        let result = radio.reconnect().await;
-        assert!(
-            matches!(result, Err(Error::RecoveryIdentityRequired)),
-            "{result:?}"
-        );
-        assert!(radio.cat_recovery_required());
-        assert_eq!(*radio.link_state().borrow(), LinkState::Down);
-        assert_only_identity_writes(&radio, &[b"ID\r"]);
+        assert!(radio.get_auto_info().await?, "the reports were on before");
+
+        radio.reconnect().await?;
+
+        assert!(!radio.cat_recovery_required(), "it takes commands");
+        assert_eq!(*radio.link_state().borrow(), LinkState::Up);
+        assert!(!radio.auto_info_enabled, "nobody switched the reports on");
+        assert_only_identity_writes(&radio, &[b"AI\r", b"ID\r"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_setting_that_a_reconnect_writes_again_reads_the_serial_number_first() -> TestResult {
+        // The radio answers each of them with the same line.
+        const SETTINGS: [&[u8]; 3] = [b"AI 1\r", b"GP 1,1\r", b"GS 1,1,1,1,1,1\r"];
+        for (serial, same_radio) in [("SYN00001", true), ("SYN00002", false)] {
+            for setting in SETTINGS {
+                let mut transport = MockTransport::new();
+                transport.expect(b"AE\r", b"AE SYN00001,K01\r");
+                transport.expect(setting, setting);
+                transport.expect_reopen(Ok(()));
+                transport.expect(b"ID\r", b"ID TH-D75\r");
+                transport.expect(b"AE\r", format!("AE {serial},K01\r").into_bytes());
+                if same_radio {
+                    transport.expect(setting, setting);
+                }
+                let mut radio = Radio::new(transport);
+                if setting.starts_with(b"AI") {
+                    radio.set_auto_info(true).await?;
+                } else if setting.starts_with(b"GP") {
+                    let on = GpsSettings::new().with_enabled(true).with_pc_output(true);
+                    radio.set_gps_settings(on).await?;
+                } else {
+                    radio.set_gps_sentences(NmeaSentences::all()).await?;
+                }
+
+                let result = radio.reconnect().await;
+
+                if same_radio {
+                    result?;
+                } else {
+                    assert!(
+                        matches!(result, Err(Error::RadioIdentityMismatch { .. })),
+                        "{setting:?}: {result:?}"
+                    );
+                }
+                assert_eq!(radio.cat_recovery_required(), !same_radio, "{setting:?}");
+                radio.transport.assert_complete();
+                radio.transport.assert_reopen_script_complete();
+            }
+        }
         Ok(())
     }
 
@@ -575,8 +683,8 @@ mod tests {
         radio.mcp_phase = McpPhase::Active;
         let result = radio.recover_from_interrupted_mcp().await;
         assert!(
-            matches!(result, Err(Error::McpCleanupNotProved { ref cleanup })
-            if matches!(cleanup.as_ref(), Error::RadioIdentityMismatch { .. })),
+            matches!(result, Err(Error::NoCatAfterMcp { ref cause })
+            if matches!(cause.as_ref(), Error::RadioIdentityMismatch { .. })),
             "{result:?}"
         );
         assert_eq!(radio.mcp_phase, McpPhase::ExitSent);
@@ -664,10 +772,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn mode_exit_recovery_does_not_reopen_after_failed_close() -> TestResult {
         let mut inner = MockTransport::new();
-        inner.expect(b"ID\r", b"ID OTHER\r");
+        inner.expect(b"ID\r", b"N\r");
         inner.expect(&[0xC0, 0xFF, 0xC0], b"");
         inner.expect(b"TN\r", b"TN 0,0\r");
-        inner.expect(b"ID\r", b"ID OTHER\r");
+        inner.expect(b"ID\r", b"N\r");
         inner.pend_when_empty();
         let mut radio = Radio::new(FailedCloseTransport {
             inner,

@@ -1,7 +1,7 @@
 //! Checking FM channels against a list from the website `RepeaterBook`, and
 //! adding its repeaters as channels.
 //!
-//! [`RepeaterBook::parse`] reads the CSV export.
+//! [`RepeaterBook::open`] reads the CSV export.
 //! [`compare`](RepeaterBook::compare) shows which channels differ from the
 //! list, [`correct`](RepeaterBook::correct) plans the corrections and
 //! [`import`](RepeaterBook::import) plans new channels. A row belongs to a
@@ -15,7 +15,7 @@
 //! use kenwood_thd75::{MemoryImage, RegularChannel};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let book = RepeaterBook::parse(&std::fs::read_to_string("repeaters.csv")?)?;
+//! let book = RepeaterBook::open("repeaters.csv")?;
 //! let mut image = MemoryImage::open("radio.d75")?;
 //! let plan = book.correct(&image, &[(RegularChannel::new(42)?, Correction::Input)])?;
 //! for change in plan.changes() {
@@ -49,6 +49,9 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io;
+use std::num::ParseIntError;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use super::backup::ChannelChange;
@@ -98,10 +101,47 @@ impl fmt::Display for CsvLine {
     }
 }
 
+impl FromStr for CsvLine {
+    type Err = ValidationError;
+
+    /// Reads a decimal line number.
+    ///
+    /// # Errors
+    ///
+    /// [`ValidationError::InvalidTextValue`] for text that is no number, and for 0
+    /// and 1.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let invalid = |reason: String| ValidationError::InvalidTextValue {
+            name: "line number",
+            value: text.to_owned(),
+            detail: "must be a number from 2",
+            reason,
+        };
+        let line = text
+            .parse()
+            .map_err(|error: ParseIntError| invalid(error.to_string()))?;
+        Self::new(line).map_err(|error| invalid(error.to_string()))
+    }
+}
+
 /// Why a list cannot be read, or a change of channels not planned.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BookError {
+    /// The file cannot be read, or is no UTF-8 text.
+    #[error("cannot read {}: {source}", path.display())]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// What the system reports.
+        source: io::Error,
+    },
+    /// The file is larger than 8 MiB.
+    #[error("{} is no list of repeaters: it is larger than 8 MiB", path.display())]
+    TooLong {
+        /// The file.
+        path: PathBuf,
+    },
     /// The first line is not the header of an export.
     #[error("expected the RepeaterBook header from Output Freq through Digital Access")]
     Header,
@@ -432,28 +472,6 @@ impl Comparison {
     }
 }
 
-/// The frequencies on which a channel receives and sends.
-fn frequencies(record: &StoredChannel) -> (Option<Frequency>, Option<Frequency>) {
-    let output = record.receive_frequency;
-    let value = record.transmit_offset_or_frequency;
-    let input = if record.split {
-        Some(value)
-    } else {
-        match record.shift {
-            ShiftDirection::Simplex => Some(output),
-            ShiftDirection::Plus => output.checked_add_hz(value.as_hz()),
-            ShiftDirection::Minus => output.checked_sub_hz(value.as_hz()),
-            ShiftDirection::Minus7Point6MHz => output.checked_sub_hz(7_600_000),
-        }
-    }
-    .filter(|frequency| !matches!(frequency.as_hz(), 0 | u32::MAX));
-    if record.reverse {
-        (input, Some(output))
-    } else {
-        (Some(output), input)
-    }
-}
-
 impl RepeaterBook {
     /// All repeaters in the order of the file, also those without FM.
     #[must_use]
@@ -494,10 +512,10 @@ impl RepeaterBook {
     /// Compares a channel.
     fn inspect(&self, draft: &ChannelDraft) -> Comparison {
         let record = &draft.record;
-        let (output, input) = frequencies(record);
+        let input = record.transmit_frequency().ok();
         let (uplink, downlink) = AccessTone::effective(record);
         let mut candidates = self.rows.iter().filter(|row| {
-            Some(row.output) == output
+            row.output == record.receive_frequency
                 && row.call().eq_ignore_ascii_case(draft.name.as_str().trim())
                 && row.supports_fm()
         });

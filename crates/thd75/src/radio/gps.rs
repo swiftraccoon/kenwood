@@ -2,12 +2,12 @@
 //!
 //! [`Radio::live_gps_fix`] returns the position from this output.
 
-use crate::error::{Error, ProtocolError};
+use crate::error::Error;
 use crate::protocol::{Command, Response};
 use crate::types::{GpsRadioMode, GpsSettings, NmeaSentences};
 use kenwood_transport::Transport;
 
-use super::Radio;
+use super::{Radio, other_reply};
 
 impl<T: Transport> Radio<T> {
     /// Returns whether the GPS receiver and its output to the computer are on
@@ -21,10 +21,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetGpsSettings).await?;
         match response {
             Response::GpsSettings { settings } => Ok(settings),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "GpsSettings".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("GP", &other)),
         }
     }
 
@@ -38,10 +35,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetGpsSentences).await?;
         match response {
             Response::GpsSentences { sentences } => Ok(sentences),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "GpsSentences".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("GS", &other)),
         }
     }
 
@@ -52,7 +46,8 @@ impl<T: Transport> Radio<T> {
     /// 981 selects. This library sorts it out; another program on the same port may
     /// not.
     ///
-    /// [`reconnect`](Self::reconnect) sets this again.
+    /// [`reconnect`](Self::reconnect) sets this again, but not on another radio. So
+    /// this first reads the serial number (`AE`), unless it is known.
     ///
     /// # Errors
     ///
@@ -63,38 +58,35 @@ impl<T: Transport> Radio<T> {
             pc_output = settings.pc_output(),
             "setting GPS settings"
         );
+        self.require_serial_information().await?;
         let response = self.execute(Command::SetGpsSettings { settings }).await?;
         match response {
             Response::GpsSettings { .. } => {
                 self.gps_settings = Some(settings);
                 Ok(())
             }
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "GpsSettings".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("GP", &other)),
         }
     }
 
     /// Selects the NMEA sentences that the radio sends to the computer (`GS`).
     ///
-    /// [`reconnect`](Self::reconnect) selects them again.
+    /// [`reconnect`](Self::reconnect) selects them again, but not on another radio.
+    /// So this first reads the serial number (`AE`), unless it is known.
     ///
     /// # Errors
     ///
     /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_gps_sentences(&mut self, sentences: NmeaSentences) -> Result<(), Error> {
         tracing::info!(bits = sentences.bits(), "setting GPS NMEA sentences");
+        self.require_serial_information().await?;
         let response = self.execute(Command::SetGpsSentences { sentences }).await?;
         match response {
             Response::GpsSentences { .. } => {
                 self.gps_sentences = Some(sentences);
                 Ok(())
             }
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "GpsSentences".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("GS", &other)),
         }
     }
 
@@ -118,10 +110,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetGpsMode).await?;
         match response {
             Response::GpsMode { mode } => Ok(mode),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "GpsMode".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("GM", &other)),
         }
     }
 }

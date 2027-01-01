@@ -2,8 +2,8 @@
 //! `1.03.AZM`.
 //!
 //! This modified firmware has extra commands for both.
-//! [`Radio::qualify_automation`] checks that the radio has them and returns an
-//! [`AutomationSession`], which borrows the radio until you drop it.
+//! [`Radio::open_automation_session`] checks that the radio has them and
+//! returns an [`AutomationSession`], which borrows the radio until you drop it.
 //!
 //! Save a picture of the screen:
 //!
@@ -13,7 +13,7 @@
 //! async fn save_screen(
 //!     radio: &mut Radio<SerialTransport>,
 //! ) -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut session = radio.qualify_automation().await?;
+//!     let mut session = radio.open_automation_session().await?;
 //!     let capture = session.capture_screen().await?;
 //!     std::fs::write("screen.bmp", capture.frame().to_capture().to_bmp())?;
 //!     Ok(())
@@ -59,17 +59,12 @@
 //! Before you rely on this, try it once on your radio with the harmless number
 //! 991, which opens the page `Version`.
 //!
-//! # Walk through known screens
-//!
-//! [`AutomationSession::guarded_round_trip`] compares the screen with a picture
-//! of yours before each key. See [`workflow`].
-//!
 //! # When something fails
 //!
 //! A timeout, an unexpected reply or a dropped future ends the session:
 //! [`AutomationSession::is_valid`] is then false, and the radio takes no other
-//! command before [`Radio::reconnect`]. A key may still be down, so look at the
-//! radio before you send more.
+//! command until [`Radio::recover_cat`] succeeds. A key may still be down, so
+//! look at the radio before you send more.
 
 use std::time::Duration;
 
@@ -81,15 +76,13 @@ use crate::types::{
 use kenwood_transport::Transport;
 
 use super::{
-    McpPhase, Radio,
-    if_tap::{IfTapConfig, IfTapEnterError, IfTapRestoreReport, IfTapSavedState},
+    Radio,
+    if_tap::{IfTapConfig, IfTapEnterError, IfTapRestoreReport, IfTapSavedState, IfTapSession},
 };
 
 #[path = "automation_runtime.rs"]
 mod automation_runtime;
-pub mod workflow;
 
-const EXPECTED_MODEL_FRAME: &[u8] = b"ID TH-D75\r";
 const EXPECTED_FIRMWARE_FRAME: &[u8] = b"FV 1.03.AZM\r";
 const ABI_QUERY: &[u8] = b"GM A000000\r";
 const ABI_REPLY: &[u8] = b"GM A00000044373541037F1802\r";
@@ -139,7 +132,6 @@ const COMMAND_GUARDED_DECIMAL_ROUTE: u32 = 4;
 const RESULT_OK: u32 = 0;
 const RESULT_UNSTABLE: u32 = 1;
 const RESULT_CONTEXT_CHANGED: u32 = 2;
-const GUARDED_STATUS_OK: u8 = 0;
 
 const DISPATCH_ATTESTATION_OFFSET: u32 = 0x02_E2C8;
 const DISPATCH_ATTESTATION: &[u8] = &[0x01, 0xEC, 0x02, 0xC0, 0x47, 0x4D, 0x00, 0x00];
@@ -294,9 +286,9 @@ impl TryFrom<u8> for FrontPanelKey {
             0x17 => Ok(Self::MicPf2),
             0x18 => Ok(Self::MicPf3),
             _ => Err(ValidationError::SettingOutOfRange {
-                name: "automation front-panel key",
+                name: "front-panel key",
                 value,
-                detail: "must be 0x00-0x18",
+                detail: "must be 0-24",
             }),
         }
     }
@@ -334,7 +326,7 @@ impl GuardedDecimalRoute {
     pub fn new(digits: [u8; 3]) -> Result<Self, ValidationError> {
         if let Some(&value) = digits.iter().find(|&&digit| digit > 9) {
             return Err(ValidationError::SettingOutOfRange {
-                name: "guarded decimal route digit",
+                name: "digit",
                 value,
                 detail: "must be 0-9",
             });
@@ -419,7 +411,7 @@ impl TryFrom<u8> for KeyPhase {
             1 => Ok(Self::Release),
             2 => Ok(Self::Repeat),
             _ => Err(ValidationError::SettingOutOfRange {
-                name: "automation key phase",
+                name: "phase of a key press",
                 value,
                 detail: "must be 0 (press), 1 (release), or 2 (repeat)",
             }),
@@ -785,30 +777,28 @@ impl GuardedDecimalRouteOutcome {
 #[non_exhaustive]
 pub enum GuardedKeyError {
     /// The firmware has no guarded keys.
-    #[error("firmware-guarded input requires the exact qualified automation ABI")]
+    #[error("this firmware has no guarded keys")]
     RequiresGuardedInput,
     /// There is no capture, or the last one was used.
-    #[error("guarded input requires a fresh authenticated screen capture")]
+    #[error("guarded keys need a new capture of the screen")]
     SnapshotUnavailable,
     /// [`AutomationSession::verify_missing_snapshot_refusal`] came after a capture.
-    #[error(
-        "missing-snapshot canary requires a qualified automation session before its first capture"
-    )]
-    MissingSnapshotCanaryUnavailable,
+    #[error("this check is only possible before the first capture of the screen")]
+    AlreadyCaptured,
     /// The capture is not the last one of this session.
-    #[error("guarded input snapshot does not match the current session receipt")]
+    #[error("guarded keys need the last capture of the screen, and this is another one")]
     SnapshotReceiptMismatch,
     /// The capture is older than [`GUARDED_SNAPSHOT_MAX_AGE`].
-    #[error("guarded input snapshot lease was held longer than {max_age:?} after validation")]
+    #[error("the capture of the screen is older than {max_age:?}; take a new one")]
     SnapshotExpired {
         /// The limit.
         max_age: Duration,
     },
     /// The list of keys is empty.
-    #[error("guarded input requires at least one key")]
+    #[error("no key was given")]
     EmptySequence,
     /// The list has more than [`GUARDED_INPUT_MAX_TAPS`] keys.
-    #[error("guarded input requested {actual} keys; maximum is {maximum}")]
+    #[error("one call takes at most {maximum} keys, not {actual}")]
     TooManyKeys {
         /// Keys in the list.
         actual: usize,
@@ -831,7 +821,31 @@ enum CaptureAttempt {
     Unstable(AutomationMetadata),
 }
 
-/// Access to the screen and the keys, from [`Radio::qualify_automation`].
+const OTHER_REPORT: &str = "the report of the radio is not one of the firmware 1.03.AZM";
+const REPORT_CHANGED: &str = "the report of the radio changed while it was read";
+const REPORT_BEING_WRITTEN: &str = "the radio did not complete its report";
+const PICTURE_NOT_UNPACKED: &str = "the packed picture of the screen cannot be unpacked";
+
+/// The error for a report or a picture that does not fit what was sent.
+const fn mismatch(problem: &'static str, actual: Vec<u8>) -> Error {
+    Error::AutomationMismatch { problem, actual }
+}
+
+/// Returns the status in a reply, which has the command again, two digits and a
+/// carriage return.
+fn reply_status<'a>(request: &[u8], reply: &'a [u8]) -> Option<&'a [u8]> {
+    let command = request.strip_suffix(b"\r")?;
+    reply.strip_prefix(command)?.strip_suffix(b"\r")
+}
+
+/// Access to the screen and the keys, from [`Radio::open_automation_session`].
+///
+/// The session ends with a command that is not completed: the radio did not
+/// answer in time, the connection failed, the radio did something else than
+/// asked ([`Error::AutomationMismatch`]), or the future was dropped. A key can
+/// still be down then, so look at the radio. The next command returns
+/// [`Error::AutomationSessionEnded`], and CAT commands stay blocked until
+/// [`Radio::recover_cat`] succeeds.
 pub struct AutomationSession<'a, T: Transport> {
     radio: &'a mut Radio<T>,
     abi: AutomationAbi,
@@ -898,18 +912,14 @@ impl<T: Transport> AutomationSession<'_, T> {
     ///
     /// Returns the [errors of a CAT command](Radio#errors-of-a-cat-command).
     pub async fn aprs_recovery_state(&mut self) -> Result<(SerialNumber, TncState), Error> {
-        self.require_valid()?;
+        self.suspend()?;
         let result = async {
             let serial = self.radio.get_serial_information().await?.into_parts().0;
             let state = self.radio.get_tnc_mode().await?;
             Ok((serial, state))
         }
         .await;
-        if result.as_ref().is_err_and(Error::requires_recovery)
-            || self.radio.cat_recovery_required()
-        {
-            self.valid = false;
-        }
+        self.resume();
         result
     }
 
@@ -925,25 +935,10 @@ impl<T: Transport> AutomationSession<'_, T> {
     ///
     /// Returns the errors of `enter_kiss`.
     pub async fn transition_to_kiss(&mut self, data_band: TncDataBand) -> Result<(), Error> {
-        self.require_valid()?;
+        self.suspend()?;
         self.guarded_input_lease = None;
         let result = self.radio.start_kiss(data_band).await;
-        match &result {
-            Ok(()) => {
-                // The link carries KISS now. `gm_poisoned` stays off, because it would stop
-                // `into_kiss_session`.
-                self.valid = false;
-            }
-            Err(error) if error.requires_recovery() || self.radio.cat_recovery_required() => {
-                // `Radio::execute` has marked the link for recovery. `gm_poisoned` stays off,
-                // because it would rule out the recovery from packet mode.
-                self.valid = false;
-                self.guarded_input_lease = None;
-            }
-            Err(_) => {
-                // The radio answered `N` or `?`, so CAT and the session still work.
-            }
-        }
+        self.resume();
         result
     }
 
@@ -955,30 +950,21 @@ impl<T: Transport> AutomationSession<'_, T> {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Radio::enter_if_tap`]. The session ends if the link
-    /// needs recovery.
+    /// Returns the errors of [`Radio::enter_if_tap`]. The session goes on after an
+    /// error, unless the radio left a command without a complete reply.
     pub async fn enter_if_tap(
         &mut self,
         config: IfTapConfig,
     ) -> Result<IfTapSavedState, IfTapEnterError> {
+        self.suspend().map_err(IfTapEnterError::refused)?;
         self.guarded_input_lease = None;
-        let result = self.radio.enter_if_tap(config).await;
-        match result {
-            Ok(session) => Ok(session.into_saved_state()),
-            Err(error) => {
-                let recovery_required = error.source.requires_recovery()
-                    || error
-                        .rollback
-                        .failures()
-                        .iter()
-                        .any(|(_, failure)| failure.requires_recovery())
-                    || self.radio.cat_recovery_required();
-                if recovery_required {
-                    self.poison_after_external_recovery_requirement();
-                }
-                Err(error)
-            }
-        }
+        let result = self
+            .radio
+            .enter_if_tap(config)
+            .await
+            .map(IfTapSession::into_saved_state);
+        self.resume();
+        result
     }
 
     /// Tunes Band B while the IF output is on, as [`Radio::retune_if_tap`] does,
@@ -986,44 +972,38 @@ impl<T: Transport> AutomationSession<'_, T> {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Radio::retune_if_tap`]. The session ends if the link
-    /// needs recovery.
+    /// Returns the errors of [`Radio::retune_if_tap`]. The session goes on after an
+    /// error, unless the radio left a command without a complete reply.
     pub async fn retune_if_tap(
         &mut self,
         saved: &IfTapSavedState,
         target: Frequency,
         output: UsbAudioOutput,
     ) -> Result<Frequency, Error> {
+        self.suspend()?;
         self.guarded_input_lease = None;
         let result = self.radio.retune_if_tap(saved, target, output).await;
-        if result.as_ref().is_err_and(Error::requires_recovery)
-            || self.radio.cat_recovery_required()
-        {
-            self.poison_after_external_recovery_requirement();
-        }
+        self.resume();
         result
     }
 
-    /// Sets back what [`Self::enter_if_tap`] changed, and keeps the session unless
-    /// the link needs recovery. See [`Radio::restore_if_tap`].
+    /// Sets back what [`Self::enter_if_tap`] changed, as [`Radio::restore_if_tap`]
+    /// does.
+    ///
+    /// The session goes on after a failed step, unless the radio left a command
+    /// without a complete reply. If the session has ended before, nothing is sent,
+    /// and the report has the step
+    /// [`IfTapRestoreStep::MatchSnapshot`](crate::IfTapRestoreStep::MatchSnapshot)
+    /// with [`Error::AutomationSessionEnded`]. After [`Radio::recover_cat`] you can
+    /// call [`Radio::restore_if_tap`].
     pub async fn restore_if_tap(&mut self, saved: IfTapSavedState) -> IfTapRestoreReport {
+        if let Err(ended) = self.suspend() {
+            return IfTapRestoreReport::refused(&saved, ended);
+        }
         self.guarded_input_lease = None;
         let report = self.radio.restore_if_tap(saved).await;
-        if report
-            .failures()
-            .iter()
-            .any(|(_, failure)| failure.requires_recovery())
-            || self.radio.cat_recovery_required()
-        {
-            self.poison_after_external_recovery_requirement();
-        }
+        self.resume();
         report
-    }
-
-    const fn poison_after_external_recovery_requirement(&mut self) {
-        self.valid = false;
-        self.radio.gm_poisoned = true;
-        self.radio.desynced = true;
     }
 
     /// Sends one phase of a key press.
@@ -1094,12 +1074,7 @@ impl<T: Transport> AutomationSession<'_, T> {
                 expected_command_count,
                 expected_seqlock,
             )?;
-            if metadata.generation != self.last_generation {
-                return Err(Radio::<T>::strict_protocol_error(
-                    "a key tap that does not alter the published frame generation",
-                    metadata.generation.to_le_bytes().to_vec(),
-                ));
-            }
+            self.require_same_capture(&metadata)?;
             Ok(metadata)
         }
         .await;
@@ -1113,14 +1088,14 @@ impl<T: Transport> AutomationSession<'_, T> {
 
     /// Checks that the radio refuses a guarded key while it has no capture.
     ///
-    /// Call this right after [`Radio::qualify_automation`], before the first
+    /// Call this right after [`Radio::open_automation_session`], before the first
     /// capture. It sends one guarded press of `key`. If the radio presses the key
     /// after all, the key is released and the session ends.
     ///
     /// # Errors
     ///
-    /// Returns [`GuardedKeyError::MissingSnapshotCanaryUnavailable`] after the
-    /// first capture. Any other error ends the session.
+    /// Returns [`GuardedKeyError::AlreadyCaptured`] after the first capture. Any
+    /// other error ends the session.
     pub async fn verify_missing_snapshot_refusal(
         &mut self,
         key: FrontPanelKey,
@@ -1130,7 +1105,7 @@ impl<T: Transport> AutomationSession<'_, T> {
             return Err(GuardedKeyError::RequiresGuardedInput);
         }
         if self.guarded_input_lease.is_some() {
-            return Err(GuardedKeyError::MissingSnapshotCanaryUnavailable);
+            return Err(GuardedKeyError::AlreadyCaptured);
         }
 
         let base_command_count = self.last_command_count;
@@ -1145,14 +1120,14 @@ impl<T: Transport> AutomationSession<'_, T> {
                 || before.capture_result != RESULT_UNSTABLE
                 || before.rle_encoded_length != 0
             {
-                return Err(Radio::<T>::strict_protocol_error(
-                    "stable guarded-automation metadata proving no valid firmware snapshot",
+                return Err(mismatch(
+                    "the radio reports a picture of the screen before the first one was taken",
                     before_raw,
                 ));
             }
 
-            let status = self.send_guarded_press(key, press_sequence).await?;
-            if status == GUARDED_STATUS_OK {
+            let answer = self.send_guarded_press(key, press_sequence).await?;
+            if answer == GuardedKeyResult::Dispatched {
                 // The key is down now, so release it before the error.
                 tokio::time::sleep(TAP_HOLD).await;
                 let release_sequence = press_sequence.wrapping_add(1);
@@ -1168,8 +1143,8 @@ impl<T: Transport> AutomationSession<'_, T> {
                     base_command_count.wrapping_add(2),
                     base_seqlock.wrapping_add(4),
                 )?;
-                return Err(Radio::<T>::strict_protocol_error(
-                    "a missing-snapshot guarded refusal (status 02), not a dispatch",
+                return Err(mismatch(
+                    "the radio pressed a guarded key although it had no picture to compare",
                     raw,
                 ));
             }
@@ -1252,13 +1227,13 @@ impl<T: Transport> AutomationSession<'_, T> {
             tokio::time::sleep(NAVIGATION_SETTLE).await;
 
             let guarded_deadline = tokio::time::Instant::now() + GUARDED_ROUTE_MAX_DURATION;
-            let status = tokio::time::timeout_at(
+            let answer = tokio::time::timeout_at(
                 guarded_deadline,
                 self.send_guarded_press(guarded_probe_key, guarded_press_sequence),
             )
             .await
             .map_err(|_elapsed| Error::Timeout(GUARDED_ROUTE_MAX_DURATION))??;
-            if status == GUARDED_STATUS_OK {
+            if answer == GuardedKeyResult::Dispatched {
                 // The key is down now, so release it before the error.
                 tokio::time::sleep(TAP_HOLD).await;
                 let guarded_release_sequence = guarded_press_sequence.wrapping_add(1);
@@ -1279,8 +1254,8 @@ impl<T: Transport> AutomationSession<'_, T> {
                     base_seqlock.wrapping_add(8),
                 )?;
                 Self::validate_guarded_frame_receipt(&raw, &metadata, &lease)?;
-                return Err(Radio::<T>::strict_protocol_error(
-                    "a changed-context guarded refusal (status 02), not a dispatch",
+                return Err(mismatch(
+                    "the radio pressed a guarded key although its screen had changed",
                     raw,
                 ));
             }
@@ -1361,7 +1336,7 @@ impl<T: Transport> AutomationSession<'_, T> {
             .await?;
             tokio::time::sleep(NAVIGATION_SETTLE).await;
 
-            let status = tokio::time::timeout(
+            let answer = tokio::time::timeout(
                 GUARDED_ROUTE_MAX_DURATION,
                 self.send_guarded_decimal_route(route, route_sequence),
             )
@@ -1376,17 +1351,13 @@ impl<T: Transport> AutomationSession<'_, T> {
                 &lease,
                 route,
                 route_sequence,
-                status,
+                answer,
                 expected_command_count,
                 expected_seqlock,
             )?;
-            if status != 2
-                || receipt.guard_count != 1
-                || receipt.completed_taps != 0
-                || receipt.event_mask != 0
-            {
-                return Err(Radio::<T>::strict_protocol_error(
-                    "a changed-context decimal-route refusal before its first digit",
+            if answer == GuardedKeyResult::Dispatched {
+                return Err(mismatch(
+                    "the radio entered digits although its screen had changed",
                     raw,
                 ));
             }
@@ -1447,8 +1418,8 @@ impl<T: Transport> AutomationSession<'_, T> {
         let expected_command_count = self.last_command_count.wrapping_add(1);
         let expected_seqlock = self.last_seqlock.wrapping_add(2);
         self.begin_operation();
-        let result = async {
-            let status = tokio::time::timeout(
+        let result: Result<_, Error> = async {
+            let answer = tokio::time::timeout(
                 GUARDED_ROUTE_MAX_DURATION,
                 self.send_guarded_decimal_route(route, sequence),
             )
@@ -1461,25 +1432,12 @@ impl<T: Transport> AutomationSession<'_, T> {
                 &lease,
                 route,
                 sequence,
-                status,
+                answer,
                 expected_command_count,
                 expected_seqlock,
             )?;
             self.next_key_sequence = sequence.wrapping_add(1);
-            match status {
-                GUARDED_STATUS_OK => Ok(GuardedDecimalRouteOutcome::new(
-                    GuardedKeyResult::Dispatched,
-                    receipt,
-                )),
-                2 => Ok(GuardedDecimalRouteOutcome::new(
-                    GuardedKeyResult::ContextChanged,
-                    receipt,
-                )),
-                _ => Err(Radio::<T>::strict_protocol_error(
-                    "a parsed guarded-route status",
-                    [status].to_vec(),
-                )),
-            }
+            Ok(GuardedDecimalRouteOutcome::new(answer, receipt))
         }
         .await;
         if let Ok(outcome) = &result {
@@ -1544,46 +1502,41 @@ impl<T: Transport> AutomationSession<'_, T> {
         route_deadline: tokio::time::Instant,
         keys: &[FrontPanelKey],
     ) -> Result<GuardedKeyOutcome, Error> {
-        let base_command_count = self.last_command_count;
-        let base_seqlock = self.last_seqlock;
+        let mut command_count = self.last_command_count;
+        let mut seqlock = self.last_seqlock;
         let mut sequence = self.next_key_sequence;
-        let mut receipts: Vec<GuardedKeyReceipt> = Vec::with_capacity(keys.len());
+        let mut receipts = Vec::with_capacity(keys.len());
+        let mut kind = GuardedKeyOutcomeKind::Dispatched;
+        let mut last_release = None;
 
-        for (index, &key) in keys.iter().enumerate() {
+        for &key in keys {
             let press_sequence = sequence;
-            let status = tokio::time::timeout_at(
+            let answer = tokio::time::timeout_at(
                 route_deadline,
                 self.send_guarded_press(key, press_sequence),
             )
             .await
             .map_err(|_elapsed| Error::Timeout(GUARDED_ROUTE_MAX_DURATION))??;
-            if status == 2 {
-                let completed = u32::try_from(receipts.len()).map_err(|_| {
-                    Radio::<T>::strict_protocol_error(
-                        "a host-addressable guarded receipt count",
-                        receipts.len().to_string().into_bytes(),
-                    )
-                })?;
-                let command_delta = completed.wrapping_mul(2).wrapping_add(1);
-                let expected_command_count = base_command_count.wrapping_add(command_delta);
-                let expected_seqlock = base_seqlock.wrapping_add(command_delta.wrapping_mul(2));
+            if answer == GuardedKeyResult::ContextChanged {
+                command_count = command_count.wrapping_add(1);
+                seqlock = seqlock.wrapping_add(2);
                 let (raw, metadata) = self.read_stable_metadata().await?;
                 Self::validate_guarded_context_changed_metadata(
                     &raw,
                     &metadata,
                     key,
                     press_sequence,
-                    expected_command_count,
-                    expected_seqlock,
+                    command_count,
+                    seqlock,
                 )?;
                 Self::validate_guarded_frame_receipt(&raw, &metadata, lease)?;
                 receipts.push(GuardedKeyReceipt {
                     key,
                     press_sequence,
                     release_sequence: None,
-                    result: GuardedKeyResult::ContextChanged,
-                    command_count: expected_command_count,
-                    seqlock: expected_seqlock,
+                    result: answer,
+                    command_count,
+                    seqlock,
                 });
                 self.next_key_sequence = press_sequence.wrapping_add(1);
                 return Ok(GuardedKeyOutcome::new(
@@ -1597,86 +1550,41 @@ impl<T: Transport> AutomationSession<'_, T> {
             let release_sequence = press_sequence.wrapping_add(1);
             self.send_key_command(key, KeyPhase::Release, release_sequence)
                 .await?;
+            // A press and its release are two commands.
+            command_count = command_count.wrapping_add(2);
+            seqlock = seqlock.wrapping_add(4);
             sequence = release_sequence.wrapping_add(1);
-            let completed = u32::try_from(index + 1).map_err(|_| {
-                Radio::<T>::strict_protocol_error(
-                    "a host-addressable guarded receipt count",
-                    (index + 1).to_string().into_bytes(),
-                )
-            })?;
+            last_release = Some((key, release_sequence));
             receipts.push(GuardedKeyReceipt {
                 key,
                 press_sequence,
                 release_sequence: Some(release_sequence),
-                result: GuardedKeyResult::Dispatched,
-                command_count: base_command_count.wrapping_add(completed.wrapping_mul(2)),
-                seqlock: base_seqlock.wrapping_add(completed.wrapping_mul(4)),
+                result: answer,
+                command_count,
+                seqlock,
             });
 
             if tokio::time::Instant::now() >= route_deadline {
-                return self
-                    .authenticate_guarded_deadline(lease, sequence, receipts)
-                    .await;
+                kind = GuardedKeyOutcomeKind::DeadlineExpired;
+                break;
             }
         }
 
-        let last = receipts.last().ok_or_else(|| {
-            Radio::<T>::strict_protocol_error("one guarded key receipt", Vec::new())
-        })?;
-        let release_sequence = last.release_sequence.ok_or_else(|| {
-            Radio::<T>::strict_protocol_error("one guarded release receipt", Vec::new())
-        })?;
         let (raw, metadata) = self.read_stable_metadata().await?;
-        Self::validate_key_metadata(
-            &raw,
-            &metadata,
-            last.key,
-            KeyPhase::Release,
-            release_sequence,
-            last.command_count,
-            last.seqlock,
-        )?;
+        if let Some((key, release_sequence)) = last_release {
+            Self::validate_key_metadata(
+                &raw,
+                &metadata,
+                key,
+                KeyPhase::Release,
+                release_sequence,
+                command_count,
+                seqlock,
+            )?;
+        }
         Self::validate_guarded_frame_receipt(&raw, &metadata, lease)?;
         self.next_key_sequence = sequence;
-        Ok(GuardedKeyOutcome::new(
-            GuardedKeyOutcomeKind::Dispatched,
-            metadata,
-            receipts,
-        ))
-    }
-
-    async fn authenticate_guarded_deadline(
-        &mut self,
-        lease: &GuardedInputLease,
-        next_sequence: u8,
-        receipts: Vec<GuardedKeyReceipt>,
-    ) -> Result<GuardedKeyOutcome, Error> {
-        let last = receipts.last().ok_or_else(|| {
-            Radio::<T>::strict_protocol_error(
-                "at least one complete guarded tap before route expiry",
-                Vec::new(),
-            )
-        })?;
-        let release_sequence = last.release_sequence.ok_or_else(|| {
-            Radio::<T>::strict_protocol_error("a release receipt before route expiry", Vec::new())
-        })?;
-        let (raw, metadata) = self.read_stable_metadata().await?;
-        Self::validate_key_metadata(
-            &raw,
-            &metadata,
-            last.key,
-            KeyPhase::Release,
-            release_sequence,
-            last.command_count,
-            last.seqlock,
-        )?;
-        Self::validate_guarded_frame_receipt(&raw, &metadata, lease)?;
-        self.next_key_sequence = next_sequence;
-        Ok(GuardedKeyOutcome::new(
-            GuardedKeyOutcomeKind::DeadlineExpired,
-            metadata,
-            receipts,
-        ))
+        Ok(GuardedKeyOutcome::new(kind, metadata, receipts))
     }
 
     fn validate_guarded_snapshot(
@@ -1704,26 +1612,34 @@ impl<T: Transport> AutomationSession<'_, T> {
         Ok(lease.clone())
     }
 
-    async fn send_guarded_press(&mut self, key: FrontPanelKey, sequence: u8) -> Result<u8, Error> {
+    async fn send_guarded_press(
+        &mut self,
+        key: FrontPanelKey,
+        sequence: u8,
+    ) -> Result<GuardedKeyResult, Error> {
         let request = format!("GM G{:02X},0{sequence:02X}\r", key.as_raw());
-        let reply = self
-            .radio
-            .strict_cat_exchange(request.as_bytes(), 13)
-            .await?;
-        Self::parse_guarded_status(request.as_bytes(), &reply)
+        self.send_guarded(request.as_bytes()).await
     }
 
     async fn send_guarded_decimal_route(
         &mut self,
         route: GuardedDecimalRoute,
         sequence: u8,
-    ) -> Result<u8, Error> {
+    ) -> Result<GuardedKeyResult, Error> {
         let request = format!("GM R{route},{sequence:02X}\r");
-        let reply = self
-            .radio
-            .strict_cat_exchange(request.as_bytes(), 13)
-            .await?;
-        Self::parse_guarded_status(request.as_bytes(), &reply)
+        self.send_guarded(request.as_bytes()).await
+    }
+
+    async fn send_guarded(&mut self, request: &[u8]) -> Result<GuardedKeyResult, Error> {
+        let reply = self.radio.strict_cat_exchange(request, 13).await?;
+        match reply_status(request, &reply) {
+            Some(b"00") => Ok(GuardedKeyResult::Dispatched),
+            Some(b"02") => Ok(GuardedKeyResult::ContextChanged),
+            _ => Err(Radio::<T>::strict_protocol_error(
+                "the command again with the status 00 or 02",
+                reply,
+            )),
+        }
     }
 
     /// Takes a picture of the screen.
@@ -1799,13 +1715,20 @@ impl<T: Transport> AutomationSession<'_, T> {
             expected_command_count,
             expected_seqlock,
         )?;
-        if metadata.generation != self.last_generation {
-            return Err(Radio::<T>::strict_protocol_error(
-                "a key event that does not alter the published frame generation",
-                metadata.generation.to_le_bytes().to_vec(),
-            ));
-        }
+        self.require_same_capture(&metadata)?;
         Ok(metadata)
+    }
+
+    /// Checks that a key press has not replaced the last picture of the screen.
+    fn require_same_capture(&self, metadata: &AutomationMetadata) -> Result<(), Error> {
+        if metadata.generation == self.last_generation {
+            Ok(())
+        } else {
+            Err(mismatch(
+                "the radio reports a new picture of the screen after a key press",
+                metadata.generation.to_le_bytes().to_vec(),
+            ))
+        }
     }
 
     async fn send_key_command(
@@ -1842,11 +1765,20 @@ impl<T: Transport> AutomationSession<'_, T> {
             .radio
             .strict_cat_exchange(request.as_bytes(), 13)
             .await?;
-        let status = Self::parse_command_status(request.as_bytes(), &reply)?;
+        let stable = match reply_status(request.as_bytes(), &reply) {
+            Some(b"00") => true,
+            Some(b"01") => false,
+            _ => {
+                return Err(Radio::<T>::strict_protocol_error(
+                    "the command again with the status 00 or 01",
+                    reply,
+                ));
+            }
+        };
 
         let metadata_before_raw = self.read_range(METADATA_OFFSET, METADATA_LENGTH).await?;
         let metadata = Self::parse_metadata(&metadata_before_raw, self.abi)?;
-        if status == 1 {
+        if !stable {
             Self::validate_unstable_snapshot_metadata(
                 &metadata_before_raw,
                 &metadata,
@@ -1857,10 +1789,7 @@ impl<T: Transport> AutomationSession<'_, T> {
             )?;
             let metadata_after_raw = self.read_range(METADATA_OFFSET, METADATA_LENGTH).await?;
             if metadata_after_raw != metadata_before_raw {
-                return Err(Radio::<T>::strict_protocol_error(
-                    "byte-identical metadata for an unstable snapshot result",
-                    metadata_after_raw,
-                ));
+                return Err(mismatch(REPORT_CHANGED, metadata_after_raw));
             }
             return Ok(CaptureAttempt::Unstable(metadata));
         }
@@ -1883,29 +1812,19 @@ impl<T: Transport> AutomationSession<'_, T> {
         };
         let metadata_after_raw = self.read_range(METADATA_OFFSET, METADATA_LENGTH).await?;
         if metadata_after_raw != metadata_before_raw {
-            return Err(Radio::<T>::strict_protocol_error(
-                "byte-identical metadata bracketing the snapshot transfer",
-                metadata_after_raw,
-            ));
-        }
-        let metadata_after = Self::parse_metadata(&metadata_after_raw, self.abi)?;
-        if metadata_after.seqlock & 1 != 0 {
-            return Err(Radio::<T>::strict_protocol_error(
-                "an even snapshot metadata seqlock",
-                metadata_after.seqlock.to_le_bytes().to_vec(),
-            ));
+            return Err(mismatch(REPORT_CHANGED, metadata_after_raw));
         }
 
         let frame = ScreenFrame::from_rgb565_le(pixels).map_err(|error| {
-            Radio::<T>::strict_protocol_error(
-                "one canonical 240x180 RGB565LE screen frame",
+            mismatch(
+                "the picture does not have the size of the screen",
                 error.to_string().into_bytes(),
             )
         })?;
         let actual_crc = frame.crc32();
         if actual_crc != metadata.crc32 {
-            return Err(Radio::<T>::strict_protocol_error(
-                "a screen frame matching the metadata IEEE CRC-32",
+            return Err(mismatch(
+                "the picture of the screen does not have the checksum that the radio reports",
                 actual_crc.to_le_bytes().to_vec(),
             ));
         }
@@ -1916,194 +1835,54 @@ impl<T: Transport> AutomationSession<'_, T> {
         }))
     }
 
-    fn parse_command_status(request: &[u8], reply: &[u8]) -> Result<u8, Error> {
-        let echo = request.get(..10).ok_or_else(|| {
-            Radio::<T>::strict_protocol_error("an eleven-byte automation command", request.to_vec())
-        })?;
-        let reply_echo = reply.get(..10).ok_or_else(|| {
-            Radio::<T>::strict_protocol_error("a complete echoed automation reply", reply.to_vec())
-        })?;
-        let status = reply.get(10..12).ok_or_else(|| {
-            Radio::<T>::strict_protocol_error(
-                "one hexadecimal automation status byte",
-                reply.to_vec(),
-            )
-        })?;
-        if reply.len() != 13 || reply.last() != Some(&b'\r') || reply_echo != echo {
-            return Err(Radio::<T>::strict_protocol_error(
-                "an exact automation command echo, one status byte, and CR",
-                reply.to_vec(),
-            ));
-        }
-        match status {
-            b"00" => Ok(0),
-            b"01" => Ok(1),
-            _ => Err(Radio::<T>::strict_protocol_error(
-                "automation status 00 or 01 in uppercase hexadecimal",
-                reply.to_vec(),
-            )),
-        }
-    }
-
-    fn parse_guarded_status(request: &[u8], reply: &[u8]) -> Result<u8, Error> {
-        let echo = request.get(..10).ok_or_else(|| {
-            Radio::<T>::strict_protocol_error("an eleven-byte guarded command", request.to_vec())
-        })?;
-        let reply_echo = reply.get(..10).ok_or_else(|| {
-            Radio::<T>::strict_protocol_error(
-                "a complete echoed guarded-command reply",
-                reply.to_vec(),
-            )
-        })?;
-        let status = reply.get(10..12).ok_or_else(|| {
-            Radio::<T>::strict_protocol_error(
-                "one hexadecimal guarded-command status byte",
-                reply.to_vec(),
-            )
-        })?;
-        if reply.len() != 13 || reply.last() != Some(&b'\r') || reply_echo != echo {
-            return Err(Radio::<T>::strict_protocol_error(
-                "an exact guarded-command echo, one status byte, and CR",
-                reply.to_vec(),
-            ));
-        }
-        match status {
-            b"00" => Ok(0),
-            b"02" => Ok(2),
-            _ => Err(Radio::<T>::strict_protocol_error(
-                "guarded-command status 00 or 02 in uppercase hexadecimal",
-                reply.to_vec(),
-            )),
-        }
-    }
-
+    /// Reads the report of the radio twice, and accepts it only if both are the
+    /// same.
     async fn read_stable_metadata(&mut self) -> Result<(Vec<u8>, AutomationMetadata), Error> {
         let first = self.read_range(METADATA_OFFSET, METADATA_LENGTH).await?;
         let metadata = Self::parse_metadata(&first, self.abi)?;
         let second = self.read_range(METADATA_OFFSET, METADATA_LENGTH).await?;
         if first != second {
-            return Err(Radio::<T>::strict_protocol_error(
-                "two byte-identical automation metadata reads",
-                second,
-            ));
+            return Err(mismatch(REPORT_CHANGED, second));
         }
         if metadata.seqlock & 1 != 0 {
-            return Err(Radio::<T>::strict_protocol_error(
-                "an even automation metadata seqlock",
-                metadata.seqlock.to_le_bytes().to_vec(),
-            ));
+            return Err(mismatch(REPORT_BEING_WRITTEN, first));
         }
         Ok((first, metadata))
     }
 
     async fn read_range(&mut self, start: u32, total: u32) -> Result<Vec<u8>, Error> {
-        let end = start.checked_add(total).ok_or_else(|| {
-            Radio::<T>::strict_protocol_error(
-                "a non-overflowing automation aperture range",
-                format!("0x{start:06X}+0x{total:X}").into_bytes(),
-            )
-        })?;
-        if total == 0 || !Self::aperture_range_allowed(start, end) {
-            return Err(Radio::<T>::strict_protocol_error(
-                "a nonempty range wholly inside the qualified automation aperture",
-                format!("0x{start:06X}..0x{end:06X}").into_bytes(),
-            ));
-        }
-        let capacity = usize::try_from(total).map_err(|_| {
-            Radio::<T>::strict_protocol_error(
-                "a host-addressable automation range length",
-                total.to_le_bytes().to_vec(),
-            )
-        })?;
-        let mut output = Vec::with_capacity(capacity);
-        let mut cursor = start;
-        while cursor < end {
-            let remaining = end - cursor;
-            let count = remaining.min(256);
-            let length = ReadLen::new(u16::try_from(count).map_err(|_| {
-                Radio::<T>::strict_protocol_error(
-                    "an automation GM chunk no larger than 256 bytes",
-                    count.to_le_bytes().to_vec(),
-                )
-            })?)?;
-            let bytes = self
-                .radio
-                .strict_gm_read(MemoryReadOffset::new(cursor)?, length)
-                .await?;
-            output.extend_from_slice(&bytes);
-            cursor = cursor.checked_add(count).ok_or_else(|| {
-                Radio::<T>::strict_protocol_error(
-                    "a non-overflowing automation GM cursor",
-                    cursor.to_le_bytes().to_vec(),
-                )
-            })?;
-        }
-        Ok(output)
+        self.radio.strict_automation_range(start, total).await
     }
 
-    const fn aperture_range_allowed(start: u32, end: u32) -> bool {
-        (start >= METADATA_OFFSET && end <= RAW_APERTURE_END)
-            || (start >= RLE_OFFSET && end <= RLE_APERTURE_END)
-    }
-
+    /// Unpacks a picture: each three bytes are a number of pixels and their color.
     fn decode_rle(encoded: &[u8]) -> Result<Vec<u8>, Error> {
-        if encoded.is_empty() || !encoded.len().is_multiple_of(3) {
-            return Err(Radio::<T>::strict_protocol_error(
-                "nonempty RLE3 records with a length divisible by three",
-                encoded.len().to_string().into_bytes(),
-            ));
-        }
-
         let mut decoded = Vec::with_capacity(SCREEN_BYTES);
-        for record in encoded.as_chunks::<3>().0 {
-            let [count, low, high] = record;
-            if *count == 0 {
-                return Err(Radio::<T>::strict_protocol_error(
-                    "a nonzero RLE3 run length",
-                    record.to_vec(),
-                ));
+        let (runs, rest) = encoded.as_chunks::<3>();
+        for &[count, low, high] in runs {
+            for _ in 0..count {
+                decoded.extend_from_slice(&[low, high]);
             }
-            let run_bytes = usize::from(*count).checked_mul(2).ok_or_else(|| {
-                Radio::<T>::strict_protocol_error("a non-overflowing RLE3 run", record.to_vec())
-            })?;
-            let new_length = decoded.len().checked_add(run_bytes).ok_or_else(|| {
-                Radio::<T>::strict_protocol_error(
-                    "a non-overflowing decoded frame",
-                    decoded.len().to_string().into_bytes(),
-                )
-            })?;
-            if new_length > SCREEN_BYTES {
-                return Err(Radio::<T>::strict_protocol_error(
-                    "RLE3 data bounded by one complete screen",
-                    new_length.to_string().into_bytes(),
-                ));
-            }
-            for _ in 0..*count {
-                decoded.extend_from_slice(&[*low, *high]);
+            if count == 0 || decoded.len() > SCREEN_BYTES {
+                return Err(mismatch(PICTURE_NOT_UNPACKED, encoded.to_vec()));
             }
         }
-        if decoded.len() != SCREEN_BYTES {
-            return Err(Radio::<T>::strict_protocol_error(
-                "RLE3 data expanding to exactly one complete screen",
-                decoded.len().to_string().into_bytes(),
-            ));
+        if rest.is_empty() && decoded.len() == SCREEN_BYTES {
+            Ok(decoded)
+        } else {
+            Err(mismatch(PICTURE_NOT_UNPACKED, encoded.to_vec()))
         }
-        Ok(decoded)
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "keeping the complete fixed-offset ABI record validation linear makes omissions and offset drift auditable"
+        reason = "the fields are checked one after the other, in the order of the report"
     )]
     fn parse_metadata(
         raw: &[u8],
         expected_abi: AutomationAbi,
     ) -> Result<AutomationMetadata, Error> {
         if raw.len() != 256 {
-            return Err(Radio::<T>::strict_protocol_error(
-                "one exact 0x100-byte automation metadata record",
-                raw.len().to_string().into_bytes(),
-            ));
+            return Err(mismatch(OTHER_REPORT, raw.to_vec()));
         }
 
         let magic = Self::metadata_word(raw, 0x00)?;
@@ -2156,26 +1935,14 @@ impl<T: Transport> AutomationSession<'_, T> {
             && rle_relative_offset == RLE_RELATIVE_OFFSET
             && rle_encoded_length <= PIXEL_LENGTH
             && (rle_encoded_length == 0 || rle_encoded_length % 3 == 0)
-            && trailing_magic == AUTOMATION_MAGIC;
+            && trailing_magic == AUTOMATION_MAGIC
+            && raw
+                .get(0x78..0xFC)
+                .is_some_and(|unused| unused.iter().all(|&byte| byte == 0));
         if !static_valid {
-            return Err(Radio::<T>::strict_protocol_error(
-                "exact qualified automation metadata constants",
-                raw.to_vec(),
-            ));
+            return Err(mismatch(OTHER_REPORT, raw.to_vec()));
         }
 
-        let reserved = raw.get(0x78..0xFC).ok_or_else(|| {
-            Radio::<T>::strict_protocol_error(
-                "the complete automation metadata reserved window",
-                raw.to_vec(),
-            )
-        })?;
-        if reserved.iter().any(|byte| *byte != 0) {
-            return Err(Radio::<T>::strict_protocol_error(
-                "zeroed automation metadata reserved bytes",
-                reserved.to_vec(),
-            ));
-        }
         let route_fields = [
             route_ascii,
             route_guard_count,
@@ -2223,9 +1990,9 @@ impl<T: Transport> AutomationSession<'_, T> {
             _ => route_fields.iter().all(|&value| value == 0),
         };
         if !route_fields_valid {
-            return Err(Radio::<T>::strict_protocol_error(
-                "exact qualified route fields or zeroed non-route metadata fields",
-                raw.get(0x68..0x78).unwrap_or(raw).to_vec(),
+            return Err(mismatch(
+                "the report of the radio about the last digits contradicts itself",
+                raw.to_vec(),
             ));
         }
 
@@ -2251,22 +2018,10 @@ impl<T: Transport> AutomationSession<'_, T> {
     }
 
     fn metadata_word(raw: &[u8], offset: usize) -> Result<u32, Error> {
-        let end = offset.checked_add(4).ok_or_else(|| {
-            Radio::<T>::strict_protocol_error(
-                "a non-overflowing metadata field offset",
-                offset.to_string().into_bytes(),
-            )
-        })?;
-        let field = raw.get(offset..end).ok_or_else(|| {
-            Radio::<T>::strict_protocol_error(
-                "a complete four-byte metadata field",
-                offset.to_string().into_bytes(),
-            )
-        })?;
-        let bytes = <[u8; 4]>::try_from(field).map_err(|_| {
-            Radio::<T>::strict_protocol_error("four metadata field bytes", field.to_vec())
-        })?;
-        Ok(u32::from_le_bytes(bytes))
+        raw.get(offset..)
+            .and_then(<[u8]>::first_chunk)
+            .map(|bytes| u32::from_le_bytes(*bytes))
+            .ok_or_else(|| mismatch(OTHER_REPORT, raw.to_vec()))
     }
 
     fn validate_key_metadata(
@@ -2288,8 +2043,9 @@ impl<T: Transport> AutomationSession<'_, T> {
         {
             Ok(())
         } else {
-            Err(Radio::<T>::strict_protocol_error(
-                "metadata proving the exact acknowledged key event",
+            Err(mismatch(
+                "the radio does not report the key press that it confirmed, so the key may still \
+                 be down",
                 raw.to_vec(),
             ))
         }
@@ -2313,8 +2069,9 @@ impl<T: Transport> AutomationSession<'_, T> {
         {
             Ok(())
         } else {
-            Err(Radio::<T>::strict_protocol_error(
-                "metadata proving an exact guarded context refusal",
+            Err(mismatch(
+                "the radio does not report the refusal of the key that it answered, so the key \
+                 may be down",
                 raw.to_vec(),
             ))
         }
@@ -2326,12 +2083,12 @@ impl<T: Transport> AutomationSession<'_, T> {
         lease: &GuardedInputLease,
         route: GuardedDecimalRoute,
         sequence: u8,
-        status: u8,
+        answer: GuardedKeyResult,
         expected_command_count: u32,
         expected_seqlock: u32,
     ) -> Result<GuardedDecimalRouteReceipt, Error> {
-        let semantic = match status {
-            GUARDED_STATUS_OK => {
+        let fits_answer = match answer {
+            GuardedKeyResult::Dispatched => {
                 metadata.route_guard_count == 1
                     && metadata.route_completed_taps == 3
                     && metadata.route_event_mask == 0x3F
@@ -2341,7 +2098,7 @@ impl<T: Transport> AutomationSession<'_, T> {
                     && metadata.last_phase == u32::from(KeyPhase::Release.as_raw())
                     && metadata.last_key_result == RESULT_OK
             }
-            2 => {
+            GuardedKeyResult::ContextChanged => {
                 let refused_key_matches = route
                     .key_at(0)
                     .is_some_and(|key| metadata.last_key == u32::from(key.as_raw()));
@@ -2352,7 +2109,6 @@ impl<T: Transport> AutomationSession<'_, T> {
                     && metadata.last_phase == u32::from(KeyPhase::Press.as_raw())
                     && metadata.last_key_result == RESULT_CONTEXT_CHANGED
             }
-            _ => false,
         };
         if metadata.seqlock != expected_seqlock
             || metadata.command_count != expected_command_count
@@ -2360,27 +2116,24 @@ impl<T: Transport> AutomationSession<'_, T> {
             || metadata.last_host_sequence != u32::from(sequence)
             || metadata.route_ascii != route.packed_ascii()
             || metadata.rle_encoded_length != 0
-            || !semantic
+            || !fits_answer
         {
-            return Err(Radio::<T>::strict_protocol_error(
-                "metadata proving the exact qualified guarded decimal route receipt",
+            return Err(mismatch(
+                "the radio does not report the digits as it answered, so they may have been \
+                 entered",
                 raw.to_vec(),
             ));
         }
         Self::validate_guarded_frame_receipt(raw, &metadata, lease)?;
-        let guard_count = u8::try_from(metadata.route_guard_count).map_err(|_| {
-            Radio::<T>::strict_protocol_error("a three-step guarded route", raw.to_vec())
-        })?;
-        let completed_taps = u8::try_from(metadata.route_completed_taps).map_err(|_| {
-            Radio::<T>::strict_protocol_error("a three-tap guarded route", raw.to_vec())
-        })?;
-        let event_mask = u8::try_from(metadata.route_event_mask).map_err(|_| {
-            Radio::<T>::strict_protocol_error("a six-bit guarded route event mask", raw.to_vec())
-        })?;
+        // The report has these numbers, or it would have been refused above.
+        let (completed_taps, event_mask) = match answer {
+            GuardedKeyResult::Dispatched => (3, 0x3F),
+            GuardedKeyResult::ContextChanged => (0, 0),
+        };
         Ok(GuardedDecimalRouteReceipt {
             route,
             sequence,
-            guard_count,
+            guard_count: 1,
             completed_taps,
             event_mask,
             metadata,
@@ -2398,8 +2151,8 @@ impl<T: Transport> AutomationSession<'_, T> {
         {
             Ok(())
         } else {
-            Err(Radio::<T>::strict_protocol_error(
-                "metadata retaining the guarded snapshot generation and CRC",
+            Err(mismatch(
+                "the radio no longer has the picture that a guarded key is compared with",
                 raw.to_vec(),
             ))
         }
@@ -2418,8 +2171,8 @@ impl<T: Transport> AutomationSession<'_, T> {
         {
             Ok(())
         } else {
-            Err(Radio::<T>::strict_protocol_error(
-                "metadata retaining the unavailable guarded snapshot state",
+            Err(mismatch(
+                "the radio reports a picture of the screen after it refused a key",
                 raw.to_vec(),
             ))
         }
@@ -2443,8 +2196,8 @@ impl<T: Transport> AutomationSession<'_, T> {
         {
             Ok(())
         } else {
-            Err(Radio::<T>::strict_protocol_error(
-                "metadata proving one newly published stable snapshot",
+            Err(mismatch(
+                "the radio does not report the picture of the screen that it confirmed",
                 raw.to_vec(),
             ))
         }
@@ -2470,8 +2223,8 @@ impl<T: Transport> AutomationSession<'_, T> {
         {
             Ok(())
         } else {
-            Err(Radio::<T>::strict_protocol_error(
-                "metadata proving one bounded unstable snapshot result",
+            Err(mismatch(
+                "the radio answered that its screen had changed, but does not report it",
                 raw.to_vec(),
             ))
         }
@@ -2481,8 +2234,23 @@ impl<T: Transport> AutomationSession<'_, T> {
         if self.valid {
             Ok(())
         } else {
-            Err(Error::AutomationNotQualified)
+            Err(Error::AutomationSessionEnded)
         }
+    }
+
+    /// Ends the session before the first CAT command of a call, so that it stays
+    /// ended if the future of the call is dropped. [`Self::resume`] takes it up
+    /// again. The commands themselves mark the radio for a recovery.
+    fn suspend(&mut self) -> Result<(), Error> {
+        self.require_valid()?;
+        self.valid = false;
+        Ok(())
+    }
+
+    /// Takes the session up again if the radio has answered every CAT command and
+    /// takes more of them. In KISS mode it does not.
+    const fn resume(&mut self) {
+        self.valid = !self.radio.cat_recovery_required();
     }
 
     const fn begin_operation(&mut self) {
@@ -2514,37 +2282,19 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command), and
-    /// [`Error::Protocol`] if a part of the firmware differs. If the check has
-    /// started and failed, CAT commands stay blocked until [`Radio::recover_cat`]
-    /// succeeds.
-    pub async fn qualify_automation(&mut self) -> Result<AutomationSession<'_, T>, Error> {
-        self.require_cat_ready()?;
-
-        if self.mcp_phase != McpPhase::Inactive {
-            return Err(Error::McpInterrupted);
-        }
-        if self.gm_poisoned {
-            return Err(Error::MemoryReadStreamPoisoned);
-        }
-        if self.desynced {
-            return Err(Self::strict_protocol_error(
-                "a synchronized CAT stream before automation qualification",
-                b"stream is marked desynchronized".to_vec(),
-            ));
-        }
-        if !self.codec.is_empty() {
-            return Err(Self::strict_protocol_error(
-                "an empty CAT codec before automation qualification",
-                b"buffered CAT bytes".to_vec(),
-            ));
-        }
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command),
+    /// [`Error::OtherModel`] if the radio is no TH-D75, [`Error::Protocol`] if a
+    /// part of the firmware differs, and [`Error::AutomationMismatch`] if its
+    /// report does. If the check has started and failed, CAT commands stay blocked
+    /// until [`Radio::recover_cat`] succeeds.
+    pub async fn open_automation_session(&mut self) -> Result<AutomationSession<'_, T>, Error> {
+        self.require_no_open_exchange()?;
 
         self.gm_poisoned = true;
         self.desynced = true;
         let result = async {
             self.require_strict_quiet().await?;
-            self.strict_expect(b"ID\r", EXPECTED_MODEL_FRAME).await?;
+            self.require_model().await?;
             self.strict_expect(b"FV\r", EXPECTED_FIRMWARE_FRAME).await?;
             self.require_strict_quiet().await?;
 
@@ -2589,11 +2339,11 @@ impl<T: Transport> Radio<T> {
             let second = self
                 .strict_automation_range(METADATA_OFFSET, METADATA_LENGTH)
                 .await?;
-            if first != second || metadata.seqlock & 1 != 0 {
-                return Err(Self::strict_protocol_error(
-                    "stable even-seqlock automation metadata through the virtual aperture",
-                    second,
-                ));
+            if first != second {
+                return Err(mismatch(REPORT_CHANGED, second));
+            }
+            if metadata.seqlock & 1 != 0 {
+                return Err(mismatch(REPORT_BEING_WRITTEN, first));
             }
             Ok(metadata)
         }
@@ -2629,73 +2379,45 @@ impl<T: Transport> Radio<T> {
         start: u32,
         expected: &[u8],
     ) -> Result<(), Error> {
-        let mut cursor = start;
+        let mut offset = start;
         for chunk in expected.chunks(256) {
-            let length = u16::try_from(chunk.len()).map_err(|_| {
-                Self::strict_protocol_error(
-                    "an automation attestation chunk no larger than 256 bytes",
-                    chunk.len().to_string().into_bytes(),
-                )
-            })?;
+            let length = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
             let actual = self
-                .strict_gm_read(MemoryReadOffset::new(cursor)?, ReadLen::new(length)?)
+                .strict_gm_read(MemoryReadOffset::new(offset)?, ReadLen::new(length)?)
                 .await?;
             if actual != chunk {
                 return Err(Self::strict_protocol_error(
-                    &format!("exact {revision} bytes at DDR offset 0x{cursor:06X}"),
+                    &format!("the bytes of {revision} at 0x{offset:06X}"),
                     actual,
                 ));
             }
             self.strict_checkpoint().await?;
-            cursor = cursor.checked_add(u32::from(length)).ok_or_else(|| {
-                Self::strict_protocol_error(
-                    "a non-overflowing automation attestation cursor",
-                    cursor.to_le_bytes().to_vec(),
-                )
-            })?;
+            offset = offset.saturating_add(u32::from(length));
         }
         Ok(())
     }
 
+    /// Reads `total` bytes of the report or of the picture, and nothing else of the
+    /// memory.
     async fn strict_automation_range(&mut self, start: u32, total: u32) -> Result<Vec<u8>, Error> {
-        let end = start.checked_add(total).ok_or_else(|| {
-            Self::strict_protocol_error(
-                "a non-overflowing automation qualification range",
-                format!("0x{start:06X}+0x{total:X}").into_bytes(),
-            )
-        })?;
-        if total == 0 || !AutomationSession::<T>::aperture_range_allowed(start, end) {
+        let end = start.saturating_add(total);
+        let in_report_or_picture = start >= METADATA_OFFSET && end <= RAW_APERTURE_END;
+        let in_packed_picture = start >= RLE_OFFSET && end <= RLE_APERTURE_END;
+        if total == 0 || !(in_report_or_picture || in_packed_picture) {
             return Err(Self::strict_protocol_error(
-                "an automation qualification read inside the automation aperture",
+                "addresses of the report or the picture",
                 format!("0x{start:06X}..0x{end:06X}").into_bytes(),
             ));
         }
-        let capacity = usize::try_from(total).map_err(|_| {
-            Self::strict_protocol_error(
-                "a host-addressable automation qualification length",
-                total.to_le_bytes().to_vec(),
-            )
-        })?;
-        let mut output = Vec::with_capacity(capacity);
-        let mut cursor = start;
-        while cursor < end {
-            let count = (end - cursor).min(256);
-            let length = ReadLen::new(u16::try_from(count).map_err(|_| {
-                Self::strict_protocol_error(
-                    "an automation qualification chunk no larger than 256 bytes",
-                    count.to_le_bytes().to_vec(),
-                )
-            })?)?;
+        let mut output = Vec::new();
+        let mut offset = start;
+        while offset < end {
+            let length = u16::try_from(end - offset).unwrap_or(u16::MAX).min(256);
             let bytes = self
-                .strict_gm_read(MemoryReadOffset::new(cursor)?, length)
+                .strict_gm_read(MemoryReadOffset::new(offset)?, ReadLen::new(length)?)
                 .await?;
             output.extend_from_slice(&bytes);
-            cursor = cursor.checked_add(count).ok_or_else(|| {
-                Self::strict_protocol_error(
-                    "a non-overflowing automation qualification cursor",
-                    cursor.to_le_bytes().to_vec(),
-                )
-            })?;
+            offset = offset.saturating_add(u32::from(length));
         }
         Ok(output)
     }
@@ -2703,8 +2425,6 @@ impl<T: Transport> Radio<T> {
 
 #[cfg(test)]
 mod tests {
-    mod workflow;
-
     use std::time::Duration;
 
     use super::{
@@ -2716,14 +2436,17 @@ mod tests {
         DISPATCH_ATTESTATION_OFFSET, EXPECTED_ABI, FRAME_HEIGHT, FRAME_STRIDE, FRAME_WIDTH,
         FRAMEBUFFER_ADDRESS, FrontPanelKey, GUARDED_ROUTE_MAX_DURATION, GUARDED_SNAPSHOT_MAX_AGE,
         GuardedDecimalRoute, GuardedDecimalRouteOutcome, GuardedInputLease, GuardedKeyError,
-        GuardedKeyOutcome, GuardedKeyOutcomeKind, GuardedKeyResult, IfTapConfig, KeyPhase,
-        MAX_CAPTURE_ATTEMPTS, METADATA_LENGTH, METADATA_OFFSET, PIXEL_FORMAT_RGB565LE,
-        PIXEL_LENGTH, PIXEL_OFFSET, READ_HOOK_ATTESTATION, READ_HOOK_ATTESTATION_OFFSET,
-        RESULT_CONTEXT_CHANGED, RESULT_OK, RLE_MAGIC, RLE_OFFSET, RLE_RELATIVE_OFFSET,
-        SNAPSHOT_ADDRESS,
+        GuardedKeyOutcome, GuardedKeyOutcomeKind, GuardedKeyResult, IfTapConfig, IfTapSavedState,
+        KeyPhase, MAX_CAPTURE_ATTEMPTS, METADATA_LENGTH, METADATA_OFFSET, PIXEL_FORMAT_RGB565LE,
+        PIXEL_LENGTH, PIXEL_OFFSET, RAW_APERTURE_END, READ_HOOK_ATTESTATION,
+        READ_HOOK_ATTESTATION_OFFSET, REPORT_CHANGED, RESULT_CONTEXT_CHANGED, RESULT_OK,
+        RLE_APERTURE_END, RLE_MAGIC, RLE_OFFSET, RLE_RELATIVE_OFFSET, SNAPSHOT_ADDRESS,
+        TncDataBand, reply_status,
     };
+    use crate::IfTapRestoreStep;
     use crate::error::Error;
     use crate::protocol::memread::encode_hex_upper;
+    use crate::radio::tests::assert_tells_recovery;
     use crate::radio::{BinaryProtocolProof, CatState, Radio};
     use crate::screen::{SCREEN_BYTES, ScreenFrame};
     use crate::types::{Frequency, OperatingMode, StepSize, UsbAudioOutput};
@@ -2735,12 +2458,12 @@ mod tests {
     async fn qualification_rejects_untrusted_cat_boundaries_before_io() -> TestResult {
         for cat_state in [
             CatState::RecoveryRequired,
-            CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None }),
+            CatState::BinaryProven(BinaryProtocolProof::Mmdvm),
         ] {
             let mut radio = Radio::new(MockTransport::new());
             radio.cat_state = cat_state;
 
-            let result = radio.qualify_automation().await;
+            let result = radio.open_automation_session().await;
 
             assert!(matches!(result, Err(Error::CatRecoveryRequired)));
             assert!(!radio.gm_poisoned);
@@ -3017,25 +2740,19 @@ mod tests {
         let mut radio = Radio::new(mock);
 
         let mut session = direct_automation_session_without_snapshot(&mut radio);
-        let refused = session
-            .transition_to_kiss(crate::types::TncDataBand::A)
-            .await;
+        let refused = session.transition_to_kiss(TncDataBand::A).await;
         assert!(
             matches!(refused, Err(Error::KissNeedsFm { .. })),
             "{refused:?}"
         );
         assert!(session.is_valid(), "after a refusal");
-        let elsewhere = session
-            .transition_to_kiss(crate::types::TncDataBand::A)
-            .await;
+        let elsewhere = session.transition_to_kiss(TncDataBand::A).await;
         assert!(
             matches!(elsewhere, Err(Error::KissOnOtherPort)),
             "{elsewhere:?}"
         );
         assert!(session.is_valid(), "while the other interface has packets");
-        session
-            .transition_to_kiss(crate::types::TncDataBand::A)
-            .await?;
+        session.transition_to_kiss(TncDataBand::A).await?;
         assert!(!session.is_valid(), "KISS mode ends the session");
 
         let transport = radio.into_kiss_session()?.into_transport();
@@ -3199,10 +2916,11 @@ mod tests {
         assert!(matches!(*error.source, Error::Protocol(_)));
         assert!(!session.is_valid());
         let writes_before_followup = session.radio.transport.writes().len();
-        assert!(matches!(
-            session.capture_screen().await,
-            Err(Error::AutomationNotQualified)
-        ));
+        let followup = session.capture_screen().await;
+        let Err(error @ Error::AutomationSessionEnded) = followup else {
+            return Err(format!("the session has ended: {followup:?}").into());
+        };
+        assert_tells_recovery(&error, session.radio);
         assert_eq!(
             session.radio.transport.writes().len(),
             writes_before_followup,
@@ -3230,7 +2948,7 @@ mod tests {
         let writes_before_followup = session.radio.transport.writes().len();
         assert!(matches!(
             session.capture_screen().await,
-            Err(Error::AutomationNotQualified)
+            Err(Error::AutomationSessionEnded)
         ));
         assert_eq!(
             session.radio.transport.writes().len(),
@@ -3264,6 +2982,121 @@ mod tests {
         assert!(session.is_valid());
         assert!(session.guarded_input_lease.is_none());
         session.radio.transport.assert_complete();
+        Ok(())
+    }
+
+    /// The calls of a session that send CAT commands.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CatCall {
+        RecoveryState,
+        Kiss,
+        EnterIfTap,
+        RetuneIfTap,
+        RestoreIfTap,
+    }
+
+    impl CatCall {
+        const ALL: [Self; 5] = [
+            Self::RecoveryState,
+            Self::Kiss,
+            Self::EnterIfTap,
+            Self::RetuneIfTap,
+            Self::RestoreIfTap,
+        ];
+
+        const fn first_command(self) -> &'static [u8] {
+            match self {
+                Self::RecoveryState => b"AE\r",
+                Self::Kiss => b"TN\r",
+                Self::EnterIfTap => b"VM 1\r",
+                Self::RetuneIfTap => b"FQ 1\r",
+                Self::RestoreIfTap => b"IO 0\r",
+            }
+        }
+
+        /// Runs the call, and returns whether it was refused because the session has
+        /// ended. `saved` is from an IF session.
+        async fn is_refused(
+            self,
+            session: &mut AutomationSession<'_, MockTransport>,
+            saved: IfTapSavedState,
+        ) -> Result<bool, crate::error::ValidationError> {
+            Ok(match self {
+                Self::RecoveryState => matches!(
+                    session.aprs_recovery_state().await,
+                    Err(Error::AutomationSessionEnded)
+                ),
+                Self::Kiss => matches!(
+                    session.transition_to_kiss(TncDataBand::A).await,
+                    Err(Error::AutomationSessionEnded)
+                ),
+                Self::EnterIfTap => {
+                    let config = IfTapConfig::new(OperatingMode::Usb)?;
+                    session.enter_if_tap(config).await.is_err_and(|error| {
+                        matches!(*error.source, Error::AutomationSessionEnded)
+                            && error.rollback.is_complete()
+                            && error.snapshot.is_none()
+                    })
+                }
+                Self::RetuneIfTap => {
+                    let target = Frequency::new(145_025_000);
+                    let output = UsbAudioOutput::IntermediateFrequency;
+                    matches!(
+                        session.retune_if_tap(&saved, target, output).await,
+                        Err(Error::AutomationSessionEnded)
+                    )
+                }
+                Self::RestoreIfTap => {
+                    let report = session.restore_if_tap(saved).await;
+                    !report.not_attempted().is_empty()
+                        && matches!(
+                            report.failures(),
+                            [(
+                                IfTapRestoreStep::MatchSnapshot,
+                                Error::AutomationSessionEnded
+                            )]
+                        )
+                }
+            })
+        }
+    }
+
+    /// If the call were not the end of the session, `tap_key` would take the late
+    /// reply for the one to its press, and the key would stay down.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_call_ends_the_session_before_a_key_is_pressed() -> TestResult {
+        for call in CatCall::ALL {
+            let mut mock = MockTransport::new();
+            queue_if_tap_entry(&mut mock);
+            mock.expect_hang(call.first_command());
+            let mut radio = Radio::new(mock);
+            let mut session = direct_automation_session_without_snapshot(&mut radio);
+            let config = IfTapConfig::new(OperatingMode::Usb)?.with_step(StepSize::Hz5000);
+            let saved = session.enter_if_tap(config).await?;
+            if call == CatCall::EnterIfTap {
+                // Another session can only begin after this one.
+                session.radio.if_tap_saved = None;
+            }
+
+            let waits = call.is_refused(&mut session, saved.clone());
+            let dropped = tokio::time::timeout(Duration::from_secs(1), waits).await;
+            assert!(dropped.is_err(), "{call:?} waits for a reply");
+            assert!(!session.is_valid(), "{call:?} ends the session");
+
+            let key = session.tap_key(FrontPanelKey::Menu).await;
+            assert!(
+                matches!(key, Err(Error::AutomationSessionEnded)),
+                "{call:?}: {key:?}"
+            );
+            for later in CatCall::ALL {
+                assert!(
+                    later.is_refused(&mut session, saved.clone()).await?,
+                    "{later:?} after {call:?}"
+                );
+            }
+            assert!(radio.cat_recovery_required(), "{call:?} blocks CAT");
+            radio.transport.assert_complete();
+        }
         Ok(())
     }
 
@@ -3486,13 +3319,8 @@ mod tests {
         let mut mock = MockTransport::new();
         queue_qualification(&mut mock, &initial)?;
         let mut radio = Radio::new(mock);
-        let session = radio.qualify_automation().await?;
+        let session = radio.open_automation_session().await?;
         assert_eq!(session.abi(), EXPECTED_ABI);
-        assert_eq!(
-            session.capabilities().verified_automation(),
-            Some(EXPECTED_ABI),
-            "qualified runtime"
-        );
         assert_eq!(session.last_generation, 8);
         assert_eq!(session.last_command_count, 42);
         assert_eq!(session.last_seqlock, 84);
@@ -3508,7 +3336,7 @@ mod tests {
         let mut mock = MockTransport::new();
         queue_qualification(&mut mock, &initial)?;
         let mut radio = Radio::new(crate::radio::tests::BluetoothMock(mock));
-        let mut session = radio.qualify_automation().await?;
+        let mut session = radio.open_automation_session().await?;
         assert!(
             matches!(
                 session.enter_bluetooth_pairing_mode().await,
@@ -3903,7 +3731,7 @@ mod tests {
         }
         assert!(matches!(
             radio.identify().await,
-            Err(Error::MemoryReadStreamPoisoned)
+            Err(Error::MemoryReadUnfinished)
         ));
         radio.transport.assert_complete();
         Ok(())
@@ -3984,7 +3812,7 @@ mod tests {
         }
         assert!(matches!(
             radio.identify().await,
-            Err(Error::MemoryReadStreamPoisoned)
+            Err(Error::MemoryReadUnfinished)
         ));
         radio.transport.assert_complete();
         Ok(())
@@ -4131,7 +3959,7 @@ mod tests {
         }
         assert!(matches!(
             radio.identify().await,
-            Err(Error::MemoryReadStreamPoisoned)
+            Err(Error::MemoryReadUnfinished)
         ));
         Ok(())
     }
@@ -4165,13 +3993,73 @@ mod tests {
             queue_range(&mut mock, METADATA_OFFSET, &metadata)?;
             let mut radio = Radio::new(mock);
             let mut session = direct_session(&mut radio, 7);
-            let result = session.key_event(key, KeyPhase::Press).await;
-            assert!(
-                result.is_err(),
-                "receipt {command_count}/{seqlock} skipped exact continuity"
-            );
+            let Err(error) = session.key_event(key, KeyPhase::Press).await else {
+                return Err(format!("{command_count}/{seqlock} fits no single command").into());
+            };
             assert!(!session.is_valid());
+            assert!(
+                matches!(error, Error::AutomationMismatch { .. }) && error.requires_recovery(),
+                "{error:?}"
+            );
+            let text = error.to_string();
+            assert!(
+                text.contains("the key may still be down")
+                    && text.contains("CAT commands are blocked"),
+                "it says in what state the radio is: {text}"
+            );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_new_picture_after_a_key_ends_the_session() -> TestResult {
+        let key = FrontPanelKey::Menu;
+        let metadata = key_metadata(8, key, KeyPhase::Press, 0, 1)?;
+        let mut mock = MockTransport::new();
+        mock.expect(b"GM K01,000\r", b"GM K01,00000\r");
+        queue_range(&mut mock, METADATA_OFFSET, &metadata)?;
+        queue_range(&mut mock, METADATA_OFFSET, &metadata)?;
+        let mut radio = Radio::new(mock);
+        let mut session = direct_session(&mut radio, 7);
+        let result = session.key_event(key, KeyPhase::Press).await;
+        assert!(
+            matches!(result, Err(Error::AutomationMismatch { problem, .. })
+                if problem.contains("a new picture")),
+            "{result:?}"
+        );
+        assert!(!session.is_valid(), "the session goes on");
+        Ok(())
+    }
+
+    #[test]
+    fn a_reply_has_the_command_and_a_status() {
+        let request = b"GM K01,000\r";
+        assert_eq!(
+            reply_status(request, b"GM K01,00000\r"),
+            Some(b"00".as_slice())
+        );
+        for reply in ["GM K01,00100\r", "GM K01,00000", "GM K01,00\r", "N\r"] {
+            assert_eq!(reply_status(request, reply.as_bytes()), None, "{reply:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_report_and_the_picture_are_read() -> TestResult {
+        let mut radio = Radio::new(MockTransport::new());
+        for (start, total) in [
+            (METADATA_OFFSET - 1, 2),
+            (METADATA_OFFSET, 0),
+            (RAW_APERTURE_END - 1, 2),
+            (RLE_OFFSET - 1, 2),
+            (RLE_APERTURE_END - 1, 2),
+        ] {
+            let result = radio.strict_automation_range(start, total).await;
+            assert!(
+                matches!(&result, Err(Error::Protocol(_))),
+                "{total} bytes at 0x{start:06X}: {result:?}"
+            );
+        }
+        radio.disconnect().await?;
         Ok(())
     }
 
@@ -4207,7 +4095,7 @@ mod tests {
         }
         assert!(matches!(
             radio.identify().await,
-            Err(Error::MemoryReadStreamPoisoned)
+            Err(Error::MemoryReadUnfinished)
         ));
         Ok(())
     }
@@ -4311,7 +4199,7 @@ mod tests {
             assert!(!session.is_valid(), "cancelled tap must poison capability");
         }
         let ordinary = radio.identify().await;
-        assert!(matches!(ordinary, Err(Error::MemoryReadStreamPoisoned)));
+        assert!(matches!(ordinary, Err(Error::MemoryReadUnfinished)));
         Ok(())
     }
 
@@ -4357,8 +4245,12 @@ mod tests {
 
     #[test]
     fn rle_decoder_rejects_zero_run_overflow_and_underflow() -> TestResult {
-        let zero_run = AutomationSession::<MockTransport>::decode_rle(&[0, 0, 0]);
-        assert!(zero_run.is_err());
+        let mut zero_run = encode_solid_frame(0, 0)?;
+        zero_run.extend_from_slice(&[0, 0, 0]);
+        assert!(
+            AutomationSession::<MockTransport>::decode_rle(&zero_run).is_err(),
+            "a whole picture and a run of no pixels"
+        );
 
         let mut overflow = encode_solid_frame(0, 0)?;
         overflow.extend_from_slice(&[1, 0, 0]);
@@ -4503,7 +4395,11 @@ mod tests {
         let mut radio = Radio::new(mock);
         let mut session = direct_session(&mut radio, 7);
         let result = session.capture_screen().await;
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(Error::AutomationMismatch { problem, .. })
+                if problem == REPORT_CHANGED),
+            "{result:?}"
+        );
         assert!(!session.is_valid());
         Ok(())
     }
@@ -4521,7 +4417,11 @@ mod tests {
         let mut radio = Radio::new(mock);
         let mut session = direct_session(&mut radio, 7);
         let result = session.capture_screen().await;
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(Error::AutomationMismatch { problem, .. })
+                if problem.contains("checksum")),
+            "{result:?}"
+        );
         assert!(!session.is_valid());
         Ok(())
     }
@@ -4540,7 +4440,7 @@ mod tests {
         }
         assert!(matches!(
             radio.identify().await,
-            Err(Error::MemoryReadStreamPoisoned)
+            Err(Error::MemoryReadUnfinished)
         ));
         Ok(())
     }

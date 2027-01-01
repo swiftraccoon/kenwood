@@ -448,7 +448,7 @@ impl ChannelOrder {
 #[non_exhaustive]
 pub enum MenuRestoreError {
     /// A setting is not from [`MCP_D75_MENU_FIELDS`].
-    #[error("unknown or altered menu field {field}")]
+    #[error("the menu list has no setting {field}, or another one of this name")]
     UnrecognizedField {
         /// Its name.
         field: &'static str,
@@ -560,10 +560,9 @@ impl<'a> MenuRestore<'a> {
     /// # Errors
     ///
     /// [`Error::BluetoothControlActive`] if the change would switch off the
-    /// Bluetooth that carries this connection,
-    /// [`Error::McpUnsupportedSchemaTarget`] for a radio or firmware without this
-    /// layout and [`Error::RadioIdentityMismatch`] for another TH-D75 than that of
-    /// the snapshot; nothing is written then.
+    /// Bluetooth that carries this connection, [`Error::MemoryLayoutUnknown`] for a
+    /// firmware without this layout and [`Error::McpSnapshotRadioMismatch`] for
+    /// another TH-D75 than that of the snapshot; nothing is written then.
     ///
     /// [`Error::McpPageExchange`] if a page differs from the snapshot, in which
     /// case nothing is written, or if a write fails, which can leave earlier pages

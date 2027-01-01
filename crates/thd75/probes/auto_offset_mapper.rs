@@ -57,6 +57,7 @@ async fn dump_memory(radio: &mut Radio<SerialTransport>) -> Vec<u8> {
         })
         .await
         .unwrap()
+        .into_raw()
 }
 
 /// Byte-level diff between two equally-sized images.
@@ -411,7 +412,8 @@ async fn map_vox_delay() {
     let _ = map_single_setting("vox_delay", SettingKind::VoxDelay).await;
 }
 
-// BL is battery level (read-only) per KI4LAX, so no MCP offset mapping is needed.
+// BL is battery level (read-only) per KI4LAX, so no MCP offset mapping is
+// needed.
 
 #[tokio::test]
 #[ignore = "requires connected radio hardware"]
@@ -419,7 +421,8 @@ async fn map_bluetooth() {
     let _ = map_single_setting("bluetooth", SettingKind::Bluetooth).await;
 }
 
-// DW is frequency down (action command) per KI4LAX, so no MCP offset mapping is needed.
+// DW is frequency down (action command) per KI4LAX, so no MCP offset mapping is
+// needed.
 
 #[tokio::test]
 #[ignore = "requires connected radio hardware"]

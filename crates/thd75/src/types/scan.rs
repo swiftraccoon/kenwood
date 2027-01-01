@@ -1,26 +1,46 @@
 //! Scan settings.
 //!
-//! | Menu | Setting |
-//! |------|---------|
-//! | 130 | how a scan resumes after a signal, see [`ScanResumeMethod`]; default time |
-//! | 131 | the same for DV and DR; default seek |
-//! | 132 | wait of the time method: 1 to 10 seconds, default 5 |
-//! | 133 | wait of the carrier method: 1 to 10 seconds, default 2 |
-//! | 134 | priority scan; default off |
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 130 | how a scan resumes after a signal, [`ScanResumeMethod`] | `radio.ScanResumeAnalog` | time |
+//! | 131 | the same for DV and DR | `radio.ScanResumeDigital` | seek |
+//! | 132 | wait of the time method, [`ScanRestartDelay`](crate::types::ScanRestartDelay) | `radio.TimeRestart` | 5 seconds |
+//! | 133 | wait of the carrier method | `radio.CarrierRestart` | 2 seconds |
+//! | 134 | priority scan | `radio.PriorityScan` | off |
+//! | 135 | scan auto backlight | `radio.ScanAutoBacklight` | off |
 //!
-//! [`Radio::set_analog_scan_resume_via_mcp`](crate::Radio::set_analog_scan_resume_via_mcp)
-//! writes Menu 130 and
-//! [`Radio::set_digital_scan_resume_via_mcp`](crate::Radio::set_digital_scan_resume_via_mcp)
-//! Menu 131. The library does not use the command `SR`, see
+//! [`Radio::apply_menu_patches`](crate::Radio::apply_menu_patches) writes them.
+//! The library does not use the command `SR`, see
 //! [`protocol`](crate::protocol).
+//!
+//! # Kinds of scans
+//!
+//! The keys are pressed and held.
+//!
+//! | Scan | What it scans | Keys |
+//! |------|---------------|------|
+//! | Band | the range in Menu 100, in the present step | `[VFO]` in VFO mode |
+//! | Program | the range between two limits, one of the 50 pairs L0/U0 to L49/U49 | `[VFO]` while the VFO frequency lies in such a range |
+//! | MHz | the 1 MHz around the present frequency: 145.000-145.995 MHz at 145.400 MHz | `[MHz]` |
+//! | Memory | all memory channels without scan lockout, at least two | `[MR]` |
+//! | Group link | the channels of the groups that Menu 203 links, up to 30; without one, a memory scan | `[MHz]` in memory mode |
+//! | Call | the present frequency or channel and the call channel in turn, also with scan lockout | `[CALL]` |
+//! | Priority | the priority channel, every 3 seconds; the radio changes to it when it is busy | none, see Menu 134 |
+//!
+//! - A memory scan leaves out the limits of the program scans and the priority
+//!   channel. With `Current Band` in Menu 202, it scans only channels of the
+//!   present frequency range.
+//! - The priority channel must be on Band B. Priority scan does not work while
+//!   the display shows only Band A or FM radio mode is on.
+//! - A band scope shows 1, 2.5 or 5 MHz to each side of a frequency.
+//!
+//! # Hints
 //!
 //! - Set the squelch first: if it is too low, a scan stops at noise.
 //! - With CTCSS or DCS on, a scan stops at every signal and resumes at once if
 //!   the tone does not match.
 //! - `[PTT]`, pressed and held on a band that does not transmit, pauses a scan.
 //! - The decimal point after the MHz blinks during a scan.
-
-use super::Frequency;
 
 /// How a scan goes on after it stopped at a signal: Menu 130 for analog modes
 /// (default time), Menu 131 for DV and DR (default seek).
@@ -78,61 +98,6 @@ impl TryFrom<u8> for ScanResumeMethod {
     }
 }
 
-/// The scans of the radio and the keys that start them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScanType {
-    /// The range in Menu 100, in the present step. `[VFO]`, pressed and held in VFO
-    /// mode.
-    BandScan,
-    /// All memory channels without scan lockout, at least two. `[MR]`, pressed and
-    /// held.
-    ///
-    /// The limits of the program scans and the priority channel are left out. With
-    /// `Current Band` in Menu 202, only channels of the present frequency range are
-    /// scanned.
-    MemoryScan,
-    /// The range between two limits, one of the 50 pairs L0/U0 to L49/U49. `[VFO]`,
-    /// pressed and held while the VFO frequency lies in such a range.
-    ProgramScan,
-    /// The 1 MHz around the present frequency: 145.000-145.995 MHz at 145.400 MHz.
-    /// `[MHz]`, pressed and held.
-    MhzScan,
-    /// The channels of the groups that Menu 203 links, up to 30. `[MHz]`, pressed
-    /// and held in memory mode.
-    ///
-    /// Without a linked group, the radio does a memory scan.
-    GroupLinkScan,
-    /// The priority channel, every 3 seconds; the radio changes to it when it is
-    /// busy. Menu 134 switches the scan on.
-    ///
-    /// The channel must be on Band B. The scan does not work while the display
-    /// shows only Band A or FM radio mode is on.
-    PriorityScan,
-    /// The present VFO frequency or memory channel and the call channel in turn,
-    /// also if the channel has scan lockout. `[CALL]`, pressed and held.
-    CallScan,
-}
-
-/// What a band scope shows: a range around a frequency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VisualScanRange {
-    /// The frequency in the middle.
-    pub center: Frequency,
-    /// The width.
-    pub range: VisualRange,
-}
-
-/// Width of a band scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VisualRange {
-    /// 1 MHz to each side.
-    Narrow,
-    /// 2.5 MHz to each side.
-    Medium,
-    /// 5 MHz to each side.
-    Wide,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,34 +123,5 @@ mod tests {
         assert_eq!(ScanResumeMethod::TimeOperated.as_raw(), 0);
         assert_eq!(ScanResumeMethod::CarrierOperated.as_raw(), 1);
         assert_eq!(ScanResumeMethod::Seek.as_raw(), 2);
-    }
-
-    #[test]
-    fn visual_scan_range_construction() {
-        let range = VisualScanRange {
-            center: Frequency::new(145_000_000),
-            range: VisualRange::Medium,
-        };
-        assert_eq!(range.center.as_hz(), 145_000_000);
-        assert_eq!(range.range, VisualRange::Medium);
-    }
-
-    #[test]
-    fn scan_type_debug() {
-        let types = [
-            ScanType::BandScan,
-            ScanType::MemoryScan,
-            ScanType::ProgramScan,
-            ScanType::MhzScan,
-            ScanType::GroupLinkScan,
-            ScanType::PriorityScan,
-            ScanType::CallScan,
-        ];
-        for t in types {
-            assert!(
-                !format!("{t:?}").is_empty(),
-                "Debug output for {t:?} must be non-empty"
-            );
-        }
     }
 }

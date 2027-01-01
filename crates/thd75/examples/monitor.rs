@@ -16,6 +16,7 @@ use std::io;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -82,7 +83,6 @@ async fn monitor(
         result = &mut stop => return Ok(result?),
         result = radio.identify() => result?,
     };
-    let _identity = radio.get_serial_information().await?;
     let enabled = radio.get_auto_info().await?;
     println!("Connected to {}. Press Ctrl+C to stop.", info.model);
     let result = listen(radio.monitor(), enabled, stop).await;
@@ -152,11 +152,11 @@ mod tests {
         for enabled in [true, false] {
             let mut mock = MockTransport::new();
             mock.expect(b"ID\r", b"ID TH-D75\r");
-            mock.expect(b"AE\r", b"AE SYN00001,K01\r");
             if enabled {
                 mock.expect(b"AI\r", b"AI 1\rBY 1,1\r");
             } else {
                 mock.expect(b"AI\r", b"AI 0\r");
+                mock.expect(b"AE\r", b"AE SYN00001,K01\r");
                 mock.expect(b"AI 1\r", b"AI 1\rBY 1,1\r");
             }
             mock.expect(b"SM 1\r", b"SM 1,0003\r");

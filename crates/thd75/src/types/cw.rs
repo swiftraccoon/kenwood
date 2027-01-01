@@ -1,58 +1,12 @@
 //! CW settings.
 //!
-//! | Menu | Setting |
-//! |------|---------|
-//! | 121 | width of the receive filter, see [`CwFilterWidth`](crate::types::CwFilterWidth) |
-//! | 170 | pitch, see [`CwPitch`] |
-//! | 171 | `Reverse` receives CW as lower sideband, `Normal` (default) as upper sideband |
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 121 | width of the receive filter, [`CwFilterWidth`](crate::types::CwFilterWidth) | `radio.CwWidth` | 1.0 kHz |
+//! | 170 | pitch, [`CwPitch`] | `radio.CwPitchFreq` | 800 Hz |
+//! | 171 | `Reverse` receives CW as lower sideband, `Normal` as upper sideband | `radio.CwReverse` | Normal |
 
 use crate::error::ValidationError;
-
-/// CW settings as one value. Of its fields, only the pitch has a menu in the
-/// TH-D75.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CwSettings {
-    /// Whether the radio receives between the elements that it sends.
-    pub break_in: bool,
-    /// How long the radio goes on transmitting after the last element.
-    pub delay_time: CwDelay,
-    /// Pitch of the CW tone.
-    pub pitch_frequency: CwPitch,
-    /// Whether CW is sent as a tone in FM.
-    pub cw_on_fm: bool,
-}
-
-impl CwSettings {
-    /// No break-in, a delay of 300 ms, a pitch of 800 Hz and no CW in FM.
-    #[must_use]
-    pub const fn factory_default() -> Self {
-        Self {
-            break_in: false,
-            delay_time: CwDelay::Ms300,
-            pitch_frequency: CwPitch::factory_default(),
-            cw_on_fm: false,
-        }
-    }
-}
-
-/// How long the radio goes on transmitting after the last CW element.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CwDelay {
-    /// No delay: it receives between all elements (full break-in, QSK).
-    Full,
-    /// 50 ms.
-    Ms50,
-    /// 100 ms.
-    Ms100,
-    /// 150 ms.
-    Ms150,
-    /// 200 ms.
-    Ms200,
-    /// 250 ms.
-    Ms250,
-    /// 300 ms.
-    Ms300,
-}
 
 /// Pitch of the CW tone: 400 to 1000 Hz in steps of 100 Hz (Menu 170, default
 /// 800 Hz).
@@ -102,15 +56,6 @@ impl CwPitch {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cw_settings_factory_default() {
-        let settings = CwSettings::factory_default();
-        assert!(!settings.break_in);
-        assert_eq!(settings.delay_time, CwDelay::Ms300);
-        assert_eq!(settings.pitch_frequency.as_hz(), 800);
-        assert!(!settings.cw_on_fm);
-    }
 
     #[test]
     fn cw_pitch_valid_range() {

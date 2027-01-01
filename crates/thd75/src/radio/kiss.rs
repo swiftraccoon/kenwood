@@ -32,8 +32,8 @@
 //! connection over that one can use KISS mode. Over the other one,
 //! [`Radio::enter_kiss`] returns [`Error::KissOnOtherPort`].
 //!
-//! To give the packets to another program, and go on with commands here, connect
-//! that program over the interface of Menu 983, and call
+//! To give the packets to another program, and go on with commands here,
+//! connect that program over the interface of Menu 983, and call
 //! [`Radio::start_kiss_on_other_port`] on a connection over the other one.
 //!
 //! While the radio charges over USB, it receives packets on 2 m less well. Menu
@@ -443,7 +443,7 @@ impl<T: Transport + 'static> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns the radio with [`Error::BinaryModeNotProven`] if it did not.
+    /// Returns the radio with [`Error::KissOrMmdvmUnconfirmed`] if it did not.
     ///
     /// [`AutomationSession::transition_to_kiss`]: super::automation::AutomationSession::transition_to_kiss
     pub fn into_kiss_session(self) -> Result<KissSession<T>, KissModeError<T>> {
@@ -454,7 +454,7 @@ impl<T: Transport + 'static> Radio<T> {
             },
         ) = self.cat_state
         else {
-            return Err(KissModeError::new(self, Error::BinaryModeNotProven));
+            return Err(KissModeError::new(self, Error::KissOrMmdvmUnconfirmed));
         };
         let (transport, mut cat_restore) =
             self.into_binary_mode_parts(proof).map_err(KissModeError)?;
@@ -501,8 +501,8 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// - [`Error::KissOnThisPort`]: Menu 983 names the interface of this connection.
-    ///   KISS mode has ended again.
+    /// - [`Error::KissOnThisPort`]: Menu 983 names the interface of this
+    ///   connection. KISS mode has ended again.
     /// - [`Error::KissNeedsFm`] and [`Error::NotAvailableInCurrentMode`], as for
     ///   [`enter_kiss`](Self::enter_kiss).
     ///
@@ -705,7 +705,7 @@ impl<T: Transport> Radio<T> {
     async fn restore_tnc(&mut self, before: TncState) -> Result<(), Error> {
         let mode = match before.mode {
             TncMode::Aprs => TncControlMode::Aprs,
-            TncMode::Off | TncMode::Kiss | TncMode::Mmdvm => TncControlMode::Off,
+            TncMode::Off | TncMode::Kiss => TncControlMode::Off,
         };
         self.put_tnc_back(mode, before.data_band).await
     }

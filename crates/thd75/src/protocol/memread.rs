@@ -2,7 +2,7 @@
 //!
 //! To read memory, use the
 //! [`MemoryReader`](crate::radio::memory_read::MemoryReader) from
-//! [`Radio::qualify_mem_read_for`](crate::radio::Radio::qualify_mem_read_for).
+//! [`Radio::open_memory_reader`](crate::radio::Radio::open_memory_reader).
 //! It checks the firmware and every range. This module only makes the command
 //! and reads the answer.
 //!

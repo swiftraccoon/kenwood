@@ -46,12 +46,12 @@
 //!
 //! No command sends the text message of Menu 611 either.
 
-use crate::error::{Error, ProtocolError};
+use crate::error::Error;
 use crate::protocol::{Command, Response};
 use crate::types::{DstarCallsignEntry, DstarSlot, DvGatewayMode};
 use kenwood_transport::Transport;
 
-use super::Radio;
+use super::{Radio, other_reply};
 
 impl<T: Transport> Radio<T> {
     /// Reads one of the six own callsigns for D-STAR, with its memo (`DC`).
@@ -77,10 +77,7 @@ impl<T: Transport> Radio<T> {
                 callsign,
                 memo,
             } if response_slot == slot => Ok(DstarCallsignEntry::new(callsign, memo)),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: format!("DstarCallsign {{ slot: {slot:?} }}"),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("DC", &other)),
         }
     }
 
@@ -109,10 +106,7 @@ impl<T: Transport> Radio<T> {
             .await?;
         match response {
             Response::DstarCallsign { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "DstarCallsign".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("DC", &other)),
         }
     }
 
@@ -138,10 +132,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetDstarSlot).await?;
         match response {
             Response::DstarSlot { slot } => Ok(slot),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "DstarSlot".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("DS", &other)),
         }
     }
 
@@ -156,10 +147,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetDstarSlot { slot }).await?;
         match response {
             Response::DstarSlot { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "DstarSlot".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("DS", &other)),
         }
     }
 
@@ -180,10 +168,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetGateway).await?;
         match response {
             Response::Gateway { value } => Ok(value),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Gateway".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("GW", &other)),
         }
     }
 }

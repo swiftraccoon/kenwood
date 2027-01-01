@@ -1,20 +1,21 @@
 //! The memory of the radio: channels, lists and menu settings.
 //!
 //! A [`MemoryImage`] is a copy of that memory.
-//! [`Radio::read_configuration`](crate::Radio::read_configuration) reads it
-//! from the radio, [`MemoryImage::open`] from a backup. A change in the image
+//! [`Radio::read_memory_image`](crate::Radio::read_memory_image) reads it from
+//! the radio, [`MemoryImage::open`] from a backup. A change in the image
 //! reaches the radio only when it is written there: the whole image with
-//! [`Radio::write_configuration`](crate::Radio::write_configuration), a part of
+//! [`Radio::write_memory_image`](crate::Radio::write_memory_image), a part of
 //! it as the table says.
 //!
 //! | What | In the image | On the radio |
 //! |---|---|---|
 //! | Channels, names of groups | [`channels`](MemoryImage::channels), [`channels_mut`](MemoryImage::channels_mut) | [`channel_plan`] |
+//! | Weather and call channels, limits of the program scans | [`ChannelAccess::special`], which only reads them | |
 //! | Channels from a `RepeaterBook` export | [`repeaterbook`] | [`channel_plan`] |
 //! | Common menu settings | [`settings`](MemoryImage::settings), [`settings_mut`](MemoryImage::settings_mut), [`gps`](MemoryImage::gps) | |
-//! | Every menu setting, by its name | [`menu_setting`](MemoryImage::menu_setting), [`PatchPlanner`] | [`Radio::apply_menu_patches_via_mcp`](crate::Radio::apply_menu_patches_via_mcp) |
+//! | Every menu setting, by its name | [`menu_setting`](MemoryImage::menu_setting), [`PatchPlanner`] | [`Radio::apply_menu_patches`](crate::Radio::apply_menu_patches) |
 //! | Sets of display and sound settings | [`profiles`] | [`profiles`] |
-//! | D-STAR callsigns and repeaters | [`dstar`](MemoryImage::dstar) | |
+//! | D-STAR callsigns, repeaters and hotspots | [`dstar`](MemoryImage::dstar) | |
 //! | APRS messages, as bytes | [`aprs`](MemoryImage::aprs) | |
 //! | Differences between two images | [`backup`] | [`backup::MenuRestore`] |
 //!
@@ -32,6 +33,7 @@
 //! | `0x15100` | APRS messages |
 //! | `0x25000` | D-STAR callsigns, 300 of 64 bytes |
 //! | `0x2A000` | D-STAR repeaters, 1,500 of 80 bytes, three to a page |
+//! | `0x49400` | D-STAR hotspots, 30 like the repeaters |
 //! | `0x4D000` | Paired Bluetooth devices |
 //! | `0x50000` | Picture at power-on, 86,400 bytes |
 //! | `0x65180` | Picture of the GPS log, 86,400 bytes; its end lies in the factory calibration |
@@ -45,7 +47,10 @@ use crate::protocol::programming;
 use crate::types::{FirmwareIdentity, RadioModel, RegularChannel};
 
 pub use aprs::AprsAccess;
-pub use channels::{ChannelAccess, ChannelEntry, ChannelWriter};
+pub use channels::{
+    CallBand, CallMode, ChannelAccess, ChannelEntry, ChannelWriter, SpecialChannel,
+    SpecialChannelEntry,
+};
 pub use dstar::DstarAccess;
 pub use gps::{GpsAccess, GpsValueError};
 pub use menu_fields::{
@@ -73,9 +78,9 @@ pub mod settings;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MemoryError {
-    /// The bytes are not as many as the memory has, or a range ends outside of it.
+    /// The bytes are not as many as the memory has.
     InvalidSize {
-        /// Number of bytes, or the address where the range ends.
+        /// Number of bytes.
         actual: usize,
         /// Number of bytes that the memory has.
         expected: usize,
@@ -94,8 +99,8 @@ pub enum MemoryError {
         /// What is wrong.
         detail: String,
     },
-    /// The end of a range is above [`usize::MAX`].
-    RegionEndOverflow {
+    /// The memory ends before the last of the bytes to write.
+    OutOfBounds {
         /// Address of the first byte.
         offset: usize,
         /// Number of bytes.
@@ -126,28 +131,25 @@ impl fmt::Display for MemoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSize { actual, expected } => {
-                write!(
-                    f,
-                    "invalid memory image size: {actual} bytes (expected {expected})"
-                )
+                write!(f, "a memory image has {expected} bytes, not {actual}")
             }
             Self::ChannelOutOfRange { channel, max } => {
                 write!(f, "channel {channel} out of range (max {max})")
             }
             Self::InvalidChannelEntry { channel, detail } => {
-                write!(f, "invalid channel {channel}: {detail}")
+                write!(f, "channel {channel} cannot be stored: {detail}")
             }
-            Self::RegionEndOverflow { offset, length } => write!(
+            Self::OutOfBounds { offset, length } => write!(
                 f,
-                "memory region end overflows usize: offset {offset} + length {length}"
+                "{length} byte(s) at address 0x{offset:X} do not fit in the memory"
             ),
             Self::ParseError { region, detail } => {
-                write!(f, "failed to parse {region}: {detail}")
+                write!(f, "{region} cannot be read: {detail}")
             }
             Self::SettingsValue { source } => source.fmt(f),
             Self::MultipleSettingBytesChanged { first, second } => write!(
                 f,
-                "single-setting mutation changed MCP bytes 0x{first:04X} and 0x{second:04X}"
+                "a change of one setting changed the bytes 0x{first:04X} and 0x{second:04X}"
             ),
         }
     }
@@ -201,12 +203,11 @@ pub fn is_supported_mcp_d75_schema_target(model: RadioModel, firmware: &Firmware
 
 /// A copy of the memory of the radio, 500,480 bytes.
 ///
-/// [`Radio::read_configuration`](crate::Radio::read_configuration) reads it
-/// from the radio, [`open`](Self::open) from a backup.
-/// [`Radio::write_configuration`](crate::Radio::write_configuration) writes it
-/// to the radio, except for the factory calibration. To write a `.d75` file,
-/// use a [`RadioConfig`](crate::RadioConfig), which keeps the header of the
-/// file.
+/// [`Radio::read_memory_image`](crate::Radio::read_memory_image) reads it from
+/// the radio, [`open`](Self::open) from a backup.
+/// [`Radio::write_memory_image`](crate::Radio::write_memory_image) writes it to
+/// the radio, except for the factory calibration. To write a `.d75` file, use a
+/// [`RadioConfig`](crate::RadioConfig), which keeps the header of the file.
 ///
 /// This lists the channels of a backup and switches the key beep off in the
 /// copy:
@@ -237,8 +238,14 @@ impl fmt::Debug for MemoryImage {
 }
 
 impl MemoryImage {
-    /// Takes the bytes that
-    /// [`Radio::read_memory_image`](crate::Radio::read_memory_image) returns.
+    /// An image in which every byte is `0xFF`, to be filled with pages of a radio.
+    pub(crate) fn erased() -> Self {
+        Self {
+            raw: vec![0xFF; programming::TOTAL_SIZE],
+        }
+    }
+
+    /// Takes the bytes of the whole memory, such as a dump of another program.
     ///
     /// # Errors
     ///
@@ -253,8 +260,7 @@ impl MemoryImage {
         Ok(Self { raw: data })
     }
 
-    /// The bytes, for
-    /// [`Radio::write_memory_image`](crate::Radio::write_memory_image).
+    /// The bytes, without a copy.
     #[must_use]
     pub fn into_raw(self) -> Vec<u8> {
         self.raw
@@ -275,8 +281,8 @@ impl MemoryImage {
     /// Changes the menu settings that a [`PatchPlanner`] has collected. Settings
     /// that share a byte with them stay as they are.
     ///
-    /// [`Radio::apply_menu_patches_via_mcp`](crate::Radio::apply_menu_patches_via_mcp)
-    /// does the same on a connected radio.
+    /// [`Radio::apply_menu_patches`](crate::Radio::apply_menu_patches) does the
+    /// same on a connected radio.
     ///
     /// # Errors
     ///
@@ -319,10 +325,9 @@ impl MemoryImage {
     ///
     /// # Errors
     ///
-    /// [`MemoryError::SettingsValue`] if the closure fails,
+    /// [`MemoryError::SettingsValue`] if the closure fails, and
     /// [`MemoryError::MultipleSettingBytesChanged`] if it changes two bytes or
-    /// more, and [`MemoryError::InvalidSize`] if the image ends within the
-    /// settings.
+    /// more.
     pub fn modify_setting<F>(&mut self, f: F) -> Result<Option<(u16, u8)>, MemoryError>
     where
         F: FnOnce(&mut SettingsWriter<'_>) -> Result<(), SettingsValueError>,
@@ -332,62 +337,33 @@ impl MemoryImage {
         // radio menus (0x1000..0x10E0), the APRS lock (0x120A) and the volume
         // of emergency calls (0x1A03). A change outside of this range would be
         // reported as none.
-        const SETTINGS_START: usize = 0x0000;
         const SETTINGS_END: usize = 0x2000;
 
-        let snapshot_src =
-            self.raw
-                .get(SETTINGS_START..SETTINGS_END)
-                .ok_or(MemoryError::InvalidSize {
-                    actual: self.raw.len(),
-                    expected: SETTINGS_END,
-                })?;
-        let mut snapshot = [0u8; SETTINGS_END - SETTINGS_START];
-        snapshot.copy_from_slice(snapshot_src);
-        let restore = |raw: &mut [u8]| {
-            let region = raw
-                .get_mut(SETTINGS_START..SETTINGS_END)
-                .unwrap_or_else(|| {
-                    unreachable!("settings writer cannot resize its borrowed memory image")
-                });
-            region.copy_from_slice(&snapshot);
-        };
-
+        let before: [u8; SETTINGS_END] = *self.first_bytes();
         if let Err(error) = f(&mut SettingsWriter::new(&mut self.raw)) {
-            restore(&mut self.raw);
+            *self.first_bytes() = before;
             return Err(error.into());
         }
 
-        let current_region =
-            self.raw
-                .get(SETTINGS_START..SETTINGS_END)
-                .ok_or(MemoryError::InvalidSize {
-                    actual: self.raw.len(),
-                    expected: SETTINGS_END,
-                })?;
-        let mut changes = snapshot.iter().zip(current_region).enumerate().filter_map(
-            |(index, (&before, &after))| {
-                (before != after).then_some((SETTINGS_START + index, after))
-            },
-        );
+        let after: &[u8; SETTINGS_END] = self.first_bytes();
+        let mut changes = (0_u16..)
+            .zip(before.iter().zip(after))
+            .filter(|(_, (before, after))| before != after)
+            .map(|(address, (_, &value))| (address, value));
         let first = changes.next();
         let second = changes.next();
-        drop(changes);
-
-        let typed_change = |(offset, value): (usize, u8)| {
-            let offset = u16::try_from(offset)
-                .unwrap_or_else(|_| unreachable!("settings-region offset fits in u16"));
-            (offset, value)
-        };
-        if let Some(second) = second {
-            let (first, _) = typed_change(
-                first.unwrap_or_else(|| unreachable!("a second change requires a first change")),
-            );
-            let (second, _) = typed_change(second);
-            restore(&mut self.raw);
+        if let (Some((first, _)), Some((second, _))) = (first, second) {
+            *self.first_bytes() = before;
             return Err(MemoryError::MultipleSettingBytesChanged { first, second });
         }
-        Ok(first.map(typed_change))
+        Ok(first)
+    }
+
+    /// The first `N` bytes of the memory, which has more of them.
+    fn first_bytes<const N: usize>(&mut self) -> &mut [u8; N] {
+        self.raw
+            .first_chunk_mut()
+            .unwrap_or_else(|| unreachable!("an image has all bytes of the memory"))
     }
 
     /// The bytes of the APRS messages. The settings of APRS are menu settings.
@@ -408,7 +384,7 @@ impl MemoryImage {
             .transpose()
     }
 
-    /// Reads the D-STAR callsigns and repeaters.
+    /// Reads the D-STAR callsigns, repeaters and hotspots.
     #[must_use]
     pub fn dstar(&self) -> DstarAccess<'_> {
         DstarAccess::new(&self.raw)
@@ -432,24 +408,17 @@ impl MemoryImage {
     ///
     /// # Errors
     ///
-    /// [`MemoryError::InvalidSize`] or [`MemoryError::RegionEndOverflow`] if they
-    /// end outside of the image, which then stays as it was.
+    /// [`MemoryError::OutOfBounds`] if they end outside of the image, which then
+    /// stays as it was.
     pub fn write_region(&mut self, offset: usize, data: &[u8]) -> Result<(), MemoryError> {
-        let end = offset
+        let bytes = offset
             .checked_add(data.len())
-            .ok_or(MemoryError::RegionEndOverflow {
+            .and_then(|end| self.raw.get_mut(offset..end))
+            .ok_or(MemoryError::OutOfBounds {
                 offset,
                 length: data.len(),
             })?;
-        let raw_len = self.raw.len();
-        let dst = self
-            .raw
-            .get_mut(offset..end)
-            .ok_or(MemoryError::InvalidSize {
-                actual: end,
-                expected: raw_len,
-            })?;
-        dst.copy_from_slice(data);
+        bytes.copy_from_slice(data);
         Ok(())
     }
 }
@@ -544,6 +513,30 @@ mod tests {
     }
 
     #[test]
+    fn modify_setting_takes_the_change_back_when_the_closure_fails() -> TestResult {
+        let mut image = MemoryImage::from_raw(vec![0u8; programming::TOTAL_SIZE])?;
+        let source = SettingsValueError::MissingByte {
+            setting: "radio.Beep",
+            offset: 0x1071,
+        };
+        let result = image.modify_setting(|writer| {
+            writer.set_key_beep(true)?;
+            Err(source)
+        });
+        assert_eq!(
+            result,
+            Err(MemoryError::SettingsValue { source }),
+            "the error of the closure is returned"
+        );
+        assert_eq!(
+            image.as_raw().get(0x1071),
+            Some(&0),
+            "the beep is off as before"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn modify_setting_rejects_and_rolls_back_multi_byte_mutation() -> TestResult {
         use crate::types::LinkedVolumeLevel;
 
@@ -569,12 +562,25 @@ mod tests {
     }
 
     #[test]
-    fn write_region_out_of_bounds() -> TestResult {
+    fn bytes_that_end_outside_of_the_memory_are_not_written() -> TestResult {
         let mut image = MemoryImage::from_raw(vec![0u8; programming::TOTAL_SIZE])?;
+        for (offset, length) in [(programming::TOTAL_SIZE - 10, 20), (usize::MAX, 1)] {
+            let result = image.write_region(offset, &vec![0xA5; length]);
+            assert_eq!(
+                result,
+                Err(MemoryError::OutOfBounds { offset, length }),
+                "{length} byte(s) at {offset} do not fit"
+            );
+            assert!(
+                image.as_raw().iter().all(|&byte| byte == 0),
+                "nothing is written of {length} byte(s) at {offset}"
+            );
+        }
+
+        image.write_region(programming::TOTAL_SIZE - 10, &[0xA5; 10])?;
         assert!(
-            image
-                .write_region(programming::TOTAL_SIZE - 10, &[0u8; 20])
-                .is_err()
+            image.as_raw().ends_with(&[0xA5; 10]),
+            "the last ten bytes can be written"
         );
         Ok(())
     }
@@ -589,42 +595,53 @@ mod tests {
     }
 
     #[test]
-    fn write_region_reports_end_overflow_before_slicing() -> TestResult {
-        let mut image = MemoryImage::from_raw(vec![0u8; programming::TOTAL_SIZE])?;
-        let error = image
-            .write_region(usize::MAX, &[0xA5])
-            .err()
-            .ok_or("overflowing write should fail")?;
-
-        assert_eq!(
-            error,
-            MemoryError::RegionEndOverflow {
-                offset: usize::MAX,
-                length: 1,
-            }
-        );
+    fn an_error_says_what_cannot_be_read_or_stored() -> TestResult {
+        for (error, text) in [
+            (
+                MemoryError::InvalidSize {
+                    actual: 100,
+                    expected: programming::TOTAL_SIZE,
+                },
+                "a memory image has 500480 bytes, not 100",
+            ),
+            (
+                MemoryError::ChannelOutOfRange {
+                    channel: 2000,
+                    max: 1199,
+                },
+                "channel 2000 out of range (max 1199)",
+            ),
+            (
+                MemoryError::InvalidChannelEntry {
+                    channel: RegularChannel::new(42)?,
+                    detail: "no frequency".to_owned(),
+                },
+                "channel 42 cannot be stored: no frequency",
+            ),
+            (
+                MemoryError::OutOfBounds {
+                    offset: 0x7A2F6,
+                    length: 20,
+                },
+                "20 byte(s) at address 0x7A2F6 do not fit in the memory",
+            ),
+            (
+                MemoryError::ParseError {
+                    region: "channel 42 data".to_owned(),
+                    detail: "bad mode byte".to_owned(),
+                },
+                "channel 42 data cannot be read: bad mode byte",
+            ),
+            (
+                MemoryError::MultipleSettingBytesChanged {
+                    first: 0x1071,
+                    second: 0x1072,
+                },
+                "a change of one setting changed the bytes 0x1071 and 0x1072",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text, "{error:?}");
+        }
         Ok(())
-    }
-
-    #[test]
-    fn error_channel_out_of_range_display() {
-        let err = MemoryError::ChannelOutOfRange {
-            channel: 2000,
-            max: 1199,
-        };
-        let msg = err.to_string();
-        assert!(msg.contains("2000"));
-        assert!(msg.contains("1199"));
-    }
-
-    #[test]
-    fn error_parse_error_display() {
-        let err = MemoryError::ParseError {
-            region: "channel 42 data".into(),
-            detail: "bad mode byte".into(),
-        };
-        let msg = err.to_string();
-        assert!(msg.contains("channel 42 data"));
-        assert!(msg.contains("bad mode byte"));
     }
 }

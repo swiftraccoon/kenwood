@@ -30,6 +30,10 @@
 //! `menu-134-pri-pages-before.bin`, and then writes them back. Priority Scan
 //! must be off.
 //!
+//! After Ctrl-C the program completes the menu that is open, takes back the
+//! copy for Menu 134 and returns to the home screen. It then does not compare
+//! the memory.
+//!
 //! # What it compares
 //!
 //! - Before and after the run it reads the 350 pages of the memory that hold
@@ -45,13 +49,15 @@
 //! that all 217 menus passed, `SCOPED_PASS` that the chosen ones did.
 //!
 //! DIR is private: it holds callsigns, positions, messages and device names.
-//! For Menus 516, 651, 934, 935 and 946 the JSON Lines file has only the
-//! SHA-256 of the text, but the pictures show it.
+//! For Menus 516, 651, 934, 935 and 946 the JSON Lines file has only the length
+//! of a text, but the pictures show it.
 
 // `unused_crate_dependencies` wants a use of every dependency.
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+#[cfg(not(target_os = "macos"))]
+use cli_console as _;
 use dstar_gateway_core as _;
 #[cfg(not(target_os = "macos"))]
 use durable_file as _;
@@ -79,6 +85,8 @@ mod macos {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use cli_console::signals::EndSignals;
+    use cli_console::{aeprintln, aprintln};
     use durable_file::Access;
     use kenwood_schema::{CTCSS_DECIHERTZ, DecodedFieldValue};
     use kenwood_thd75::Radio;
@@ -92,7 +100,7 @@ mod macos {
         GUARDED_ROUTE_MAX_DURATION, GUARDED_SNAPSHOT_MAX_AGE, GuardedDecimalRoute,
         GuardedDecimalRouteOutcome, GuardedKeyOutcome, GuardedKeyOutcomeKind, GuardedKeyResult,
     };
-    use kenwood_thd75::radio::programming::{McpPage, McpPageExchange, WritableMcpPage};
+    use kenwood_thd75::radio::programming::{McpPage, McpPageExchange, McpStop, WritableMcpPage};
     use kenwood_thd75::screen::SCREEN_WIDTH;
     use kenwood_thd75::screen::ScreenFrame;
     use kenwood_thd75::screen::ui::{
@@ -143,72 +151,6 @@ mod macos {
     const CONFIGURATION_SNAPSHOT_SCOPE: &str = "exact-final-byte-equality-of-350-full-pages-spanned-by-400-MCP_D75_MENU_FIELDS-descriptors; excludes-1605-other-MCP-pages-and-all-non-MCP-transient-or-volatile-state";
     const HOME_MASK_ID: &str = "th-d75-v1.03-dual-band-home-v1";
     const HOME_MASK_EXCLUDED_PIXELS: usize = 13_181;
-    const SHA256_ROUND_CONSTANTS: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
 
     // Names in Menu 501 as the screen shows them. The table in the user manual
     // leaves out Fire Truck, RACES and ARRL.
@@ -602,7 +544,6 @@ mod macos {
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct ConfigurationSnapshot {
         pages: Vec<(u16, [u8; programming::PAGE_SIZE])>,
-        sha256: [u8; 32],
         artifact: String,
     }
 
@@ -616,8 +557,6 @@ mod macos {
     struct HomeComparison {
         full_differing_pixels: usize,
         masked_differing_pixels: usize,
-        baseline_masked_sha256: String,
-        candidate_masked_sha256: String,
         frequency_anchors: Vec<HomeTextAnchor>,
         stable_anchors: Vec<HomeTextAnchor>,
         semantic_profile_valid: bool,
@@ -1098,21 +1037,42 @@ mod macos {
             "result": "pass",
         }))?;
         let mut radio = Radio::new(transport);
+        // From here on a signal ends the audit in order, but not the program.
+        let mut signals = EndSignals::with_hangup()?;
+        let stop = McpStop::default();
+        radio.set_mcp_stop(stop.clone());
         let mut summary = Summary::default();
         let pre_mcp_transport_policy = config.endpoint.pre_mcp_transport_policy();
-        let result = execute_audit(
-            &mut radio,
-            pre_mcp_transport_policy,
-            &config.output_dir,
-            &entries,
-            expected_value_total,
-            expected_safe_inspection_total,
-            expected_located_not_entered_total,
-            &snapshot_pages,
-            &mut journal,
-            &mut summary,
-        )
-        .await;
+        let result = {
+            let audit = execute_audit(
+                &mut radio,
+                pre_mcp_transport_policy,
+                &config.output_dir,
+                &entries,
+                expected_value_total,
+                expected_safe_inspection_total,
+                expected_located_not_entered_total,
+                &snapshot_pages,
+                &mut journal,
+                &mut summary,
+                &stop,
+            );
+            tokio::pin!(audit);
+            tokio::select! {
+                biased;
+                signal = signals.recv() => {
+                    aeprintln!(
+                        "Signal {signal}: the audit ends after this menu. Do not touch the radio \
+                         until it shows its home screen."
+                    );
+                    stop.request();
+                    audit.await.map_err(|error| {
+                        invalid_input(format!("the program was stopped (signal {signal}); {error}"))
+                    })
+                }
+                result = &mut audit => result,
+            }
+        };
 
         journal.set_active_menu(None);
         let disconnect_result = radio.disconnect().await;
@@ -1268,7 +1228,7 @@ mod macos {
         radio: &mut Radio<EitherTransport>,
     ) -> AuditResult<([u8; programming::PAGE_SIZE], [u8; programming::PAGE_SIZE])> {
         let pages = radio
-            .read_sparse_memory_pages(&[
+            .read_memory_pages(&[
                 McpPage::new(MENU_134_FLAG_PAGE)?,
                 McpPage::new(MENU_134_DATA_PAGE)?,
             ])
@@ -1307,14 +1267,8 @@ mod macos {
             "raw_artifact_format": "ordered-records-of-u16le-page-number-followed-by-256-raw-page-bytes-no-header",
             "raw_bytes_in_jsonl": false,
             "pages": [
-                {
-                    "page": format!("0x{MENU_134_FLAG_PAGE:04X}"),
-                    "sha256": sha256_hex(flag)?,
-                },
-                {
-                    "page": format!("0x{MENU_134_DATA_PAGE:04X}"),
-                    "sha256": sha256_hex(data)?,
-                },
+                format!("0x{MENU_134_FLAG_PAGE:04X}"),
+                format!("0x{MENU_134_DATA_PAGE:04X}"),
             ],
             "durability_before_any_write": "artifact-file-fsync-directory-fsync-journal-fsync",
             "result": "pass",
@@ -1531,7 +1485,7 @@ mod macos {
         phase: &str,
     ) -> AuditResult<AutomationSession<'a, EitherTransport>> {
         let qualification_started = Instant::now();
-        let mut session = radio.qualify_automation().await?;
+        let mut session = radio.open_automation_session().await?;
         journal.append(json!({
             "type": "qualification",
             "phase": phase,
@@ -1593,6 +1547,7 @@ mod macos {
         baseline: &CapturedScreen,
         before: &ConfigurationSnapshot,
         summary: &mut Summary,
+        stop: &McpStop,
     ) -> Menu134AuditOutcome {
         let attempted_before = summary.attempted;
         journal.set_active_menu(Some("134"));
@@ -1713,7 +1668,10 @@ mod macos {
             )
             .await
         };
+        // A signal must not keep the copied channel in the memory.
+        radio.set_mcp_stop(McpStop::default());
         let restoration = restore_menu_134_pri(radio, journal, &plan, setup_succeeded).await;
+        radio.set_mcp_stop(stop.clone());
         let cleanup = combine_primary_and_cleanup_errors(
             Ok(()),
             [
@@ -1792,9 +1750,16 @@ mod macos {
         baseline: &CapturedScreen,
         before: &ConfigurationSnapshot,
         summary: &mut Summary,
+        stop: &McpStop,
     ) -> AuditResult<Vec<String>> {
         let mut failures = Vec::new();
         for entry in entries {
+            if stop.is_requested() {
+                return Err(invalid_input(format!(
+                    "Menu {} and the menus after it were not opened",
+                    entry.number
+                )));
+            }
             if entry.number == "134" {
                 return Err(invalid_input(
                     "Menu 134 must run only inside its dedicated Pri-page transaction",
@@ -2009,6 +1974,7 @@ mod macos {
         snapshot_pages: &[u16],
         journal: &mut Journal,
         summary: &mut Summary,
+        stop: &McpStop,
     ) -> AuditResult<()> {
         enum InitialSessionOutcome {
             Ready(InitialHomeState),
@@ -2035,7 +2001,7 @@ mod macos {
 
         let initial_session_outcome = {
             let qualification_started = Instant::now();
-            let mut session = radio.qualify_automation().await?;
+            let mut session = radio.open_automation_session().await?;
             let mut single_band_baseline = None;
             let mut home_normalization_started = false;
             let abi = session.abi();
@@ -2319,7 +2285,7 @@ mod macos {
                 Err(error) => (Err(error), Ok(()), Ok(())),
                 Ok(transient_state) => {
                     let qualification_started = Instant::now();
-                    let session_outcome = match radio.qualify_automation().await {
+                    let session_outcome = match radio.open_automation_session().await {
                         Err(error) => MenuAuditSessionOutcome::QualificationFailed(error.into()),
                         Ok(mut session) => 'menu_session: {
                             let mut audit_baseline = None;
@@ -2440,6 +2406,7 @@ mod macos {
                                     &baseline,
                                     before,
                                     summary,
+                                    stop,
                                 )
                                 .await?,
                             );
@@ -2466,6 +2433,7 @@ mod macos {
                                         &baseline,
                                         before,
                                         summary,
+                                        stop,
                                     )
                                     .await;
                                 let continuation = qualify_menu_134_home(
@@ -2530,6 +2498,7 @@ mod macos {
                                             &baseline,
                                             before,
                                             summary,
+                                            stop,
                                         )
                                         .await
                                         {
@@ -2692,7 +2661,7 @@ mod macos {
         // Programming mode ended the automation session.
         let final_home_result = async {
             let qualification_started = Instant::now();
-            let mut session = radio.qualify_automation().await?;
+            let mut session = radio.open_automation_session().await?;
             journal.append(json!({
                 "type": "qualification",
                 "phase": "post-final-mcp-requalification",
@@ -3442,7 +3411,8 @@ mod macos {
             "value_result": value_result,
             "restore_result": "pass",
         }))?;
-        println!(
+        // `println!` panics if the terminal is gone.
+        aprintln!(
             "menu={} class={} row={} value={} restore=pass",
             entry.number,
             entry.class.as_str(),
@@ -3702,7 +3672,7 @@ mod macos {
             "menu_number": entry.number,
             "expected_label": entry.label,
             "expected_locator": entry.number,
-            "selected_text": journal_selected_text(&landing.selected, false)?,
+            "selected_text": journal_selected_text(&landing.selected, false),
             "result": "pass",
         }))?;
         let _enter_receipt = tap(
@@ -3872,7 +3842,7 @@ mod macos {
             "menu_number": entry.number,
             "expected_label": entry.label,
             "expected_locator": entry.number,
-            "selected_text": journal_selected_text(&row.selected, false)?,
+            "selected_text": journal_selected_text(&row.selected, false),
             "MODE_count_since_observation": 1,
             "result": "pass",
         }))?;
@@ -3928,7 +3898,7 @@ mod macos {
             "menu_number": entry.number,
             "expected_label": entry.label,
             "expected_locator": entry.number,
-            "selected_text": journal_selected_text(&landing.selected, false)?,
+            "selected_text": journal_selected_text(&landing.selected, false),
             "result": "pass",
         }))?;
         let _enter_receipt = tap(
@@ -4845,7 +4815,7 @@ mod macos {
         }))?;
 
         let qualification_started = Instant::now();
-        let mut session = radio.qualify_automation().await?;
+        let mut session = radio.open_automation_session().await?;
         let abi = session.abi();
         journal.append(json!({
             "type": "qualification",
@@ -4887,7 +4857,7 @@ mod macos {
         };
         let display_mode_recovery = if let Some(baseline) = single_band_baseline {
             let qualification_started = Instant::now();
-            let mut session = radio.qualify_automation().await?;
+            let mut session = radio.open_automation_session().await?;
             journal.append(json!({
                 "type": "qualification",
                 "phase": format!("{phase}-startup-display-mode-restoration"),
@@ -4986,7 +4956,7 @@ mod macos {
         }
 
         let qualification_started = Instant::now();
-        let mut session = radio.qualify_automation().await?;
+        let mut session = radio.open_automation_session().await?;
         journal.append(json!({
             "type": "qualification",
             "phase": phase,
@@ -5205,7 +5175,7 @@ mod macos {
             .map(|observation| observation.text().to_owned())
             .collect::<Vec<_>>();
         let (journal_selected, journal_observations, redact_private_value) =
-            journal_screen_text(Some(evidence_menu_number), &selected, &observations)?;
+            journal_screen_text(Some(evidence_menu_number), &selected, &observations);
         let suffix =
             format!("{evidence_menu_number}-number-{dispatched_number}-guarded-route-gate");
         let file_name = journal.next_capture_name(&suffix);
@@ -5229,7 +5199,7 @@ mod macos {
             })).collect::<Vec<_>>(),
             "selected_text": journal_selected,
             "observations": journal_observations,
-            "private_value_redaction": redact_private_value.then_some("all-body-and-selected-observations-sha256-only"),
+            "private_value_redaction": redact_private_value.then_some("all-body-and-selected-observations-length-only"),
             "captured_before-route-and-persisted-after-guarded-outcome": true,
         }))?;
 
@@ -5367,7 +5337,7 @@ mod macos {
             .map(|observation| observation.text().to_owned())
             .collect::<Vec<_>>();
         let (journal_selected, journal_observations, redact_private_value) =
-            journal_screen_text(menu_number, &selected, &observations)?;
+            journal_screen_text(menu_number, &selected, &observations);
         let file_name = journal.next_capture_name(suffix);
         let path = output_dir.join(&file_name);
         fs::write(&path, snapshot.frame().to_capture().to_bmp())?;
@@ -5387,7 +5357,7 @@ mod macos {
             })).collect::<Vec<_>>(),
             "selected_text": journal_selected,
             "observations": journal_observations,
-            "private_value_redaction": redact_private_value.then_some("all-body-and-selected-observations-sha256-only"),
+            "private_value_redaction": redact_private_value.then_some("all-body-and-selected-observations-length-only"),
         }))?;
         let (frame, _) = snapshot.into_parts();
         Ok(CapturedScreen {
@@ -5438,46 +5408,48 @@ mod macos {
         menu_number: Option<&str>,
         selected: &[String],
         observations: &[TextObservation],
-    ) -> AuditResult<(Value, Vec<Value>, bool)> {
+    ) -> (Value, Vec<Value>, bool) {
         // The number of the menu decides, not the recognized title. A misread title
         // must not put private text into the record.
         let redact_private_value = menu_number.is_some_and(|number| {
             direct_access_route(number).map_or(true, requires_menu_redaction)
         });
-        Ok((
-            journal_selected_text(selected, redact_private_value)?,
-            journal_observations(observations, redact_private_value)?,
+        (
+            journal_selected_text(selected, redact_private_value),
+            journal_observations(observations, redact_private_value),
             redact_private_value,
-        ))
+        )
     }
 
-    fn journal_selected_text(
-        selected: &[String],
-        redact_private_value: bool,
-    ) -> AuditResult<Value> {
+    /// Records the selected texts, or only their lengths. A hash would not hide
+    /// them: a code of three digits is found by trying all of them.
+    fn journal_selected_text(selected: &[String], redact_private_value: bool) -> Value {
         if !redact_private_value {
-            return Ok(json!(selected));
+            return json!(selected);
         }
-        let values = selected
+        selected
             .iter()
-            .map(|text| private_text_json(text))
-            .collect::<AuditResult<Vec<_>>>()?;
-        Ok(json!(values))
+            .map(|text| {
+                json!({
+                    "text_characters": text.trim().chars().count(),
+                    "text_redacted": true,
+                })
+            })
+            .collect()
     }
 
     fn journal_observations(
         observations: &[TextObservation],
         redact_private_value: bool,
-    ) -> AuditResult<Vec<Value>> {
+    ) -> Vec<Value> {
         observations
             .iter()
             .map(|observation| {
                 let center = observation.bounds().y() + observation.bounds().height() / 2.0;
-                let text = observation.text().trim();
                 if redact_private_value && (0.15..0.85).contains(&center) {
                     let bounds = observation.bounds();
-                    Ok(json!({
-                        "text_sha256": sha256_hex(text.as_bytes())?,
+                    json!({
+                        "text_characters": observation.text().trim().chars().count(),
                         "text_redacted": true,
                         "confidence": observation.confidence(),
                         "bounds": {
@@ -5486,20 +5458,12 @@ mod macos {
                             "width": bounds.width(),
                             "height": bounds.height(),
                         },
-                    }))
+                    })
                 } else {
-                    Ok(observation_json(observation))
+                    observation_json(observation)
                 }
             })
             .collect()
-    }
-
-    fn private_text_json(text: &str) -> AuditResult<Value> {
-        let trimmed = text.trim();
-        Ok(json!({
-            "text_sha256": sha256_hex(trimmed.as_bytes())?,
-            "text_redacted": true,
-        }))
     }
 
     fn parse_args() -> AuditResult<Config> {
@@ -5879,7 +5843,7 @@ mod macos {
             .map(McpPage::new)
             .collect::<Result<_, _>>()?;
         let pages = radio
-            .read_sparse_memory_pages(&typed_pages)
+            .read_memory_pages(&typed_pages)
             .await?
             .into_iter()
             .map(|(page, data)| (page.as_raw(), data))
@@ -5892,25 +5856,9 @@ mod macos {
             .into());
         }
         let raw = serialize_configuration_snapshot(&pages);
-        let sha256 = sha256_bytes(&raw)?;
         let artifact = format!("mcp-{phase}-pages.bin");
         durable_file::create_new(output_dir.join(&artifact), &raw, Access::Private)?;
-        let snapshot = ConfigurationSnapshot {
-            pages,
-            sha256,
-            artifact,
-        };
-        let page_hashes = snapshot
-            .pages
-            .iter()
-            .map(|(page, bytes)| {
-                Ok(json!({
-                    "page": format!("0x{page:04X}"),
-                    "sha256": sha256_hex(bytes)?,
-                }))
-            })
-            .collect::<AuditResult<Vec<_>>>()?;
-        let snapshot_sha256 = hex_sha256(&snapshot.sha256)?;
+        let snapshot = ConfigurationSnapshot { pages, artifact };
         journal.append(json!({
             "type": "persistent-configuration-snapshot",
             "phase": phase,
@@ -5938,8 +5886,6 @@ mod macos {
             "raw_artifact_format": "ordered-records-of-u16le-page-number-followed-by-256-raw-page-bytes-no-header",
             "raw_artifact_byte_count": raw.len(),
             "page_numbers": snapshot.pages.iter().map(|(page, _)| format!("0x{page:04X}")).collect::<Vec<_>>(),
-            "page_hashes": page_hashes,
-            "snapshot_sha256": snapshot_sha256,
             "elapsed_ms": millis(started.elapsed()),
             "result": "pass",
         }))?;
@@ -5979,16 +5925,12 @@ mod macos {
             .collect::<Vec<_>>();
         let exact_match =
             configuration_snapshots_match(before, after) && differing_pages.is_empty();
-        let before_sha256 = hex_sha256(&before.sha256)?;
-        let after_sha256 = hex_sha256(&after.sha256)?;
         journal.append(json!({
             "type": "persistent-configuration-nonmutation-assertion",
             "scope": CONFIGURATION_SNAPSHOT_SCOPE,
             "comparison": "exact-final-page-identity-and-byte-equality-within-declared-350-page-scope",
             "proves_no_intermediate_write": false,
             "covers_non_mcp_transient_or_volatile_state": false,
-            "before_sha256": before_sha256,
-            "after_sha256": after_sha256,
             "before_raw_artifact": before.artifact,
             "after_raw_artifact": after.artifact,
             "before_page_count": before.pages.len(),
@@ -6013,146 +5955,6 @@ mod macos {
             raw.extend_from_slice(bytes);
         }
         raw
-    }
-
-    fn sha256_bytes(bytes: &[u8]) -> AuditResult<[u8; 32]> {
-        let byte_length = u64::try_from(bytes.len())
-            .map_err(|_| invalid_input("evidence is too large for SHA-256 length encoding"))?;
-        let bit_length = byte_length
-            .checked_mul(8)
-            .ok_or_else(|| invalid_input("evidence bit length overflowed SHA-256 encoding"))?;
-        let mut padded = Vec::with_capacity(bytes.len().saturating_add(128));
-        padded.extend_from_slice(bytes);
-        padded.push(0x80);
-        while padded.len() % 64 != 56 {
-            padded.push(0);
-        }
-        padded.extend_from_slice(&bit_length.to_be_bytes());
-
-        let mut state = [
-            0x6a09_e667,
-            0xbb67_ae85,
-            0x3c6e_f372,
-            0xa54f_f53a,
-            0x510e_527f,
-            0x9b05_688c,
-            0x1f83_d9ab,
-            0x5be0_cd19,
-        ];
-        for block in padded.as_chunks::<64>().0 {
-            sha256_compress(&mut state, block)?;
-        }
-        let mut digest = [0_u8; 32];
-        for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-            chunk.copy_from_slice(&word.to_be_bytes());
-        }
-        Ok(digest)
-    }
-
-    fn sha256_compress(state: &mut [u32; 8], block: &[u8]) -> AuditResult<()> {
-        if block.len() != 64 {
-            return Err(invalid_input(
-                "internal SHA-256 compression block has the wrong length",
-            ));
-        }
-        let mut schedule = [0_u32; 64];
-        let (words, remainder) = block.as_chunks::<4>();
-        if !remainder.is_empty() {
-            return Err(invalid_input(
-                "internal SHA-256 word split left trailing bytes",
-            ));
-        }
-        for (slot, word) in schedule.iter_mut().take(16).zip(words) {
-            *slot = u32::from_be_bytes(*word);
-        }
-        for index in 16..64 {
-            let word_15 = sha256_schedule_word(&schedule, index - 15)?;
-            let word_2 = sha256_schedule_word(&schedule, index - 2)?;
-            let small_sigma_0 = word_15.rotate_right(7) ^ word_15.rotate_right(18) ^ (word_15 >> 3);
-            let small_sigma_1 = word_2.rotate_right(17) ^ word_2.rotate_right(19) ^ (word_2 >> 10);
-            let extended = sha256_schedule_word(&schedule, index - 16)?
-                .wrapping_add(small_sigma_0)
-                .wrapping_add(sha256_schedule_word(&schedule, index - 7)?)
-                .wrapping_add(small_sigma_1);
-            let slot = schedule
-                .get_mut(index)
-                .ok_or_else(|| invalid_input("internal SHA-256 schedule index is invalid"))?;
-            *slot = extended;
-        }
-        let [
-            mut working_a,
-            mut working_b,
-            mut working_c,
-            mut working_d,
-            mut working_e,
-            mut working_f,
-            mut working_g,
-            mut working_h,
-        ] = *state;
-        for (round_constant, schedule_word) in SHA256_ROUND_CONSTANTS.iter().zip(schedule) {
-            let big_sigma_1 =
-                working_e.rotate_right(6) ^ working_e.rotate_right(11) ^ working_e.rotate_right(25);
-            let choice = (working_e & working_f) ^ ((!working_e) & working_g);
-            let temporary_1 = working_h
-                .wrapping_add(big_sigma_1)
-                .wrapping_add(choice)
-                .wrapping_add(*round_constant)
-                .wrapping_add(schedule_word);
-            let big_sigma_0 =
-                working_a.rotate_right(2) ^ working_a.rotate_right(13) ^ working_a.rotate_right(22);
-            let majority =
-                (working_a & working_b) ^ (working_a & working_c) ^ (working_b & working_c);
-            let temporary_2 = big_sigma_0.wrapping_add(majority);
-
-            working_h = working_g;
-            working_g = working_f;
-            working_f = working_e;
-            working_e = working_d.wrapping_add(temporary_1);
-            working_d = working_c;
-            working_c = working_b;
-            working_b = working_a;
-            working_a = temporary_1.wrapping_add(temporary_2);
-        }
-        let [
-            state_a,
-            state_b,
-            state_c,
-            state_d,
-            state_e,
-            state_f,
-            state_g,
-            state_h,
-        ] = *state;
-        *state = [
-            state_a.wrapping_add(working_a),
-            state_b.wrapping_add(working_b),
-            state_c.wrapping_add(working_c),
-            state_d.wrapping_add(working_d),
-            state_e.wrapping_add(working_e),
-            state_f.wrapping_add(working_f),
-            state_g.wrapping_add(working_g),
-            state_h.wrapping_add(working_h),
-        ];
-        Ok(())
-    }
-
-    fn sha256_schedule_word(schedule: &[u32; 64], index: usize) -> AuditResult<u32> {
-        schedule
-            .get(index)
-            .copied()
-            .ok_or_else(|| invalid_input("internal SHA-256 schedule read is out of range"))
-    }
-
-    fn sha256_hex(bytes: &[u8]) -> AuditResult<String> {
-        hex_sha256(&sha256_bytes(bytes)?)
-    }
-
-    fn hex_sha256(digest: &[u8; 32]) -> AuditResult<String> {
-        let mut hex = String::with_capacity(digest.len() * 2);
-        for word in digest.as_chunks::<4>().0 {
-            std::fmt::write(&mut hex, format_args!("{:08x}", u32::from_be_bytes(*word)))?;
-        }
-        Ok(hex)
     }
 
     fn configuration_snapshots_match(
@@ -6440,7 +6242,6 @@ mod macos {
                 Ok(json!({
                     "mcp_field": field,
                     "decoded_length": expected.chars().count(),
-                    "decoded_sha256": sha256_hex(expected.as_bytes())?,
                     "displayed_blank_policy": blank_display,
                     "comparison": "one-exact-decoded-value-region-observation-and-no-conflicting-value-text",
                 }))
@@ -6670,10 +6471,8 @@ mod macos {
             "selection_field": "dv.MyCallsignSelectDvGateway",
             "selected_index": selected,
             "selected_callsign_field": field,
-            "selected_callsign_sha256": sha256_hex(callsign.as_bytes())?,
             "selected_callsign_length": callsign.chars().count(),
             "selected_memo_field": memo_field,
-            "selected_memo_sha256": sha256_hex(memo.as_bytes())?,
             "selected_memo_length": memo.chars().count(),
             "selected_row_ordinal": ordinal,
             "selection_band": {
@@ -6744,15 +6543,12 @@ mod macos {
             )
             .into());
         }
-        let address = menu_935_bluetooth_address_identity(screen)?;
-        let (class, class_format) = menu_935_bluetooth_class_identity(screen)?;
+        let _address = menu_935_bluetooth_address_identity(screen)?;
+        let (_class, class_format) = menu_935_bluetooth_class_identity(screen)?;
         Ok(json!({
             "mcp_field": "radio.BluetoothDeviceName",
-            "device_name_sha256": sha256_hex(device_name.as_bytes())?,
             "device_name_length": device_name.chars().count(),
-            "runtime_device_address_sha256": sha256_hex(address.as_bytes())?,
             "runtime_device_address_format": "six-colon-separated-hex-octets-with-at-most-one-uppercase-O-observed-as-zero-at-one-physical-locus",
-            "runtime_device_class_sha256": sha256_hex(class.as_bytes())?,
             "runtime_device_class_format": class_format,
         }))
     }
@@ -6769,22 +6565,21 @@ mod macos {
                 "menu 950 MCP time-zone raw value {raw} is outside the reviewed finite domain"
             )));
         }
-        let date = menu_950_live_value(screen, 0.25, 0.40, looks_like_date);
-        let time = menu_950_live_value(screen, 0.50, 0.66, looks_like_time);
-        let timezone = menu_950_live_value(screen, 0.75, 0.90, looks_like_utc_offset);
-        let (Some(date), Some(time), Some(timezone)) = (date, time, timezone) else {
+        let shown = [
+            menu_950_live_value(screen, 0.25, 0.40, looks_like_date),
+            menu_950_live_value(screen, 0.50, 0.66, looks_like_time),
+            menu_950_live_value(screen, 0.75, 0.90, looks_like_utc_offset),
+        ];
+        if shown.iter().any(Option::is_none) {
             return Err(io::Error::other(
                 "menu 950 did not expose valid live date, time, and UTC-offset formats in one capture",
             )
             .into());
-        };
+        }
         Ok(json!({
             "mcp_field": "radio.TimeZone",
             "mcp_raw": raw,
             "mcp_raw_in_reviewed_finite_domain": true,
-            "displayed_date_sha256": sha256_hex(date.as_bytes())?,
-            "displayed_time_sha256": sha256_hex(time.as_bytes())?,
-            "displayed_timezone_sha256": sha256_hex(timezone.as_bytes())?,
             "live_clock_quiescence_claimed": false,
             "comparison": "MCP-time-zone-domain-and-unique-right-column-live-date-time-UTC-offset-syntax-in-three-exact-value-rows",
         }))
@@ -7852,8 +7647,6 @@ mod macos {
         Ok(HomeComparison {
             full_differing_pixels,
             masked_differing_pixels,
-            baseline_masked_sha256: sha256_hex(&baseline_masked)?,
-            candidate_masked_sha256: sha256_hex(&candidate_masked)?,
             frequency_anchors,
             stable_anchors,
             semantic_profile_valid,
@@ -8008,8 +7801,6 @@ mod macos {
                 "used_for_verdict": false,
             },
             "masked_frame": {
-                "baseline_sha256": comparison.baseline_masked_sha256,
-                "candidate_sha256": comparison.candidate_masked_sha256,
                 "differing_pixels": comparison.masked_differing_pixels,
                 "used_for_verdict": true,
             },
@@ -9570,7 +9361,7 @@ mod macos {
             reviewed_single_band_home_matches, row_only_anchor, row_only_policy,
             safe_inspection_oracle, safe_inspection_title, screen_has_exact_menu_locator,
             screen_matches_label, scrollable_checkbox_labels, selected_matches_label,
-            selected_matches_label_for_menu, sha256_hex, speed_payload, three_frames_are_identical,
+            selected_matches_label_for_menu, speed_payload, three_frames_are_identical,
             validate_manifest,
         };
         use kenwood_thd75::Radio;
@@ -10130,7 +9921,7 @@ mod macos {
             .await?;
 
             let typed_page = programming::McpPage::new(page)?;
-            let pages = radio.read_sparse_memory_pages(&[typed_page]).await?;
+            let pages = radio.read_memory_pages(&[typed_page]).await?;
             assert_eq!(pages, vec![(typed_page, page_bytes)]);
             let identity = radio.identify().await?;
             assert_eq!(identity.model, RadioModel::ThD75);
@@ -10222,14 +10013,12 @@ mod macos {
         }
 
         fn menu_134_stock_wx1() -> StoredChannel {
-            StoredChannel {
-                receive_frequency: Frequency::new(MENU_134_WX1_RX_HZ),
-                transmit_offset_or_frequency: Frequency::new(0),
-                mode: ChannelMode::Fm,
-                split: false,
-                shift: ShiftDirection::Simplex,
-                ..synthetic_stored_channel(Frequency::new(MENU_134_WX1_RX_HZ))
-            }
+            let mut channel = synthetic_stored_channel(Frequency::new(MENU_134_WX1_RX_HZ));
+            channel.transmit_offset_or_frequency = Frequency::new(0);
+            channel.mode = ChannelMode::Fm;
+            channel.split = false;
+            channel.shift = ShiftDirection::Simplex;
+            channel
         }
 
         fn menu_134_empty_pri_fixture()
@@ -10349,23 +10138,6 @@ mod macos {
             assert_eq!(row_only_anchor("312")?, "311");
             assert_eq!(class_for("930")?, AuditClass::Guarded);
             assert_eq!(class_for("991")?, AuditClass::Information);
-            Ok(())
-        }
-
-        #[test]
-        fn evidence_sha256_matches_standard_vectors() -> TestResult {
-            assert_eq!(
-                sha256_hex(b"")?,
-                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-            );
-            assert_eq!(
-                sha256_hex(b"abc")?,
-                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-            );
-            assert_eq!(
-                sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")?,
-                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-            );
             Ok(())
         }
 
@@ -10531,11 +10303,10 @@ mod macos {
         {
             let mut page = [0_u8; programming::PAGE_SIZE];
             page[0xA1] = 0;
-            page[0xA8..0xB0].copy_from_slice(b"KQ4NIT  ");
+            page[0xA8..0xB0].copy_from_slice(b"N0CALL  ");
             page[0xB0..0xB4].copy_from_slice(b"D75A");
             let before = ConfigurationSnapshot {
                 pages: vec![(0x001C, page)],
-                sha256: [0; 32],
                 artifact: "synthetic-menu-651-before.bin".to_owned(),
             };
 
@@ -10546,11 +10317,11 @@ mod macos {
                 crc32: frame.crc32(),
                 frame,
                 observations: vec![TextObservation::new(
-                    "1:KQ4NIT /D75A",
+                    "1:N0CALL /D75A",
                     1.0,
                     NormalizedBounds::new(0.01, 20.0 / 180.0, 0.65, 24.0 / 180.0)?,
                 )?],
-                selected: vec!["1:KQ4NIT /D75A".to_owned()],
+                selected: vec!["1:N0CALL /D75A".to_owned()],
             };
             let payload = dv_gateway_callsign_payload(&screen, &before)?;
             assert_eq!(payload.get("selected_index"), Some(&serde_json::json!(0)));
@@ -10565,7 +10336,7 @@ mod macos {
                 super::invalid_input("synthetic callsign screen has no observation")
             })?;
             *observation = TextObservation::new(
-                "1:KQ4NIT /OTHER",
+                "1:N0CALL /OTHER",
                 1.0,
                 NormalizedBounds::new(0.01, 20.0 / 180.0, 0.65, 24.0 / 180.0)?,
             )?;
@@ -10699,7 +10470,6 @@ mod macos {
             page[0x83] = 0;
             let before = ConfigurationSnapshot {
                 pages: vec![(0x0010, page)],
-                sha256: [0; 32],
                 artifact: "synthetic-menu-950-before.bin".to_owned(),
             };
             let frame = ScreenFrame::from_rgb565_le(vec![0_u8; SCREEN_BYTES])?;
@@ -11096,19 +10866,21 @@ mod macos {
                 Some("946"),
                 &selected,
                 &[title.clone(), title, code.clone()],
-            )?;
-            assert!(redacted);
-            let encoded = serde_json::to_string(&(journal_selected, journal_observations))?;
-            assert!(encoded.contains("Secret Access Code"));
-            assert!(
-                encoded
-                    .contains("a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3")
             );
-            assert!(!encoded.contains("\"123\""));
+            assert!(redacted);
+            assert_eq!(
+                journal_selected,
+                serde_json::json!([{"text_characters": 3, "text_redacted": true}]),
+                "only the length is left of the code"
+            );
+            let encoded = serde_json::to_string(&journal_observations)?;
+            assert!(encoded.contains("Secret Access Code"));
+            assert!(encoded.contains(r#""text_characters":3"#), "{encoded}");
+            assert!(!encoded.contains("123"), "{encoded}");
 
             for menu_number in ["516", "651", "934", "935", "946"] {
                 let (journal_selected, journal_observations, redacted) =
-                    journal_screen_text(Some(menu_number), &selected, std::slice::from_ref(&code))?;
+                    journal_screen_text(Some(menu_number), &selected, std::slice::from_ref(&code));
                 assert!(
                     redacted,
                     "menu {menu_number} must fail safe without title OCR"
@@ -11118,7 +10890,7 @@ mod macos {
             }
 
             let (journal_selected, journal_observations, redacted) =
-                journal_screen_text(Some("950"), &selected, std::slice::from_ref(&code))?;
+                journal_screen_text(Some("950"), &selected, std::slice::from_ref(&code));
             assert!(!redacted);
             let encoded = serde_json::to_string(&(journal_selected, journal_observations))?;
             assert!(encoded.contains("\"123\""));
@@ -13175,10 +12947,7 @@ mod macos {
         #[test]
         fn menu_134_valid_existing_pri_is_a_page_exact_no_op() -> TestResult {
             let (mut flag, mut data) = menu_134_empty_pri_fixture()?;
-            let existing = StoredChannel {
-                receive_frequency: Frequency::new(446_000_000),
-                ..synthetic_stored_channel(Frequency::new(446_000_000))
-            };
+            let existing = synthetic_stored_channel(Frequency::new(446_000_000));
             flag[MENU_134_PRI_FLAG_OFFSET] = programming::FLAG_UHF;
             data[MENU_134_PRI_RECORD_OFFSET
                 ..MENU_134_PRI_RECORD_OFFSET + programming::CHANNEL_RECORD_SIZE]
@@ -13210,26 +12979,14 @@ mod macos {
             flag[MENU_134_PRI_FLAG_OFFSET] = 0x03;
             data[MENU_134_PRI_RECORD_OFFSET
                 ..MENU_134_PRI_RECORD_OFFSET + programming::CHANNEL_RECORD_SIZE]
-                .copy_from_slice(
-                    &StoredChannel {
-                        receive_frequency: Frequency::new(446_000_000),
-                        ..synthetic_stored_channel(Frequency::new(446_000_000))
-                    }
-                    .to_bytes(),
-                );
+                .copy_from_slice(&synthetic_stored_channel(Frequency::new(446_000_000)).to_bytes());
             assert!(plan_menu_134_pri_pages(flag, data).is_err());
 
             let (mut out_of_range_flag, mut out_of_range_data) = menu_134_empty_pri_fixture()?;
             out_of_range_flag[MENU_134_PRI_FLAG_OFFSET] = programming::FLAG_VHF;
             out_of_range_data[MENU_134_PRI_RECORD_OFFSET
                 ..MENU_134_PRI_RECORD_OFFSET + programming::CHANNEL_RECORD_SIZE]
-                .copy_from_slice(
-                    &StoredChannel {
-                        receive_frequency: Frequency::new(99_999),
-                        ..synthetic_stored_channel(Frequency::new(99_999))
-                    }
-                    .to_bytes(),
-                );
+                .copy_from_slice(&synthetic_stored_channel(Frequency::new(99_999)).to_bytes());
             assert!(plan_menu_134_pri_pages(out_of_range_flag, out_of_range_data).is_err());
 
             let (mut malformed_flag, mut malformed_data) = menu_134_empty_pri_fixture()?;
@@ -13253,56 +13010,21 @@ mod macos {
                 ..MENU_134_WX1_RECORD_OFFSET + programming::CHANNEL_RECORD_SIZE]
                 .copy_from_slice(&malformed_donor);
             assert!(plan_menu_134_pri_pages(malformed_flag, malformed_data).is_err());
-            assert!(
-                mutate_donor(
-                    StoredChannel {
-                        receive_frequency: Frequency::new(MENU_134_WX1_RX_HZ - 5_000),
-                        ..menu_134_stock_wx1()
-                    },
-                    programming::FLAG_VHF,
-                )
-                .is_err()
-            );
-            assert!(
-                mutate_donor(
-                    StoredChannel {
-                        mode: ChannelMode::Am,
-                        ..menu_134_stock_wx1()
-                    },
-                    programming::FLAG_VHF,
-                )
-                .is_err()
-            );
-            assert!(
-                mutate_donor(
-                    StoredChannel {
-                        split: true,
-                        ..menu_134_stock_wx1()
-                    },
-                    programming::FLAG_VHF,
-                )
-                .is_err()
-            );
-            assert!(
-                mutate_donor(
-                    StoredChannel {
-                        shift: ShiftDirection::Plus,
-                        ..menu_134_stock_wx1()
-                    },
-                    programming::FLAG_VHF,
-                )
-                .is_err()
-            );
-            assert!(
-                mutate_donor(
-                    StoredChannel {
-                        transmit_offset_or_frequency: Frequency::new(600_000),
-                        ..menu_134_stock_wx1()
-                    },
-                    programming::FLAG_VHF,
-                )
-                .is_err()
-            );
+            let changes: [fn(&mut StoredChannel); 5] = [
+                |donor| donor.receive_frequency = Frequency::new(MENU_134_WX1_RX_HZ - 5_000),
+                |donor| donor.mode = ChannelMode::Am,
+                |donor| donor.split = true,
+                |donor| donor.shift = ShiftDirection::Plus,
+                |donor| donor.transmit_offset_or_frequency = Frequency::new(600_000),
+            ];
+            for (index, change) in changes.into_iter().enumerate() {
+                let mut donor = menu_134_stock_wx1();
+                change(&mut donor);
+                assert!(
+                    mutate_donor(donor, programming::FLAG_VHF).is_err(),
+                    "change {index}"
+                );
+            }
             Ok(())
         }
 
@@ -13433,12 +13155,10 @@ mod macos {
             *changed = 1;
             let before = ConfigurationSnapshot {
                 pages: before_pages,
-                sha256: [0; 32],
                 artifact: "before.bin".to_owned(),
             };
             let after = ConfigurationSnapshot {
                 pages: after_pages,
-                sha256: [1; 32],
                 artifact: "after.bin".to_owned(),
             };
             assert!(!configuration_snapshots_match(&before, &after));

@@ -6,8 +6,8 @@
 //!
 //! Menu 940 does not offer this function for a key on the front, so the program
 //! writes it into the memory. The radio shows `PROG MCP` and then restarts its
-//! USB connection. Without PORT the program uses the one TH-D75 that is
-//! connected over USB.
+//! USB connection; Ctrl-C ends that after the page. Without PORT the program
+//! uses the one TH-D75 that is connected over USB.
 //!
 //! To test the key, press it and look for a new `.bmp` file in
 //! `/KENWOOD/TH-D75/CAPTURE/` on the microSD card. Menu 940 sets the key back.
@@ -32,9 +32,14 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
+use cli_console::signals::EndSignals;
+use kenwood_thd75::radio::programming::McpStop;
 use kenwood_thd75::transport::{SerialEndpoint, SerialTransport};
 use kenwood_thd75::types::PcOutputInterface;
 use kenwood_thd75::{Radio, WritableMcpPage};
+
+mod common;
+use common::until_signal;
 
 /// Page of the PF keys: PF1 and PF2 on the front, then PF1 to PF3 of the
 /// microphone, one byte each from `0x107A` on.
@@ -45,7 +50,7 @@ const FRONT_PF1: usize = 0x7A;
 const SCREEN_CAPTURE: u8 = 0x1F;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let port = match std::env::args().nth(1) {
         Some(port) => port,
         None => SerialEndpoint::unique(SerialTransport::discover_usb()?, PcOutputInterface::Usb)?
@@ -61,15 +66,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Writing front-panel PF1 (MCP 0x107A) = 0x{SCREEN_CAPTURE:02X} ...");
     println!("Radio will show 'PROG MCP'; the USB connection resets on exit.\n");
 
-    let mut previous = 0_u8;
-    radio
-        .modify_memory_page(WritableMcpPage::new(PF_KEY_PAGE)?, |page| {
-            previous = page[FRONT_PF1];
-            page[FRONT_PF1] = SCREEN_CAPTURE;
-        })
-        .await?;
+    let stop = McpStop::default();
+    radio.set_mcp_stop(stop.clone());
+    let mut signals = EndSignals::with_hangup()?;
+    let page = [WritableMcpPage::new(PF_KEY_PAGE)?];
+    until_signal(&stop, signals.recv(), async {
+        let mut previous = 0_u8;
+        let _written = radio
+            .modify_memory_pages(&page, |_, bytes| {
+                previous = bytes[FRONT_PF1];
+                bytes[FRONT_PF1] = SCREEN_CAPTURE;
+            })
+            .await?;
+        // Not after `until_signal`: a signal that comes now makes that an error.
+        println!("front PF1: 0x{previous:02X} -> 0x{SCREEN_CAPTURE:02X}");
+        Ok(())
+    })
+    .await?;
 
-    println!("front PF1: 0x{previous:02X} -> 0x{SCREEN_CAPTURE:02X}");
     println!();
     println!("Now, on the radio:");
     println!("  1. Press the front-panel [PF1] key.");

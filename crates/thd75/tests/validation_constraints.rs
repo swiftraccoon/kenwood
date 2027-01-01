@@ -14,6 +14,7 @@ use kenwood_thd75::types::*;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -379,11 +380,11 @@ fn dv_gateway_mode_boundary() {
 
 #[test]
 fn tnc_mode_boundary() {
-    assert_eq!(TncMode::COUNT, 4, "verified TNC mode domain is 0-3");
-    assert!(TncMode::try_from(TncMode::COUNT - 1).is_ok(), "3 is max");
+    assert_eq!(TncMode::COUNT, 3, "the TNC has the modes 0, 1 and 2");
+    assert!(TncMode::try_from(TncMode::COUNT - 1).is_ok(), "2 is max");
     assert!(
         TncMode::try_from(TncMode::COUNT).is_err(),
-        "4 must be rejected"
+        "3 must be rejected"
     );
 }
 
@@ -431,19 +432,6 @@ fn fine_step_boundary() {
     assert!(
         FineStep::try_from(FineStep::COUNT).is_err(),
         "4 must be rejected"
-    );
-}
-
-#[test]
-fn key_lock_selection_boundary() {
-    assert_eq!(KeyLockSelection::COUNT, 4, "spec: MCP-D75 Menu 960");
-    assert!(
-        KeyLockSelection::try_from(KeyLockSelection::COUNT - 1).is_ok(),
-        "3 is the final two-bit combination"
-    );
-    assert!(
-        KeyLockSelection::try_from(KeyLockSelection::COUNT).is_err(),
-        "unknown lock bits must be rejected"
     );
 }
 
@@ -626,7 +614,6 @@ fn radio_param_types_round_trip() -> TestResult {
     assert_try_from_round_trip::<DvGatewayMode>(0..DvGatewayMode::COUNT, "DvGatewayMode")?;
     assert_try_from_round_trip::<TncMode>(0..TncMode::COUNT, "TncMode")?;
     assert_try_from_round_trip::<GpsRadioMode>(0..GpsRadioMode::COUNT, "GpsRadioMode")?;
-    assert_try_from_round_trip::<KeyLockSelection>(0..KeyLockSelection::COUNT, "KeyLockSelection")?;
     // DstarSlot starts at 1
     for i in DstarSlot::MIN..=DstarSlot::MAX {
         let val = DstarSlot::new(i)?;

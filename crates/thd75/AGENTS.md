@@ -19,17 +19,22 @@ cargo run -p kenwood-thd75 --example terminal_mode_validation -- --enter-via-usb
   malformed.
 - After a change in `radio/if_tap.rs` run `if_tap_validation` on a radio, and
   after a change in `radio/terminal_mode.rs` run `terminal_mode_validation`,
-  which writes Menus 650 and 985. Both print `CHECK PASS` or `CHECK FAIL` and
-  exit nonzero after a failure.
+  which writes Menus 650 and 985. Both print `PASS` or `FAIL` and exit nonzero
+  after a failure.
 - `HARDWARE.md` lists all examples that test a radio.
 - An example finds the radio by its USB IDs and takes a port as an argument.
   Never fall back to a fixed port name.
+- An example that uses programming mode ends it after a signal with
+  `until_signal` in `examples/common/mod.rs`. Until then it prints with
+  `aprintln!`, because `println!` panics if the terminal is gone.
 - Nothing compiles the files in `probes/`, because they are not cargo targets.
   Move one to `examples/` before you use it.
 - A test in `tests/` that calls an API behind a feature needs a `[[test]]` entry
   with `required-features`. Without the feature, cargo skips it silently.
-- The documentation gate builds the default features and `--all-features`. A
-  core module may therefore link to an item behind a feature.
+- Text that is always built must not link to an item behind the feature `dstar`:
+  write its name in backticks. The documentation gate builds only the default
+  features and `--all-features`, so check with `cargo doc -p kenwood-thd75
+  --no-deps --no-default-features`.
 
 ## Names
 
@@ -59,8 +64,8 @@ cargo run -p kenwood-thd75 --example terminal_mode_validation -- --enter-via-usb
 - `screen/vision.rs` calls macOS Vision. It is the reason why this crate has
   `unsafe_code = "deny"` instead of `forbid`. Only macOS compiles it, so a build
   on Linux does not check it.
-- `modem()` of `DstarGateway` and `MmdvmSession` returns a shared reference.
-  With a mutable one, a caller could swap the modems of two radios.
+- `modem()` of `DstarGateway` returns a shared reference. With a mutable one, a
+  caller could swap the modems of two radios.
 - `KissSession` sends every frame as the caller made it. Try it on a radio
   before you add a special case. Queue, time limit and received data belong to
   `kiss-link`, which both radio libraries use.

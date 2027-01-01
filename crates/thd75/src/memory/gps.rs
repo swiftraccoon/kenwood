@@ -44,9 +44,6 @@ const GPS_MENU_OFFSET: usize = 0x1100;
 /// Address after the last setting.
 const GPS_MENU_END: usize = 0x11C1;
 
-/// Number of bytes of the settings.
-const GPS_MENU_SIZE: usize = GPS_MENU_END - GPS_MENU_OFFSET;
-
 /// `gps.BuiltInGps`: 0 off, 1 on.
 const GPS_ENABLED_OFFSET: usize = 0x1100;
 
@@ -116,17 +113,6 @@ pub enum GpsValueError {
         /// Which numbers are its values.
         detail: &'static str,
     },
-    /// A number of four bytes is no value of the setting.
-    InvalidI32 {
-        /// Name of the setting.
-        setting: &'static str,
-        /// Its address.
-        offset: usize,
-        /// The number.
-        value: i32,
-        /// Which numbers are its values.
-        detail: &'static str,
-    },
 }
 
 impl std::fmt::Display for GpsValueError {
@@ -138,7 +124,7 @@ impl std::fmt::Display for GpsValueError {
                 len,
             } => write!(
                 f,
-                "{setting} needs {len} byte(s) at MCP offset 0x{offset:04X}, but the range is missing"
+                "the image ends before {setting} ({len} byte(s) at address 0x{offset:04X})"
             ),
             Self::InvalidByte {
                 setting,
@@ -147,7 +133,7 @@ impl std::fmt::Display for GpsValueError {
                 detail,
             } => write!(
                 f,
-                "{setting} has invalid byte {value} at MCP offset 0x{offset:04X} ({detail})"
+                "{setting} has the value {value} at address 0x{offset:04X} ({detail})"
             ),
             Self::InvalidU16 {
                 setting,
@@ -156,16 +142,7 @@ impl std::fmt::Display for GpsValueError {
                 detail,
             } => write!(
                 f,
-                "{setting} has invalid u16 value {value} at MCP offset 0x{offset:04X} ({detail})"
-            ),
-            Self::InvalidI32 {
-                setting,
-                offset,
-                value,
-                detail,
-            } => write!(
-                f,
-                "{setting} has invalid i32 value {value} at MCP offset 0x{offset:04X} ({detail})"
+                "{setting} has the value {value} at address 0x{offset:04X} ({detail})"
             ),
         }
     }
@@ -206,12 +183,6 @@ impl<'a> GpsAccess<'a> {
     #[must_use]
     pub fn menu_region(&self) -> Option<&[u8]> {
         self.image.get(GPS_MENU_OFFSET..GPS_MENU_END)
-    }
-
-    /// Number of bytes that [`menu_region`](Self::menu_region) returns.
-    #[must_use]
-    pub const fn menu_region_size(&self) -> usize {
-        GPS_MENU_SIZE
     }
 
     /// Whether the receiver is on (Menu 400).
@@ -255,7 +226,7 @@ impl<'a> GpsAccess<'a> {
             setting: "gps.OperatingMode",
             offset: GPS_OPERATING_MODE_OFFSET,
             value,
-            detail: "expected 0..=1",
+            detail: "must be 0 or 1",
         })
     }
 
@@ -270,7 +241,7 @@ impl<'a> GpsAccess<'a> {
             setting: "gps.BatterySaver",
             offset: GPS_BATTERY_SAVER_OFFSET,
             value,
-            detail: "expected 0..=5",
+            detail: "must be 0-5",
         })
     }
 
@@ -285,7 +256,7 @@ impl<'a> GpsAccess<'a> {
             setting: "gps.PositionAmbiguity",
             offset: GPS_POSITION_AMBIGUITY_OFFSET,
             value,
-            detail: "expected 0..=4",
+            detail: "must be 0-4",
         })
     }
 
@@ -300,7 +271,7 @@ impl<'a> GpsAccess<'a> {
             setting: "gps.MyPositionSelect",
             offset: MY_POSITION_SELECT_OFFSET,
             value,
-            detail: "expected 0..=5",
+            detail: "must be 0-5",
         })
     }
 
@@ -346,7 +317,7 @@ impl<'a> GpsAccess<'a> {
             setting: "gps.Sentence_*",
             offset: GPS_NMEA_FLAGS_OFFSET,
             value,
-            detail: "expected a nonempty selection using only bits 0..=5",
+            detail: "must be 1-63, one bit for each sentence",
         })
     }
 
@@ -364,7 +335,7 @@ impl<'a> GpsAccess<'a> {
                 setting: "gps.RecodeMethod",
                 offset: GPS_TRACK_RECORD_METHOD_OFFSET,
                 value: method_value,
-                detail: "expected 0..=2",
+                detail: "must be 0-2",
             })?;
 
         let interval_value = self.u16_le("gps.Interval", GPS_TRACK_INTERVAL_OFFSET)?;
@@ -373,7 +344,7 @@ impl<'a> GpsAccess<'a> {
                 setting: "gps.Interval",
                 offset: GPS_TRACK_INTERVAL_OFFSET,
                 value: interval_value,
-                detail: "expected 2..=1800 seconds",
+                detail: "must be 2-1800 seconds",
             })?;
 
         let distance_value = self.u16_le("gps.Distance", GPS_TRACK_DISTANCE_OFFSET)?;
@@ -382,7 +353,7 @@ impl<'a> GpsAccess<'a> {
                 setting: "gps.Distance",
                 offset: GPS_TRACK_DISTANCE_OFFSET,
                 value: distance_value,
-                detail: "expected 1..=999 hundredths of the selected unit",
+                detail: "must be 1-999, in hundredths of the unit in use",
             }
         })?;
 
@@ -403,7 +374,7 @@ impl<'a> GpsAccess<'a> {
                 setting,
                 offset,
                 value,
-                detail: "expected 0 or 1",
+                detail: "must be 0 or 1",
             }),
         }
     }
@@ -588,7 +559,6 @@ mod tests {
         let memory = crate::memory::MemoryImage::from_raw(image)?;
         let gps = memory.gps();
         let region = gps.menu_region().ok_or("GPS menu region missing")?;
-        assert_eq!(gps.menu_region_size(), 0xC1);
         assert_eq!(region.len(), 0xC1);
         assert_eq!(region.first(), Some(&0xA1));
         assert_eq!(region.last(), Some(&0xB2));
@@ -827,7 +797,7 @@ mod tests {
                     setting: "gps.BuiltInGps",
                     offset: GPS_ENABLED_OFFSET,
                     value: 2,
-                    detail: "expected 0 or 1",
+                    detail: "must be 0 or 1",
                 },
             ),
             (
@@ -837,7 +807,7 @@ mod tests {
                     setting: "gps.PcOutput",
                     offset: GPS_PC_OUTPUT_OFFSET,
                     value: 2,
-                    detail: "expected 0 or 1",
+                    detail: "must be 0 or 1",
                 },
             ),
             (
@@ -847,7 +817,7 @@ mod tests {
                     setting: "gps.PositionAmbiguity",
                     offset: GPS_POSITION_AMBIGUITY_OFFSET,
                     value: 5,
-                    detail: "expected 0..=4",
+                    detail: "must be 0-4",
                 },
             ),
             (
@@ -857,7 +827,7 @@ mod tests {
                     setting: "gps.OperatingMode",
                     offset: GPS_OPERATING_MODE_OFFSET,
                     value: 2,
-                    detail: "expected 0..=1",
+                    detail: "must be 0 or 1",
                 },
             ),
             (
@@ -867,7 +837,7 @@ mod tests {
                     setting: "gps.BatterySaver",
                     offset: GPS_BATTERY_SAVER_OFFSET,
                     value: 6,
-                    detail: "expected 0..=5",
+                    detail: "must be 0-5",
                 },
             ),
         ];
@@ -904,7 +874,7 @@ mod tests {
                     setting: "gps.Sentence_*",
                     offset: GPS_NMEA_FLAGS_OFFSET,
                     value: raw,
-                    detail: "expected a nonempty selection using only bits 0..=5",
+                    detail: "must be 1-63, one bit for each sentence",
                 }
             );
         }
@@ -921,7 +891,7 @@ mod tests {
                 setting: "gps.TrackLog",
                 offset: GPS_TRACK_LOG_OFFSET,
                 value: 2,
-                detail: "expected 0 or 1",
+                detail: "must be 0 or 1",
             }
         );
 
@@ -933,7 +903,7 @@ mod tests {
                 setting: "gps.RecodeMethod",
                 offset: GPS_TRACK_RECORD_METHOD_OFFSET,
                 value: 3,
-                detail: "expected 0..=2",
+                detail: "must be 0-2",
             }
         );
 
@@ -946,7 +916,7 @@ mod tests {
                     setting: "gps.Interval",
                     offset: GPS_TRACK_INTERVAL_OFFSET,
                     value: raw,
-                    detail: "expected 2..=1800 seconds",
+                    detail: "must be 2-1800 seconds",
                 }
             );
         }
@@ -960,7 +930,7 @@ mod tests {
                     setting: "gps.Distance",
                     offset: GPS_TRACK_DISTANCE_OFFSET,
                     value: raw,
-                    detail: "expected 1..=999 hundredths of the selected unit",
+                    detail: "must be 1-999, in hundredths of the unit in use",
                 }
             );
         }
@@ -991,16 +961,36 @@ mod tests {
     }
 
     #[test]
-    fn gps_value_errors_preserve_signed_raw_context() {
-        let error = GpsValueError::InvalidI32 {
-            setting: "future.signedGpsField",
-            offset: 0x1120,
-            value: -501,
-            detail: "expected -500..=15000",
-        };
-        assert_eq!(
-            error.to_string(),
-            "future.signedGpsField has invalid i32 value -501 at MCP offset 0x1120 (expected -500..=15000)"
-        );
+    fn an_error_names_the_setting_its_value_and_the_address() {
+        for (error, text) in [
+            (
+                GpsValueError::MissingRange {
+                    setting: "gps.Interval",
+                    offset: GPS_TRACK_INTERVAL_OFFSET,
+                    len: 2,
+                },
+                "the image ends before gps.Interval (2 byte(s) at address 0x1110)",
+            ),
+            (
+                GpsValueError::InvalidByte {
+                    setting: "gps.TrackLog",
+                    offset: GPS_TRACK_LOG_OFFSET,
+                    value: 7,
+                    detail: "must be 0 or 1",
+                },
+                "gps.TrackLog has the value 7 at address 0x1106 (must be 0 or 1)",
+            ),
+            (
+                GpsValueError::InvalidU16 {
+                    setting: "gps.Interval",
+                    offset: GPS_TRACK_INTERVAL_OFFSET,
+                    value: 1801,
+                    detail: "must be 2-1800 seconds",
+                },
+                "gps.Interval has the value 1801 at address 0x1110 (must be 2-1800 seconds)",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text, "{error:?}");
+        }
     }
 }

@@ -112,8 +112,8 @@ impl Codec {
         }
     }
 
-    /// Drops everything up to the last `delimiter` and that byte, because it belongs
-    /// to another protocol.
+    /// Drops everything up to the last `delimiter` and that byte, because it
+    /// belongs to another protocol.
     pub(crate) fn drop_through_last(&mut self, delimiter: u8) {
         if let Some(end) = self.buffer.iter().rposition(|&byte| byte == delimiter) {
             drop(self.buffer.drain(..=end));

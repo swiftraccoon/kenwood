@@ -10,7 +10,7 @@ use crate::recovery::{
     Action, Record, RecoveryError, RecoveryJournal, RecoveryKind, RecoveryOutcome,
 };
 use crate::types::{MemoryGroup, RegularChannel, SerialInformation};
-use crate::{Error, Radio, WritableMcpPage};
+use crate::{Error, McpPage, Radio, WritableMcpPage};
 
 use super::{ChannelPlan, ChannelPlanError, MemoryImage, PAGE_SIZE, channel_pages, check_pages};
 
@@ -23,9 +23,8 @@ impl MemoryImage {
     ///
     /// # Errors
     ///
-    /// [`Error::McpUnsupportedSchemaTarget`] for a radio or firmware without this
-    /// layout, and the errors of [`Radio::read_sparse_memory_pages`]. The image
-    /// then stays as it is.
+    /// [`Error::MemoryLayoutUnknown`] for a firmware without this layout, and the
+    /// errors of [`Radio::read_memory_pages`]. The image then stays as it is.
     ///
     /// If the future is dropped, call [`Radio::recover_from_interrupted_mcp`]
     /// before anything else.
@@ -77,8 +76,28 @@ impl MemoryImage {
         if pages.is_empty() {
             return Ok(());
         }
+        self.refresh_pages(radio, &pages, |_, _| {}).await
+    }
+
+    /// Reads `pages` from the radio into this image, and calls `on_progress` as
+    /// [`Radio::read_memory_pages_with_progress`] does.
+    ///
+    /// It checks before that this crate knows the memory layout of the radio, and
+    /// reads the serial number. After an error the image is as it was.
+    pub(crate) async fn refresh_pages<T, F>(
+        &mut self,
+        radio: &mut Radio<T>,
+        pages: &[McpPage],
+        on_progress: F,
+    ) -> Result<(), Error>
+    where
+        T: Transport,
+        F: FnMut(u16, u16),
+    {
         let _identity = radio.verify_mcp_radio().await?;
-        let fresh = radio.read_sparse_memory_pages(&pages).await?;
+        let fresh = radio
+            .read_memory_pages_with_progress(pages, on_progress)
+            .await?;
         let (destination, _) = self.as_raw_mut().as_chunks_mut::<PAGE_SIZE>();
         for (page, data) in fresh {
             let bytes = destination
@@ -100,7 +119,7 @@ pub enum ChannelProgramError {
     Radio(#[from] Error),
     /// The radio has another serial number or model code than the one that the
     /// receipt is from. Nothing was written.
-    #[error("channel receipt belongs to a different radio")]
+    #[error("the change was made on another radio")]
     DifferentRadio,
     /// Comparing or writing the pages failed.
     #[error(transparent)]
@@ -246,8 +265,9 @@ impl ChannelPlan {
     /// # Errors
     ///
     /// [`RecoveryError::Pending`] if there is a file already; nothing is sent then.
-    /// If the change fails before the first write, the file is removed again. After
-    /// any write that may have arrived, and if the future is dropped, it stays.
+    /// If the change fails before the first write, the file is removed again, or
+    /// the error is [`RecoveryError::ChangeAndCleanup`]. After any write that may
+    /// have arrived, and if the future is dropped, it stays.
     pub async fn apply_journaled<T: Transport>(
         &self,
         radio: &mut Radio<T>,
@@ -265,13 +285,14 @@ impl ChannelPlan {
             identity: identity.clone(),
             action: Action::Channels(self.exchanges.clone()),
         })?;
-        let result = self.apply_verified(radio, identity, Some(&lock)).await;
-        if let Err(ChannelProgramError::Exchange(failure)) = &result
-            && failure.exchange().possibly_written_pages().is_empty()
-        {
-            journal.remove()?;
+        match self.apply_verified(radio, identity, Some(&lock)).await {
+            Err(ChannelProgramError::Exchange(failure))
+                if failure.exchange().possibly_written_pages().is_empty() =>
+            {
+                Err(journal.remove_after(ChannelProgramError::Exchange(failure).into()))
+            }
+            result => Ok(result?),
         }
-        Ok(result?)
     }
 
     async fn apply_verified<T: Transport>(
@@ -291,7 +312,9 @@ impl ChannelPlan {
 }
 
 impl<T: Transport> Radio<T> {
-    pub(crate) async fn recover_channels(
+    /// Takes a change of channels or other pages back, whichever of its writes was
+    /// the last one.
+    pub(crate) async fn recover_pages(
         &mut self,
         identity: &SerialInformation,
         steps: &[McpPageExchange],
@@ -311,7 +334,7 @@ impl<T: Transport> Radio<T> {
         }
         let pages: Vec<_> = guards.keys().copied().collect();
         let observed = self
-            .read_sparse_memory_pages(&pages)
+            .read_memory_pages(&pages)
             .await
             .map_err(ChannelProgramError::Radio)?;
         let matches = |expected: &BTreeMap<_, _>| {

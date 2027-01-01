@@ -7,10 +7,12 @@ use crate::radio::programming::{
     McpPageExchangeError, McpPageExchangeOperationError, PageSequence,
 };
 use crate::types::{ChannelDisplayName, Frequency, MemoryChannelBand, MemoryGroup, StoredChannel};
-use kenwood_transport::MockTransport;
+use kenwood_transport::{MockTransport, Transport, TransportError};
 
 mod fields;
 mod management;
+mod operation;
+mod reverse;
 
 type BoxError = Box<dyn std::error::Error>;
 type TestResult = Result<(), BoxError>;
@@ -601,6 +603,70 @@ async fn journal_removes_clean_compare_failure_and_can_accept_verified_changes()
     journal.discard()?;
     assert_eq!(journal.inspect()?, None);
     complete(&radio);
+    Ok(())
+}
+
+/// A radio beside which a file gets another name when programming mode ends.
+///
+/// The file is open then. If it were deleted, Windows could keep its name until
+/// it is closed.
+struct MovesFile(MockTransport, std::path::PathBuf);
+
+impl MovesFile {
+    /// Where the file at the path is afterwards.
+    fn moved(path: &std::path::Path) -> std::path::PathBuf {
+        path.with_extension("moved")
+    }
+}
+
+impl Transport for MovesFile {
+    async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        if data == [programming::EXIT] {
+            std::fs::rename(&self.1, Self::moved(&self.1)).map_err(TransportError::Write)?;
+        }
+        self.0.write(data).await
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        self.0.read(buf).await
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
+        self.0.close().await
+    }
+
+    async fn reopen(&mut self) -> Result<(), TransportError> {
+        self.0.reopen().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn if_the_journal_cannot_be_removed_the_error_also_says_why_nothing_was_written() -> TestResult
+{
+    use crate::recovery::{RecoveryError, test_journal};
+    let initial = blank()?;
+    let slot = entry(0, "NEW")?;
+    let mut changed = initial.clone();
+    changed.channels_mut().set(&slot)?;
+    let plan = ChannelPlan::create(&initial, &slot)?;
+    let [flags, data, names] = channel_pages(slot.number());
+    let journal = test_journal()?;
+    let mut mock = MockTransport::new();
+    begin(&mut mock, &changed, &[data, names, flags]);
+    exit(&mut mock);
+    let mut radio = Radio::new(MovesFile(mock, journal.path().to_owned()));
+    let result = plan.apply_journaled(&mut radio, &journal).await;
+    std::fs::remove_file(MovesFile::moved(journal.path()))?;
+    let Err(error @ RecoveryError::ChangeAndCleanup { .. }) = result else {
+        return Err(format!("both failed: {result:?}").into());
+    };
+    let text = error.to_string();
+    let page = format!("0x{data:04X}");
+    assert!(text.contains(&page), "why nothing was written: {text}");
+    assert!(text.contains("nothing was written"), "the radio: {text}");
+    assert!(text.contains("cannot be removed"), "the journal: {text}");
+    radio.transport.0.assert_complete();
+    radio.transport.0.assert_reopen_script_complete();
     Ok(())
 }
 

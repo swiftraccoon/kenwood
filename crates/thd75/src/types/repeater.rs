@@ -1,11 +1,14 @@
-//! Repeater settings: offset, automatic offset and the 1750 Hz tone.
+//! Repeater settings: offset, automatic offset and the 1750 Hz tone. The module
+//! holds no types.
 //!
-//! | Menu | Setting |
-//! |------|---------|
-//! | 140 | repeater offset, 0 to 29.95 MHz in steps of 50 kHz; in a new radio 600 kHz at 144 MHz and 5 MHz at 430 MHz |
-//! | 141 | automatic offset; default on |
-//! | 142 | what `[CALL]` does, see [`RepeaterCallKey`](crate::types::RepeaterCallKey) |
-//! | 143 | TX hold for the 1750 Hz tone, see [`ToneBurstHold`] |
+//! | Menu | Setting | Name | New radio |
+//! |------|---------|------|-----------|
+//! | 140 | repeater offset, 0 to 29.95 MHz in steps of 50 kHz | | 600 kHz at 144 MHz, 5 MHz at 430 MHz |
+//! | 141 | automatic offset | `radio.AutoOffset` | on |
+//! | 142 | what `[CALL]` does, [`RepeaterCallKey`](crate::types::RepeaterCallKey) | `radio.CallKey` | call channel (TH-D75A), 1750 Hz tone (TH-D75E) |
+//! | 143 | whether the radio goes on transmitting for 2 seconds, without the tone, after the key for the 1750 Hz tone | `radio.TxHold1750Hz` | off |
+//!
+//! Repeaters in Europe open at the 1750 Hz tone.
 //!
 //! `[F]`, `[REV]` changes the direction of the offset, see
 //! [`ShiftDirection`](crate::types::ShiftDirection). The radio does not
@@ -34,57 +37,3 @@
 //!
 //! The TH-D75E has an offset of -600 kHz at 145.600-145.799 MHz and none
 //! elsewhere.
-
-use super::Frequency;
-
-/// Repeater settings as one value: Menus 140, 141 and 143.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RepeaterSettings {
-    /// Distance between the receive and the transmit frequency (Menu 140).
-    pub offset_frequency: Frequency,
-    /// Whether the radio chooses the offset by the frequency (Menu 141).
-    pub auto_offset: bool,
-    /// What happens after the 1750 Hz tone (Menu 143).
-    pub tone_burst_1750hz: ToneBurstHold,
-}
-
-/// Whether the radio goes on transmitting after the key for the 1750 Hz tone
-/// (Menu 143, default off).
-///
-/// Repeaters in Europe open at this tone. Menu 142 puts it on `[CALL]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ToneBurstHold {
-    /// The transmission ends when the key is released.
-    Off,
-    /// The transmission goes on for 2 seconds, without the tone.
-    Hold,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repeater_settings_require_an_explicit_band_offset() {
-        let settings = RepeaterSettings {
-            offset_frequency: Frequency::new(600_000),
-            auto_offset: true,
-            tone_burst_1750hz: ToneBurstHold::Off,
-        };
-        assert_eq!(settings.offset_frequency, Frequency::new(600_000));
-        assert!(settings.auto_offset);
-        assert_eq!(settings.tone_burst_1750hz, ToneBurstHold::Off);
-    }
-
-    #[test]
-    fn repeater_settings_uhf_offset() {
-        let settings = RepeaterSettings {
-            offset_frequency: Frequency::new(5_000_000),
-            auto_offset: false,
-            tone_burst_1750hz: ToneBurstHold::Hold,
-        };
-        assert_eq!(settings.offset_frequency, Frequency::new(5_000_000));
-        assert!(!settings.auto_offset);
-        assert_eq!(settings.tone_burst_1750hz, ToneBurstHold::Hold);
-    }
-}

@@ -462,12 +462,12 @@ async fn another_answer_than_the_requested_one_blocks_commands() -> TestResult {
 
 #[tokio::test]
 async fn a_session_needs_a_radio_in_kiss_mode() -> TestResult {
-    let mmdvm = CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None });
+    let mmdvm = CatState::BinaryProven(BinaryProtocolProof::Mmdvm);
     for state in [CatState::Ready, mmdvm] {
         let mut radio = Radio::new(MockTransport::new());
         radio.cat_state = state;
         let (radio, error) = failed(radio.into_kiss_session())?;
-        assert!(matches!(error, Error::BinaryModeNotProven), "{error:?}");
+        assert!(matches!(error, Error::KissOrMmdvmUnconfirmed), "{error:?}");
         assert_eq!(radio.cat_state, state, "the radio is as before");
     }
     Ok(())

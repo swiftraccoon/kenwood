@@ -36,15 +36,16 @@
 //! zero bytes.
 //!
 //! - The radio shows `PROG MCP` and answers no CAT command until the mode ends.
-//! - `0M\r` may come in pieces. After any other answer the library closes the
-//!   connection.
+//! - `0M\r` may come in pieces. If the radio answers `N\r` or `?\r` instead and
+//!   then nothing for a second, it has refused, and CAT goes on. After any
+//!   other answer the library closes the connection.
 //! - The library waits 50 ms after `0M\r`. This is its own rule.
 //! - If an answer does not come in time, [`Error::McpTimeout`] names the
 //!   transfer and the number of bytes that came.
 //! - `E` is a command between two transfers only; within one it counts as data.
 //!   If the library cannot tell which of the two applies, it closes the
-//!   connection with [`Error::McpWireBoundaryUnproved`]: switch the radio off
-//!   and on.
+//!   connection with [`Error::McpStoppedMidExchange`]: switch the radio off and
+//!   on, and connect with a new [`Radio`](crate::Radio).
 
 use checked_newtype::checked_integer_traits;
 
@@ -60,6 +61,30 @@ pub const ENTER_PROGRAMMING: &[u8] = b"0M PROGRAM\r";
 
 /// The answer to [`ENTER_PROGRAMMING`].
 pub const ENTER_RESPONSE: &[u8] = b"0M\r";
+
+/// What the bytes received after [`ENTER_PROGRAMMING`] mean: `None` if they are
+/// only the start of a known answer.
+///
+/// `N` and `?` can also answer an earlier command, and `0M` follows then. So
+/// wait a moment before you take [`Error::McpRefused`] as the result.
+pub(crate) fn entry_result(received: &[u8]) -> Option<Result<(), Error>> {
+    // The radio answers a CAT command that it refuses with one of the last two.
+    match received {
+        ENTER_RESPONSE => return Some(Ok(())),
+        b"N\r" => return Some(Err(Error::McpRefused { answer: 'N' })),
+        b"?\r" => return Some(Err(Error::McpRefused { answer: '?' })),
+        _ => {}
+    }
+    let incomplete = [ENTER_RESPONSE, b"N\r", b"?\r"]
+        .iter()
+        .any(|answer| answer.starts_with(received));
+    (!incomplete).then(|| {
+        Err(Error::Protocol(ProtocolError::UnexpectedResponse {
+            expected: "the answer 0M\\r to the start of programming mode".to_owned(),
+            actual: received.to_vec(),
+        }))
+    })
+}
 
 /// Confirms a transfer. The radio sends it, and the computer after it has read
 /// a page.
@@ -130,6 +155,11 @@ checked_integer_traits!(McpPage, u16, as_raw, Error);
 pub struct WritableMcpPage(McpPage);
 
 impl WritableMcpPage {
+    /// All pages that can be written.
+    pub(crate) fn all() -> impl ExactSizeIterator<Item = Self> {
+        (Self::MIN..=Self::MAX).map(|page| Self(McpPage(page)))
+    }
+
     /// The first page.
     pub const MIN: u16 = 0;
 
@@ -229,6 +259,8 @@ pub const DSTAR_CALLSIGN_START: u16 = 0x0250;
 pub const DSTAR_CALLSIGN_END: u16 = 0x029A;
 /// First page of the D-STAR repeaters, 1,500 of 80 bytes.
 pub const DSTAR_RPT_START: u16 = 0x02A0;
+/// First page of the D-STAR hotspots, 30 of 80 bytes.
+pub const DSTAR_HOTSPOT_START: u16 = 0x0494;
 
 /// First page of the paired Bluetooth devices.
 pub const BT_START: u16 = 0x04D0;
@@ -347,7 +379,7 @@ pub fn parse_page_read_response(buf: &[u8]) -> Result<(McpPage, &[u8; PAGE_SIZE]
     }
     let raw_page = u16::from_be_bytes([page_hi, page_lo]);
     let page = McpPage::new(raw_page).map_err(|error| ProtocolError::FieldParse {
-        command: "MCP W page read".into(),
+        command: "the request for a memory page".into(),
         field: "page address".into(),
         detail: error.to_string(),
     })?;
@@ -739,7 +771,8 @@ mod tests {
             assert!(CHANNEL_NAMES_END < APRS_START);
             assert!(APRS_START < DSTAR_CALLSIGN_START);
             assert!(DSTAR_CALLSIGN_END < DSTAR_RPT_START);
-            assert!(DSTAR_RPT_START < BT_START);
+            assert!(DSTAR_RPT_START < DSTAR_HOTSPOT_START);
+            assert!(DSTAR_HOTSPOT_START < BT_START);
         }
     }
 

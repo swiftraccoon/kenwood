@@ -29,6 +29,7 @@
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -258,7 +259,7 @@ async fn run() -> Result<(), Failure> {
         "Checking that the firmware can read {} ...",
         invocation.target.as_str()
     );
-    let mut reader = radio.qualify_mem_read_for(invocation.target).await?;
+    let mut reader = radio.open_memory_reader(invocation.target).await?;
     println!("  PASS\n");
 
     match invocation.operation {

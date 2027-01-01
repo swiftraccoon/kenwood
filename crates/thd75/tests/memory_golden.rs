@@ -22,10 +22,10 @@
 
 use kenwood_thd75::memory::dstar::{
     DstarCallsignListIndex, DstarMyCallsignMemo, DstarMyCallsignSlot, DstarRepeaterIndex,
-    DstarRepeaterLabelError,
+    DstarRepeaterLabelError, DstarRepeaterList,
 };
-use kenwood_thd75::memory::{MemoryImage, SettingsAccess};
-use kenwood_thd75::protocol::programming::{BT_START, DSTAR_CALLSIGN_START, PAGE_SIZE};
+use kenwood_thd75::memory::{CallBand, CallMode, MemoryImage, SettingsAccess, SpecialChannel};
+use kenwood_thd75::protocol::programming::{BT_START, PAGE_SIZE};
 // `ChannelMode` is the shared 0..8 operating-mode domain. MCP/SD-card records
 // pack it into byte 0x09, while FO/ME carries the same value as a text field.
 use kenwood_thd75::types::settings::{
@@ -44,6 +44,7 @@ use kenwood_thd75::types::{
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -86,10 +87,10 @@ fn assert_valid_stored_tone_nibble(channel: &StoredChannel, context: &str) -> Te
     Ok(())
 }
 
-/// The paired Bluetooth devices begin on the page `BT_START`, behind the D-STAR
-/// lists. Each has 28 bytes, with its name from byte 8.
+/// The paired Bluetooth devices begin on the page `BT_START`. Each has 28
+/// bytes, with its name from byte 8.
 #[test]
-fn paired_devices_begin_where_the_dstar_lists_end() -> TestResult {
+fn paired_devices_begin_on_their_page() -> TestResult {
     let image = load_dump()?;
     let start = usize::from(BT_START) * PAGE_SIZE;
     let devices = image.as_raw().get(start..).ok_or("no paired devices")?;
@@ -104,14 +105,6 @@ fn paired_devices_begin_where_the_dstar_lists_end() -> TestResult {
             .get(28 + 8..)
             .is_some_and(|name| name.starts_with(b"B.B. Link\0")),
         "name of the second device"
-    );
-
-    let dstar = image.dstar();
-    let lists = dstar.repeater_callsign_region()?;
-    assert_eq!(
-        usize::from(DSTAR_CALLSIGN_START) * PAGE_SIZE + lists.as_bytes().len(),
-        start,
-        "the D-STAR lists hold none of the devices"
     );
     Ok(())
 }
@@ -254,6 +247,53 @@ fn channel_zero_matches_the_radio() -> TestResult {
         155_280_000,
         "channel 2 RX frequency (155.280 MHz)"
     );
+    Ok(())
+}
+
+/// The radio shows its call channels under these names, with these frequencies
+/// and modes. A name stands five places behind its record.
+#[test]
+fn special_channels_match_the_radio() -> TestResult {
+    let image = load_dump()?;
+    let channels = image.channels();
+
+    let used = channels.all_special()?;
+    let records: Vec<u16> = used.iter().map(|entry| entry.channel().as_raw()).collect();
+    let expected: Vec<u16> = (1101..=1110).chain(1131..=1136).collect();
+    assert_eq!(records, expected, "the weather and the call channels");
+
+    let vhf = (CallBand::Vhf, MemoryChannelBand::Vhf);
+    let band_220 = (CallBand::Band220, MemoryChannelBand::Band220);
+    let uhf = (CallBand::Uhf, MemoryChannelBand::Uhf);
+    let fm = (CallMode::Fm, ChannelMode::Fm);
+    let dv = (CallMode::Dv, ChannelMode::Dv);
+    for ((band, range), (mode, stored_mode), frequency, name) in [
+        (vhf, fm, 146_520_000, "Call VHF (FM)"),
+        (vhf, dv, 144_000_000, "Call VHF (DV)"),
+        (band_220, fm, 223_500_000, "Call 220M (FM)"),
+        (band_220, dv, 223_000_000, "Call 220M (DV)"),
+        (uhf, fm, 446_000_000, "Call UHF (FM)"),
+        (uhf, dv, 440_000_000, "Call UHF (DV)"),
+    ] {
+        let entry = channels.special(SpecialChannel::call(band, mode))?;
+        let settings = entry.programmed().ok_or("the call channel is empty")?;
+        assert_eq!(entry.name().as_str(), name, "name");
+        assert_eq!(settings.receive_frequency.as_hz(), frequency, "{name}");
+        assert_eq!(settings.mode, stored_mode, "{name}");
+        assert_eq!(entry.flag().band(), Some(range), "{name}");
+        assert_eq!(entry.flag().group(), None, "{name} is in no group");
+    }
+
+    let weather = channels.special(SpecialChannel::weather(2)?)?;
+    let settings = weather.programmed().ok_or("the weather channel is empty")?;
+    assert_eq!(settings.receive_frequency.as_hz(), 162_400_000, "weather 2");
+    assert!(weather.name().as_str().starts_with("WX "), "weather 2");
+
+    for empty in [1000, 1099, SpecialChannel::PRIORITY.as_raw(), 1111, 1151] {
+        let entry = channels.special(SpecialChannel::new(empty)?)?;
+        assert!(!entry.is_programmed(), "{entry:?}");
+        assert!(entry.name().is_empty(), "{entry:?}");
+    }
     Ok(())
 }
 
@@ -575,9 +615,9 @@ fn dstar_direct_callsign_table_matches_the_radio() -> TestResult {
 fn dstar_repeater_directory_matches_the_radio_across_a_page_boundary() -> TestResult {
     let image = load_dump()?;
     let dstar = image.dstar();
-    let slot_0 = DstarRepeaterIndex::new(0)?;
-    let slot_3 = DstarRepeaterIndex::new(3)?;
-    let empty_slot = DstarRepeaterIndex::new(265)?;
+    let slot_0 = DstarRepeaterIndex::new(DstarRepeaterList::Repeaters, 0)?;
+    let slot_3 = DstarRepeaterIndex::new(DstarRepeaterList::Repeaters, 3)?;
+    let empty_slot = DstarRepeaterIndex::new(DstarRepeaterList::Repeaters, 265)?;
 
     let first = dstar
         .repeater_record(slot_0)?
@@ -605,7 +645,27 @@ fn dstar_repeater_directory_matches_the_radio_across_a_page_boundary() -> TestRe
         None,
         "slot 265 uses the radio's initialized-empty record pattern"
     );
-    assert_eq!(dstar.repeater_count()?, 1_455);
+    assert_eq!(dstar.repeater_count(DstarRepeaterList::Repeaters)?, 1_455);
+    Ok(())
+}
+
+/// This radio has no hotspot in its list. Each of the 30 entries has the bytes
+/// of an unused repeater, apart from those of unknown meaning.
+#[test]
+fn the_hotspot_list_of_the_radio_is_empty() -> TestResult {
+    let image = load_dump()?;
+    let dstar = image.dstar();
+    let unused = DstarRepeaterIndex::new(DstarRepeaterList::Repeaters, 265)?;
+    let unused = dstar.repeater_record_bytes(unused)?;
+    for entry in DstarRepeaterList::Hotspots.entries() {
+        assert_eq!(dstar.repeater_record(entry)?, None, "{entry}");
+        assert_eq!(
+            dstar.repeater_record_bytes(entry)?.as_bytes().get(..0x38),
+            unused.as_bytes().get(..0x38),
+            "{entry}"
+        );
+    }
+    assert_eq!(dstar.repeater_count(DstarRepeaterList::Hotspots)?, 0);
     Ok(())
 }
 
@@ -615,7 +675,7 @@ fn dstar_repeater_directory_matches_the_radio_across_a_page_boundary() -> TestRe
 #[test]
 fn dstar_repeater_legacy_labels_remain_lossless() -> TestResult {
     let image = load_dump()?;
-    let slot = DstarRepeaterIndex::new(125)?;
+    let slot = DstarRepeaterIndex::new(DstarRepeaterList::Repeaters, 125)?;
     let record = image
         .dstar()
         .repeater_record(slot)?

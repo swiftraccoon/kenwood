@@ -4,7 +4,7 @@
 //! | --- | --- |
 //! | Read settings | [`Radio::read_menu_snapshot`] |
 //! | Change them if nothing else has changed them since | [`Radio::compare_exchange_menu_patches`] |
-//! | Set them, whatever they are now | [`Radio::apply_menu_patches_via_mcp`] |
+//! | Set them, whatever they are now | [`Radio::apply_menu_patches`] |
 //!
 //! [`menu_field`](crate::memory::menu_field) finds a setting by its name, and
 //! [`PatchPlanner`](crate::memory::PatchPlanner) checks and collects the new
@@ -32,16 +32,15 @@ use crate::error::Error;
 use crate::memory::menu_fields::MenuField;
 use crate::memory::schema::SchemaError;
 use crate::memory::{
-    MCP_D75_SCHEMA_FIRMWARE, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES, MCP_D75_SCHEMA_MODEL, PatchSet,
-    is_supported_mcp_d75_schema_target,
+    MCP_D75_SCHEMA_FIRMWARE_IDENTITIES, PatchSet, is_supported_mcp_d75_schema_target,
 };
 use crate::protocol::programming::{self, McpPage, WritableMcpPage};
 use crate::types::SerialInformation;
 use kenwood_schema::{DecodedFieldValue, ValueDomain};
 use kenwood_transport::Transport;
 
+use super::Radio;
 use super::programming::McpPageExchange;
-use super::{Radio, mcp_offsets};
 
 /// The memory pages that hold some menu settings.
 ///
@@ -181,17 +180,13 @@ impl crate::MemoryImage {
 }
 
 impl<T: Transport> Radio<T> {
+    /// Refuses settings that would switch off the Bluetooth connection in use.
     fn check_menu_bluetooth(&self, patches: &PatchSet) -> Result<(), Error> {
-        let page = WritableMcpPage::new(mcp_offsets::page(mcp_offsets::BLUETOOTH))?;
-        let index = mcp_offsets::byte_index(mcp_offsets::BLUETOOTH);
-        if self.transport.uses_bluetooth()
-            && let Some(patch) = patches.page(page)
-            && patch
-                .bytes()
-                .iter()
-                .any(|byte| byte.offset() == index && byte.apply(1) != 1)
-        {
-            return Err(Error::BluetoothControlActive);
+        for patch in patches.page_patches() {
+            // Bluetooth is on: 1 is its byte, and the others do not matter.
+            let mut bytes = [1; programming::PAGE_SIZE];
+            patch.apply_to_page(&mut bytes);
+            self.check_bluetooth_bytes(patch.page(), &bytes)?;
         }
         Ok(())
     }
@@ -209,11 +204,10 @@ impl<T: Transport> Radio<T> {
     ///
     /// - [`Error::BluetoothControlActive`] if a setting would switch Bluetooth off
     ///   while it is the connection.
-    /// - [`Error::McpUnsupportedSchemaTarget`] from
-    ///   [`Self::verify_mcp_schema_target`].
+    /// - [`Error::MemoryLayoutUnknown`] from [`Self::verify_mcp_schema_target`].
     /// - [`Error::RadioIdentityMismatch`] if this [`Radio`] has read another
     ///   serial number before.
-    pub async fn apply_menu_patches_via_mcp(
+    pub async fn apply_menu_patches(
         &mut self,
         patches: &PatchSet,
     ) -> Result<Vec<WritableMcpPage>, Error> {
@@ -242,8 +236,7 @@ impl<T: Transport> Radio<T> {
     /// These errors come before programming mode:
     ///
     /// - [`Error::Schema`] if a setting lies outside the memory of the radio.
-    /// - [`Error::McpUnsupportedSchemaTarget`] from
-    ///   [`Self::verify_mcp_schema_target`].
+    /// - [`Error::MemoryLayoutUnknown`] from [`Self::verify_mcp_schema_target`].
     /// - [`Error::RadioIdentityMismatch`] if this [`Radio`] has read another
     ///   serial number before.
     pub async fn read_menu_snapshot(
@@ -256,7 +249,7 @@ impl<T: Transport> Radio<T> {
 
         let span = menu_pages(fields)?;
         let radio = self.verify_mcp_radio().await?;
-        let pages = self.read_sparse_memory_pages(&span).await?;
+        let pages = self.read_memory_pages(&span).await?;
         Ok(MenuFieldSnapshot {
             radio: Some(radio),
             ..MenuFieldSnapshot::from_pages(pages)?
@@ -277,12 +270,12 @@ impl<T: Transport> Radio<T> {
     ///   changed.
     /// - [`Error::McpSnapshotPageMissing`] if `snapshot` lacks a page that is to be
     ///   written. Nothing was written.
-    /// - [`Error::RadioIdentityMismatch`] if `snapshot` was read from another
-    ///   radio, or this [`Radio`] has read another serial number before. Nothing
-    ///   was written.
-    /// - [`Error::BluetoothControlActive`] and
-    ///   [`Error::McpUnsupportedSchemaTarget`] as in
-    ///   [`Self::apply_menu_patches_via_mcp`].
+    /// - [`Error::McpSnapshotRadioMismatch`] if `snapshot` was read from another
+    ///   radio. Nothing was written.
+    /// - [`Error::RadioIdentityMismatch`] if this [`Radio`] has read another
+    ///   serial number before. Nothing was written.
+    /// - [`Error::BluetoothControlActive`] and [`Error::MemoryLayoutUnknown`] as in
+    ///   [`Self::apply_menu_patches`].
     pub async fn compare_exchange_menu_patches(
         &mut self,
         patches: &PatchSet,
@@ -298,7 +291,7 @@ impl<T: Transport> Radio<T> {
         if let Some(expected) = &snapshot.radio
             && *expected != radio
         {
-            return Err(Error::RadioIdentityMismatch {
+            return Err(Error::McpSnapshotRadioMismatch {
                 expected: Box::new(expected.clone()),
                 actual: Box::new(radio),
             });
@@ -328,20 +321,18 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpUnsupportedSchemaTarget`] for another model or firmware,
-    /// and the [errors of a CAT command](Self#errors-of-a-cat-command).
+    /// Returns [`Error::MemoryLayoutUnknown`] for another firmware,
+    /// [`Error::OtherModel`] for another model, and the [errors of a CAT
+    /// command](Self#errors-of-a-cat-command).
     pub async fn verify_mcp_schema_target(&mut self) -> Result<(), Error> {
         let identity = self.identify().await?;
         let firmware = self.get_firmware_version().await?;
         if is_supported_mcp_d75_schema_target(identity.model, &firmware) {
             Ok(())
         } else {
-            Err(Error::McpUnsupportedSchemaTarget {
-                expected_model: MCP_D75_SCHEMA_MODEL,
-                expected_firmware: MCP_D75_SCHEMA_FIRMWARE,
-                accepted_firmware_identities: MCP_D75_SCHEMA_FIRMWARE_IDENTITIES,
-                actual_model: identity.model,
-                actual_firmware: firmware,
+            Err(Error::MemoryLayoutUnknown {
+                known: MCP_D75_SCHEMA_FIRMWARE_IDENTITIES,
+                firmware,
             })
         }
     }
@@ -379,6 +370,7 @@ mod tests {
     use crate::memory::schema::SchemaError;
     use crate::protocol::programming;
     use crate::radio::Radio;
+    use crate::radio::tests::assert_tells_recovery;
     use kenwood_schema::{DecodedFieldValue, FieldValue};
     use kenwood_transport::MockTransport;
 
@@ -462,7 +454,7 @@ mod tests {
         let page = bluetooth.descriptor.page()?;
         let snapshot = MenuFieldSnapshot::from_pages(vec![(page, [1; programming::PAGE_SIZE])])?;
         let mut radio = Radio::new(BluetoothMock(MockTransport::new()));
-        let direct = radio.apply_menu_patches_via_mcp(&patches).await;
+        let direct = radio.apply_menu_patches(&patches).await;
         let guarded = radio
             .compare_exchange_menu_patches(&patches, &snapshot)
             .await;
@@ -546,19 +538,20 @@ mod tests {
 
         let mut mock = MockTransport::new();
         identify(&mut mock, OTHER_AE);
+        mock.expect(b"ID\r", b"ID TH-D75\r");
         let mut other = Radio::new(mock);
         let result = other
             .compare_exchange_menu_patches(&patches, &snapshot)
             .await;
-        assert!(
-            matches!(
-                result,
-                Err(Error::RadioIdentityMismatch { ref expected, ref actual })
-                    if expected.serial_number().as_str() == "SYN00001"
-                        && actual.serial_number().as_str() == "SYN00002"
-            ),
-            "{result:?}"
+        let Err(error) = result else {
+            return Err(format!("the patches are for another radio: {result:?}").into());
+        };
+        assert_eq!(
+            error.to_string(),
+            "the snapshot is from the radio SYN00001, and the connected one is SYN00002"
         );
+        assert_tells_recovery(&error, &other);
+        let _info = other.identify().await?;
         other.transport.assert_complete();
         Ok(())
     }
@@ -735,8 +728,8 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(Error::McpUnsupportedSchemaTarget { ref actual_firmware, .. })
-                    if actual_firmware.as_str() == "1.04"
+                Err(Error::MemoryLayoutUnknown { ref firmware, .. })
+                    if firmware.as_str() == "1.04"
             ),
             "unqualified firmware must be refused before MCP entry: {result:?}"
         );

@@ -13,12 +13,16 @@ other menus and the memory layout are those of 1.03.
 | Commands that read | USB; Bluetooth on macOS and Linux |
 | Programming mode, single pages | USB; Bluetooth on macOS |
 | Programming mode, whole memory | USB |
+| Example `mcp_menu` with `--write` | USB |
 | `Radio::reconnect` with a check of the serial number | Bluetooth on Linux |
 | `Radio::direct_tune`, see below | USB; Bluetooth on Linux |
 | `Radio::direct_tune_223` | USB |
+| `Radio::set_operating_mode`, see below | USB |
+| Own callsigns for D-STAR, see below | USB |
+| `Radio::live_gps_fix` | USB |
 | KISS mode on and off with `TN`, see below | USB |
-| `DstarGateway::start_gateway_mode`, up to D-STAR mode without a transmission | Bluetooth on Linux |
-| `Radio::enter_if_tap`, `Radio::enter_reflector_terminal_mode`, `Radio::qualify_automation` | not recorded |
+| `DstarGateway::start`, up to D-STAR mode without a transmission | Bluetooth on Linux |
+| `Radio::enter_if_tap`, `Radio::enter_reflector_terminal_mode`, `Radio::open_automation_session` | not recorded |
 
 The Linux system was Fedora Asahi Remix 45.
 
@@ -45,16 +49,35 @@ step. The others ran with the single display.
 `0x639`, the mode in the record of 446 MHz, went from `0x40` to `0x00`. After
 the way back, both bands reported their old state, but the byte stayed `0x00`.
 
+## Modes
+
+These commands went over USB.
+
+- `MD` and `FO` have the same numbers for the modes: 2 is AM and 6 is NFM in
+  both.
+- `MD` with a mode was refused for the band that was not selected, and in DR
+  mode.
+
+## Own callsigns for D-STAR
+
+These commands went over USB.
+
+- `DC 1` to `DC 6` are the six own callsigns of Menu 610 with their memos. `DS`
+  names the one in use.
+- Reading a callsign with its memo, storing one and clearing one worked.
+
 ## KISS mode
 
-The bytes were sent by hand, without a packet in either direction. `C0`, `FF`,
-`11` and `14` are hexadecimal.
+The bytes were sent by hand. No packet went in either direction, and nothing was
+transmitted. `C0`, `FF`, `11` and `14` are hexadecimal.
 
 - Every second `C0` ends a frame for the radio, and it goes on counting when
-  KISS mode has ended. After `C0 11 14`, a part of a frame, `C0 FF C0` did not
-  end KISS mode within 3 seconds, and `C0 C0 FF C0` ended it at once. Once
-  `C0 FF C0 FF C0` had ended it, `C0 FF C0` did nothing in the next KISS mode,
-  and `C0 C0 FF C0` ended that one.
+  KISS mode has ended. So `C0 FF C0` ends KISS mode when the count is even, and
+  `C0 C0 FF C0` when it is odd.
+- After `C0 11 14`, a part of a frame, `C0 FF C0` did not end KISS mode within 3
+  seconds, and `C0 C0 FF C0` ended it at once. Once `C0 FF C0 FF C0` had ended
+  it, `C0 FF C0` did nothing in the next KISS mode, and `C0 C0 FF C0` ended that
+  one.
 - After `C0 FF C0` the radio answered a command within 4 ms.
 - Menu 983 selects the interface. While it named Bluetooth, the radio accepted
   `TN 2,1` over USB and went on taking commands there: `TN` returned `TN 2,1`,
@@ -66,11 +89,14 @@ The bytes were sent by hand, without a packet in either direction. `C0`, `FF`,
 - `TN` stores its band as Menu 506. After `TN 2,1` and `TN 0,1`, the menu named
   Band B. After programming mode had stored Band A there, `TN` returned
   `TN 0,0`.
+- There is no mode 3. With Band B selected and in FM, the radio accepted
+  `TN 0,1` over USB and refused `TN 3,1` with `N`.
 
 ## Never tested
 
 - A TH-D75E.
-- `Radio::enter_mmdvm`: whether `1.03.AZM` accepts the command `TN 3`.
+- A channel with a repeater offset and reverse on. The library takes it that the
+  radio exchanges the two frequencies, as the `[REV]` key does.
 - `Radio::enter_kiss` and the session that it returns: a packet in either
   direction, KISS mode over Bluetooth, and whether the radio still transmits
   packets that wait when KISS mode ends. Nor is it known whether it transmits

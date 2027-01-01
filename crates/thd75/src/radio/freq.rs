@@ -12,8 +12,7 @@
 //! [`Radio::get_frequency_full`] reads them, and
 //! [`crate::memory::channel_plan`] writes them to memory channels.
 
-use crate::error::{Error, ProtocolError};
-use crate::protocol::programming;
+use crate::error::Error;
 use crate::protocol::{Command, Response};
 use crate::types::{
     Band, CatChannelRecord, CurrentMemorySelector, FilterMode, FilterWidthIndex, FineStep,
@@ -22,7 +21,7 @@ use crate::types::{
 };
 use kenwood_transport::Transport;
 
-use super::Radio;
+use super::{Radio, other_reply};
 
 impl<T: Transport> Radio<T> {
     /// Returns the frequency of a band (`FQ`).
@@ -54,10 +53,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetFrequency { band }).await?;
         match response {
             Response::Frequency { frequency, .. } => Ok(frequency),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Frequency".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("FQ", &other)),
         }
     }
 
@@ -75,10 +71,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetFrequencyFull { band }).await?;
         match response {
             Response::FrequencyFull { channel, .. } => Ok(channel),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "FrequencyFull".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("FO", &other)),
         }
     }
 
@@ -111,18 +104,17 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetOperatingMode { band }).await?;
         match response {
             Response::OperatingMode { mode, .. } => Ok(mode),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "OperatingMode".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("MD", &other)),
         }
     }
 
     /// Sets the mode of a band (`MD`).
     ///
     /// The radio refuses a mode that the band does not have in its present state.
-    /// DR, for example, is selected in the digital menu of the radio. After a
-    /// refusal this method reads the mode, and succeeds if the band has it already.
+    /// DR, for example, is selected in the digital menu of the radio. A TH-D75A
+    /// with firmware `1.03.AZM` over USB also refused every mode for the band that
+    /// was not selected, and in DR mode. After a refusal this method reads the
+    /// mode, and succeeds if the band has it already.
     ///
     /// This also changes settings that the radio keeps, even if the band has the
     /// mode already. On a TH-D75A with firmware `1.03.AZM` over USB, Band B stored
@@ -165,10 +157,7 @@ impl<T: Transport> Radio<T> {
         };
         match response {
             Response::OperatingMode { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "OperatingMode".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("MD", &other)),
         }
     }
 
@@ -182,10 +171,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetPowerLevel { band }).await?;
         match response {
             Response::PowerLevel { level, .. } => Ok(level),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "PowerLevel".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("PC", &other)),
         }
     }
 
@@ -199,10 +185,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetPowerLevel { band, level }).await?;
         match response {
             Response::PowerLevel { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "PowerLevel".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("PC", &other)),
         }
     }
 
@@ -235,10 +218,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetSquelch { band }).await?;
         match response {
             Response::Squelch { level, .. } => Ok(level),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Squelch".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("SQ", &other)),
         }
     }
 
@@ -270,10 +250,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetSquelch { band, level }).await?;
         match response {
             Response::Squelch { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Squelch".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("SQ", &other)),
         }
     }
 
@@ -291,10 +268,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetSmeter { band }).await?;
         match response {
             Response::Smeter { level, .. } => Ok(level),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Smeter".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("SM", &other)),
         }
     }
 
@@ -312,10 +286,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetBusy { band }).await?;
         match response {
             Response::Busy { busy, .. } => Ok(busy),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Busy".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("BY", &other)),
         }
     }
 
@@ -334,10 +305,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::Transmit).await?;
         match response {
             Response::TransmitAck => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Transmit".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("TX", &other)),
         }
     }
 
@@ -352,10 +320,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::Receive).await?;
         match response {
             Response::ReceiveAck => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Receive".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("RX", &other)),
         }
     }
 
@@ -386,10 +351,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetFirmwareVersion).await?;
         match response {
             Response::FirmwareVersion { version } => Ok(version),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "FirmwareVersion".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("FV", &other)),
         }
     }
 
@@ -403,10 +365,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetPowerStatus).await?;
         match response {
             Response::PowerStatus { on } => Ok(on),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "PowerStatus".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("PS", &other)),
         }
     }
 
@@ -438,10 +397,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetBand).await?;
         match response {
             Response::Band { band } => Ok(band),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "BandResponse".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("BC", &other)),
         }
     }
 
@@ -473,10 +429,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetBand { band }).await?;
         match response {
             Response::Band { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "BandResponse".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("BC", &other)),
         }
     }
 
@@ -491,10 +444,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetTuningMode { band }).await?;
         match response {
             Response::TuningMode { mode, .. } => Ok(mode),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "TuningMode".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("VM", &other)),
         }
     }
 
@@ -509,10 +459,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetTuningMode { band, mode }).await?;
         match response {
             Response::TuningMode { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "TuningMode".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("VM", &other)),
         }
     }
 
@@ -531,10 +478,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetCurrentChannel { band }).await?;
         match response {
             Response::CurrentChannel { selector } => Ok(selector),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "CurrentChannel".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("MR", &other)),
         }
     }
 
@@ -577,10 +521,7 @@ impl<T: Transport> Radio<T> {
                 band: response_band,
                 selector: response_selector,
             } if response_band == band && response_selector == selector => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: format!("MemoryRecallAck {{ band: {band:?}, selector: {selector} }}"),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("MR", &other)),
         }
     }
 
@@ -599,12 +540,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::FrequencyUp).await?;
         match response {
             Response::FrequencyUpAck => {}
-            other => {
-                return Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                    expected: "FrequencyUpAck".into(),
-                    actual: format!("{other:?}").into_bytes(),
-                }));
-            }
+            other => return Err(other_reply("UP", &other)),
         }
         self.get_frequency(band).await
     }
@@ -622,10 +558,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::FrequencyUp).await?;
         match response {
             Response::FrequencyUpAck => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "FrequencyUpAck".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("UP", &other)),
         }
     }
 
@@ -644,12 +577,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::FrequencyDown).await?;
         match response {
             Response::FrequencyDownAck => {}
-            other => {
-                return Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                    expected: "FrequencyDownAck".into(),
-                    actual: format!("{other:?}").into_bytes(),
-                }));
-            }
+            other => return Err(other_reply("DW", &other)),
         }
         self.get_frequency(band).await
     }
@@ -668,14 +596,15 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::FrequencyDown).await?;
         match response {
             Response::FrequencyDownAck => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "FrequencyDownAck".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("DW", &other)),
         }
     }
 
     /// Returns whether the FM broadcast radio is on (`FR`).
+    ///
+    /// The radio refuses to switch it with this command. Write the setting
+    /// `radio.FmRadioMode` (Menu 700) with
+    /// [`apply_menu_patches`](Self::apply_menu_patches) instead.
     ///
     /// # Errors
     ///
@@ -685,39 +614,8 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetFmRadio).await?;
         match response {
             Response::FmRadio { enabled } => Ok(enabled),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "FmRadio".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("FR", &other)),
         }
-    }
-
-    /// Switches the FM broadcast radio on or off (Menu 700).
-    ///
-    /// Writes the setting in [programming
-    /// mode](super::programming#programming-mode), because the radio refuses it as
-    /// a CAT command: the radio restarts its USB connection, and CAT works again
-    /// when this returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](super::programming#errors-of-a-session).
-    pub async fn set_fm_radio_via_mcp(&mut self, enabled: bool) -> Result<(), Error> {
-        use super::mcp_offsets;
-
-        tracing::info!(
-            enabled,
-            offset = mcp_offsets::FM_RADIO_MODE,
-            "setting FM Radio mode via MCP"
-        );
-        self.modify_memory_page(
-            programming::WritableMcpPage::new(mcp_offsets::page(mcp_offsets::FM_RADIO_MODE))?,
-            |data| {
-                data[const { mcp_offsets::byte_index(mcp_offsets::FM_RADIO_MODE) }] =
-                    u8::from(enabled);
-            },
-        )
-        .await
     }
 
     /// Returns the step of fine tuning (`FS`).
@@ -730,10 +628,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetFineStep).await?;
         match response {
             Response::FineStep { step } => Ok(step),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "FineStep".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("FS", &other)),
         }
     }
 
@@ -747,10 +642,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetFineTune).await?;
         match response {
             Response::FineTune { enabled } => Ok(enabled),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "FineTune".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("FT", &other)),
         }
     }
 
@@ -766,10 +658,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetFineTune { enabled }).await?;
         match response {
             Response::FineTune { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "FineTune".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("FT", &other)),
         }
     }
 
@@ -783,10 +672,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetFilterWidth { mode }).await?;
         match response {
             Response::FilterWidth { width } => Ok(width),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "FilterWidth".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("SH", &other)),
         }
     }
 
@@ -801,10 +687,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetFilterWidth { width }).await?;
         match response {
             Response::FilterWidth { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "FilterWidth".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("SH", &other)),
         }
     }
 }

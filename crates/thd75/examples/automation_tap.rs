@@ -16,6 +16,7 @@
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -100,7 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut radio = Radio::new(transport);
     let qualification_started = Instant::now();
     let (before, key_metadata, after, key_elapsed) = {
-        let mut session = radio.qualify_automation().await?;
+        let mut session = radio.open_automation_session().await?;
         println!(
             "qualification_ms={:.3}",
             qualification_started.elapsed().as_secs_f64() * 1_000.0

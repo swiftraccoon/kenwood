@@ -1,7 +1,7 @@
 //! Regression tests from hardware validation.
 //!
-//! These test real response formats observed from TH-D75 firmware 1.02 and 1.03.
-//! Each test targets a specific bug discovered during hardware testing.
+//! These test real response formats observed from TH-D75 firmware 1.02 and
+//! 1.03. Each test targets a specific bug discovered during hardware testing.
 
 use kenwood_thd75::error::Error;
 use kenwood_thd75::protocol::{self, Response};
@@ -14,6 +14,7 @@ use kenwood_thd75::types::*;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;

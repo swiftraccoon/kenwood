@@ -7,8 +7,9 @@
 //! 1. Pair the radio via Menu 934 and run this program.
 //! 2. When prompted, power-cycle the radio (or walk it out of range
 //!    and back) to drop the RFCOMM channel.
-//! 3. The probe drives `RadioLinkRecovery::recover` and prints every `LinkEvent`.
-//!    Success is a `Restored` event followed by a working `FV` query.
+//! 3. The probe drives `RadioLinkRecovery::recover` and prints every
+//!    `LinkEvent`. Success is a `Restored` event followed by a working `FV`
+//!    query.
 
 use kenwood_thd75::radio::Radio;
 use kenwood_thd75::session::{RadioLinkRecovery, ReconnectAttemptLimit, ReconnectPolicy};

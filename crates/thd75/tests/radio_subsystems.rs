@@ -11,6 +11,7 @@ use kenwood_transport::MockTransport;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -31,7 +32,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 #[tokio::test]
 async fn get_aprs_callsign() -> TestResult {
     let mut mock = MockTransport::new();
-    mock.expect(b"CS\r", b"CS KQ4NIT-7\r");
+    mock.expect(b"CS\r", b"CS W1AW-7\r");
     let mut radio = Radio::new(mock);
     assert_eq!(
         radio
@@ -39,7 +40,7 @@ async fn get_aprs_callsign() -> TestResult {
             .await?
             .ok_or("radio returned an empty APRS callsign slot")?
             .to_string(),
-        "KQ4NIT-7"
+        "W1AW-7"
     );
     Ok(())
 }
@@ -47,9 +48,9 @@ async fn get_aprs_callsign() -> TestResult {
 #[tokio::test]
 async fn set_aprs_callsign() -> TestResult {
     let mut mock = MockTransport::new();
-    mock.expect(b"CS KQ4NIT-7\r", b"CS KQ4NIT-7\r");
+    mock.expect(b"CS W1AW-7\r", b"CS W1AW-7\r");
     let mut radio = Radio::new(mock);
-    let callsign = kenwood_thd75::types::AprsCallsign::new("KQ4NIT-7")?;
+    let callsign = kenwood_thd75::types::AprsCallsign::new("W1AW-7")?;
     radio.set_aprs_callsign(callsign).await?;
     Ok(())
 }

@@ -1,14 +1,15 @@
 //! The mode of the TNC, the built-in packet radio modem.
 //!
-//! With `TN` the radio can also start the KISS and the MMDVM protocol. Then it
-//! no longer answers CAT commands, so these modes have their own session types.
+//! With `TN` the radio can also start KISS mode. Then it no longer answers CAT
+//! commands, so this mode has a session type of its own,
+//! [`KissSession`](super::kiss::KissSession).
 
-use crate::error::{Error, ProtocolError};
+use crate::error::Error;
 use crate::protocol::{Command, Response};
 use crate::types::{TncControlMode, TncDataBand, TncState};
 use kenwood_transport::Transport;
 
-use super::Radio;
+use super::{Radio, other_reply};
 
 impl<T: Transport> Radio<T> {
     /// Returns the mode of the TNC and its data band (`TN`).
@@ -21,10 +22,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetTncMode).await?;
         match response {
             Response::TncMode { mode, data_band } => Ok(TncState { mode, data_band }),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "TncMode".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("TN", &other)),
         }
     }
 
@@ -52,10 +50,7 @@ impl<T: Transport> Radio<T> {
                 mode: actual_mode,
                 data_band: actual_data_band,
             } if actual_mode == mode && actual_data_band == data_band => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: format!("TncMode {{ mode: {mode:?}, data_band: {data_band:?} }}"),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("TN", &other)),
         }
     }
 }

@@ -135,16 +135,16 @@ pub fn unique_physical_text_locus<'a>(
 #[non_exhaustive]
 pub enum BoundsError {
     /// A number is NaN or infinite.
-    #[error("normalized bounds contain a non-finite component")]
+    #[error("the rectangle has an edge that is infinite or no number")]
     NonFinite,
     /// The left or the top edge is outside the screen.
-    #[error("normalized bounds origin is outside the screen")]
+    #[error("the rectangle begins outside the screen")]
     OriginOutsideScreen,
     /// The width or the height is not above 0.
-    #[error("normalized bounds must have positive width and height")]
+    #[error("the width or the height of the rectangle is not above 0")]
     Empty,
     /// The right or the bottom edge is outside the screen.
-    #[error("normalized bounds extend outside the screen")]
+    #[error("the rectangle ends outside the screen")]
     ExtendsOutsideScreen,
 }
 
@@ -206,10 +206,10 @@ impl TextObservation {
 #[non_exhaustive]
 pub enum ObservationError {
     /// The text is empty or has only spaces.
-    #[error("recognized text is blank")]
+    #[error("the text is blank")]
     BlankText,
     /// The confidence is not within 0 to 1.
-    #[error("recognition confidence {confidence} is outside 0.0..=1.0")]
+    #[error("the confidence {confidence} is not within 0 to 1")]
     InvalidConfidence {
         /// The confidence.
         confidence: f32,
@@ -221,7 +221,7 @@ pub enum ObservationError {
 #[non_exhaustive]
 pub enum VisionOcrError {
     /// The picture does not have the size of the screen.
-    #[error("RGB888 screen is {actual} bytes, expected exactly {expected}")]
+    #[error("a picture of the screen has {expected} bytes for macOS, not {actual}")]
     InvalidRgbLength {
         /// Its number of bytes.
         actual: usize,
@@ -229,7 +229,7 @@ pub enum VisionOcrError {
         expected: usize,
     },
     /// macOS refused the picture or failed to read it.
-    #[error("native Vision OCR failed with status {status}: {message}")]
+    #[error("macOS could not read the text on the screen (status {status}): {message}")]
     NativeFailure {
         /// Which step failed.
         status: i32,
@@ -237,28 +237,28 @@ pub enum VisionOcrError {
         message: String,
     },
     /// A text is not valid UTF-8.
-    #[error("Vision returned text that is not valid UTF-8")]
+    #[error("macOS returned a text that is not valid UTF-8")]
     InvalidUtf8,
     /// A text is blank, or its confidence or its place is impossible.
-    #[error("Vision returned an invalid observation: {reason}")]
+    #[error("macOS returned a text that is not possible: {reason}")]
     InvalidObservation {
         /// What is wrong with it.
         reason: String,
     },
     /// There are too many texts.
-    #[error("Vision returned more than the {limit} observation safety limit")]
+    #[error("macOS returned more than {limit} texts for one screen")]
     TooManyObservations {
         /// The limit.
         limit: usize,
     },
     /// A text is too long.
-    #[error("Vision returned a text candidate longer than the {limit}-byte safety limit")]
+    #[error("macOS returned a text of more than {limit} bytes")]
     TextTooLong {
         /// The limit in bytes.
         limit: usize,
     },
     /// The code of this library that takes a text from macOS panicked.
-    #[error("a panic was contained while processing a Vision observation")]
+    #[error("the library panicked while it took a text from macOS")]
     CallbackPanicked,
 }
 
@@ -267,10 +267,10 @@ pub enum VisionOcrError {
 #[non_exhaustive]
 pub enum TextMatchError {
     /// The expected text is empty or has only spaces.
-    #[error("expected text must not be blank")]
+    #[error("the text to look for is blank")]
     BlankExpectedText,
     /// A limit is not within 0 to 1.
-    #[error("{name} threshold {value} is outside 0.0..=1.0")]
+    #[error("the {name} {value} is not within 0 to 1")]
     InvalidThreshold {
         /// Which limit.
         name: &'static str,
@@ -278,13 +278,13 @@ pub enum TextMatchError {
         value: f32,
     },
     /// No text fits.
-    #[error("expected text {expected:?} was not found at the required confidence and ROI")]
+    #[error("the screen does not show {expected:?} at the expected place, or not clearly enough")]
     Missing {
         /// The expected text.
         expected: String,
     },
     /// More than one text fits.
-    #[error("expected text {expected:?} matched {matches} observations; exactly one is required")]
+    #[error("the screen shows {expected:?} {matches} times instead of once")]
     Ambiguous {
         /// The expected text.
         expected: String,
@@ -317,7 +317,7 @@ pub fn require_unique_text<'observation>(
         return Err(TextMatchError::BlankExpectedText);
     }
     validate_threshold("minimum confidence", min_confidence)?;
-    validate_threshold("minimum ROI coverage", min_roi_coverage)?;
+    validate_threshold("minimum part of the text in the area", min_roi_coverage)?;
 
     let mut matched = None;
     let mut match_count = 0_usize;
@@ -576,7 +576,7 @@ mod macos {
         let message_bytes = error_buffer.get(..message_end).unwrap_or_default();
         let message = String::from_utf8_lossy(message_bytes).into_owned();
         let message = if message.is_empty() {
-            "native bridge returned no diagnostic".to_owned()
+            "macOS gave no reason".to_owned()
         } else {
             message
         };
@@ -637,7 +637,7 @@ mod macos {
         }
         if utf8.is_null() || utf8_len == 0 {
             return Err(VisionOcrError::InvalidObservation {
-                reason: "native text pointer was null or empty".to_owned(),
+                reason: "the text is empty".to_owned(),
             });
         }
 
@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(
             require_unique_text(&[], "USB", 0.0, NormalizedBounds::FULL_SCREEN, 1.1,),
             Err(TextMatchError::InvalidThreshold {
-                name: "minimum ROI coverage",
+                name: "minimum part of the text in the area",
                 value: 1.1,
             })
         );

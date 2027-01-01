@@ -16,6 +16,7 @@ use kenwood_transport::{MockTransport, Transport, TransportError};
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -253,8 +254,8 @@ async fn mcp_exit_reconnects_and_cat_works() -> TestResult {
     mock.expect(b"FV\r", b"FV 1.03.000\r");
 
     let mut radio = Radio::new(mock);
-    let data = radio.read_page(McpPage::new(page)?).await?;
-    assert_eq!(*data.first().ok_or("data[0] missing")?, 0x5A);
+    let data = radio.read_memory_page(McpPage::new(page)?).await?;
+    assert_eq!(data, [0x5A; 256]);
     assert_eq!(*radio.link_state().borrow(), LinkState::Up);
     let fw = radio.get_firmware_version().await?;
     assert_eq!(fw.as_str(), "1.03.000", "unexpected firmware: {fw}");

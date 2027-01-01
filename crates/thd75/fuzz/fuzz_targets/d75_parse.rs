@@ -1,5 +1,6 @@
 #![no_main]
-//! Checks exact file and channel-name round trips for all three `.d75` header variants.
+//! Checks exact file and channel-name round trips for all three `.d75` header
+//! variants.
 
 use kenwood_thd75::RadioConfig;
 use kenwood_thd75::file::{ConfigFileModel, HEADER_SIZE, MODEL_IDENTIFIER_SIZE};
@@ -24,7 +25,8 @@ fuzz_target!(|data: &[u8]| {
         unreachable!("the slot is within the regular channel table")
     };
 
-    // Expand compact inputs so the parser reaches the complete image and all 1,000 slots.
+    // Expand compact inputs so the parser reaches the complete image and all 1,000
+    // slots.
     let mut file = vec![0_u8; HEADER_SIZE + TOTAL_SIZE];
     let (header, image) = file.split_at_mut(HEADER_SIZE);
     let (identifier, metadata) = header.split_at_mut(MODEL_IDENTIFIER_SIZE);

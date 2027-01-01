@@ -1,74 +1,13 @@
-//! Tuning step, scan resume, and the antenna for MW and SW.
+//! Tuning step, and the antenna for MW and SW.
 
-use crate::error::{Error, ProtocolError};
-use crate::protocol::programming;
+use crate::error::Error;
 use crate::protocol::{Command, Response};
-use crate::types::{AntennaInput, Band, ScanResumeMethod, StepSize};
+use crate::types::{AntennaInput, Band, StepSize};
 use kenwood_transport::Transport;
 
-use super::Radio;
+use super::{Radio, other_reply};
 
 impl<T: Transport> Radio<T> {
-    /// Sets when a scan of analog channels goes on after a signal (Menu 130).
-    ///
-    /// Writes the setting in [programming
-    /// mode](super::programming#programming-mode): the radio restarts its USB
-    /// connection, and CAT works again when this returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](super::programming#errors-of-a-session).
-    pub async fn set_analog_scan_resume_via_mcp(
-        &mut self,
-        method: ScanResumeMethod,
-    ) -> Result<(), Error> {
-        use super::mcp_offsets;
-
-        tracing::info!(
-            ?method,
-            offset = mcp_offsets::SCAN_RESUME_ANALOG,
-            "setting analog scan resume via MCP"
-        );
-        self.modify_memory_page(
-            programming::WritableMcpPage::new(mcp_offsets::page(mcp_offsets::SCAN_RESUME_ANALOG))?,
-            |data| {
-                data[const { mcp_offsets::byte_index(mcp_offsets::SCAN_RESUME_ANALOG) }] =
-                    method.as_raw();
-            },
-        )
-        .await
-    }
-
-    /// Sets when a scan of DV and DR channels goes on after a signal (Menu 131).
-    ///
-    /// Writes the setting in [programming
-    /// mode](super::programming#programming-mode): the radio restarts its USB
-    /// connection, and CAT works again when this returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [errors of a session](super::programming#errors-of-a-session).
-    pub async fn set_digital_scan_resume_via_mcp(
-        &mut self,
-        method: ScanResumeMethod,
-    ) -> Result<(), Error> {
-        use super::mcp_offsets;
-
-        tracing::info!(
-            ?method,
-            offset = mcp_offsets::SCAN_RESUME_DIGITAL,
-            "setting digital scan resume via MCP"
-        );
-        self.modify_memory_page(
-            programming::WritableMcpPage::new(mcp_offsets::page(mcp_offsets::SCAN_RESUME_DIGITAL))?,
-            |data| {
-                data[const { mcp_offsets::byte_index(mcp_offsets::SCAN_RESUME_DIGITAL) }] =
-                    method.as_raw();
-            },
-        )
-        .await
-    }
-
     /// Returns the tuning step of a band (`SF`).
     ///
     /// # Errors
@@ -82,10 +21,7 @@ impl<T: Transport> Radio<T> {
                 band: response_band,
                 step,
             } if response_band == band => Ok(step),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: format!("StepSize {{ band: {band:?} }}"),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("SF", &other)),
         }
     }
 
@@ -103,10 +39,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetStepSize { band, step }).await?;
         match response {
             Response::StepSize { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "StepSize".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("SF", &other)),
         }
     }
 
@@ -120,10 +53,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetAntennaInput).await?;
         match response {
             Response::AntennaInput { input } => Ok(input),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "AntennaInput".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("BS", &other)),
         }
     }
 
@@ -137,10 +67,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetAntennaInput { input }).await?;
         match response {
             Response::AntennaInput { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "AntennaInput".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("BS", &other)),
         }
     }
 }

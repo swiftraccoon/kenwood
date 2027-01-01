@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use crate::protocol::programming::{McpPage, WritableMcpPage};
+use crate::radio::programming::changed_pages;
 
 use kenwood_transport::TransportError;
 use kiss_link::KissLinkError;
@@ -28,19 +29,19 @@ use thiserror::Error;
 #[non_exhaustive]
 pub enum McpTransfer {
     /// Sending `0M PROGRAM`.
-    #[error("sending the MCP entry command")]
+    #[error("asking for programming mode")]
     EntryWrite,
     /// Waiting for the reply `0M\r`.
-    #[error("waiting for the MCP entry reply ({received}/3 bytes received)")]
+    #[error("waiting for programming mode ({received} of 3 bytes came)")]
     EntryReply {
         /// How many of its 3 bytes arrived.
         received: usize,
     },
     /// Requesting a page.
-    #[error("requesting MCP page 0x{0:04X}")]
+    #[error("requesting memory page 0x{0:04X}")]
     ReadRequest(McpPage),
     /// Receiving a page.
-    #[error("receiving MCP page 0x{page:04X} ({received}/261 bytes received)")]
+    #[error("receiving memory page 0x{page:04X} ({received} of 261 bytes came)")]
     PageReply {
         /// The page that was requested.
         page: McpPage,
@@ -48,22 +49,22 @@ pub enum McpTransfer {
         received: usize,
     },
     /// Confirming a page that was read.
-    #[error("acknowledging MCP page 0x{0:04X}")]
+    #[error("confirming that memory page 0x{0:04X} was read")]
     ReadAckWrite(McpPage),
     /// Waiting for the reply to that confirmation.
-    #[error("waiting for the read ACK for MCP page 0x{0:04X}")]
+    #[error("waiting for the radio to end the read of memory page 0x{0:04X}")]
     ReadAckReply(McpPage),
     /// Sending a page to write.
-    #[error("writing MCP page 0x{0:04X}")]
+    #[error("sending memory page 0x{0:04X}")]
     PageWrite(WritableMcpPage),
     /// Waiting for the confirmation of a written page.
-    #[error("waiting for the write ACK for MCP page 0x{0:04X}")]
+    #[error("waiting for the radio to confirm the write of memory page 0x{0:04X}")]
     WriteAckReply(WritableMcpPage),
     /// Sending the `E` that ends the session.
-    #[error("sending the MCP exit command")]
+    #[error("asking the radio to leave programming mode")]
     ExitWrite,
     /// Waiting for the reply to the `E`.
-    #[error("waiting for the MCP exit ACK")]
+    #[error("waiting for the radio to leave programming mode")]
     ExitReply,
 }
 
@@ -71,52 +72,36 @@ pub enum McpTransfer {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// There is no known CAT command that makes the radio a D-STAR modem for one
-    /// session. Use `DstarGateway::start_gateway_mode` with a radio in Reflector
-    /// Terminal mode.
-    #[cfg(feature = "dstar")]
-    #[error("transient Terminal entry is unavailable, use an active D-STAR gateway connection")]
-    TransientMmdvmUnsupported,
     /// The D-STAR modem failed.
     #[cfg(feature = "dstar")]
     #[error(transparent)]
     Dstar(#[from] ::mmdvm::dstar::DstarError),
-    /// The task of the modem has failed. The connection is lost.
+    /// The task that uses the connection to the D-STAR modem has failed. The
+    /// connection is lost.
     #[cfg(feature = "dstar")]
     #[error(transparent)]
     MmdvmShutdown(#[from] ::mmdvm::ShutdownFailure),
-    /// The modem ended, but the radio could not be taken back.
+    /// The D-STAR modem was stopped, and then its connection failed. It is lost.
     #[cfg(feature = "dstar")]
-    #[error("recovering the radio after MMDVM shutdown failed: {error}")]
+    #[error("the connection failed after the D-STAR modem was stopped: {error}")]
     MmdvmRecovery {
         /// What was left in the modem.
         summary: ::mmdvm::ShutdownSummary,
         /// The reason.
         #[source]
-        error: Box<Self>,
+        error: TransportError,
     },
-    /// A D-STAR gateway did not start.
+    /// The D-STAR modem did not start.
     #[cfg(feature = "dstar")]
-    #[error("D-STAR startup failed: {initialization}; cleanup failure: {cleanup:?}")]
+    #[error("the D-STAR modem did not start: {reason}{}", and_the_connection(cleanup.as_deref()))]
     DstarStartup {
         /// The reason.
         #[source]
-        initialization: Box<Self>,
-        /// Why the radio could not be taken back, if that failed too.
+        reason: ::mmdvm::dstar::DstarError,
+        /// Why the connection is lost too, if it is.
         cleanup: Option<Box<Self>>,
-        /// What was left in the modem, if it ended.
+        /// What was left in the modem, if the connection is not lost.
         shutdown: Option<::mmdvm::ShutdownSummary>,
-    },
-    /// The connection failed during an MMDVM session, and could not be opened
-    /// again.
-    #[cfg(feature = "dstar")]
-    #[error("MMDVM pump failed ({pump}); reopening the transport failed ({reopen})")]
-    MmdvmPumpRecovery {
-        /// The failure during the session.
-        pump: std::io::Error,
-        /// Why the connection could not be opened again.
-        #[source]
-        reopen: TransportError,
     },
     /// The connection could not be opened, or it failed.
     #[error(transparent)]
@@ -139,7 +124,7 @@ pub enum Error {
     Verify(#[from] crate::verify::VerifyError),
 
     /// The radio does not know the command or its value (`?`).
-    #[error("radio rejected the {mnemonic} command (`?` response)")]
+    #[error("the radio does not know the command {mnemonic} or its value")]
     CommandRejected {
         /// The command, such as `FQ`.
         mnemonic: String,
@@ -154,7 +139,7 @@ pub enum Error {
     },
 
     /// The radio does not do this in its present mode (`N`).
-    #[error("{mnemonic} command not available in current radio mode")]
+    #[error("the radio refuses the command {mnemonic} in its present mode")]
     NotAvailableInCurrentMode {
         /// The command, such as `UP`.
         mnemonic: String,
@@ -189,7 +174,8 @@ pub enum Error {
 
     /// Menu 983 selects another interface for KISS. Nothing was written.
     #[error(
-        "Menu 983 routes KISS to raw interface {actual}, not the requested {expected} interface; no setting was changed"
+        "Menu 983 selects the interface {actual} for KISS (0 is USB, 1 is Bluetooth), not \
+         {expected}; nothing was changed"
     )]
     KissInterfaceMismatch {
         /// The interface that was asked for.
@@ -199,7 +185,10 @@ pub enum Error {
     },
 
     /// Menu 506 names neither Band A nor Band B. Nothing was written.
-    #[error("Menu 506 has invalid raw TNC data band {actual}; no setting was changed")]
+    #[error(
+        "Menu 506 has the data band {actual}, which is neither Band A (0) nor Band B (1); nothing \
+         was changed"
+    )]
     InvalidTncDataBand {
         /// The stored value of Menu 506.
         actual: u8,
@@ -208,8 +197,8 @@ pub enum Error {
     /// The radio refused a mode, and reading the mode afterwards failed. The mode
     /// is unknown.
     #[error(
-        "operating-mode write for band {band} requested {requested} and returned {rejection}; \
-         immediate readback also failed: {readback}"
+        "band {band} refused the mode {requested} ({rejection}), and its present mode cannot be \
+         read: {readback}"
     )]
     OperatingModeWriteUnconfirmed {
         /// The band.
@@ -225,11 +214,11 @@ pub enum Error {
 
     /// This would switch Bluetooth off, which the connection uses. Nothing was
     /// sent.
-    #[error("use USB control to turn Bluetooth off")]
+    #[error("this connection uses Bluetooth; connect over USB to turn Bluetooth off")]
     BluetoothControlActive,
 
     /// The firmware uses this command for something else. The command was not sent.
-    #[error("CAT command {command} is unavailable on firmware {firmware}")]
+    #[error("the firmware {firmware} uses the command {command} for something else")]
     CommandUnavailableOnFirmware {
         /// The command, `GM` or `GW`.
         command: &'static str,
@@ -238,7 +227,7 @@ pub enum Error {
     },
 
     /// The radio did not answer, or did not take the data, within this time.
-    #[error("command timed out after {0:?}")]
+    #[error("the radio did not answer within {0:?}")]
     Timeout(Duration),
 
     /// A step of a programming session took too long.
@@ -250,20 +239,34 @@ pub enum Error {
         timeout: Duration,
     },
 
-    /// An earlier command has no complete reply, or the radio speaks another
-    /// protocol.
+    /// An earlier command has no complete reply, or the radio restarts or speaks
+    /// another protocol.
     ///
-    /// Nothing was sent, because the late reply could be taken for the reply to
-    /// this command. Call [`Radio::recover_cat`](crate::Radio::recover_cat).
+    /// Nothing was sent: a late reply could be taken for the reply to this command.
+    /// Call [`Radio::recover_cat`](crate::Radio::recover_cat).
     #[error(
-        "the CAT stream has an unresolved in-flight exchange or binary-mode transition; \
-         call Radio::recover_cat before sending another command"
+        "CAT commands are blocked until the connection is recovered: an earlier command has no \
+         complete reply, or the radio restarts or speaks another protocol"
     )]
     CatRecoveryRequired,
 
+    /// Another model answered (`ID`), such as a TM-D750. This library works with
+    /// the TH-D75 only.
+    ///
+    /// CAT commands stay blocked until a TH-D75 answers.
+    #[error("the radio is a {model}, not a TH-D75")]
+    OtherModel {
+        /// The name of the model.
+        model: String,
+    },
+
     /// Another radio answered than before (`AE`). CAT commands stay blocked until
     /// the first radio answers again.
-    #[error("radio identity changed: expected {expected:?}, observed {actual:?}")]
+    #[error(
+        "another radio answered: {}, not {}",
+        actual.serial_number(),
+        expected.serial_number()
+    )]
     RadioIdentityMismatch {
         /// The first radio.
         expected: Box<crate::types::SerialInformation>,
@@ -271,35 +274,23 @@ pub enum Error {
         actual: Box<crate::types::SerialInformation>,
     },
 
-    /// The settings of the radio must be written again after a reconnect, but its
-    /// serial number was never read, so this could be another radio. Nothing was
-    /// written. Call
-    /// [`Radio::get_serial_information`](crate::Radio::get_serial_information) once
-    /// after you connect.
-    #[error("cached streaming state cannot be restored without a previously observed AE identity")]
-    RecoveryIdentityRequired,
-
     /// The radio is not known to speak KISS or MMDVM on this connection. Switch the
     /// mode, or call [`Radio::probe_silent_link`](crate::Radio::probe_silent_link).
-    #[error(
-        "no complete binary-mode exchange has succeeded on this link; complete a mode transition \
-         or a binary link diagnosis first"
-    )]
-    BinaryModeNotProven,
-
-    /// No method of this library returns this.
-    #[error("radio not identified; call identify() first")]
-    NotIdentified,
+    #[error("the radio is not known to speak KISS or MMDVM on this connection")]
+    KissOrMmdvmUnconfirmed,
 
     /// The page holds the factory calibration, which this library never writes.
-    #[error("write to protected page 0x{page:04X} denied (factory calibration region)")]
+    #[error("memory page 0x{page:04X} holds the factory calibration and is never written")]
     McpWriteProtected {
         /// The page.
         page: McpPage,
     },
 
     /// The radio did not confirm that it wrote a page.
-    #[error("write to page 0x{page:04X} not acknowledged (expected ACK 0x06, got 0x{got:02X})")]
+    #[error(
+        "the radio did not confirm the write of memory page 0x{page:04X}: it answered 0x{got:02X} \
+         instead of 0x06"
+    )]
     McpWriteNotAcknowledged {
         /// The page.
         page: WritableMcpPage,
@@ -310,8 +301,8 @@ pub enum Error {
     /// A page has other bytes than those that were written, although the radio
     /// confirmed the write.
     #[error(
-        "MCP verify mismatch on page 0x{page:04X} at offset 0x{offset:02X}: \
-         wrote 0x{expected:02X}, read back 0x{actual:02X}"
+        "memory page 0x{page:04X} has 0x{actual:02X} at byte 0x{offset:02X}, although \
+         0x{expected:02X} was written"
     )]
     McpVerifyMismatch {
         /// The page.
@@ -324,17 +315,8 @@ pub enum Error {
         actual: u8,
     },
 
-    /// The memory image has the wrong length. Nothing was sent.
-    #[error("invalid memory image size: {actual} bytes (expected {expected})")]
-    McpInvalidImageSize {
-        /// Its length in bytes.
-        actual: usize,
-        /// The right length in bytes.
-        expected: usize,
-    },
-
     /// The radio sent another page than the requested one, twice.
-    #[error("MCP page mismatch: requested 0x{requested:04X}, radio answered 0x{answered:04X}")]
+    #[error("the radio sent memory page 0x{answered:04X} instead of 0x{requested:04X}")]
     McpPageMismatch {
         /// The page that was requested.
         requested: McpPage,
@@ -344,8 +326,8 @@ pub enum Error {
 
     /// The radio did not confirm the end of a page read.
     #[error(
-        "read of page 0x{page:04X} not acknowledged by radio \
-         (expected ACK 0x06, got 0x{got:02X})"
+        "the radio did not confirm the read of memory page 0x{page:04X}: it answered 0x{got:02X} \
+         instead of 0x06"
     )]
     McpPageReadNotAcknowledged {
         /// The page.
@@ -355,7 +337,7 @@ pub enum Error {
     },
 
     /// There is no such page. Nothing was sent.
-    #[error("MCP page 0x{page:04X} out of range (page count: {total_pages})")]
+    #[error("the memory has {total_pages} pages, and none with the number 0x{page:04X}")]
     McpPageOutOfRange {
         /// The page number.
         page: u16,
@@ -363,54 +345,70 @@ pub enum Error {
         total_pages: u16,
     },
 
-    /// The names and places of the menu settings do not fit this radio. Nothing was
-    /// written.
+    /// The library does not know where the radio stores its settings, because it
+    /// has another firmware. Nothing was written.
     #[error(
-        "MCP-D75 schema patches support only {expected_model} vendor firmware \
-         {expected_firmware} (accepted exact CAT FV identities: \
-         {accepted_firmware_identities:?}); connected target is model {actual_model} \
-         firmware {actual_firmware}"
+        "the addresses of the settings are known only for the firmware {}, and this radio has \
+         {firmware}; nothing was written",
+        known.join(" or ")
     )]
-    McpUnsupportedSchemaTarget {
-        /// The model that they fit.
-        expected_model: &'static str,
-        /// The firmware that they fit.
-        expected_firmware: &'static str,
-        /// The versions (`FV`) under which this firmware reports itself.
-        accepted_firmware_identities: &'static [&'static str],
-        /// The model of this radio.
-        actual_model: crate::types::RadioModel,
-        /// The firmware version of this radio.
-        actual_firmware: crate::types::FirmwareIdentity,
+    MemoryLayoutUnknown {
+        /// The firmware versions (`FV`) whose addresses are known.
+        known: &'static [&'static str],
+        /// The version of this radio.
+        firmware: crate::types::FirmwareIdentity,
     },
 
-    /// The radio did not confirm the end of a programming session. It may still be
-    /// in programming mode.
-    #[error("MCP exit not acknowledged (expected ACK 0x06, got 0x{got:02X})")]
+    /// The radio answered `N` or `?` instead of entering programming mode, and
+    /// then nothing more for a second. Nothing was read or written, and CAT
+    /// commands work.
+    ///
+    /// No radio has been seen to do this. `?` means that it did not understand the
+    /// command, for example because the start of another one came before it.
+    #[error(
+        "the radio refused programming mode (it answered {answer}); nothing was read or written, \
+         and CAT commands still work"
+    )]
+    McpRefused {
+        /// What it answered: `N` or `?`.
+        answer: char,
+    },
+
+    /// The radio did not confirm the end of a programming session.
+    ///
+    /// It answers CAT commands again, unless an [`Error::NoCatAfterMcp`] comes with
+    /// this error.
+    #[error(
+        "the radio did not confirm the end of programming mode: it answered 0x{got:02X} instead \
+         of 0x06"
+    )]
     McpExitNotAcknowledged {
         /// The byte that came instead of `0x06`.
         got: u8,
     },
 
-    /// A programming session did not end with a radio that answers CAT commands.
+    /// The radio does not answer CAT commands after a programming session.
     ///
-    /// CAT commands stay blocked until
+    /// Look at its display. `PROG MCP` means that the end of the session did not
+    /// arrive, and no command ends it any more: switch the radio off and on. CAT
+    /// commands stay blocked until
     /// [`Radio::recover_cat`](crate::Radio::recover_cat) succeeds.
     #[error(
-        "MCP cleanup failed: {cleanup}; normal CAT restoration is unconfirmed; \
-         resolve the reported recovery failure before retrying"
+        "the radio does not answer CAT commands after programming mode: {cause}; if its display \
+         shows PROG MCP, switch the radio off and on, then connect again"
     )]
-    McpCleanupNotProved {
+    NoCatAfterMcp {
         /// The reason.
         #[source]
-        cleanup: Box<Self>,
+        cause: Box<Self>,
     },
 
     /// A programming session failed, and so did its end.
     ///
-    /// If `cleanup` is [`Error::McpCleanupNotProved`], CAT commands stay blocked
-    /// until [`Radio::recover_cat`](crate::Radio::recover_cat) succeeds.
-    #[error("MCP operation failed: {operation}; cleanup also failed: {cleanup}")]
+    /// If `cleanup` is [`Error::NoCatAfterMcp`] or
+    /// [`Error::McpStoppedMidExchange`], CAT commands are blocked, and these say
+    /// what to do.
+    #[error("{operation}; programming mode did not end properly either: {cleanup}")]
     McpOperationAndCleanupFailed {
         /// Why the session failed.
         operation: Box<Self>,
@@ -422,7 +420,8 @@ pub enum Error {
     /// The radio does not answer CAT commands, neither on the old connection nor on
     /// a new one. CAT commands stay blocked.
     #[error(
-        "CAT restoration failed in place: {in_place}; the reconnect attempt also failed: {reconnect}"
+        "the radio does not answer CAT commands ({in_place}), and not after a reconnect either: \
+         {reconnect}"
     )]
     CatRestorationFailed {
         /// What went wrong on the old connection.
@@ -432,18 +431,16 @@ pub enum Error {
         reconnect: Box<Self>,
     },
 
-    /// The `E` that ends a programming session may have been sent already. It is
-    /// not sent twice.
-    #[error("MCP exit was already attempted; refusing to send a second exit byte")]
-    McpExitAlreadySent,
+    /// [`McpStop::request`](crate::radio::programming::McpStop::request) was
+    /// called. The programming session did not begin, or it ended after a complete
+    /// page. CAT commands work.
+    #[error("programming mode was ended early")]
+    McpEndedEarly,
 
     /// A programming session was interrupted, for example because its future was
     /// dropped. The radio may still be in programming mode. Call
     /// [`Radio::recover_from_interrupted_mcp`](crate::Radio::recover_from_interrupted_mcp).
-    #[error(
-        "MCP session interrupted; radio may be in programming mode; call \
-         Radio::recover_from_interrupted_mcp first"
-    )]
+    #[error("programming mode was interrupted, and the radio may still be in it")]
     McpInterrupted,
 
     /// A programming session stopped in the middle of an exchange.
@@ -453,41 +450,52 @@ pub enum Error {
     /// connection, and make a new [`Radio`](crate::Radio): this one cannot be used
     /// again.
     #[error(
-        "MCP wire boundary is ambiguous; the connection was closed without sending an exit byte; \
-         fully power-cycle the radio, then open a new connection"
+        "programming mode stopped in the middle of an exchange, and the connection was closed; \
+         switch the radio off and on, then connect again"
     )]
-    McpWireBoundaryUnproved,
+    McpStoppedMidExchange,
 
-    /// The [`MemoryReader`](crate::radio::memory_read::MemoryReader) is no longer
-    /// valid, or it does not read the working memory.
-    #[error(
-        "GM memory reads require a live MemoryReader; call \
-         Radio::qualify_mem_read_for with the expected patched target first"
-    )]
-    MemoryReadNotQualified,
+    /// This needs a [`MemoryReader`](crate::radio::memory_read::MemoryReader) for
+    /// the working memory. Nothing was sent.
+    #[error("this needs a MemoryReader for the working memory of the radio")]
+    MemoryReaderRequired,
 
-    /// The [`AutomationSession`](crate::radio::automation::AutomationSession) is no
-    /// longer valid. Call [`Radio::recover_cat`](crate::Radio::recover_cat), and
-    /// open a new session.
+    /// The [`AutomationSession`](crate::radio::automation::AutomationSession) has
+    /// ended, because a command failed or KISS mode began. CAT commands stay
+    /// blocked until [`Radio::recover_cat`](crate::Radio::recover_cat) succeeds.
+    /// Then open a new session.
     #[error(
-        "radio automation requires a live qualified AutomationSession; \
-         reconnect and call Radio::qualify_automation"
+        "the session for the screen and the keys has ended, and CAT commands are blocked until the \
+         connection is recovered; then open a new session"
     )]
-    AutomationNotQualified,
+    AutomationSessionEnded,
 
-    /// A memory read, or the check who answers, was not completed. CAT commands
-    /// stay blocked until [`Radio::recover_cat`](crate::Radio::recover_cat)
-    /// succeeds.
+    /// The radio did something else than a command for its screen or its keys asked
+    /// for, or its report does not fit its answer.
+    ///
+    /// The [`AutomationSession`](crate::radio::automation::AutomationSession) has
+    /// ended, and CAT commands stay blocked until
+    /// [`Radio::recover_cat`](crate::Radio::recover_cat) succeeds.
+    #[error("{problem}; CAT commands are blocked until the connection is recovered")]
+    AutomationMismatch {
+        /// What does not fit.
+        problem: &'static str,
+        /// The bytes that came.
+        actual: Vec<u8>,
+    },
+
+    /// A memory read, a command for the screen or the keys, or the check who
+    /// answers was not completed. CAT commands stay blocked until
+    /// [`Radio::recover_cat`](crate::Radio::recover_cat) succeeds.
     #[error(
-        "the CAT stream is poisoned by an incomplete strict memory or recovery identity exchange; \
-         call Radio::recover_cat before sending any more commands"
+        "CAT commands are blocked until the connection is recovered: a memory read, a command for \
+         the screen or the keys, or the check who answers was not completed"
     )]
-    MemoryReadStreamPoisoned,
+    MemoryReadUnfinished,
 
     /// The memory that is read has no such bytes. Nothing was sent.
     #[error(
-        "GM read 0x{offset:06X}+{length} exceeds the qualified {target} window \
-         with exclusive bound 0x{bound:06X}"
+        "{length} bytes at 0x{offset:06X} do not fit in {target}, which ends before 0x{bound:06X}"
     )]
     MemoryReadOutOfRange {
         /// The memory, such as `low NOR V1.03`.
@@ -502,7 +510,7 @@ pub enum Error {
 
     /// The screen changed during every attempt to read it. Try again: the session
     /// goes on.
-    #[error("radio screen remained unstable across {attempts} bounded capture attempts")]
+    #[error("the screen changed during each of {attempts} attempts to read it")]
     AutomationScreenUnstable {
         /// The number of attempts.
         attempts: u8,
@@ -510,10 +518,7 @@ pub enum Error {
 
     /// The band shows a memory channel, the call channel or a repeater. A step
     /// would select the next one instead of changing the frequency.
-    #[error(
-        "stepped tuning requires band {band} in VFO tuning mode so the selected memory, call, \
-         or DR repeater channel is never changed; current tuning mode is {current:?}"
-    )]
+    #[error("band {band} must be in VFO mode for this, and it is in {current} mode")]
     VfoTuningRequired {
         /// The band.
         band: crate::types::Band,
@@ -522,19 +527,19 @@ pub enum Error {
     },
 
     /// The saved settings do not belong to an open session of this radio.
-    #[error("IF-tap snapshot does not match this radio's pending restoration")]
+    #[error("the saved settings do not belong to an open IF session of this radio")]
     IfTapSnapshotMismatch,
 
     /// The settings from before an earlier session are not set back yet. Call
     /// [`Radio::restore_if_tap`](crate::Radio::restore_if_tap) first.
-    #[error("restore the pending IF-tap settings before entering another session")]
+    #[error("the settings from before the last IF session are not set back yet")]
     IfTapRestorePending,
 
     /// The radio sends another signal over USB than the selected one. The IF and
     /// the detector signal need Band B and the display of a single band.
     #[error(
-        "USB audio output {requested:?} did not engage (read back {actual:?}); IF and Detect \
-         output require Single Band mode on Band B"
+        "the USB audio output is {actual}, not {requested}; IF and detector signal need Band B \
+         and the display of a single band"
     )]
     IfTapNotEngaged {
         /// The selected signal.
@@ -546,13 +551,16 @@ pub enum Error {
     /// Band B is in DV, and the way touches 223.000 to 223.060 MHz, where the radio
     /// can load a saved FM mode. Use
     /// [`Radio::direct_tune_223`](crate::Radio::direct_tune_223).
-    #[error("use the USB saved-mode check for Band B DV from 223.000 through 223.060 MHz")]
+    #[error(
+        "Band B in DV can load a saved FM mode from 223.000 to 223.060 MHz; tuning there needs a \
+         check of that mode"
+    )]
     RetuneNeedsModeCheck,
 
     /// The frequency cannot be reached with whole steps.
     #[error(
-        "retune target {target} is not a whole number of {step} steps from {current}; \
-         change the tuning step or pick an on-step target"
+        "{target} is not a whole number of steps of {step} away from {current}; change the step \
+         or the frequency"
     )]
     RetuneOffStep {
         /// Where the band is.
@@ -564,7 +572,10 @@ pub enum Error {
     },
 
     /// The frequency is too many steps away.
-    #[error("retune needs {steps_required} steps (maximum {maximum}); tune the radio closer first")]
+    #[error(
+        "the frequency is {steps_required} steps away, and the limit is {maximum}; tune the radio \
+         closer first"
+    )]
     RetuneSpanTooLarge {
         /// The steps that it would take.
         steps_required: u32,
@@ -599,7 +610,7 @@ pub enum Error {
     ///
     /// [`Self::mcp_write_progress`] finds the pages also if this error is inside
     /// another one.
-    #[error("MCP bulk write failed after {} possible writes ({} verified): {source}", progress.possibly_written_pages().len(), progress.verified_written_pages().len())]
+    #[error("{source}; {}", changed_pages(progress.possibly_written_pages(), progress.verified_written_pages()))]
     McpWriteProgress {
         /// The pages that may be written, and those that are.
         progress: crate::radio::programming::McpWriteProgress,
@@ -609,7 +620,7 @@ pub enum Error {
     },
 
     /// A page occurs twice.
-    #[error("duplicate MCP snapshot page 0x{page:04X}")]
+    #[error("memory page 0x{page:04X} occurs twice")]
     McpSnapshotDuplicatePage {
         /// The page.
         page: McpPage,
@@ -618,20 +629,33 @@ pub enum Error {
     /// A setting is to be written that was not read into the snapshot. Nothing was
     /// written.
     #[error(
-        "menu patch touches page 0x{page:04X}, which the supplied snapshot never read; \
-         re-read the snapshot with every patched field included"
+        "the snapshot has no memory page 0x{page:04X}, which holds a setting to write; read it \
+         again with all these settings"
     )]
     McpSnapshotPageMissing {
         /// Its page.
         page: WritableMcpPage,
     },
 
+    /// The snapshot was read from another radio than the connected one. Nothing was
+    /// written, and CAT commands work.
+    #[error(
+        "the snapshot is from the radio {}, and the connected one is {}",
+        expected.serial_number(),
+        actual.serial_number()
+    )]
+    McpSnapshotRadioMismatch {
+        /// The radio of the snapshot.
+        expected: Box<crate::types::SerialInformation>,
+        /// The connected radio.
+        actual: Box<crate::types::SerialInformation>,
+    },
+
     /// The menus for Reflector Terminal mode are set, but the radio did not speak
     /// MMDVM in time. Do not write them again: this only restarts the radio.
     #[error(
-        "the radio did not answer MMDVM probes within {window:?} after Menu 985 and Menu 650 \
-         were read-back verified for this connection; do not repeat the memory update, because \
-         another attempt only reboots the radio again"
+        "Menus 650 and 985 are set for Reflector Terminal mode, but the radio did not answer as a \
+         D-STAR modem within {window:?}; do not set them again, that only restarts the radio"
     )]
     TerminalModeNotEngaged {
         /// How long the library waited.
@@ -641,6 +665,9 @@ pub enum Error {
 
 impl Error {
     /// Returns `true` if the connection failed or a reply did not come.
+    ///
+    /// The reply to the end of a programming session does not count, because the
+    /// library opens the connection again after it.
     ///
     /// [`Radio::reconnect`](crate::radio::Radio::reconnect) opens the connection
     /// again. If a programming session was interrupted, use
@@ -661,32 +688,20 @@ impl Error {
     #[must_use]
     pub fn is_link_lost(&self) -> bool {
         match self {
-            Self::Transport(_) | Self::Timeout(_) | Self::McpTimeout { .. } => true,
-            #[cfg(feature = "dstar")]
-            Self::MmdvmShutdown(_) | Self::MmdvmPumpRecovery { .. } => true,
-            #[cfg(feature = "dstar")]
-            Self::MmdvmRecovery { error, .. } => error.is_link_lost(),
-            #[cfg(feature = "dstar")]
-            Self::DstarStartup {
-                initialization,
-                cleanup,
-                ..
-            } => {
-                initialization.is_link_lost()
-                    || cleanup.as_ref().is_some_and(|error| error.is_link_lost())
+            Self::Transport(_) | Self::Timeout(_) => true,
+            Self::McpTimeout { transfer, .. } => {
+                !matches!(transfer, McpTransfer::ExitWrite | McpTransfer::ExitReply)
             }
             #[cfg(feature = "dstar")]
-            Self::Dstar(error) => matches!(
-                error,
-                ::mmdvm::dstar::DstarError::Timeout(_)
-                    | ::mmdvm::dstar::DstarError::TransportClosed
-                    | ::mmdvm::dstar::DstarError::Fatal { .. }
-                    | ::mmdvm::dstar::DstarError::Shell(
-                        ::mmdvm::ShellError::Io(_) | ::mmdvm::ShellError::SessionClosed
-                    )
-            ),
+            Self::MmdvmShutdown(_) | Self::MmdvmRecovery { .. } => true,
+            #[cfg(feature = "dstar")]
+            Self::DstarStartup {
+                reason, cleanup, ..
+            } => cleanup.is_some() || dstar_link_lost(reason),
+            #[cfg(feature = "dstar")]
+            Self::Dstar(error) => dstar_link_lost(error),
             Self::Kiss(error) => !matches!(error, KissLinkError::Ended),
-            Self::McpCleanupNotProved { cleanup } => cleanup.is_link_lost(),
+            Self::NoCatAfterMcp { cause } => cause.is_link_lost(),
             Self::McpOperationAndCleanupFailed { operation, cleanup } => {
                 operation.is_link_lost() || cleanup.is_link_lost()
             }
@@ -694,6 +709,7 @@ impl Error {
                 in_place,
                 reconnect,
             } => in_place.is_link_lost() || reconnect.is_link_lost(),
+            Self::OperatingModeWriteUnconfirmed { readback, .. } => readback.is_link_lost(),
             Self::McpPageExchange(error) => error.is_link_lost(),
             Self::DetachedMcpPageUpdate(error) => error.is_link_lost(),
             Self::McpWriteProgress { source, .. } => source.is_link_lost(),
@@ -704,9 +720,12 @@ impl Error {
     /// Returns `true` if CAT commands are blocked until a recovery, or if
     /// [`is_link_lost`](Self::is_link_lost) is `true`.
     ///
-    /// Call [`Radio::recover_cat`](crate::radio::Radio::recover_cat). This looks
-    /// only at the error. An [`Error::Protocol`], for example, can also block the
-    /// commands, so ask
+    /// Call [`Radio::recover_cat`](crate::radio::Radio::recover_cat). If that
+    /// returns [`Error::McpStoppedMidExchange`], only a new
+    /// [`Radio`](crate::Radio) on a new connection helps.
+    ///
+    /// This looks only at the error. An [`Error::Protocol`], for example, can also
+    /// block the commands, so ask
     /// [`Radio::cat_recovery_required`](crate::radio::Radio::cat_recovery_required)
     /// if you have the radio.
     ///
@@ -723,18 +742,20 @@ impl Error {
             return true;
         }
         match self {
-            #[cfg(feature = "dstar")]
-            Self::MmdvmRecovery { error, .. } => error.requires_recovery(),
             Self::CatRecoveryRequired
+            | Self::OtherModel { .. }
             | Self::RadioIdentityMismatch { .. }
-            | Self::RecoveryIdentityRequired
-            | Self::MemoryReadStreamPoisoned
+            | Self::MemoryReadUnfinished
+            | Self::AutomationSessionEnded
+            | Self::AutomationMismatch { .. }
             | Self::McpInterrupted
-            | Self::McpWireBoundaryUnproved
-            | Self::McpExitAlreadySent
-            | Self::McpCleanupNotProved { .. }
-            | Self::McpOperationAndCleanupFailed { .. }
+            | Self::McpStoppedMidExchange
+            | Self::NoCatAfterMcp { .. }
             | Self::CatRestorationFailed { .. } => true,
+            Self::McpOperationAndCleanupFailed { operation, cleanup } => {
+                operation.requires_recovery() || cleanup.requires_recovery()
+            }
+            Self::OperatingModeWriteUnconfirmed { readback, .. } => readback.requires_recovery(),
             Self::McpPageExchange(error) => error.requires_recovery(),
             Self::DetachedMcpPageUpdate(error) => error.requires_recovery(),
             Self::McpWriteProgress { source, .. } => source.requires_recovery(),
@@ -756,19 +777,54 @@ impl Error {
     }
 }
 
+/// Says in the message of [`Error::DstarStartup`] that the connection is lost
+/// too.
+#[cfg(feature = "dstar")]
+fn and_the_connection(cleanup: Option<&Error>) -> String {
+    cleanup.map_or_else(String::new, |error| {
+        format!("; the connection is lost too: {error}")
+    })
+}
+
+/// Returns `true` if the connection to the D-STAR modem failed or a reply did
+/// not come.
+#[cfg(feature = "dstar")]
+const fn dstar_link_lost(error: &::mmdvm::dstar::DstarError) -> bool {
+    use ::mmdvm::ShellError;
+    use ::mmdvm::dstar::DstarError;
+    matches!(
+        error,
+        DstarError::Timeout(_)
+            | DstarError::TransportClosed
+            | DstarError::Fatal { .. }
+            | DstarError::Shell(ShellError::Io(_) | ShellError::SessionClosed)
+    )
+}
+
+/// Quotes the first 80 bytes that came from the radio, and says how many
+/// follow.
+fn quoted(bytes: &[u8]) -> String {
+    let (shown, more) = bytes.split_at(bytes.len().min(80));
+    if more.is_empty() {
+        format!("\"{}\"", shown.escape_ascii())
+    } else {
+        format!("\"{}\" and {} more bytes", shown.escape_ascii(), more.len())
+    }
+}
+
 /// What cannot be read in a reply of the radio.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ProtocolError {
     /// The reply begins with no known command.
-    #[error("unknown command: {0}")]
+    #[error("the radio sent the unknown command {0}")]
     UnknownCommand(
         /// Its first two characters.
         String,
     ),
 
     /// The reply has the wrong number of fields.
-    #[error("command {command}: expected {expected} fields, got {actual}")]
+    #[error("the reply to {command} has {actual} fields instead of {expected}")]
     FieldCount {
         /// The command.
         command: String,
@@ -779,7 +835,7 @@ pub enum ProtocolError {
     },
 
     /// A field of the reply has a value that cannot be read.
-    #[error("command {command}: failed to parse field {field}: {detail}")]
+    #[error("the reply to {command} has a field {field} that cannot be read: {detail}")]
     FieldParse {
         /// The command.
         command: String,
@@ -791,7 +847,7 @@ pub enum ProtocolError {
 
     /// The reply is not the expected one, for example because it belongs to another
     /// command.
-    #[error("unexpected response: expected {expected}, got {actual:?}")]
+    #[error("expected {expected}, got {}", quoted(actual))]
     UnexpectedResponse {
         /// What was expected.
         expected: String,
@@ -800,7 +856,7 @@ pub enum ProtocolError {
     },
 
     /// The reply is no line of printable ASCII that begins with a command.
-    #[error("malformed frame: {0:?}")]
+    #[error("the radio sent something that is no CAT line: {}", quoted(.0))]
     MalformedFrame(
         /// The bytes that came.
         Vec<u8>,
@@ -811,9 +867,7 @@ pub enum ProtocolError {
     /// After this error a [`Codec`](crate::protocol::Codec) refuses all input until
     /// [`clear`](crate::protocol::Codec::clear), so that the rest of the long line
     /// is not taken for a reply.
-    #[error(
-        "CAT framing buffer would exceed {maximum} bytes: {buffered} buffered + {incoming} incoming"
-    )]
+    #[error("the radio sent more than {maximum} bytes without the end of a line")]
     FrameTooLong {
         /// The limit in bytes.
         maximum: usize,
@@ -824,7 +878,7 @@ pub enum ProtocolError {
     },
 
     /// A page from the memory of the radio has the wrong length.
-    #[error("W response has {actual} bytes, expected exactly {expected}")]
+    #[error("a memory page came with {actual} bytes instead of {expected}")]
     WriteResponseSize {
         /// Its length in bytes, with the header.
         actual: usize,
@@ -833,7 +887,7 @@ pub enum ProtocolError {
     },
 
     /// A page from the memory of the radio does not begin with `W`.
-    #[error("expected W response marker, got 0x{got:02X}")]
+    #[error("a memory page began with 0x{got:02X} instead of W")]
     WriteResponseBadMarker {
         /// The first byte.
         got: u8,
@@ -841,7 +895,7 @@ pub enum ProtocolError {
 
     /// The address of a page from the memory of the radio is not the start of a
     /// page.
-    #[error("expected zero W response offset, got 0x{got:04X}")]
+    #[error("a memory page came with the address of its byte 0x{got:04X}, not of its start")]
     WriteResponseNonzeroOffset {
         /// The offset within the page.
         got: u16,
@@ -856,30 +910,27 @@ pub enum ProtocolError {
 #[non_exhaustive]
 pub enum ValidationError {
     /// The IF output needs an analog mode.
-    #[error("IF tap requires an analog operating mode, got {mode}")]
+    #[error("the IF output needs an analog mode, not {mode}")]
     IfTapDigitalMode {
         /// The mode.
         mode: crate::types::OperatingMode,
     },
     /// The duration is too long for the clock of this computer.
-    #[error("duration {duration:?} cannot be represented as an absolute deadline")]
+    #[error("the duration {duration:?} is too long for the clock of this computer")]
     UnrepresentableDuration {
         /// The duration.
         duration: Duration,
     },
 
     /// The name of a memory channel is longer than 16 bytes.
-    #[error("channel display name is {len} bytes long (maximum is 16)")]
+    #[error("the channel name is {len} bytes long (must be at most 16)")]
     ChannelDisplayNameTooLong {
         /// Its length in bytes.
         len: usize,
     },
 
     /// The name of a memory channel has a character other than printable ASCII.
-    #[error(
-        "channel display name byte at offset {offset} is 0x{value:02X} \
-         (expected printable ASCII 0x20-0x7E)"
-    )]
+    #[error("the channel name has 0x{value:02X} at offset {offset} (must be printable ASCII)")]
     InvalidChannelDisplayNameByte {
         /// Its place, from 0.
         offset: usize,
@@ -888,17 +939,14 @@ pub enum ValidationError {
     },
 
     /// The power-on message is longer than 16 bytes.
-    #[error("power-on message is {len} bytes long (maximum is 16)")]
+    #[error("the power-on message is {len} bytes long (must be at most 16)")]
     PowerOnMessageTooLong {
         /// Its length in bytes.
         len: usize,
     },
 
     /// The power-on message has a character other than printable ASCII.
-    #[error(
-        "power-on message byte at offset {offset} is 0x{value:02X} \
-         (expected printable ASCII 0x20-0x7E)"
-    )]
+    #[error("the power-on message has 0x{value:02X} at offset {offset} (must be printable ASCII)")]
     InvalidPowerOnMessageByte {
         /// Its place, from 0.
         offset: usize,
@@ -908,8 +956,8 @@ pub enum ValidationError {
 
     /// The stored power-on message has bytes after its end.
     #[error(
-        "power-on message has nonzero byte 0x{value:02X} at offset {offset} \
-         after its NUL terminator at offset {terminator_offset}"
+        "the stored power-on message ends at offset {terminator_offset}, but has 0x{value:02X} at \
+         offset {offset}"
     )]
     PowerOnMessageDataAfterNul {
         /// Where it ends, from 0.
@@ -921,14 +969,14 @@ pub enum ValidationError {
     },
 
     /// The radio is not a TH-D75 (`ID`).
-    #[error("unsupported radio model identity {model:?} (expected exact TH-D75)")]
+    #[error("the radio is a {model:?}, not a TH-D75")]
     UnsupportedRadioModel {
         /// What it calls itself.
         model: String,
     },
 
     /// The firmware version is empty or longer than 8 bytes (`FV`).
-    #[error("firmware identity is {len} bytes long (expected 1-{max})")]
+    #[error("the firmware version is {len} bytes long (must be 1-{max})")]
     FirmwareIdentityLength {
         /// Its length in bytes.
         len: usize,
@@ -938,8 +986,8 @@ pub enum ValidationError {
 
     /// The firmware version has a space or a character other than printable ASCII.
     #[error(
-        "firmware identity byte at offset {offset} is 0x{value:02X} \
-         (expected visible ASCII 0x21-0x7E)"
+        "the firmware version has 0x{value:02X} at offset {offset} (must be printable ASCII \
+         without a space)"
     )]
     InvalidFirmwareIdentityByte {
         /// Its place, from 0.
@@ -949,7 +997,7 @@ pub enum ValidationError {
     },
 
     /// The serial number or the model code has the wrong length (`AE`).
-    #[error("{field} is {actual} bytes long (expected exactly {expected})")]
+    #[error("the {field} is {actual} bytes long (must be {expected})")]
     IdentityFieldLength {
         /// Which of them.
         field: &'static str,
@@ -962,8 +1010,7 @@ pub enum ValidationError {
     /// The serial number or the model code has a comma or a character other than
     /// printable ASCII (`AE`).
     #[error(
-        "{field} byte at offset {offset} is 0x{value:02X} \
-         (expected printable ASCII 0x20-0x7E other than comma)"
+        "the {field} has 0x{value:02X} at offset {offset} (must be printable ASCII without a comma)"
     )]
     InvalidIdentityFieldByte {
         /// Which of them.
@@ -975,24 +1022,21 @@ pub enum ValidationError {
     },
 
     /// The code of the region is not `0`, `E`, `J` or `K` (`TY`).
-    #[error("unknown radio region code {code:?} (expected 0, E, J, or K)")]
+    #[error("the region {code:?} is unknown (must be 0, E, J or K)")]
     UnknownRadioRegion {
         /// The code.
         code: String,
     },
 
     /// The hardware variant is above 15 (`TY`).
-    #[error("hardware variant {value} is out of range (expected 0-15)")]
+    #[error("the hardware variant {value} is out of range (must be 0-15)")]
     HardwareVariantOutOfRange {
         /// The value.
         value: u8,
     },
 
     /// The stored name of a memory channel has bytes after its end.
-    #[error(
-        "channel display name has nonzero byte 0x{value:02X} at offset {offset} \
-         after its NUL terminator"
-    )]
+    #[error("the stored channel name has 0x{value:02X} at offset {offset}, after its end")]
     ChannelDisplayNameDataAfterNul {
         /// The place of the first such byte, from 0.
         offset: usize,
@@ -1001,7 +1045,7 @@ pub enum ValidationError {
     },
 
     /// A callsign or its memo is too long.
-    #[error("callsign field too long ({len} bytes, max {max})")]
+    #[error("the callsign or its memo is {len} bytes long (must be at most {max})")]
     CallsignTooLong {
         /// Its length in bytes.
         len: usize,
@@ -1012,8 +1056,8 @@ pub enum ValidationError {
     /// A D-STAR callsign or its memo has a comma or a character other than
     /// printable ASCII.
     #[error(
-        "D-STAR {field} byte at offset {offset} is 0x{value:02X} \
-         (expected printable ASCII other than comma)"
+        "the D-STAR {field} has 0x{value:02X} at offset {offset} (must be printable ASCII without \
+         a comma)"
     )]
     InvalidDstarCallsignByte {
         /// Which of them: `callsign` or `memo`.
@@ -1025,10 +1069,7 @@ pub enum ValidationError {
     },
 
     /// A stored D-STAR callsign has bytes after its end, or a space there.
-    #[error(
-        "D-STAR callsign padding byte at offset {offset} is 0x{value:02X} \
-         (expected NUL padding)"
-    )]
+    #[error("the stored D-STAR callsign has 0x{value:02X} at offset {offset}, after its end")]
     InvalidDstarCallsignPadding {
         /// The place of the first such byte, from 0.
         offset: usize,
@@ -1053,23 +1094,21 @@ pub enum ValidationError {
     },
 
     /// The flag of a memory channel has an unknown band. Known are 0, 1, 2 and 5.
-    #[error(
-        "memory channel band code 0x{marker:02X} is invalid (expected 0x00, 0x01, 0x02, or 0x05)"
-    )]
+    #[error("the memory has the unknown band {marker} for a channel (must be 0, 1, 2 or 5)")]
     MemoryChannelBandOutOfRange {
         /// The number of the band.
         marker: u8,
     },
 
     /// The flag of a memory channel does not have 4 bytes.
-    #[error("stored channel flag must be exactly 4 bytes, got {actual}")]
+    #[error("the stored flag of a channel is {actual} bytes long (must be 4)")]
     StoredChannelFlagLength {
         /// Its length in bytes.
         actual: usize,
     },
 
     /// The radio has no channel with these three characters (`ME`, `MR`).
-    #[error("invalid memory selector {selector:?}: {detail}")]
+    #[error("{selector:?} is no memory channel ({detail})")]
     InvalidMemorySelector {
         /// The characters.
         selector: String,
@@ -1078,7 +1117,7 @@ pub enum ValidationError {
     },
 
     /// The time of the radio is no valid `YYMMDDHHmmss`.
-    #[error("invalid radio date/time {value:?}: {detail}")]
+    #[error("{value:?} is no date and time ({detail})")]
     InvalidRadioDateTime {
         /// The text.
         value: String,
@@ -1086,138 +1125,11 @@ pub enum ValidationError {
         detail: &'static str,
     },
 
-    /// There is no such FM broadcast channel. They have the numbers 0 to 9.
-    #[error("FM radio channel {channel} out of range (must be 0-9)")]
-    FmRadioChannelOutOfRange {
-        /// The number.
-        channel: u8,
-    },
-
-    /// The frequency of an FM broadcast channel is not within 76 to 108 MHz.
-    #[error(
-        "FM radio frequency {frequency_hz} Hz out of range \
-         (must be 76000000-108000000 Hz)"
-    )]
-    FmRadioFrequencyOutOfRange {
-        /// The frequency in hertz.
-        frequency_hz: u32,
-    },
-
-    /// The name of an FM broadcast channel is longer than 8 bytes.
-    #[error("FM radio station name is {len} bytes long (maximum is 8)")]
-    FmRadioNameTooLong {
-        /// Its length in bytes.
-        len: usize,
-    },
-
-    /// The name of a voice message is longer than 8 bytes.
-    #[error("voice message name is {len} bytes long (maximum is 8)")]
-    VoiceMessageNameTooLong {
-        /// Its length in bytes.
-        len: usize,
-    },
-
-    /// A voice message is longer than its channel allows.
-    #[error(
-        "voice message channel {channel} duration is {seconds} seconds \
-         (maximum is {maximum})"
-    )]
-    VoiceMessageDurationOutOfRange {
-        /// The channel, from 1.
-        channel: u8,
-        /// Its length in seconds.
-        seconds: u8,
-        /// The limit in seconds.
-        maximum: u8,
-    },
-
-    /// The repeat interval of a voice message is longer than 60 seconds.
-    #[error("voice repeat interval {seconds} seconds out of range (must be 0-60)")]
-    VoiceRepeatIntervalOutOfRange {
-        /// The interval in seconds.
-        seconds: u8,
-    },
-
     /// The CW pitch is not 400 to 1000 Hz in steps of 100 Hz.
-    #[error("CW pitch {hz} Hz is invalid (must be 400-1000 Hz in 100 Hz steps)")]
+    #[error("the CW pitch {hz} Hz is out of range (must be 400-1000 Hz in steps of 100 Hz)")]
     CwPitchOutOfRange {
         /// The pitch in hertz.
         hz: u16,
-    },
-
-    /// There is no such DTMF memory. They have the numbers 0 to 9.
-    #[error("DTMF memory slot {index} out of range (must be 0-9)")]
-    DtmfSlotOutOfRange {
-        /// The number.
-        index: u8,
-    },
-
-    /// The name of a DTMF memory is longer than 16 bytes.
-    #[error("DTMF memory name is {len} bytes long (maximum is 16)")]
-    DtmfNameTooLong {
-        /// Its length in bytes.
-        len: usize,
-    },
-
-    /// A DTMF memory has more than 16 digits.
-    #[error("DTMF digit sequence is {len} bytes long (maximum is 16)")]
-    DtmfDigitsTooLong {
-        /// The number of digits.
-        len: usize,
-    },
-
-    /// A DTMF memory has a character other than `0` to `9`, `A` to `D`, `*` and
-    /// `#`.
-    #[error(
-        "DTMF digit at byte offset {offset} is {value:?} \
-         (expected 0-9, A-D, *, or #)"
-    )]
-    InvalidDtmfDigit {
-        /// Its place in bytes, from 0.
-        offset: usize,
-        /// The character.
-        value: char,
-    },
-
-    /// There is no such `EchoLink` memory. They have the numbers 0 to 9.
-    #[error("EchoLink memory slot {index} out of range (must be 0-9)")]
-    EchoLinkSlotOutOfRange {
-        /// The number.
-        index: u8,
-    },
-
-    /// The name of an `EchoLink` memory is longer than 8 bytes.
-    #[error("EchoLink station name is {len} bytes long (maximum is 8)")]
-    EchoLinkNameTooLong {
-        /// Its length in bytes.
-        len: usize,
-    },
-
-    /// The code of an `EchoLink` memory has more than 8 digits.
-    #[error("EchoLink DTMF code is {len} bytes long (maximum is 8)")]
-    EchoLinkCodeTooLong {
-        /// The number of digits.
-        len: usize,
-    },
-
-    /// The code of an `EchoLink` memory has a character other than `0` to `9`, `A`
-    /// to `D`, `*` and `#`.
-    #[error(
-        "EchoLink DTMF digit at byte offset {offset} is {value:?} \
-         (expected 0-9, A-D, *, or #)"
-    )]
-    InvalidEchoLinkCodeDigit {
-        /// Its place in bytes, from 0.
-        offset: usize,
-        /// The character.
-        value: char,
-    },
-
-    /// The code for the wireless remote control does not have 3 digits.
-    #[error("wireless remote-control code is {len} bytes long (expected exactly 3)")]
-    RemoteControlCodeLength {
-        /// Its length in bytes.
-        len: usize,
     },
 
     /// A number is out of range.
@@ -1243,7 +1155,7 @@ pub enum ValidationError {
     },
 
     /// A text has a byte that is not allowed.
-    #[error("{name} byte at offset {offset} is 0x{value:02X} ({detail})")]
+    #[error("{name} has 0x{value:02X} at offset {offset} ({detail})")]
     InvalidTextByte {
         /// What the text stands for.
         name: &'static str,
@@ -1251,17 +1163,6 @@ pub enum ValidationError {
         offset: usize,
         /// The byte.
         value: u8,
-        /// What is allowed.
-        detail: &'static str,
-    },
-
-    /// A character is not allowed.
-    #[error("{name} character {value:?} is invalid ({detail})")]
-    InvalidCharacter {
-        /// What it stands for.
-        name: &'static str,
-        /// The character.
-        value: char,
         /// What is allowed.
         detail: &'static str,
     },
@@ -1288,18 +1189,6 @@ pub enum ValidationError {
         len: usize,
         /// What is allowed.
         detail: &'static str,
-    },
-
-    /// The code for the wireless remote control has a character that is no digit.
-    #[error(
-        "wireless remote-control code digit at byte offset {offset} is {value:?} \
-         (expected 0-9)"
-    )]
-    InvalidRemoteControlCodeDigit {
-        /// Its place in bytes, from 0.
-        offset: usize,
-        /// The character.
-        value: char,
     },
 
     /// A setting does not have this value.
@@ -1331,6 +1220,28 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn a_reply_is_quoted_and_a_long_one_is_cut() {
+        let short = ProtocolError::UnexpectedResponse {
+            expected: "a reply to PC".to_owned(),
+            actual: b"BY 0,1\r".to_vec(),
+        };
+        assert_eq!(
+            short.to_string(),
+            r#"expected a reply to PC, got "BY 0,1\r""#,
+            "a control character is shown as an escape"
+        );
+        let long = ProtocolError::MalformedFrame(vec![b'x'; 83]);
+        assert_eq!(
+            long.to_string(),
+            format!(
+                "the radio sent something that is no CAT line: \"{}\" and 3 more bytes",
+                "x".repeat(80)
+            ),
+            "only the first 80 bytes are shown"
+        );
+    }
+
+    #[test]
     fn validation_error_display() {
         // The code 50, the tone burst of 1750 Hz, is valid.
         let err = ValidationError::SettingOutOfRange {
@@ -1341,6 +1252,17 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "tone code value 51 out of range (must be 0-50 (0-49 CTCSS tones, 50 = 1750 Hz tone burst))"
+        );
+    }
+
+    #[test]
+    fn a_duration_beyond_the_clock_is_named() {
+        let error = ValidationError::UnrepresentableDuration {
+            duration: Duration::from_secs(u64::MAX),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the duration 18446744073709551615s is too long for the clock of this computer"
         );
     }
 
@@ -1374,7 +1296,7 @@ mod tests {
         };
         assert_eq!(
             byte.to_string(),
-            "stored APRS status text byte at offset 4 is 0x0A (must contain only printable ASCII bytes 0x20-0x7E)"
+            "stored APRS status text has 0x0A at offset 4 (must contain only printable ASCII bytes 0x20-0x7E)"
         );
     }
 
@@ -1535,13 +1457,13 @@ mod tests {
     }
 
     #[test]
-    fn recovery_classification_covers_poisoned_stream_states() {
+    fn blocked_commands_need_a_recovery() {
         assert!(Error::CatRecoveryRequired.requires_recovery());
-        assert!(Error::MemoryReadStreamPoisoned.requires_recovery());
+        assert!(Error::MemoryReadUnfinished.requires_recovery());
         assert!(Error::McpInterrupted.requires_recovery());
         assert!(
-            Error::McpCleanupNotProved {
-                cleanup: Box::new(rejected())
+            Error::NoCatAfterMcp {
+                cause: Box::new(rejected())
             }
             .requires_recovery()
         );
@@ -1555,6 +1477,5 @@ mod tests {
         // The reply can still come after a timeout, so CAT must be blocked as well.
         assert!(Error::Timeout(Duration::from_secs(5)).requires_recovery());
         assert!(!rejected().requires_recovery());
-        assert!(!Error::NotIdentified.requires_recovery());
     }
 }

@@ -1,10 +1,10 @@
 //! Volume, and transmission by voice (VOX).
-use crate::error::{Error, ProtocolError};
+use crate::error::Error;
 use crate::protocol::{Command, Response};
 use crate::types::{AfGainLevel, VoxDelay, VoxGain};
 use kenwood_transport::Transport;
 
-use super::Radio;
+use super::{Radio, other_reply};
 
 impl<T: Transport> Radio<T> {
     /// Returns the volume (`AG`), which both bands share.
@@ -34,10 +34,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetAfGain).await?;
         match response {
             Response::AfGain { level } => Ok(level),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "AfGain".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("AG", &other)),
         }
     }
 
@@ -51,10 +48,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetAfGain { level }).await?;
         match response {
             Response::AfGain { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "AfGain".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("AG", &other)),
         }
     }
 
@@ -68,17 +62,17 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetVox).await?;
         match response {
             Response::Vox { enabled } => Ok(enabled),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Vox".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("VX", &other)),
         }
     }
 
-    /// Switches VOX on or off (`VX`).
+    /// Switches VOX on or off (`VX`, Menu 150).
     ///
     /// With VOX on, **the radio transmits by itself** when its microphone picks up
     /// a sound.
+    ///
+    /// If the radio refuses the command, write the setting `radio.Vox` with
+    /// [`apply_menu_patches`](Self::apply_menu_patches).
     ///
     /// # Errors
     ///
@@ -88,10 +82,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetVox { enabled }).await?;
         match response {
             Response::Vox { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "Vox".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("VX", &other)),
         }
     }
 
@@ -106,10 +97,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetVoxGain).await?;
         match response {
             Response::VoxGain { gain } => Ok(gain),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "VoxGain".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("VG", &other)),
         }
     }
 
@@ -124,10 +112,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetVoxGain { gain }).await?;
         match response {
             Response::VoxGain { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "VoxGain".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("VG", &other)),
         }
     }
 
@@ -142,10 +127,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::GetVoxDelay).await?;
         match response {
             Response::VoxDelay { delay } => Ok(delay),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "VoxDelay".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("VD", &other)),
         }
     }
 
@@ -160,10 +142,7 @@ impl<T: Transport> Radio<T> {
         let response = self.execute(Command::SetVoxDelay { delay }).await?;
         match response {
             Response::VoxDelay { .. } => Ok(()),
-            other => Err(Error::Protocol(ProtocolError::UnexpectedResponse {
-                expected: "VoxDelay".into(),
-                actual: format!("{other:?}").into_bytes(),
-            })),
+            other => Err(other_reply("VD", &other)),
         }
     }
 }

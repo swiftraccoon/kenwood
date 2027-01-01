@@ -310,7 +310,7 @@ impl TryFrom<u8> for ToneMode {
             _ => Err(ValidationError::SettingOutOfRange {
                 name: "tone mode",
                 value,
-                detail: "expected one-hot 0, 1, 2, 4, or 8",
+                detail: "must be 0, 1, 2, 4 or 8",
             }),
         }
     }

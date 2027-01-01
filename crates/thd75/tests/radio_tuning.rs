@@ -1,9 +1,8 @@
-//! Integration tests for qualified high-level memory recall.
+//! Recall of memory channels, and the connection to a radio in KISS mode.
 
-use kenwood_thd75::protocol::programming;
+use kenwood_thd75::Error;
 use kenwood_thd75::radio::Radio;
 use kenwood_thd75::types::{Band, RegularChannel, TncDataBand, TncMode};
-use kenwood_thd75::{Error, WritableMcpPage};
 use kenwood_transport::MockTransport;
 
 // Deps visible to every kenwood-thd75 test target but unused here.
@@ -12,6 +11,7 @@ use kenwood_transport::MockTransport;
 use aprs_station as _;
 use ax25_codec as _;
 use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use durable_file as _;
 use kenwood_card as _;
@@ -28,32 +28,6 @@ use tokio_serial as _;
 use tracing as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-type BoxErr = Box<dyn std::error::Error>;
-
-// ---------------------------------------------------------------------------
-// Shared fixtures
-// ---------------------------------------------------------------------------
-
-/// Build a mock W response for `mock_modify_page_sequence`-style MCP exchanges.
-fn build_w_response(page: u16, data: &[u8]) -> Result<Vec<u8>, BoxErr> {
-    if data.len() != 256 {
-        return Err(format!("W response payload must be 256 bytes, got {}", data.len()).into());
-    }
-    let [addr_hi, addr_lo] = page.to_be_bytes();
-    let mut resp = vec![b'W', addr_hi, addr_lo, 0x00, 0x00];
-    resp.extend_from_slice(data);
-    Ok(resp)
-}
-
-/// Return a 256-byte page with `page[idx] = value`, cloning `base`.
-fn patch_page(base: &[u8; 256], idx: usize, value: u8) -> Result<[u8; 256], BoxErr> {
-    let mut out = *base;
-    let slot: &mut u8 = out.get_mut(idx).ok_or_else(|| -> BoxErr {
-        format!("patch_page: idx {idx} out of 256-byte page").into()
-    })?;
-    *slot = value;
-    Ok(out)
-}
 
 #[tokio::test]
 async fn tune_channel_empty_channel_is_error() -> TestResult {
@@ -187,91 +161,5 @@ async fn connect_with_tnc_exit_preserves_a_ready_band_b_tnc_state() -> TestResul
 
     assert_eq!(state.mode, TncMode::Off);
     assert_eq!(state.data_band, TncDataBand::B);
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// modify_memory_page: integration test
-// ---------------------------------------------------------------------------
-
-fn mock_modify_page_sequence(
-    mock: &mut MockTransport,
-    page: u16,
-    original: &[u8; 256],
-    expected: &[u8; 256],
-) -> Result<(), BoxErr> {
-    mock.expect(b"ID\r", b"ID TH-D75\r");
-    mock.expect(b"FV\r", b"FV 1.03\r");
-    mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
-    let read_cmd = programming::build_read_command(programming::McpPage::new(page)?);
-    mock.expect(&read_cmd, &build_w_response(page, original)?);
-    mock.expect(&[programming::ACK], &[programming::ACK]);
-    let write_cmd = programming::build_write_command(WritableMcpPage::new(page)?, expected);
-    mock.expect(&write_cmd, &[programming::ACK]);
-    // Verify read-back returns the modified page.
-    mock.expect(&read_cmd, &build_w_response(page, expected)?);
-    mock.expect(&[programming::ACK], &[programming::ACK]);
-    mock.expect(b"E", &[programming::ACK]);
-    // The exit path reconnects: transport reopen + identify.
-    mock.expect_reopen(Ok(()));
-    mock.expect(b"ID\r", b"ID TH-D75\r");
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn modify_memory_page_applies_closure() -> TestResult {
-    // Verify: enter MCP → read page → closure mutates data → write back → exit.
-    let page: u16 = 0x0020;
-    let byte_index: usize = 0x55;
-
-    let original = [0u8; 256];
-    let expected = patch_page(&original, byte_index, 0xAB)?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio
-        .modify_memory_page(WritableMcpPage::new(page)?, |data| {
-            if let Some(slot) = data.get_mut(byte_index) {
-                *slot = 0xAB;
-            }
-        })
-        .await?;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn modify_memory_page_preserves_surrounding_bytes() -> TestResult {
-    // A non-zero page pattern ensures only the target byte is changed.
-    let page: u16 = 0x0010;
-    let byte_index: usize = 0x30;
-
-    let original = patch_page(&[0xFFu8; 256], byte_index, 0x00)?;
-    let expected = patch_page(&original, byte_index, 0x01)?;
-
-    let mut mock = MockTransport::new();
-    mock_modify_page_sequence(&mut mock, page, &original, &expected)?;
-
-    let mut radio = Radio::new(mock);
-    radio
-        .modify_memory_page(WritableMcpPage::new(page)?, |data| {
-            if let Some(slot) = data.get_mut(byte_index) {
-                *slot = 0x01;
-            }
-        })
-        .await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn modify_memory_page_rejects_factory_cal_page() -> TestResult {
-    // Pages 0x07A1 and 0x07A2 are factory calibration and must be rejected
-    // while constructing the typed write address, before MCP I/O is possible.
-    let result = WritableMcpPage::new(0x07A1);
-    assert!(
-        result.is_err(),
-        "expected factory-cal modify to fail: {result:?}"
-    );
     Ok(())
 }

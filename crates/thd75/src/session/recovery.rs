@@ -19,7 +19,7 @@ const EVENT_CAPACITY: usize = 16;
 #[non_exhaustive]
 pub enum ReconnectAttemptLimitError {
     /// It is zero, so there would be no attempt.
-    #[error("reconnect attempt limit must be at least one")]
+    #[error("at least one attempt to connect is needed")]
     Zero,
 }
 

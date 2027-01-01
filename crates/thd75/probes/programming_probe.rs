@@ -4,7 +4,8 @@
 //! WARNING: This enters programming mode! Radio display will show "PROG MCP".
 //! The test exits programming mode when done.
 //!
-//! Run: cargo test --test programming_probe -- --ignored --nocapture --test-threads=1
+//! Run: cargo test --test programming_probe -- --ignored --nocapture
+//! --test-threads=1
 
 use kenwood_thd75::transport::SerialTransport;
 use kenwood_transport::Transport;

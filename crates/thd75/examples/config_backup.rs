@@ -27,7 +27,10 @@
 //! every beacon method.
 //!
 //! After the read the program connects again and compares the identity and the
-//! settings. Then it writes the file, reads it back and prints its SHA-256.
+//! settings. Then it writes the file, reads it back and compares every byte.
+//!
+//! Ctrl-C ends the read after the page. The radio then leaves programming mode
+//! by itself, and no file is saved.
 
 // `unused_crate_dependencies` wants a use of every dependency.
 use aprs_station as _;
@@ -56,12 +59,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use cli_console::signals::EndSignals;
+use cli_console::{Signal, aeprintln};
 use durable_file::{Access, Writer};
-use kenwood_thd75::Radio;
-use kenwood_thd75::error::Error as RadioError;
 use kenwood_thd75::protocol::{Codec, programming};
+use kenwood_thd75::radio::programming::McpStop;
 use kenwood_thd75::transport::SerialTransport;
+use kenwood_thd75::{MemoryImage, Radio};
 use kenwood_transport::Transport;
+
+mod common;
+use common::until_signal;
 
 type BackupError = Box<dyn StdError + Send + Sync>;
 type BackupResult<T> = Result<T, BackupError>;
@@ -70,74 +78,6 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 const DRAIN_QUIET_WINDOW: Duration = Duration::from_millis(30);
 const DRAIN_TOTAL_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_UNSOLICITED_BYTES: usize = 64 * 1024;
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-const RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
-const SHA256_ROUND_CONSTANTS: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-];
 const OPERATOR_ASSERTIONS: &[&str] = &[
     "packet/TNC mode is Off",
     "APRS Beacon TX Method is Manual",
@@ -263,15 +203,9 @@ impl OutputTarget {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct PublishedOutput {
-    path: PathBuf,
-    sha256: String,
-}
-
 impl StagedOutput {
-    fn publish(mut self, image: &[u8]) -> BackupResult<PublishedOutput> {
-        let sha256 = sha256_bytes(image)?;
+    /// Writes the backup and returns its path.
+    fn publish(mut self, image: &[u8]) -> BackupResult<PathBuf> {
         self.writer.write_all(image)?;
         let mut staged = self.writer.file();
         staged.rewind()?;
@@ -281,10 +215,7 @@ impl StagedOutput {
         self.writer.finish()?;
         self.target.ensure_unchanged()?;
         verify_readback(&File::open(&self.target.final_path)?, image)?;
-        Ok(PublishedOutput {
-            path: self.target.final_path,
-            sha256,
-        })
+        Ok(self.target.final_path)
     }
 }
 
@@ -293,24 +224,16 @@ impl StagedOutput {
 fn verify_readback(mut file: &File, image: &[u8]) -> BackupResult<()> {
     let mut readback = Vec::with_capacity(image.len());
     let length = file.read_to_end(&mut readback)?;
-    let expected = sha256_bytes(image)?;
-    let found = sha256_bytes(&readback)?;
-    if length != programming::TOTAL_SIZE || found != expected || readback != image {
+    if readback != image {
         return Err(invalid_input(format!(
-            "the backup file holds {length} bytes with SHA-256 {found}; expected {} bytes with \
-             SHA-256 {expected}",
-            programming::TOTAL_SIZE
+            "the backup file holds {length} bytes that are not the {} bytes of the radio",
+            image.len()
         )));
     }
     Ok(())
 }
 
 #[tokio::main]
-#[expect(
-    clippy::too_many_lines,
-    reason = "The fail-closed backup sequence stays linear so each close, recovery, postflight, \
-              and publication gate remains visibly ordered"
-)]
 async fn main() -> BackupResult<()> {
     let config = parse_args()?;
     validate_usb_port(&config.port)?;
@@ -327,109 +250,65 @@ async fn main() -> BackupResult<()> {
     let preflight_result = run_preflight(&mut transport, &mut codec).await;
     let (identity, cat_safety) = match preflight_result {
         Ok(preflight) => preflight,
-        Err(error) => {
-            return Err(with_close_result(
-                error,
-                close_transport(&mut transport).await,
-            ));
-        }
+        Err(error) => return Err(with_close_result(error, transport.close().await)),
     };
 
     if let Err(error) = validate_expected_identity(&identity)
         .and_then(|()| validate_cat_safety_subset(&cat_safety, config.machine_checked_read_only))
     {
-        return Err(with_close_result(
-            error,
-            close_transport(&mut transport).await,
-        ));
+        return Err(with_close_result(error, transport.close().await));
     }
 
     if let Err(error) = confirm_backup(&config) {
-        return Err(with_close_result(
-            error,
-            close_transport(&mut transport).await,
-        ));
+        return Err(with_close_result(error, transport.close().await));
     }
 
     let confirmation_preflight = run_preflight(&mut transport, &mut codec).await;
     let (confirmed_identity, confirmed_cat_safety) = match confirmation_preflight {
         Ok(preflight) => preflight,
-        Err(error) => {
-            return Err(with_close_result(
-                error,
-                close_transport(&mut transport).await,
-            ));
-        }
+        Err(error) => return Err(with_close_result(error, transport.close().await)),
     };
     if let Err(error) = validate_expected_identity(&confirmed_identity).and_then(|()| {
         validate_cat_safety_subset(&confirmed_cat_safety, config.machine_checked_read_only)
     }) {
-        return Err(with_close_result(
-            error,
-            close_transport(&mut transport).await,
-        ));
+        return Err(with_close_result(error, transport.close().await));
     }
     if confirmed_identity != identity || confirmed_cat_safety != cat_safety {
         return Err(with_close_result(
             invalid_input(
-                "raw identity or CAT safety state changed during confirmation; no MCP command was \
-                 sent",
+                "the radio or one of its five settings changed during the question; its memory \
+                 was not read",
             ),
-            close_transport(&mut transport).await,
+            transport.close().await,
         ));
     }
 
     let mut radio = Radio::new(transport);
-    let mut termination = TerminationListener::install()?;
+    let mut signals = EndSignals::with_hangup()?;
 
     println!(
         "Reading all {} bytes at 9600 baud...",
         programming::TOTAL_SIZE
     );
-    let image_result = read_image_with_interrupt_recovery(&mut radio, &mut termination).await;
-    let image = match image_result {
+    let image = match read_image(&mut radio, signals.recv()).await {
         Ok(image) => image,
-        Err(error) => {
-            let cleanup_unproved = error
-                .downcast_ref::<RadioError>()
-                .is_some_and(mcp_cleanup_unproved);
-            let close_result = close_radio(radio).await;
-            let error = with_close_result(error, close_result);
-            if cleanup_unproved {
-                return Err(invalid_input(format!(
-                    "{error}; MCP cleanup is unconfirmed, so fully power-cycle the radio before \
-                     sending any more commands"
-                )));
-            }
-            return Err(error);
-        }
+        Err(error) => return Err(with_close_result(error, radio.disconnect().await)),
     };
 
-    if image.len() != programming::TOTAL_SIZE {
-        let error = invalid_input(format!(
-            "radio returned {} bytes; expected {}",
-            image.len(),
-            programming::TOTAL_SIZE
-        ));
-        return Err(with_close_result(error, close_radio(radio).await));
-    }
-
-    let postflight: BackupResult<PublishedOutput> = tokio::select! {
+    let postflight: BackupResult<PathBuf> = tokio::select! {
         biased;
-        signal = termination.recv() => {
-            signal?;
-            Err(invalid_input(
-                "termination signal received after MCP cleanup; backup was not published",
-            ))
-        }
+        signal = signals.recv() => Err(invalid_input(format!(
+            "the program was stopped after it had read the memory (signal {signal}); no backup \
+             was saved"
+        ))),
         result = async {
-            disconnect_radio(radio).await?;
+            radio.disconnect().await?;
 
             validate_usb_port(&config.port)?;
             let mut post_transport = SerialTransport::open(&config.port)?;
             let mut post_codec = Codec::new();
             let post_result = run_preflight(&mut post_transport, &mut post_codec).await;
-            let post_close = close_transport(&mut post_transport).await;
+            let post_close = post_transport.close().await;
             let (post_identity, post_cat_safety) = match post_result {
                 Ok(preflight) => {
                     post_close?;
@@ -451,13 +330,8 @@ async fn main() -> BackupResult<()> {
         } => result,
     };
 
-    let published = postflight?;
-    println!(
-        "Saved {} bytes to {} (SHA-256 {}).",
-        image.len(),
-        published.path.display(),
-        published.sha256
-    );
+    let saved = postflight?;
+    println!("Saved {} bytes to {}.", image.len(), saved.display());
     println!("The identity and the settings of the radio are the same as before.");
     Ok(())
 }
@@ -634,138 +508,6 @@ const fn same_file(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> boo
     false
 }
 
-fn sha256_bytes(bytes: &[u8]) -> BackupResult<String> {
-    let byte_length = u64::try_from(bytes.len())
-        .map_err(|_| invalid_input("backup is too large for SHA-256 length encoding"))?;
-    let bit_length = byte_length
-        .checked_mul(8)
-        .ok_or_else(|| invalid_input("backup bit length overflowed SHA-256 encoding"))?;
-    let mut padded = Vec::with_capacity(bytes.len().saturating_add(128));
-    padded.extend_from_slice(bytes);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_length.to_be_bytes());
-
-    let mut state = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    for block in padded.as_chunks::<64>().0 {
-        sha256_compress(&mut state, block)?;
-    }
-
-    let mut digest = String::with_capacity(64);
-    for word in state {
-        std::fmt::write(&mut digest, format_args!("{word:08x}"))?;
-    }
-    Ok(digest)
-}
-
-fn sha256_compress(state: &mut [u32; 8], block: &[u8]) -> BackupResult<()> {
-    if block.len() != 64 {
-        return Err(invalid_input(
-            "internal SHA-256 compression block has the wrong length",
-        ));
-    }
-
-    let mut schedule = [0_u32; 64];
-    let (words, remainder) = block.as_chunks::<4>();
-    if !remainder.is_empty() {
-        return Err(invalid_input(
-            "internal SHA-256 word split left trailing bytes",
-        ));
-    }
-    for (slot, word) in schedule.iter_mut().take(16).zip(words) {
-        *slot = u32::from_be_bytes(*word);
-    }
-
-    for index in 16..64 {
-        let word_15 = sha256_schedule_word(&schedule, index - 15)?;
-        let word_2 = sha256_schedule_word(&schedule, index - 2)?;
-        let small_sigma_0 = word_15.rotate_right(7) ^ word_15.rotate_right(18) ^ (word_15 >> 3);
-        let small_sigma_1 = word_2.rotate_right(17) ^ word_2.rotate_right(19) ^ (word_2 >> 10);
-        let extended = sha256_schedule_word(&schedule, index - 16)?
-            .wrapping_add(small_sigma_0)
-            .wrapping_add(sha256_schedule_word(&schedule, index - 7)?)
-            .wrapping_add(small_sigma_1);
-        let slot = schedule
-            .get_mut(index)
-            .ok_or_else(|| invalid_input("internal SHA-256 schedule index is invalid"))?;
-        *slot = extended;
-    }
-
-    let [
-        mut working_a,
-        mut working_b,
-        mut working_c,
-        mut working_d,
-        mut working_e,
-        mut working_f,
-        mut working_g,
-        mut working_h,
-    ] = *state;
-    for (round_constant, schedule_word) in SHA256_ROUND_CONSTANTS.iter().zip(schedule) {
-        let big_sigma_1 =
-            working_e.rotate_right(6) ^ working_e.rotate_right(11) ^ working_e.rotate_right(25);
-        let choice = (working_e & working_f) ^ ((!working_e) & working_g);
-        let temporary_1 = working_h
-            .wrapping_add(big_sigma_1)
-            .wrapping_add(choice)
-            .wrapping_add(*round_constant)
-            .wrapping_add(schedule_word);
-        let big_sigma_0 =
-            working_a.rotate_right(2) ^ working_a.rotate_right(13) ^ working_a.rotate_right(22);
-        let majority = (working_a & working_b) ^ (working_a & working_c) ^ (working_b & working_c);
-        let temporary_2 = big_sigma_0.wrapping_add(majority);
-
-        working_h = working_g;
-        working_g = working_f;
-        working_f = working_e;
-        working_e = working_d.wrapping_add(temporary_1);
-        working_d = working_c;
-        working_c = working_b;
-        working_b = working_a;
-        working_a = temporary_1.wrapping_add(temporary_2);
-    }
-
-    let [
-        state_a,
-        state_b,
-        state_c,
-        state_d,
-        state_e,
-        state_f,
-        state_g,
-        state_h,
-    ] = *state;
-    *state = [
-        state_a.wrapping_add(working_a),
-        state_b.wrapping_add(working_b),
-        state_c.wrapping_add(working_c),
-        state_d.wrapping_add(working_d),
-        state_e.wrapping_add(working_e),
-        state_f.wrapping_add(working_f),
-        state_g.wrapping_add(working_g),
-        state_h.wrapping_add(working_h),
-    ];
-    Ok(())
-}
-
-fn sha256_schedule_word(schedule: &[u32; 64], index: usize) -> BackupResult<u32> {
-    schedule
-        .get(index)
-        .copied()
-        .ok_or_else(|| invalid_input("internal SHA-256 schedule read is out of range"))
-}
-
 fn confirm_ui_checked(port: &str) -> BackupResult<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(invalid_input(
@@ -830,7 +572,7 @@ fn confirm_backup(config: &Config) -> BackupResult<()> {
     let entered = strip_line_ending(&entered);
     if entered != expected {
         return Err(invalid_input(
-            "confirmation did not match exactly; no MCP command was sent",
+            "this is not the phrase; the memory of the radio was not read",
         ));
     }
     Ok(())
@@ -1044,8 +786,8 @@ fn validate_cat_safety_subset(
         Ok(())
     } else {
         Err(invalid_input(format!(
-            "the limited CAT safety subset was rejected: AI={}, TN={}, PT={}, VX={}, IO={}; no \
-             MCP command was sent",
+            "the five settings are not as required: AI={}, TN={}, PT={}, VX={}, IO={}; the memory \
+             of the radio was not read",
             String::from_utf8_lossy(&cat_safety.auto_info),
             String::from_utf8_lossy(&cat_safety.tnc),
             String::from_utf8_lossy(&cat_safety.beacon),
@@ -1055,174 +797,35 @@ fn validate_cat_safety_subset(
     }
 }
 
-fn page_progress(page: u16, total: u16) -> (u32, u32, u32) {
-    let completed = u32::from(page) + 1;
-    let total = u32::from(total);
-    let percent = completed.saturating_mul(100) / total.max(1);
-    (completed, total, percent)
-}
-
-async fn read_image_with_interrupt_recovery<T: Transport>(
+/// Reads the memory. After `signal` this ends programming mode after the page.
+async fn read_image<T: Transport>(
     radio: &mut Radio<T>,
-    termination: &mut TerminationListener,
+    signal: impl Future<Output = Signal>,
 ) -> BackupResult<Vec<u8>> {
-    let interrupt_result = {
-        let read = radio.read_memory_image_with_progress(|page, total| {
-            if page % 100 == 0 || page == total.saturating_sub(1) {
-                let (completed, total, percent) = page_progress(page, total);
-                eprint!("\r  Page {completed}/{total} ({percent}%)");
-            }
-        });
-        tokio::pin!(read);
-        tokio::select! {
-            biased;
-            signal = termination.recv() => signal,
-            result = &mut read => {
-                eprintln!();
-                return result.map_err(Into::into);
-            }
+    let stop = McpStop::default();
+    radio.set_mcp_stop(stop.clone());
+    let read = radio.read_memory_image_with_progress(|completed, total| {
+        if completed % 100 == 0 || completed == total {
+            let percent = u32::from(completed) * 100 / u32::from(total);
+            // `eprint!` panics if the terminal is gone.
+            let _written = write!(io::stderr(), "\r  Page {completed}/{total} ({percent}%)");
         }
-    };
-    eprintln!();
-
-    let interruption = interrupt_result.map_or_else(
-        |error| {
-            format!("termination listener failed ({error}); the in-progress MCP read was cancelled")
-        },
-        |()| "MCP read interrupted by a termination signal".to_owned(),
-    );
-
-    match tokio::time::timeout(RECOVERY_TIMEOUT, radio.recover_from_interrupted_mcp()).await {
-        Ok(Ok(())) => Err(invalid_input(format!(
-            "{interruption}; MCP exit and CAT recovery completed, but no backup was written"
-        ))),
-        Ok(Err(recovery_error)) if mcp_cleanup_unproved(&recovery_error) => {
-            Err(Box::new(recovery_error))
-        }
-        Ok(Err(recovery_error)) => Err(invalid_input(format!(
-            "{interruption}; recovery returned an error after CAT restoration: {recovery_error}; \
-             no backup was written"
-        ))),
-        Err(_) => Err(invalid_input(format!(
-            "{interruption}; MCP recovery timed out and cleanup is unconfirmed; fully power-cycle \
-             the radio before sending any more commands"
-        ))),
-    }
+    });
+    let image = until_signal(&stop, signal, read).await;
+    aeprintln!();
+    image
+        .map(MemoryImage::into_raw)
+        .map_err(|error| invalid_input(format!("{error}; no backup was saved")))
 }
 
-#[cfg(unix)]
-#[derive(Debug)]
-struct TerminationListener {
-    interrupt: tokio::signal::unix::Signal,
-    terminate: tokio::signal::unix::Signal,
-    hangup: tokio::signal::unix::Signal,
-}
-
-#[cfg(unix)]
-impl TerminationListener {
-    fn install() -> io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        Ok(Self {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-            hangup: signal(SignalKind::hangup())?,
-        })
-    }
-
-    async fn recv(&mut self) -> io::Result<()> {
-        tokio::select! {
-            _ = self.interrupt.recv() => Ok(()),
-            _ = self.terminate.recv() => Ok(()),
-            _ = self.hangup.recv() => Ok(()),
-        }
-    }
-}
-
-#[cfg(windows)]
-#[derive(Debug)]
-struct TerminationListener {
-    interrupt: tokio::signal::windows::CtrlC,
-    break_signal: tokio::signal::windows::CtrlBreak,
-    close: tokio::signal::windows::CtrlClose,
-    logoff: tokio::signal::windows::CtrlLogoff,
-    shutdown: tokio::signal::windows::CtrlShutdown,
-}
-
-#[cfg(windows)]
-impl TerminationListener {
-    fn install() -> io::Result<Self> {
-        use tokio::signal::windows;
-
-        Ok(Self {
-            interrupt: windows::ctrl_c()?,
-            break_signal: windows::ctrl_break()?,
-            close: windows::ctrl_close()?,
-            logoff: windows::ctrl_logoff()?,
-            shutdown: windows::ctrl_shutdown()?,
-        })
-    }
-
-    async fn recv(&mut self) -> io::Result<()> {
-        tokio::select! {
-            _ = self.interrupt.recv() => Ok(()),
-            _ = self.break_signal.recv() => Ok(()),
-            _ = self.close.recv() => Ok(()),
-            _ = self.logoff.recv() => Ok(()),
-            _ = self.shutdown.recv() => Ok(()),
-        }
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-#[derive(Debug)]
-struct TerminationListener;
-
-#[cfg(not(any(unix, windows)))]
-impl TerminationListener {
-    const fn install() -> io::Result<Self> {
-        Ok(Self)
-    }
-
-    async fn recv(&mut self) -> io::Result<()> {
-        tokio::signal::ctrl_c().await
-    }
-}
-
-fn mcp_cleanup_unproved(error: &RadioError) -> bool {
-    match error {
-        RadioError::McpCleanupNotProved { .. } => true,
-        RadioError::McpOperationAndCleanupFailed { cleanup, .. } => mcp_cleanup_unproved(cleanup),
-        _ => false,
-    }
-}
-
-async fn close_transport<T: Transport>(transport: &mut T) -> BackupResult<()> {
-    tokio::time::timeout(CLOSE_TIMEOUT, transport.close())
-        .await
-        .map_err(|_| invalid_input("transport close timed out"))??;
-    Ok(())
-}
-
-async fn close_radio<T: Transport>(radio: Radio<T>) -> BackupResult<()> {
-    tokio::time::timeout(CLOSE_TIMEOUT, radio.disconnect())
-        .await
-        .map_err(|_| invalid_input("radio transport close timed out"))??;
-    Ok(())
-}
-
-async fn disconnect_radio<T: Transport>(radio: Radio<T>) -> BackupResult<()> {
-    tokio::time::timeout(CLOSE_TIMEOUT, radio.disconnect())
-        .await
-        .map_err(|_| invalid_input("radio disconnect timed out"))??;
-    Ok(())
-}
-
-fn with_close_result(primary: BackupError, close: BackupResult<()>) -> BackupError {
+fn with_close_result(
+    primary: BackupError,
+    close: Result<(), impl std::fmt::Display>,
+) -> BackupError {
     match close {
         Ok(()) => primary,
         Err(close_error) => invalid_input(format!(
-            "{primary}; transport cleanup also failed: {close_error}"
+            "{primary}; closing the connection failed too: {close_error}"
         )),
     }
 }
@@ -1234,9 +837,32 @@ fn invalid_input(message: impl Into<String>) -> BackupError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kenwood_transport::MockTransport;
+    use kenwood_transport::{MockTransport, TransportError};
 
     type TestResult = BackupResult<()>;
+
+    /// A radio that takes a second for each answer.
+    #[derive(Debug)]
+    struct Slow(MockTransport);
+
+    impl Transport for Slow {
+        async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+            self.0.write(bytes).await
+        }
+
+        async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.0.read(buffer).await
+        }
+
+        async fn close(&mut self) -> Result<(), TransportError> {
+            self.0.close().await
+        }
+
+        async fn reopen(&mut self) -> Result<(), TransportError> {
+            self.0.reopen().await
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn oversized_raw_response_is_reported_as_a_framing_failure() -> TestResult {
@@ -1258,6 +884,79 @@ mod tests {
                 .contains("CAT framing failed while awaiting the raw preflight response")
         );
         transport.assert_complete();
+        Ok(())
+    }
+
+    /// What the program says if it is stopped `after` the entry into programming
+    /// mode, and whether CAT commands are then blocked.
+    async fn message_of_a_stop(
+        transport: impl Transport,
+        after: Duration,
+    ) -> BackupResult<(String, bool)> {
+        let mut radio = Radio::new(transport);
+        let stop = async {
+            tokio::time::sleep(after).await;
+            Signal::Terminate
+        };
+        let Err(error) = read_image(&mut radio, stop).await else {
+            return Err(invalid_input("a stopped reading returned the memory"));
+        };
+        Ok((error.to_string(), radio.cat_recovery_required()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_stop_within_a_page_the_radio_ends_the_page_first() -> TestResult {
+        let page = programming::WritableMcpPage::new(0)?;
+        let mut transport = MockTransport::new();
+        transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        transport.expect(
+            &programming::build_read_command(page.page()),
+            programming::build_write_command(page, &[0; programming::PAGE_SIZE]),
+        );
+        transport.expect(&[programming::ACK], &[programming::ACK]);
+        transport.expect(&[programming::EXIT], &[programming::ACK]);
+        transport.expect(b"ID\r", b"ID TH-D75\r");
+
+        let after = Duration::from_millis(1500);
+        let (message, blocked) = message_of_a_stop(Slow(transport), after).await?;
+        assert!(!blocked, "{message}");
+        assert!(message.contains("is not in programming mode"), "{message}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_page_that_never_ends_the_radio_must_be_switched_off() -> TestResult {
+        let mut transport = MockTransport::new();
+        transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        let first_page = programming::McpPage::new(0)?;
+        transport.expect_hang(&programming::build_read_command(first_page));
+
+        let (message, blocked) = message_of_a_stop(transport, Duration::from_secs(1)).await?;
+        assert!(blocked, "the radio may be in programming mode");
+        assert!(
+            message.starts_with("the program was stopped (signal ")
+                && message.contains("switch the radio off and on")
+                && message.ends_with("no backup was saved"),
+            "{message}"
+        );
+        assert!(!message.contains("is not in"), "{message}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_stop_between_two_pages_the_radio_answers_again() -> TestResult {
+        let mut transport = MockTransport::new();
+        transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        transport.expect(&[programming::EXIT], &[programming::ACK]);
+        transport.expect(b"ID\r", b"ID TH-D75\r");
+
+        let (message, blocked) = message_of_a_stop(transport, Duration::from_millis(20)).await?;
+        assert!(!blocked, "{message}");
+        assert_eq!(
+            message,
+            "the program was stopped (signal termination); the radio is not in programming mode, \
+             and its memory is unchanged; no backup was saved"
+        );
         Ok(())
     }
 
@@ -1363,13 +1062,6 @@ mod tests {
     }
 
     #[test]
-    fn full_image_progress_uses_a_wide_intermediate() {
-        assert_eq!(page_progress(0, 1_955), (1, 1_955, 0));
-        assert_eq!(page_progress(700, 1_955), (701, 1_955, 35));
-        assert_eq!(page_progress(1_954, 1_955), (1_955, 1_955, 100));
-    }
-
-    #[test]
     fn identity_and_limited_cat_safety_subset_are_exact() {
         let identity = RawIdentity {
             id: b"ID TH-D75".to_vec(),
@@ -1422,23 +1114,6 @@ mod tests {
         assert!(!mnemonic_matches(b"FV 1.03", b"ID"));
     }
 
-    #[test]
-    fn sha256_matches_standard_vectors() -> TestResult {
-        assert_eq!(
-            sha256_bytes(b"")?,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_bytes(b"abc")?,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")?,
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-        Ok(())
-    }
-
     #[cfg(unix)]
     #[test]
     fn staging_does_not_create_the_final_name_and_cleans_up() -> TestResult {
@@ -1465,6 +1140,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_file_with_other_bytes_is_no_backup() -> TestResult {
+        let directory = PrivateTestDirectory::create("readback")?;
+        let path = directory.path().join("backup.bin");
+        let image = [1_u8, 2, 3, 4];
+        std::fs::write(&path, image)?;
+        verify_readback(&File::open(&path)?, &image)?;
+        for other in [[1_u8, 2, 3].as_slice(), &[1, 2, 3, 5], &[1, 2, 3, 4, 5]] {
+            std::fs::write(&path, other)?;
+            assert!(
+                verify_readback(&File::open(&path)?, &image).is_err(),
+                "{other:?} passed for {image:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn publication_is_exact_durable_and_leaves_one_name() -> TestResult {
         let directory = PrivateTestDirectory::create("publish")?;
         let final_path = directory.path().join("backup.bin");
@@ -1473,11 +1166,10 @@ mod tests {
             .stage()?
             .publish(&image)?;
 
-        assert_eq!(published.path, final_path);
-        assert_eq!(published.sha256.len(), 64);
-        assert_eq!(std::fs::read(&published.path)?, image);
+        assert_eq!(published, final_path);
+        assert_eq!(std::fs::read(&published)?, image);
         assert_eq!(
-            std::fs::metadata(&published.path)?.mode() & 0o777,
+            std::fs::metadata(&published)?.mode() & 0o777,
             0o600,
             "only the user may read the backup"
         );

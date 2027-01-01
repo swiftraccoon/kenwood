@@ -4,12 +4,12 @@
 //! [`RawProtocolSession`], which is a [`Transport`].
 //! [`RawProtocolSession::restore_cat`] leads back to a new [`Radio`].
 
-use std::io;
+use std::fmt;
 
-use crate::error::{Error, ProtocolError};
+use crate::error::Error;
 use kenwood_transport::{Transport, TransportError};
 
-use super::{McpPhase, Radio, ReopenPolicy};
+use super::{Radio, ReopenPolicy};
 
 /// The connection to a radio, for a protocol that this library does not have.
 ///
@@ -19,11 +19,65 @@ pub struct RawProtocolSession<T: Transport> {
     transport: T,
 }
 
-impl<T: Transport> std::fmt::Debug for RawProtocolSession<T> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T: Transport> fmt::Debug for RawProtocolSession<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RawProtocolSession")
             .finish_non_exhaustive()
+    }
+}
+
+/// A [`RawProtocolSession`] did not begin or did not end. Holds the error and
+/// what has the connection: the [`Radio`] or the session.
+///
+/// Its text is that of the error. In a function that returns [`enum@Error`],
+/// `?` keeps the error and drops the connection.
+pub struct RawSessionError<C>(Box<(C, Error)>);
+
+impl<C> RawSessionError<C> {
+    fn new(connection: C, error: Error) -> Self {
+        Self(Box::new((connection, error)))
+    }
+
+    /// Returns what went wrong.
+    #[must_use]
+    pub const fn error(&self) -> &Error {
+        &self.0.1
+    }
+
+    /// Returns the radio or the session, to go on with it, and the error.
+    #[must_use]
+    pub fn into_parts(self) -> (C, Error) {
+        *self.0
+    }
+}
+
+impl<C> From<RawSessionError<C>> for Error {
+    fn from(failed: RawSessionError<C>) -> Self {
+        failed.into_parts().1
+    }
+}
+
+/// Writes the message too, because a `main` function that returns the error
+/// prints this form.
+impl<C> fmt::Debug for RawSessionError<C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("RawSessionError")
+            .field(&self.to_string())
+            .finish()
+    }
+}
+
+impl<C> fmt::Display for RawSessionError<C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error().fmt(formatter)
+    }
+}
+
+impl<C> std::error::Error for RawSessionError<C> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error().source()
     }
 }
 
@@ -35,26 +89,11 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns the radio with the reason if an earlier exchange was not completed
-    /// or a part of a line has arrived.
-    pub fn into_raw_protocol_session(self) -> Result<RawProtocolSession<T>, Box<(Self, Error)>> {
-        if let Err(error) = self.require_cat_ready() {
-            return Err(Box::new((self, error)));
-        }
-        if self.mcp_phase != McpPhase::Inactive {
-            return Err(Box::new((self, Error::McpInterrupted)));
-        }
-        if self.desynced {
-            return Err(Box::new((
-                self,
-                unclean_cat_boundary("a synchronized CAT stream", b"stream is desynchronized"),
-            )));
-        }
-        if !self.codec.is_empty() {
-            return Err(Box::new((
-                self,
-                unclean_cat_boundary("an empty CAT codec", b"codec contains buffered bytes"),
-            )));
+    /// Returns a [`RawSessionError`] with the radio if an earlier exchange was not
+    /// completed or a part of a line has arrived.
+    pub fn into_raw_protocol_session(self) -> Result<RawProtocolSession<T>, RawSessionError<Self>> {
+        if let Err(error) = self.require_no_open_exchange() {
+            return Err(RawSessionError::new(self, error));
         }
 
         tracing::info!("transferring radio transport to exclusive raw-protocol session");
@@ -82,14 +121,14 @@ impl<T: Transport> RawProtocolSession<T> {
     ///
     /// # Errors
     ///
-    /// Returns this session with the error, so that you can try again or
-    /// [`disconnect`](Self::disconnect).
-    pub async fn restore_cat(mut self) -> Result<Radio<T>, Box<(Self, Error)>> {
+    /// Returns a [`RawSessionError`] with this session, so that you can try again
+    /// or [`disconnect`](Self::disconnect).
+    pub async fn restore_cat(mut self) -> Result<Radio<T>, RawSessionError<Self>> {
         if let Err(error) = self.transport.close().await {
             tracing::debug!(%error, "close before raw-protocol recovery failed");
         }
         if let Err(error) = self.transport.reopen().await {
-            return Err(Box::new((self, Error::Transport(error))));
+            return Err(RawSessionError::new(self, Error::Transport(error)));
         }
 
         let mut radio = Radio::from_transport(self.transport);
@@ -98,13 +137,10 @@ impl<T: Transport> RawProtocolSession<T> {
             .await
         {
             Ok(()) => Ok(radio),
-            Err(error) => Err(Box::new((Self::from_failed_radio(radio), error))),
-        }
-    }
-
-    fn from_failed_radio(radio: Radio<T>) -> Self {
-        Self {
-            transport: radio.transport,
+            Err(error) => {
+                let transport = radio.transport;
+                Err(RawSessionError::new(Self { transport }, error))
+            }
         }
     }
 }
@@ -123,18 +159,7 @@ impl<T: Transport> Transport for RawProtocolSession<T> {
     }
 
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
-        let count = self.transport.read(buffer).await?;
-        if count <= buffer.len() {
-            Ok(count)
-        } else {
-            Err(TransportError::Read(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "transport reported {count} raw bytes for a {}-byte buffer",
-                    buffer.len()
-                ),
-            )))
-        }
+        self.transport.read(buffer).await
     }
 
     async fn close(&mut self) -> Result<(), TransportError> {
@@ -144,13 +169,6 @@ impl<T: Transport> Transport for RawProtocolSession<T> {
     async fn reopen(&mut self) -> Result<(), TransportError> {
         self.transport.reopen().await
     }
-}
-
-fn unclean_cat_boundary(expected: &str, actual: &[u8]) -> Error {
-    Error::Protocol(ProtocolError::UnexpectedResponse {
-        expected: expected.to_owned(),
-        actual: actual.to_vec(),
-    })
 }
 
 #[cfg(test)]
@@ -166,9 +184,7 @@ mod tests {
         let mut transport = MockTransport::new();
         transport.expect(b"probe", b"raw reply");
         let radio = Radio::new(transport);
-        let mut raw = radio
-            .into_raw_protocol_session()
-            .map_err(|failure| failure.1)?;
+        let mut raw = radio.into_raw_protocol_session()?;
 
         raw.write(b"probe").await?;
         let mut buffer = [0_u8; 16];
@@ -188,11 +204,9 @@ mod tests {
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.expect(b"ID\r", b"ID TH-D75\r");
         let radio = Radio::new(transport);
-        let raw = radio
-            .into_raw_protocol_session()
-            .map_err(|failure| failure.1)?;
+        let raw = radio.into_raw_protocol_session()?;
 
-        let mut radio = raw.restore_cat().await.map_err(|failure| failure.1)?;
+        let mut radio = raw.restore_cat().await?;
         assert_eq!(
             radio.identify().await?.model,
             RadioModel::ThD75,
@@ -211,23 +225,47 @@ mod tests {
         let mut transport = MockTransport::new();
         transport.expect_reopen(Ok(()));
         transport.expect_reopen(Ok(()));
-        transport.expect(b"ID\r", b"ID OTHER\r");
+        transport.expect(b"ID\r", b"ID TM-D750\r");
         transport.expect(b"ID\r", b"ID TH-D75\r");
         let radio = Radio::new(transport);
-        let raw = radio
-            .into_raw_protocol_session()
-            .map_err(|failure| failure.1)?;
+        let raw = radio.into_raw_protocol_session()?;
 
         let Err(failure) = raw.restore_cat().await else {
             return Err("wrong identity unexpectedly restored CAT capability".into());
         };
-        let (raw, error) = *failure;
-        assert!(
-            matches!(error, Error::Protocol(_)),
-            "wrong identity must surface as a protocol error: {error:?}"
+        assert_eq!(
+            failure.to_string(),
+            "the radio is a TM-D750, not a TH-D75",
+            "its text is that of the error"
         );
-        let radio = raw.restore_cat().await.map_err(|failure| failure.1)?;
+        let (raw, error) = failure.into_parts();
+        assert!(
+            matches!(error, Error::OtherModel { .. }),
+            "the error names the model: {error:?}"
+        );
+        let radio = raw.restore_cat().await?;
         radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_does_not_open_again_is_told_with_the_cause() -> TestResult {
+        let mut transport = MockTransport::new();
+        transport.expect_reopen(Err(TransportError::Open {
+            path: "radio".to_owned(),
+            source: std::io::Error::other("no such port"),
+        }));
+        let raw = Radio::new(transport).into_raw_protocol_session()?;
+
+        let Err(failure) = raw.restore_cat().await else {
+            return Err("CAT was restored without a connection".into());
+        };
+        let cause = std::error::Error::source(&failure).map(ToString::to_string);
+        assert_eq!(
+            cause.as_deref(),
+            Some("no such port"),
+            "the cause is lost: {failure:?}"
+        );
         Ok(())
     }
 
@@ -238,10 +276,9 @@ mod tests {
         let Err(failure) = desynchronized.into_raw_protocol_session() else {
             return Err("desynchronized CAT unexpectedly entered a raw session".into());
         };
-        let (_radio, error) = *failure;
         assert!(
-            matches!(error, Error::Protocol(_)),
-            "desynchronized CAT rejection must be precise: {error:?}"
+            matches!(failure.error(), Error::Protocol(_)),
+            "desynchronized CAT rejection must be precise: {failure:?}"
         );
 
         let mut buffered = Radio::new(MockTransport::new());
@@ -249,10 +286,9 @@ mod tests {
         let Err(failure) = buffered.into_raw_protocol_session() else {
             return Err("buffered CAT unexpectedly entered a raw session".into());
         };
-        let (_radio, error) = *failure;
         assert!(
-            matches!(error, Error::Protocol(_)),
-            "buffered CAT rejection must be precise: {error:?}"
+            matches!(failure.error(), Error::Protocol(_)),
+            "buffered CAT rejection must be precise: {failure:?}"
         );
         Ok(())
     }

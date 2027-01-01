@@ -51,7 +51,7 @@ pub struct ByteChange {
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyError {
     /// A part goes beyond [`MemoryReadOffset::MAX`].
-    #[error("snapshot window at {offset} with {length} bytes exceeds the readable offset domain")]
+    #[error("{length} bytes at {offset} go beyond the last address that can be read")]
     WindowOutOfRange {
         /// Where it begins.
         offset: MemoryReadOffset,
@@ -62,14 +62,14 @@ pub enum VerifyError {
     #[error(transparent)]
     InvalidMapping(#[from] OffsetMappingError),
     /// The snapshots do not have the same parts in the same order.
-    #[error("snapshot window layouts differ: {detail}")]
+    #[error("the snapshots do not have the same parts: {detail}")]
     WindowLayoutMismatch {
         /// The first difference.
         detail: String,
     },
 
     /// A line of the text has no tab, or an offset that is no hexadecimal number.
-    #[error("malformed offset map on line {line}: {detail}")]
+    #[error("line {line} of the list of offsets cannot be read: {detail}")]
     MalformedOffsetMap {
         /// Its number, from 1.
         line: usize,
@@ -78,7 +78,7 @@ pub enum VerifyError {
     },
 
     /// An offset is higher than [`MemoryReadOffset::MAX`].
-    #[error("invalid offset: {0}")]
+    #[error(transparent)]
     InvalidOffset(#[from] ValidationError),
 }
 
@@ -98,14 +98,8 @@ impl StateSnapshot {
     /// [`MemoryReadOffset::MAX`].
     pub fn from_windows(windows: Vec<(MemoryReadOffset, Vec<u8>)>) -> Result<Self, VerifyError> {
         for (offset, bytes) in &windows {
-            if bytes.len()
-                > usize::try_from(MemoryReadOffset::MAX - offset.as_raw() + 1).map_err(|_| {
-                    VerifyError::WindowOutOfRange {
-                        offset: *offset,
-                        length: bytes.len(),
-                    }
-                })?
-            {
+            let available = MemoryReadOffset::MAX - offset.as_raw() + 1;
+            if !u32::try_from(bytes.len()).is_ok_and(|length| length <= available) {
                 return Err(VerifyError::WindowOutOfRange {
                     offset: *offset,
                     length: bytes.len(),
@@ -131,7 +125,7 @@ impl StateSnapshot {
         if self.windows.len() != other.windows.len() {
             return Err(VerifyError::WindowLayoutMismatch {
                 detail: format!(
-                    "{} windows versus {}",
+                    "the first has {} parts and the second {}",
                     self.windows.len(),
                     other.windows.len()
                 ),
@@ -145,30 +139,23 @@ impl StateSnapshot {
             if my_offset != their_offset || my_bytes.len() != their_bytes.len() {
                 return Err(VerifyError::WindowLayoutMismatch {
                     detail: format!(
-                        "window at {my_offset} len {} versus {their_offset} len {}",
+                        "the first has {} bytes at {my_offset}, and the second {} at \
+                         {their_offset}",
                         my_bytes.len(),
                         their_bytes.len()
                     ),
                 });
             }
-            for (index, (before, after)) in my_bytes.iter().zip(their_bytes.iter()).enumerate() {
-                if before == after {
-                    continue;
+            for (offset, (&before, &after)) in
+                (my_offset.as_raw()..).zip(my_bytes.iter().zip(their_bytes))
+            {
+                if before != after {
+                    changes.push(ByteChange {
+                        offset: MemoryReadOffset::new(offset)?,
+                        before,
+                        after,
+                    });
                 }
-                let index_u32 =
-                    u32::try_from(index).map_err(|_| VerifyError::WindowLayoutMismatch {
-                        detail: format!("window at {my_offset} is too long to index"),
-                    })?;
-                let raw = my_offset.as_raw().checked_add(index_u32).ok_or_else(|| {
-                    VerifyError::WindowLayoutMismatch {
-                        detail: format!("window at {my_offset} overflows the address space"),
-                    }
-                })?;
-                changes.push(ByteChange {
-                    offset: MemoryReadOffset::new(raw)?,
-                    before: *before,
-                    after: *after,
-                });
             }
         }
         Ok(changes)
@@ -179,10 +166,10 @@ impl StateSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum OffsetMappingError {
     /// The name is empty.
-    #[error("offset-map field name must not be empty")]
+    #[error("a setting in the list of offsets has no name")]
     EmptyField,
     /// The name has a control character, such as a tab.
-    #[error("offset-map field contains control byte {byte:#04X} at index {index}")]
+    #[error("byte {index} of a name in the list of offsets is the control character {byte:#04X}")]
     FieldControlByte {
         /// The character.
         byte: u8,
@@ -190,7 +177,7 @@ pub enum OffsetMappingError {
         index: usize,
     },
     /// There is no offset.
-    #[error("offset-map entry must contain at least one observed offset")]
+    #[error("a setting in the list of offsets has no offset")]
     EmptyOffsets,
 }
 
@@ -338,14 +325,14 @@ impl RuntimeOffsetMap {
                 line.split_once('\t')
                     .ok_or_else(|| VerifyError::MalformedOffsetMap {
                         line: line_number,
-                        detail: "expected a tab between field and offsets".to_owned(),
+                        detail: "there is no tab between the name and the offsets".to_owned(),
                     })?;
             let mut offsets = Vec::new();
             for token in rest.split(',') {
                 let raw = u32::from_str_radix(token.trim(), 16).map_err(|e| {
                     VerifyError::MalformedOffsetMap {
                         line: line_number,
-                        detail: format!("offset {token:?}: {e}"),
+                        detail: format!("{token:?} is no hexadecimal number ({e})"),
                     }
                 })?;
                 offsets.push(MemoryReadOffset::new(raw)?);

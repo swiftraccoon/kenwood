@@ -30,15 +30,16 @@ dstar-gateway-core = { path = "../dstar-gateway-core" }
 kiss-link = { path = "../kiss-link" }
 kiss-tnc = { path = "../kiss-tnc" }
 mmdvm = { path = "../mmdvm", default-features = false, features = ["probe"] }
+# Only for the module `dstar_gateway`. The tests always use it.
+mmdvm-core = { path = "../mmdvm-core", optional = true }
 nmea-codec = { path = "../nmea-codec" }
 
 [features]
 default = ["dstar"]
-# D-STAR reflector-gateway stack: `thd75::dstar_gateway` and the tokio MMDVM
-# modem session. The Menu 650 terminal-mode lifecycle, MMDVM link diagnosis,
-# and CAT D-STAR settings stay in the core; diagnosis enables only the
-# model-neutral bounded probe, not the spawned modem runtime.
-dstar = ["mmdvm/dstar"]
+# The module `dstar_gateway`, which uses the radio as a D-STAR modem. Without
+# it the library can still switch Reflector Terminal mode on and off, and find
+# out whether a silent radio is in it.
+dstar = ["dep:mmdvm-core", "mmdvm/dstar"]
 
 [build-dependencies]
 cc = "1.9.0"
@@ -47,9 +48,11 @@ cc = "1.9.0"
 mmdvm-core = { path = "../mmdvm-core" }
 proptest = "1.12.0"
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal", "test-util"] }
+tokio = { version = "1.54.1", features = ["process", "rt-multi-thread", "signal", "test-util"] }
 # Only for `kiss_monitor` and the README.
 aprs-station = { path = "../aprs-station" }
+# Only for the examples that set the radio back after a signal.
+cli-console = { path = "../cli-console", features = ["signals"] }
 
 # These live-radio tools also contain offline unit tests. Register only those
 # examples as test targets so the harness executes their tests, never `main`.
@@ -62,6 +65,10 @@ name = "backup"
 test = true
 
 [[example]]
+name = "channel_dump"
+test = true
+
+[[example]]
 name = "config_backup"
 test = true
 
@@ -71,6 +78,14 @@ test = true
 
 [[example]]
 name = "identify"
+test = true
+
+[[example]]
+name = "if_tap"
+test = true
+
+[[example]]
+name = "if_tap_validation"
 test = true
 
 [[example]]

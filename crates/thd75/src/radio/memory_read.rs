@@ -7,7 +7,7 @@
 //! only with a radio that you know to have such a build. The firmware
 //! `1.03.AZM` is not one of them.
 //!
-//! [`Radio::qualify_mem_read_for`] checks the firmware and returns a
+//! [`Radio::open_memory_reader`] checks the firmware and returns a
 //! [`MemoryReader`]. Nothing else sends the command.
 
 use std::time::Duration;
@@ -16,11 +16,10 @@ use crate::error::{Error, ProtocolError};
 use crate::protocol::memread::{parse_strict_read_reply, plan_read_for_target};
 use crate::types::{MemoryReadOffset, MemoryReadTarget, ReadLen};
 use crate::verify::StateSnapshot;
-use kenwood_transport::{Transport, TransportError};
+use kenwood_transport::Transport;
 
-use super::{LinkState, McpPhase, McpWireBoundary, Radio, ReopenPolicy};
+use super::{LinkState, McpWireBoundary, Radio, ReopenPolicy, read_some};
 
-const EXPECTED_MODEL_FRAME: &[u8] = b"ID TH-D75\r";
 const EXPECTED_FIRMWARE_FRAME: &[u8] = b"FV 1.03\r";
 const GM_QUIET_WINDOW: Duration = Duration::from_millis(500);
 /// How often a silent USB port is opened again.
@@ -89,7 +88,7 @@ pub const PROBE_EXPECTED: [u8; 16] = [
 ///
 /// It borrows the [`Radio`]: drop it to send other commands. After a read that
 /// failed or was dropped, every further read returns
-/// [`Error::MemoryReadNotQualified`]. Then call [`Radio::recover_cat`], and
+/// [`Error::MemoryReadUnfinished`]. Then call [`Radio::recover_cat`], and
 /// check the firmware again.
 pub struct MemoryReader<'a, T: Transport> {
     radio: &'a mut Radio<T>,
@@ -126,7 +125,7 @@ impl<T: Transport> MemoryReader<'_, T> {
     ///
     /// - [`Error::MemoryReadOutOfRange`] if the bytes go beyond
     ///   [`MemoryReadTarget::bound`]. Nothing was sent.
-    /// - [`Error::MemoryReadNotQualified`] if [`is_valid`](Self::is_valid) is
+    /// - [`Error::MemoryReadUnfinished`] if [`is_valid`](Self::is_valid) is
     ///   `false`.
     /// - [`Error::Protocol`] if the reply is not for this request.
     /// - [`Error::Timeout`] or [`Error::Transport`] if no complete reply came.
@@ -180,7 +179,7 @@ impl<T: Transport> MemoryReader<'_, T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::MemoryReadNotQualified`] if this reads the flash memory,
+    /// Returns [`Error::MemoryReaderRequired`] if this reads the flash memory,
     /// and the errors of [`read_bytes_range`](Self::read_bytes_range).
     pub async fn capture_snapshot(
         &mut self,
@@ -207,7 +206,7 @@ impl<T: Transport> MemoryReader<'_, T> {
     /// - [`Error::Validation`] if `total` or `stride` is 0.
     /// - [`Error::MemoryReadOutOfRange`] if the range or a sample goes beyond
     ///   [`MemoryReadTarget::bound`].
-    /// - [`Error::MemoryReadNotQualified`] if this reads the flash memory.
+    /// - [`Error::MemoryReaderRequired`] if this reads the flash memory.
     ///
     /// After these three nothing was sent. The other errors are those of
     /// [`read_bytes`](Self::read_bytes).
@@ -270,7 +269,7 @@ impl<T: Transport> MemoryReader<'_, T> {
         if self.valid {
             Ok(())
         } else {
-            Err(Error::MemoryReadNotQualified)
+            Err(Error::MemoryReadUnfinished)
         }
     }
 
@@ -279,7 +278,7 @@ impl<T: Transport> MemoryReader<'_, T> {
         if self.target == MemoryReadTarget::DdrV103 {
             Ok(())
         } else {
-            Err(Error::MemoryReadNotQualified)
+            Err(Error::MemoryReaderRequired)
         }
     }
 
@@ -308,11 +307,8 @@ impl<T: Transport> Radio<T> {
         &mut self,
         policy: ReopenPolicy,
     ) -> Result<(), Error> {
-        if let Some(actual) = self
-            .strict_cat_reply(b"ID\r", EXPECTED_MODEL_FRAME.len(), self.timeout)
-            .await?
-        {
-            return Self::check_strict_reply(actual, EXPECTED_MODEL_FRAME);
+        if self.model_answers(self.timeout).await? {
+            return Ok(());
         }
 
         if policy != ReopenPolicy::RetrySilentUsb
@@ -351,13 +347,9 @@ impl<T: Transport> Radio<T> {
         self.transport.reopen().await.map_err(Error::Transport)?;
         self.last_cmd_time = None;
         self.require_strict_quiet().await?;
-        let Some(actual) = self
-            .strict_cat_reply(b"ID\r", EXPECTED_MODEL_FRAME.len(), reply_timeout)
-            .await?
-        else {
+        if !self.model_answers(reply_timeout).await? {
             return Ok(false);
-        };
-        Self::check_strict_reply(actual, EXPECTED_MODEL_FRAME)?;
+        }
         self.require_strict_quiet().await?;
         Ok(true)
     }
@@ -373,11 +365,12 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] if a reply is not the expected one, and the
+    /// Returns [`Error::OtherModel`] if the radio is no TH-D75,
+    /// [`Error::Protocol`] if a reply is not the expected one, and the
     /// [errors of a CAT command](Radio#errors-of-a-cat-command). If the check
     /// failed or was dropped, CAT commands stay blocked until
     /// [`Radio::recover_cat`] succeeds.
-    pub async fn qualify_mem_read_for(
+    pub async fn open_memory_reader(
         &mut self,
         target: MemoryReadTarget,
     ) -> Result<MemoryReader<'_, T>, Error> {
@@ -392,26 +385,7 @@ impl<T: Transport> Radio<T> {
 
     async fn attest_memory_read(&mut self, target: MemoryReadTarget) -> Result<(), Error> {
         // An earlier exchange must be complete: this check cannot repair one.
-        self.require_cat_ready()?;
-
-        if self.mcp_phase != McpPhase::Inactive {
-            return Err(Error::McpInterrupted);
-        }
-        if self.gm_poisoned {
-            return Err(Error::MemoryReadStreamPoisoned);
-        }
-        if self.desynced {
-            return Err(Self::strict_protocol_error(
-                "a synchronized CAT stream before GM attestation",
-                b"stream is marked desynchronized".to_vec(),
-            ));
-        }
-        if !self.codec.is_empty() {
-            return Err(Self::strict_protocol_error(
-                "an empty CAT codec before GM attestation",
-                b"buffered CAT bytes".to_vec(),
-            ));
-        }
+        self.require_no_open_exchange()?;
 
         // Set before the first `await`: after a failure or a drop, a late reply could
         // be taken for the reply to another command. Only opening the connection again
@@ -420,7 +394,7 @@ impl<T: Transport> Radio<T> {
         self.desynced = true;
         let result = async {
             self.require_strict_quiet().await?;
-            self.strict_expect(b"ID\r", EXPECTED_MODEL_FRAME).await?;
+            self.require_model().await?;
             self.strict_expect(b"FV\r", EXPECTED_FIRMWARE_FRAME).await?;
             self.require_strict_quiet().await?;
             self.attest_patch_windows(target).await?;
@@ -445,11 +419,8 @@ impl<T: Transport> Radio<T> {
         let base_offset = Self::patch_attestation_offset(target, BASE_ATTESTATION_FIRMWARE_OFFSET);
 
         // One byte first, because the radio may have another firmware.
-        let discriminator = target_base.get(..1).ok_or_else(|| {
-            Self::strict_protocol_error("a target base attestation byte", target_base.to_vec())
-        })?;
-        self.attest_exact_read(target, base_offset, discriminator)
-            .await?;
+        let first = target_base.get(..1).unwrap_or(target_base);
+        self.attest_exact_read(target, base_offset, first).await?;
         for item in COMMON_PATCH_ATTESTATIONS {
             let offset = Self::patch_attestation_offset(target, item.firmware_offset);
             self.attest_exact_read(target, offset, item.expected)
@@ -460,16 +431,13 @@ impl<T: Transport> Radio<T> {
     }
 
     async fn attest_ddr_v103(&mut self) -> Result<(), Error> {
-        for length in [1_usize, 16, PROBE_EXPECTED_HEADER.len()] {
+        for length in [1, 16, PROBE_EXPECTED_HEADER.len()] {
             self.attest_exact_read(
                 MemoryReadTarget::DdrV103,
                 DDR_PROBE_OFFSET.as_raw(),
-                PROBE_EXPECTED_HEADER.get(..length).ok_or_else(|| {
-                    Self::strict_protocol_error(
-                        "a valid fixed DDR probe prefix",
-                        length.to_string().into_bytes(),
-                    )
-                })?,
+                PROBE_EXPECTED_HEADER
+                    .get(..length)
+                    .unwrap_or(&PROBE_EXPECTED_HEADER),
             )
             .await?;
         }
@@ -477,7 +445,7 @@ impl<T: Transport> Radio<T> {
         let full = self
             .attest_checked_read(MemoryReadTarget::DdrV103, 0, ReadLen::new(ReadLen::MAX)?)
             .await?;
-        Self::require_exact_read_len(&full, 256, "maximum-length DDR read")?;
+        Self::require_exact_read_len(&full, 256, "the longest DDR read")?;
         let top = self
             .attest_checked_read(
                 MemoryReadTarget::DdrV103,
@@ -485,7 +453,7 @@ impl<T: Transport> Radio<T> {
                 ReadLen::new(ReadLen::MAX)?,
             )
             .await?;
-        Self::require_exact_read_len(&top, 256, "top-of-DDR-window read")?;
+        Self::require_exact_read_len(&top, 256, "a read of the last DDR bytes")?;
 
         let crossing = self
             .strict_cat_exchange(b"GM FFFFFF,02\r", MAX_GM_FRAME_LEN)
@@ -495,7 +463,7 @@ impl<T: Transport> Radio<T> {
             Ok(())
         } else {
             Err(Self::strict_protocol_error(
-                "exact N refusal for DDR crossing read",
+                "the refusal of a read past the end of the DDR memory",
                 crossing,
             ))
         }
@@ -514,13 +482,13 @@ impl<T: Transport> Radio<T> {
         let maximum = self
             .attest_checked_read(MemoryReadTarget::LowNorV103, 0, ReadLen::new(ReadLen::MAX)?)
             .await?;
-        Self::require_exact_read_len(&maximum, 256, "maximum-length low-NOR read")?;
+        Self::require_exact_read_len(&maximum, 256, "the longest low-NOR read")?;
         if maximum.get(..1) != Some(one.as_slice())
             || maximum.get(..16) != Some(sixteen.as_slice())
             || maximum.get(..64) != Some(sixty_four.as_slice())
         {
             return Err(Self::strict_protocol_error(
-                "nested 1/16/64/256-byte low-NOR prefixes",
+                "the same first low-NOR bytes from reads of 1, 16, 64 and 256 bytes",
                 maximum,
             ));
         }
@@ -528,14 +496,14 @@ impl<T: Transport> Radio<T> {
         let last = self
             .attest_checked_read(MemoryReadTarget::LowNorV103, 0x1F_FFFF, ReadLen::new(1)?)
             .await?;
-        Self::require_exact_read_len(&last, 1, "last qualified low-NOR byte")?;
+        Self::require_exact_read_len(&last, 1, "a read of the last low-NOR byte")?;
         for _ in 0..3 {
             let repeated = self
                 .attest_checked_read(MemoryReadTarget::LowNorV103, 0, ReadLen::new(16)?)
                 .await?;
             if repeated != sixteen {
                 return Err(Self::strict_protocol_error(
-                    "stable repeated low-NOR prefix",
+                    "the same first low-NOR bytes each time",
                     repeated,
                 ));
             }
@@ -549,12 +517,7 @@ impl<T: Transport> Radio<T> {
         raw_offset: u32,
         expected: &[u8],
     ) -> Result<(), Error> {
-        let length = u16::try_from(expected.len()).map_err(|_| {
-            Self::strict_protocol_error(
-                "an attestation window no larger than 256 bytes",
-                expected.len().to_string().into_bytes(),
-            )
-        })?;
+        let length = u16::try_from(expected.len()).unwrap_or(u16::MAX);
         let actual = self
             .attest_checked_read(target, raw_offset, ReadLen::new(length)?)
             .await?;
@@ -562,7 +525,7 @@ impl<T: Transport> Radio<T> {
             Ok(())
         } else {
             Err(Self::strict_protocol_error(
-                &format!("exact bytes at offset 0x{raw_offset:06X}"),
+                &format!("the bytes of the modified firmware at 0x{raw_offset:06X}"),
                 actual,
             ))
         }
@@ -576,7 +539,7 @@ impl<T: Transport> Radio<T> {
     ) -> Result<Vec<u8>, Error> {
         if !Self::attestation_read_allowed(target, raw_offset, len) {
             return Err(Self::strict_protocol_error(
-                "one exact allowlisted GM attestation read",
+                "one of the reads that check the firmware",
                 format!("{target:?} 0x{raw_offset:06X}+{}", len.as_bytes()).into_bytes(),
             ));
         }
@@ -617,7 +580,7 @@ impl<T: Transport> Radio<T> {
     }
 
     pub(super) async fn strict_checkpoint(&mut self) -> Result<(), Error> {
-        self.strict_expect(b"ID\r", EXPECTED_MODEL_FRAME).await?;
+        self.require_model().await?;
         self.require_strict_quiet().await
     }
 
@@ -645,12 +608,12 @@ impl<T: Transport> Radio<T> {
         Self::check_strict_reply(actual, expected)
     }
 
-    fn check_strict_reply(actual: Vec<u8>, expected: &[u8]) -> Result<(), Error> {
+    pub(super) fn check_strict_reply(actual: Vec<u8>, expected: &[u8]) -> Result<(), Error> {
         if actual == expected {
             Ok(())
         } else {
             Err(Self::strict_protocol_error(
-                &format!("exact response {expected:?}"),
+                &format!("\"{}\"", expected.escape_ascii()),
                 actual,
             ))
         }
@@ -667,18 +630,13 @@ impl<T: Transport> Radio<T> {
     }
 
     /// Returns `None` if the request was written and no byte came back in time.
-    async fn strict_cat_reply(
+    pub(super) async fn strict_cat_reply(
         &mut self,
         request: &[u8],
         max_frame_len: usize,
         reply_timeout: Duration,
     ) -> Result<Option<Vec<u8>>, Error> {
-        if !self.codec.is_empty() {
-            return Err(Self::strict_protocol_error(
-                "an empty CAT codec during strict exchange",
-                b"buffered CAT bytes".to_vec(),
-            ));
-        }
+        self.require_no_partial_reply()?;
         self.wait_for_cat_spacing().await;
 
         match tokio::time::timeout(self.timeout, self.transport.write(request)).await {
@@ -720,77 +678,38 @@ impl<T: Transport> Radio<T> {
     ) -> Result<(), Error> {
         let mut buffer = [0_u8; 1024];
         loop {
-            let count = self
-                .transport
-                .read(&mut buffer)
-                .await
-                .map_err(Error::Transport)?;
-            if count == 0 {
-                return Err(Error::Transport(TransportError::Disconnected(
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "radio disconnected during strict CAT exchange",
-                    ),
-                )));
-            }
-            let chunk = buffer.get(..count).ok_or_else(|| {
-                Self::strict_protocol_error(
-                    "a transport read count inside its buffer",
-                    count.to_string().into_bytes(),
-                )
-            })?;
-            if let Some(terminator) = chunk.iter().position(|byte| *byte == b'\r') {
-                if terminator + 1 != chunk.len() {
-                    return Err(Self::strict_protocol_error(
-                        "one response frame with no trailing bytes",
-                        chunk.to_vec(),
-                    ));
-                }
-                frame.extend_from_slice(chunk);
-                if frame.len() > max_frame_len {
-                    return Err(Self::strict_protocol_error(
-                        "a response inside its strict length limit",
-                        std::mem::take(frame),
-                    ));
-                }
-                return Ok(());
-            }
+            let chunk = read_some(
+                &mut self.transport,
+                &mut buffer,
+                "the connection ended before the reply",
+            )
+            .await?;
             frame.extend_from_slice(chunk);
-            if frame.len() >= max_frame_len {
-                return Err(Self::strict_protocol_error(
-                    "a terminated response inside its strict length limit",
-                    std::mem::take(frame),
-                ));
-            }
+            let end = frame
+                .iter()
+                .position(|byte| !matches!(byte, b' '..=b'~'))
+                .unwrap_or(frame.len());
+            let expected = match frame.get(end..) {
+                Some(b"\r") if frame.len() <= max_frame_len => return Ok(()),
+                Some(b"") if frame.len() < max_frame_len => continue,
+                Some(b"" | b"\r") => "a shorter reply",
+                Some([b'\r', ..]) => "one reply and nothing after it",
+                _ => "a reply of printable characters",
+            };
+            return Err(Self::strict_protocol_error(expected, std::mem::take(frame)));
         }
     }
 
     pub(super) async fn require_strict_quiet(&mut self) -> Result<(), Error> {
-        if !self.codec.is_empty() {
-            return Err(Self::strict_protocol_error(
-                "an empty CAT codec during quiet check",
-                b"buffered CAT bytes".to_vec(),
-            ));
-        }
+        self.require_no_partial_reply()?;
         let mut byte = [0_u8; 1];
-        match tokio::time::timeout(GM_QUIET_WINDOW, self.transport.read(&mut byte)).await {
+        let read = read_some(&mut self.transport, &mut byte, "the connection ended");
+        match tokio::time::timeout(GM_QUIET_WINDOW, read).await {
             Err(_elapsed) => Ok(()),
-            Ok(Ok(0)) => {
-                let _previous = self.link_state_tx.send_replace(LinkState::Down);
-                Err(Error::Transport(TransportError::Disconnected(
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "radio disconnected during strict CAT quiet check",
-                    ),
-                )))
-            }
-            Ok(Ok(count)) => {
-                let actual = byte.get(..count).map_or_else(Vec::new, <[u8]>::to_vec);
-                Err(Self::strict_protocol_error(
-                    "a quiet CAT line for 500 ms",
-                    actual,
-                ))
-            }
+            Ok(Ok(actual)) => Err(Self::strict_protocol_error(
+                "no byte for 500 ms",
+                actual.to_vec(),
+            )),
             Ok(Err(error)) => {
                 let _previous = self.link_state_tx.send_replace(LinkState::Down);
                 Err(Error::Transport(error))
@@ -813,6 +732,30 @@ impl<T: Transport> Radio<T> {
         }
     }
 
+    /// Refuses to go on while CAT commands are blocked, and while a reply is
+    /// missing or has begun: the next bytes could belong to the last command.
+    pub(super) fn require_no_open_exchange(&self) -> Result<(), Error> {
+        self.require_cat_ready()?;
+        if self.desynced {
+            return Err(Self::strict_protocol_error(
+                "a reply to the last command",
+                b"none".to_vec(),
+            ));
+        }
+        self.require_no_partial_reply()
+    }
+
+    fn require_no_partial_reply(&self) -> Result<(), Error> {
+        if self.codec.is_empty() {
+            Ok(())
+        } else {
+            Err(Self::strict_protocol_error(
+                "a complete reply to the last command",
+                b"a part of it".to_vec(),
+            ))
+        }
+    }
+
     pub(super) fn strict_protocol_error(expected: &str, actual: Vec<u8>) -> Error {
         Error::Protocol(ProtocolError::UnexpectedResponse {
             expected: expected.to_owned(),
@@ -830,6 +773,7 @@ mod tests {
     };
     use crate::error::Error;
     use crate::protocol::Command;
+    use crate::radio::tests::assert_tells_recovery;
     use crate::radio::{BinaryProtocolProof, CatState, Radio};
     use crate::types::{MemoryReadOffset, MemoryReadTarget, ReadLen};
     use kenwood_transport::MockTransport;
@@ -924,14 +868,12 @@ mod tests {
     async fn qualification_rejects_untrusted_cat_boundaries_before_io() -> TestResult {
         for cat_state in [
             CatState::RecoveryRequired,
-            CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None }),
+            CatState::BinaryProven(BinaryProtocolProof::Mmdvm),
         ] {
             let mut radio = Radio::new(MockTransport::new());
             radio.cat_state = cat_state;
 
-            let result = radio
-                .qualify_mem_read_for(MemoryReadTarget::LowNorV103)
-                .await;
+            let result = radio.open_memory_reader(MemoryReadTarget::LowNorV103).await;
 
             assert!(matches!(result, Err(Error::CatRecoveryRequired)));
             assert!(!radio.gm_poisoned);
@@ -1018,7 +960,7 @@ mod tests {
                 len: ReadLen::new(1)?,
             })
             .await;
-        assert!(matches!(result, Err(Error::MemoryReadNotQualified)));
+        assert!(matches!(result, Err(Error::MemoryReaderRequired)));
         Ok(())
     }
 
@@ -1029,7 +971,7 @@ mod tests {
         mock.expect(b"GM 000010,04\r", reply(0x10, &[0xDE, 0xAD, 0xBE, 0xEF]));
         let mut radio = Radio::new(mock);
         let mut reader = radio
-            .qualify_mem_read_for(MemoryReadTarget::LowNorV103)
+            .open_memory_reader(MemoryReadTarget::LowNorV103)
             .await?;
         assert_eq!(reader.target(), MemoryReadTarget::LowNorV103);
         let bytes = reader
@@ -1044,9 +986,7 @@ mod tests {
         let mut mock = MockTransport::new();
         queue_ddr_attestation(&mut mock);
         let mut radio = Radio::new(mock);
-        let reader = radio
-            .qualify_mem_read_for(MemoryReadTarget::DdrV103)
-            .await?;
+        let reader = radio.open_memory_reader(MemoryReadTarget::DdrV103).await?;
         assert_eq!(reader.target(), MemoryReadTarget::DdrV103);
         Ok(())
     }
@@ -1058,7 +998,7 @@ mod tests {
         queue_identity(&mut mock);
         queue_checked_read(&mut mock, 0x06_F8A0, &[0x60]);
         let mut radio = Radio::new(mock);
-        let result = radio.qualify_mem_read_for(MemoryReadTarget::DdrV103).await;
+        let result = radio.open_memory_reader(MemoryReadTarget::DdrV103).await;
         assert!(result.is_err(), "wrong base discriminator must fail");
         Ok(())
     }
@@ -1070,9 +1010,7 @@ mod tests {
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"FV\r", b"FV 1.03.000\r");
         let mut radio = Radio::new(mock);
-        let result = radio
-            .qualify_mem_read_for(MemoryReadTarget::LowNorV103)
-            .await;
+        let result = radio.open_memory_reader(MemoryReadTarget::LowNorV103).await;
         assert!(
             result.is_err(),
             "strict hardware gate must accept only observed FV bytes"
@@ -1114,7 +1052,10 @@ mod tests {
         let result = reader
             .capture_snapshot(&[(MemoryReadOffset::ZERO, 1)])
             .await;
-        assert!(matches!(result, Err(Error::MemoryReadNotQualified)));
+        let Err(error @ Error::MemoryReaderRequired) = result else {
+            return Err(format!("the flash memory has no such thing: {result:?}").into());
+        };
+        assert_tells_recovery(&error, &radio);
         Ok(())
     }
 
@@ -1129,6 +1070,13 @@ mod tests {
             .await;
         assert!(result.is_err(), "lowercase strict reply must fail");
         assert!(!reader.is_valid(), "failed I/O must poison the reader");
+        let next = reader
+            .read_bytes(MemoryReadOffset::new(0x10)?, ReadLen::new(2)?)
+            .await;
+        let Err(error @ Error::MemoryReadUnfinished) = next else {
+            return Err(format!("a further read: {next:?}").into());
+        };
+        assert_tells_recovery(&error, &radio);
         Ok(())
     }
 
@@ -1166,7 +1114,7 @@ mod tests {
         let mut radio = Radio::new(mock);
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(1),
-            radio.qualify_mem_read_for(MemoryReadTarget::LowNorV103),
+            radio.open_memory_reader(MemoryReadTarget::LowNorV103),
         )
         .await;
         assert!(result.is_err(), "outer cancellation should win");
@@ -1176,7 +1124,7 @@ mod tests {
         );
         let ordinary = radio.identify().await;
         assert!(
-            matches!(ordinary, Err(Error::MemoryReadStreamPoisoned)),
+            matches!(ordinary, Err(Error::MemoryReadUnfinished)),
             "ordinary CAT must remain blocked until transport reopen: {ordinary:?}"
         );
         Ok(())
@@ -1206,12 +1154,12 @@ mod tests {
         );
         let ordinary = radio.identify().await;
         assert!(
-            matches!(ordinary, Err(Error::MemoryReadStreamPoisoned)),
+            matches!(ordinary, Err(Error::MemoryReadUnfinished)),
             "ordinary CAT must remain blocked until transport reopen: {ordinary:?}"
         );
         let raw = radio.transport_write(b"ID\r").await;
         assert!(
-            matches!(raw, Err(Error::MemoryReadStreamPoisoned)),
+            matches!(raw, Err(Error::MemoryReadUnfinished)),
             "raw transport writes must remain blocked until reopen: {raw:?}"
         );
         Ok(())
@@ -1222,9 +1170,7 @@ mod tests {
         let mock = MockTransport::new();
         let mut radio = Radio::new(mock);
         radio.codec.feed(b"partial")?;
-        let result = radio
-            .qualify_mem_read_for(MemoryReadTarget::LowNorV103)
-            .await;
+        let result = radio.open_memory_reader(MemoryReadTarget::LowNorV103).await;
         assert!(result.is_err(), "buffered CAT data must block proof");
         assert!(
             !radio.desynced,
@@ -1237,9 +1183,7 @@ mod tests {
     async fn immediate_would_block_is_not_a_quiet_line() -> TestResult {
         let mock = MockTransport::new();
         let mut radio = Radio::new(mock);
-        let result = radio
-            .qualify_mem_read_for(MemoryReadTarget::LowNorV103)
-            .await;
+        let result = radio.open_memory_reader(MemoryReadTarget::LowNorV103).await;
         assert!(result.is_err(), "only a full quiet timeout may pass");
         Ok(())
     }
