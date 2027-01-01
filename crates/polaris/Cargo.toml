@@ -1,0 +1,24 @@
+[package]
+name = "polaris"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["command-line-utilities", "network-programming"]
+edition = "2024"
+keywords = ["dstar", "ham-radio", "reflector", "amateur-radio"]
+license = "GPL-2.0-or-later"
+publish = false
+readme = "README.md"
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "D-STAR reflector for tests"
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+cli-console = { path = "../cli-console", features = ["clap", "logging", "signals"] }
+dstar-gateway-core = { path = "../dstar-gateway-core" }
+dstar-gateway-server = { path = "../dstar-gateway-server" }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1.44"
+
+[lints]
+workspace = true

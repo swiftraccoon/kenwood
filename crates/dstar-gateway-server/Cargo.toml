@@ -10,25 +10,20 @@ publish = false
 readme = "README.md"
 repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
-description = "D-STAR reflector for DExtra, DPlus and DCS stations, with a program for tests"
+description = "D-STAR reflector for DExtra, DPlus and DCS stations, for Tokio"
 
 [dependencies]
 checked-newtype = { path = "../checked-newtype" }
-cli-console = { path = "../cli-console", features = ["logging"] }
 dstar-gateway-core = { path = "../dstar-gateway-core" }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 
 [dependencies.tokio]
-features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"]
+features = ["macros", "net", "rt", "sync", "time"]
 version = "1.54.1"
 
-[[bin]]
-name = "polaris"
-path = "src/bin/polaris.rs"
-
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["test-util"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal", "test-util"] }
 trybuild = "1.0.122"
 
 [dev-dependencies.tracing-subscriber]

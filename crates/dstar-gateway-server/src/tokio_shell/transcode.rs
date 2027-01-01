@@ -14,12 +14,18 @@ pub(crate) struct CrossProtocolEvent {
     pub(crate) source: StreamSource,
     /// Module that the station is linked to.
     pub(crate) module: Module,
+    /// Header of the stream.
+    pub(crate) header: DstarHeader,
     /// What the station sent.
     pub(crate) voice: VoicePacket,
 }
 
-/// The voice in an event of a session, if it is about voice.
-pub(crate) const fn received_voice(event: &ServerEvent) -> Option<VoicePacket> {
+/// The voice that an event of a session reports, if it reports any. `received`
+/// is the packet that the session took.
+pub(crate) const fn reported_voice(
+    event: &ServerEvent,
+    received: &VoicePacket,
+) -> Option<VoicePacket> {
     match *event {
         ServerEvent::ClientStreamStarted {
             stream_id, header, ..
@@ -35,38 +41,37 @@ pub(crate) const fn received_voice(event: &ServerEvent) -> Option<VoicePacket> {
             seq,
             frame,
         }),
-        ServerEvent::ClientStreamEnded { stream_id, seq, .. } => {
-            Some(VoicePacket::End { stream_id, seq })
-        }
+        ServerEvent::ClientStreamEnded { .. } => Some(*received),
         _ => None,
     }
 }
 
-/// Encodes a part of a stream for the members who speak `target`.
+/// The packets that a part of a stream makes for each member who speaks
+/// `target`.
 ///
-/// `header` is the header of the stream. Returns `None` if the members get
-/// nothing: `DCS` has no packet for a header, because each of its voice packets
-/// contains it (`xlxd/src/cdcsprotocol.cpp`, `HandleQueue`), and a frame with a
-/// number above 20 cannot be sent. An end is always sent, with number 0 if its
-/// own is above 20.
+/// `header` is the header of the stream. A start makes several copies of it,
+/// and none in `DCS`, because each `DCS` voice packet contains the header
+/// (`xlxd/src/cdcsprotocol.cpp`, `HandleQueue`). A frame with a number above 20
+/// cannot be sent. An end is always sent, with number 0 if its own is above 20.
 pub(crate) fn transcode_voice(
     target: ProtocolKind,
     header: &DstarHeader,
     voice: &VoicePacket,
-) -> Option<Vec<u8>> {
+) -> Vec<Vec<u8>> {
     let stream = StreamEncoder {
         protocol: target,
         stream_id: voice.stream_id(),
         header: *header,
     };
     match *voice {
-        VoicePacket::Header { .. } => stream.encode_header(),
-        VoicePacket::Frame { seq, frame, .. } => {
-            Some(stream.encode_frame(FrameSequence::new(seq)?, &frame))
-        }
+        VoicePacket::Header { .. } => stream.encode_start(),
+        VoicePacket::Frame { seq, frame, .. } => FrameSequence::new(seq)
+            .map(|sequence| stream.encode_frame(sequence, &frame))
+            .into_iter()
+            .collect(),
         VoicePacket::End { seq, .. } => {
             let sequence = FrameSequence::new(seq & !0x40).unwrap_or(FrameSequence::ZERO);
-            Some(stream.encode_end(sequence))
+            vec![stream.encode_end(sequence)]
         }
     }
 }
@@ -95,11 +100,12 @@ mod tests {
     fn heard(
         target: ProtocolKind,
         voice: &VoicePacket,
-    ) -> Result<Option<Packet>, Box<dyn std::error::Error>> {
-        let Some(packet) = transcode_voice(target, &HEADER, voice) else {
-            return Ok(None);
-        };
-        Ok(Some(Packet::decode(target, &packet, &mut NullSink)?))
+    ) -> Result<Vec<Packet>, Box<dyn std::error::Error>> {
+        let mut packets = Vec::new();
+        for packet in transcode_voice(target, &HEADER, voice) {
+            packets.push(Packet::decode(target, &packet, &mut NullSink)?);
+        }
+        Ok(packets)
     }
 
     const fn frame(header: Option<DstarHeader>, seq: u8) -> VoicePacket {
@@ -122,21 +128,25 @@ mod tests {
     }
 
     #[test]
-    fn every_protocol_gets_the_header_once_or_with_every_frame() -> TestResult {
+    fn every_protocol_gets_the_header_at_the_start_or_with_every_frame() -> TestResult {
         let start = VoicePacket::Header {
             stream_id: STREAM,
             header: HEADER,
         };
-        for (target, packet, in_frame) in [
-            (ProtocolKind::DPlus, Some(Packet::Voice(start)), None),
-            (ProtocolKind::DExtra, Some(Packet::Voice(start)), None),
-            (ProtocolKind::Dcs, None, Some(HEADER)),
+        for (target, copies, in_frame) in [
+            (ProtocolKind::DPlus, 5, None),
+            (ProtocolKind::DExtra, 5, None),
+            (ProtocolKind::Dcs, 0, Some(HEADER)),
         ] {
-            assert_eq!(heard(target, &start)?, packet, "start for {target}");
+            assert_eq!(
+                heard(target, &start)?,
+                vec![Packet::Voice(start); copies],
+                "start for {target}"
+            );
             for seq in [0, 5, 20] {
                 assert_eq!(
                     heard(target, &frame(None, seq))?,
-                    Some(Packet::Voice(frame(in_frame, seq))),
+                    [Packet::Voice(frame(in_frame, seq))],
                     "frame {seq} for {target}"
                 );
             }
@@ -148,7 +158,7 @@ mod tests {
     fn a_frame_without_a_place_in_the_superframe_is_not_sent() -> TestResult {
         for target in ProtocolKind::ALL {
             for seq in [21, 0x42, 0xFF] {
-                assert_eq!(heard(target, &frame(None, seq))?, None, "{seq}, {target}");
+                assert_eq!(heard(target, &frame(None, seq))?, [], "{seq}, {target}");
             }
         }
         Ok(())
@@ -160,7 +170,7 @@ mod tests {
             for (received, sent) in [(0x42, 0x42), (20, 0x54), (0x55, 0x40), (0xFF, 0x40)] {
                 assert_eq!(
                     heard(target, &end(received))?,
-                    Some(Packet::Voice(end(sent))),
+                    [Packet::Voice(end(sent))],
                     "received {received:#04X}, for {target}"
                 );
             }

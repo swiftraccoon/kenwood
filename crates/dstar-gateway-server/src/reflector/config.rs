@@ -7,7 +7,13 @@ use std::time::{Duration, Instant};
 use dstar_gateway_core::Missing;
 use dstar_gateway_core::types::{Module, ProtocolKind, RoutingCallsign};
 
-use crate::client_pool::{DEFAULT_TX_BUDGET_REFILL_PER_SEC, FrameRate};
+use crate::client_pool::FrameRate;
+
+/// Voice packets per second that a client gets at most by default.
+const DEFAULT_FRAME_RATE: FrameRate = match FrameRate::new(60.0) {
+    Ok(rate) => rate,
+    Err(_) => unreachable!(),
+};
 
 /// Why [`ReflectorConfigBuilder::build`] refuses the settings.
 #[non_exhaustive]
@@ -86,7 +92,7 @@ impl Default for Options {
             keepalive_inactivity_timeout: Duration::from_secs(30),
             voice_inactivity_timeout: Duration::from_secs(2),
             cross_protocol_forwarding: false,
-            tx_rate_limit_frames_per_sec: DEFAULT_TX_BUDGET_REFILL_PER_SEC,
+            tx_rate_limit_frames_per_sec: DEFAULT_FRAME_RATE,
         }
     }
 }
@@ -356,8 +362,8 @@ impl<Cs, Ms, Bn> ReflectorConfigBuilder<Cs, Ms, Bn> {
     }
 
     /// Sets how many voice packets per second a client gets at most, from all
-    /// protocols together; 60 by default. A stream has up to 53, counting its
-    /// repeated headers.
+    /// protocols together; 60 by default. A stream has up to 57, counting the
+    /// copies of its header.
     #[must_use]
     pub const fn tx_rate_limit_frames_per_sec(mut self, value: FrameRate) -> Self {
         self.options.tx_rate_limit_frames_per_sec = value;
@@ -460,7 +466,7 @@ mod tests {
         assert!(!config.cross_protocol_forwarding(), "other protocols");
         assert_eq!(
             config.tx_rate_limit_frames_per_sec(),
-            super::DEFAULT_TX_BUDGET_REFILL_PER_SEC,
+            FrameRate::new(60.0)?,
             "frames per second"
         );
         Ok(())

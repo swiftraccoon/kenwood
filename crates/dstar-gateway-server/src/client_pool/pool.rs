@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use dstar_gateway_core::session::server::ServerStateKind;
-use dstar_gateway_core::types::{Callsign, Module};
+use dstar_gateway_core::types::{Callsign, Module, StreamId};
 use tokio::sync::Mutex;
 
 use crate::reflector::AccessPolicy;
@@ -100,10 +100,10 @@ impl ClientPool {
     #[cfg(test)]
     pub(crate) async fn insert(&self, handle: ClientHandle) -> Option<ClientHandle> {
         let peer = handle.peer();
-        let module = handle.module;
+        let module = handle.module();
         let mut state = self.state.lock().await;
         let previous = state.clients.insert(peer, handle);
-        state.remove_membership(&peer, previous.as_ref().and_then(|client| client.module));
+        state.remove_membership(&peer, previous.as_ref().and_then(ClientHandle::module));
         state.add_membership(peer, module);
         previous
     }
@@ -111,7 +111,7 @@ impl ClientPool {
     pub(crate) async fn remove(&self, peer: &SocketAddr) -> Option<ClientHandle> {
         let mut state = self.state.lock().await;
         let handle = state.clients.remove(peer)?;
-        state.remove_membership(peer, handle.module);
+        state.remove_membership(peer, handle.module());
         drop(state);
         Some(handle)
     }
@@ -171,7 +171,17 @@ impl ClientPool {
             .await
             .clients
             .get(peer)
-            .and_then(|handle| handle.module)
+            .and_then(ClientHandle::module)
+    }
+
+    /// Stream that the client sends, whether or not anybody hears it.
+    pub(crate) async fn stream_of(&self, peer: &SocketAddr) -> Option<StreamId> {
+        self.state
+            .lock()
+            .await
+            .clients
+            .get(peer)
+            .and_then(|handle| handle.session.stream_id())
     }
 
     pub(crate) async fn access_of(&self, peer: &SocketAddr) -> Option<AccessPolicy> {
@@ -189,7 +199,7 @@ impl ClientPool {
             .await
             .clients
             .get_mut(peer)
-            .is_some_and(|handle| handle.tx_budget.try_consume(now, 1))
+            .is_some_and(|handle| handle.tx_budget.try_consume(now))
     }
 
     pub(crate) async fn sweep_snapshot(&self) -> Vec<ClientSnapshot> {
@@ -201,7 +211,7 @@ impl ClientPool {
             .map(|(peer, handle)| ClientSnapshot {
                 peer: *peer,
                 last_heard: handle.last_heard,
-                module: handle.module,
+                module: handle.module(),
                 client_callsign: handle.session.client_callsign(),
                 client_module: handle.session.client_module(),
                 access: handle.access,
@@ -228,9 +238,9 @@ impl ClientPool {
         let mut state = self.state.lock().await;
         let created = !state.clients.contains_key(&peer);
         let handle = state.clients.entry(peer).or_insert_with(create);
-        let previous = handle.module;
+        let previous = handle.module();
         let result = operation(handle);
-        let current = handle.module;
+        let current = handle.module();
         let closed = handle.session.state_kind() == ServerStateKind::Closed;
         if closed {
             let _removed = state.clients.remove(&peer);
@@ -263,6 +273,7 @@ impl ClientPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client_pool::FrameRate;
     use dstar_gateway_core::codec::Packet;
     use dstar_gateway_core::types::{ProtocolKind, RepeaterIdentity};
     use std::net::{IpAddr, Ipv4Addr};
@@ -271,6 +282,10 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
     const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30001);
+    const RATE: FrameRate = match FrameRate::new(1.0) {
+        Ok(rate) => rate,
+        Err(_) => unreachable!(),
+    };
 
     fn linked_handle(module: Module) -> Result<ClientHandle, dstar_gateway_core::TypeError> {
         let now = Instant::now();
@@ -279,6 +294,7 @@ mod tests {
             PEER,
             module,
             AccessPolicy::ReadWrite,
+            RATE,
             now,
         );
         let link = Packet::Link {
@@ -287,9 +303,9 @@ mod tests {
                 module: Module::B,
             },
             reflector_module: module,
+            wants_unlinked: false,
         };
         handle.session.handle_packet(now, link);
-        handle.module = Some(module);
         Ok(handle)
     }
 
@@ -298,7 +314,7 @@ mod tests {
         let mut expected: HashMap<Module, HashSet<SocketAddr>> = HashMap::new();
         for (peer, handle) in &state.clients {
             assert_eq!(*peer, handle.peer(), "address of the session");
-            if let Some(module) = handle.module {
+            if let Some(module) = handle.module() {
                 let _inserted = expected.entry(module).or_default().insert(*peer);
             }
         }

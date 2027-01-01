@@ -5,7 +5,6 @@
 //! the compiler stands beside it in a `.stderr` file.
 
 use checked_newtype as _;
-use cli_console as _;
 use dstar_gateway_core as _;
 use dstar_gateway_server as _;
 use thiserror as _;

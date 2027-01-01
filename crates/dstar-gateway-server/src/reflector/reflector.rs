@@ -9,12 +9,16 @@ use tokio::task::JoinSet;
 
 use super::authorizer::ClientAuthorizer;
 use super::config::ReflectorConfig;
-use crate::tokio_shell::{CrossProtocolEvent, ProtocolEndpoint, ReflectorError};
+use crate::tokio_shell::{CrossProtocolEvent, ProtocolEndpoint, ReflectorError, ReflectorEvent};
 
 /// How many packets wait for an endpoint that forwards the voice of the others:
 /// about five seconds of one stream. If more come, it loses the oldest, because
 /// late voice is worth less than a gap.
 const VOICE_BUS_CAPACITY: usize = 256;
+
+/// How many events wait for a program that reads them: about 20 seconds of one
+/// stream, whose frames are most of them.
+const EVENT_CAPACITY: usize = 1024;
 
 /// Stops a [`Reflector`]. [`Reflector::shutdown_handle`] makes it.
 #[derive(Debug, Clone)]
@@ -46,15 +50,17 @@ impl ShutdownHandle {
 /// # Ok(()) }
 /// ```
 ///
-/// It logs with `tracing`: refused links, removed stations, streams without an
-/// end and failed sends. Links and transmissions are not in the log; a program
-/// that needs them uses a [`ProtocolEndpoint`] for each protocol.
+/// It logs with `tracing`: at the level `info` the address for each protocol,
+/// who links and unlinks, who is refused, and the begin and end of each
+/// transmission; as warnings failed sends and damaged packets. [`Self::events`]
+/// tells a program who links and talks.
 #[derive(Debug)]
 pub struct Reflector {
     config: ReflectorConfig,
     /// The endpoint of each enabled protocol, with its socket if the program
     /// has bound one.
     endpoints: Vec<(ProtocolEndpoint, Option<UdpSocket>)>,
+    events: broadcast::Sender<ReflectorEvent>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -66,12 +72,14 @@ impl Reflector {
         let voice_bus = config
             .cross_protocol_forwarding()
             .then(|| broadcast::Sender::<CrossProtocolEvent>::new(VOICE_BUS_CAPACITY));
+        let events = broadcast::Sender::new(EVENT_CAPACITY);
         let endpoints = ProtocolKind::ALL
             .into_iter()
             .filter(|protocol| config.is_enabled(*protocol))
             .map(|protocol| {
                 let endpoint =
-                    ProtocolEndpoint::new(protocol, config.clone(), Arc::clone(&authorizer));
+                    ProtocolEndpoint::new(protocol, config.clone(), Arc::clone(&authorizer))
+                        .with_events(events.clone());
                 let endpoint = match &voice_bus {
                     Some(bus) => endpoint.with_voice_bus(bus.clone()),
                     None => endpoint,
@@ -82,6 +90,7 @@ impl Reflector {
         Self {
             config,
             endpoints,
+            events,
             shutdown: watch::Sender::new(false),
         }
     }
@@ -108,6 +117,49 @@ impl Reflector {
         &self.config
     }
 
+    /// Returns a channel that tells who links and who talks. Take it before
+    /// [`Self::run`], which consumes the reflector.
+    ///
+    /// It gets the events of all protocols, also the frames of the
+    /// transmissions, and closes when the reflector has stopped. A program that
+    /// is more than 1024 events behind loses the oldest ones, and
+    /// [`RecvError::Lagged`](broadcast::error::RecvError::Lagged) says how many.
+    ///
+    /// ```no_run
+    /// use dstar_gateway_core::ServerEvent;
+    /// use dstar_gateway_server::Reflector;
+    /// use tokio::sync::broadcast::error::RecvError;
+    ///
+    /// # async fn run(reflector: Reflector) -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut events = reflector.events();
+    /// let running = tokio::spawn(reflector.run());
+    /// loop {
+    ///     let report = match events.recv().await {
+    ///         Ok(report) => report,
+    ///         Err(RecvError::Lagged(lost)) => {
+    ///             eprintln!("{lost} events are lost");
+    ///             continue;
+    ///         }
+    ///         Err(RecvError::Closed) => break,
+    ///     };
+    ///     match report.event {
+    ///         ServerEvent::ClientStreamStarted { module, header, .. } => {
+    ///             println!("{} talks on module {module}", header.my_call);
+    ///         }
+    ///         ServerEvent::ClientStreamEnded { module, reason, .. } => {
+    ///             println!("Module {module} is free: {reason}");
+    ///         }
+    ///         _ => {}
+    ///     }
+    /// }
+    /// running.await??;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn events(&self) -> broadcast::Receiver<ReflectorEvent> {
+        self.events.subscribe()
+    }
+
     /// Returns what stops the reflector. Take it before [`Self::run`], which
     /// consumes the reflector.
     #[must_use]
@@ -121,7 +173,7 @@ impl Reflector {
     ///
     /// All sockets are bound before the first station is served. If the endpoint
     /// of one protocol fails, the others stop too. The call returns when all
-    /// have stopped.
+    /// have stopped. The time is that of tokio's clock, which a test can pause.
     ///
     /// # Errors
     ///
@@ -147,8 +199,17 @@ impl Reflector {
             };
             bound.push((endpoint, socket));
         }
+        let modules = self.config.modules().iter();
+        let modules: String = modules.map(|module| module.as_char()).collect();
         let mut tasks = JoinSet::new();
         for (endpoint, socket) in bound {
+            tracing::info!(
+                protocol = %endpoint.protocol(),
+                address = socket.local_addr().ok().map(tracing::field::display),
+                callsign = %self.config.callsign(),
+                %modules,
+                "takes links"
+            );
             let shutdown = self.shutdown.subscribe();
             let _task = tasks.spawn(async move { endpoint.run(&socket, shutdown).await });
         }
@@ -270,6 +331,42 @@ mod tests {
         let reflector = Reflector::new(config(&[])?, AllowAllAuthorizer);
         reflector.shutdown_handle().shutdown();
         tokio::time::timeout(Duration::from_secs(2), reflector.run()).await??;
+        Ok(())
+    }
+
+    /// A socket that fails, because its runtime has ended.
+    fn broken_socket() -> std::io::Result<UdpSocket> {
+        let socket = std::net::UdpSocket::bind(LOOPBACK)?;
+        socket.set_nonblocking(true)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        let entered = runtime.enter();
+        let socket = UdpSocket::from_std(socket)?;
+        drop(entered);
+        runtime.shutdown_background();
+        Ok(socket)
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_fails_stops_the_reflector_with_its_error() -> TestResult {
+        let socket = broken_socket()?;
+        let mut byte = [0];
+        let Err(cause) = socket.recv_from(&mut byte).await else {
+            return Err("the socket works".into());
+        };
+        let config = config(&[ProtocolKind::DPlus, ProtocolKind::Dcs])?;
+        let reflector =
+            Reflector::new(config, AllowAllAuthorizer).with_socket(ProtocolKind::DExtra, socket);
+        let result = tokio::time::timeout(Duration::from_secs(2), reflector.run()).await?;
+        let Err(error) = result else {
+            return Err("the reflector goes on without a socket".into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("receiving DExtra packets failed: {cause}"),
+            "{error:?}"
+        );
         Ok(())
     }
 

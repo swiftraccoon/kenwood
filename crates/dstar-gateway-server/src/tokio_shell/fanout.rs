@@ -66,20 +66,9 @@ async fn send_with_deadline(
 
 /// Sends a voice packet to the members of a module except the one at `from`.
 ///
-/// Members who have got as many packets as they may are left out. After a
-/// failed send the others still get theirs.
+/// Members who have got as many packets as they may by `now` are left out.
+/// After a failed send the others still get theirs.
 pub(crate) async fn fan_out_voice(
-    socket: &UdpSocket,
-    clients: &ClientPool,
-    from: SocketAddr,
-    module: Module,
-    bytes: &[u8],
-) -> FanOutReport {
-    fan_out_voice_at(socket, clients, from, module, bytes, Instant::now()).await
-}
-
-/// [`fan_out_voice`] at the time `now`.
-pub(crate) async fn fan_out_voice_at(
     socket: &UdpSocket,
     clients: &ClientPool,
     from: SocketAddr,
@@ -118,28 +107,28 @@ pub(crate) async fn fan_out_voice_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client_pool::{ClientHandle, FrameRate, TokenBucket};
+    use crate::client_pool::{ClientHandle, FrameRate};
     use crate::reflector::AccessPolicy;
-    use dstar_gateway_core::ProtocolKind;
+    use dstar_gateway_core::codec::Packet;
+    use dstar_gateway_core::{NullSink, ProtocolKind};
     use std::net::{IpAddr, Ipv6Addr};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    async fn add(pool: &ClientPool, peer: SocketAddr, now: Instant, capacity: u32) {
-        const RATE: FrameRate = match FrameRate::new(1.0) {
-            Ok(rate) => rate,
-            Err(_) => unreachable!(),
-        };
+    /// Adds a member of module C that gets `rate` packets per second.
+    async fn add(pool: &ClientPool, peer: SocketAddr, now: Instant, rate: f64) -> TestResult {
         let mut handle = ClientHandle::new(
             ProtocolKind::DExtra,
             peer,
             Module::C,
             AccessPolicy::ReadWrite,
+            FrameRate::new(rate)?,
             now,
-        )
-        .with_tx_budget(TokenBucket::new(capacity, RATE, now));
-        handle.module = Some(Module::C);
+        );
+        let request = Packet::decode(ProtocolKind::DExtra, b"W1AW    BC\0", &mut NullSink)?;
+        handle.session.handle_packet(now, request);
         let _previous = pool.insert(handle).await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -149,16 +138,16 @@ mod tests {
         let receiver = UdpSocket::bind("127.0.0.1:0").await?;
         let now = Instant::now();
         let peer = receiver.local_addr()?;
-        add(&pool, peer, now, 1).await;
+        add(&pool, peer, now, 1.0).await?;
         let report =
-            fan_out_voice_at(&sender, &pool, sender.local_addr()?, Module::C, b"one", now).await;
+            fan_out_voice(&sender, &pool, sender.local_addr()?, Module::C, b"one", now).await;
         assert_eq!(report.sent, 1, "the client may get one packet");
         let mut bytes = [0; 16];
         let length =
             tokio::time::timeout(Duration::from_secs(1), receiver.recv(&mut bytes)).await??;
         assert_eq!(bytes.get(..length), Some(b"one".as_slice()), "the first");
         let report =
-            fan_out_voice_at(&sender, &pool, sender.local_addr()?, Module::C, b"two", now).await;
+            fan_out_voice(&sender, &pool, sender.local_addr()?, Module::C, b"two", now).await;
         assert_eq!(
             (report.rate_limited, report.sent),
             (1, 0),
@@ -171,7 +160,7 @@ mod tests {
                 .is_err(),
             "the second packet was sent"
         );
-        let report = fan_out_voice_at(
+        let report = fan_out_voice(
             &sender,
             &pool,
             sender.local_addr()?,
@@ -195,10 +184,10 @@ mod tests {
         let good = receiver.local_addr()?;
         let bad = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), good.port());
         let now = Instant::now();
-        add(&pool, good, now, 10).await;
-        add(&pool, bad, now, 10).await;
+        add(&pool, good, now, 10.0).await?;
+        add(&pool, bad, now, 10.0).await?;
         for pass in 1..=5 {
-            let report = fan_out_voice_at(
+            let report = fan_out_voice(
                 &sender,
                 &pool,
                 sender.local_addr()?,
@@ -233,11 +222,11 @@ mod tests {
         let receiver = UdpSocket::bind("127.0.0.1:0").await?;
         let peer = receiver.local_addr()?;
         let now = Instant::now();
-        add(&pool, peer, now, 2).await;
+        add(&pool, peer, now, 2.0).await?;
         for _ in 0..4 {
             let _outcome = pool.mark_unhealthy(&peer).await;
         }
-        let report = fan_out_voice_at(
+        let report = fan_out_voice(
             &sender,
             &pool,
             sender.local_addr()?,

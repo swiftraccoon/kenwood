@@ -16,6 +16,7 @@ pub(crate) fn refusal(request: &Packet) -> Option<Vec<u8>> {
         Packet::Link {
             station,
             reflector_module,
+            ..
         } => Some(encode_link_nak(station, Some(reflector_module)).to_vec()),
         _ => None,
     }

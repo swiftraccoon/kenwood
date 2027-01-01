@@ -18,8 +18,8 @@ use tracing_subscriber::EnvFilter;
 
 // Dependencies that this example does not use.
 use checked_newtype as _;
-use cli_console as _;
 use thiserror as _;
+use tracing as _;
 use trybuild as _;
 
 #[tokio::main]
@@ -37,7 +37,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .disable(ProtocolKind::DPlus)
         .disable(ProtocolKind::Dcs)
         .build()?;
-    tracing::info!(address, "reflector starts");
     Reflector::new(config, AllowAllAuthorizer).run().await?;
     Ok(())
 }

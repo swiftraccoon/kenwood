@@ -1,18 +1,15 @@
 #![doc = include_str!("../README.md")]
 
-pub use client_pool::{
-    ClientSnapshot, DEFAULT_TX_BUDGET_MAX_TOKENS, DEFAULT_TX_BUDGET_REFILL_PER_SEC, FrameRate,
-    FrameRateError, TokenBucket,
-};
+pub use client_pool::{ClientSnapshot, FrameRate, FrameRateError};
 pub use reflector::{
     AccessPolicy, AllowAllAuthorizer, ClientAuthorizer, ConfigDuration, ConfigError,
     DenyAllAuthorizer, LinkAttempt, ReadOnlyAuthorizer, Reflector, ReflectorConfig,
     ReflectorConfigBuilder, ShutdownHandle,
 };
-pub use tokio_shell::{EndpointOutcome, ProtocolEndpoint, ReflectorError, VoiceRoute};
+pub use tokio_shell::{
+    EndpointOutcome, ProtocolEndpoint, ReflectorError, ReflectorEvent, VoiceRoute,
+};
 
-// Only the program `polaris` uses it.
-use cli_console as _;
 #[cfg(test)]
 use tracing_subscriber as _;
 #[cfg(test)]

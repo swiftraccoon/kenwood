@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use dstar_gateway_core::codec::{StreamEncoder, VoicePacket};
 use dstar_gateway_core::header::DstarHeader;
+use dstar_gateway_core::session::client::VoiceEndReason;
+use dstar_gateway_core::session::server::ServerEvent;
 use dstar_gateway_core::types::{FrameSequence, Module, ProtocolKind, StreamId};
 
 /// Station that sends a stream.
@@ -31,29 +33,70 @@ pub(crate) struct FollowedStream {
 }
 
 impl FollowedStream {
-    /// Header packet to send after the part, for the members who speak
-    /// `protocol` and joined during the stream.
+    /// Header packet to send after the part, for the members who joined during
+    /// the stream.
     ///
-    /// It is due after 20 frames and then after every 21
-    /// (`xlxd/src/cdplusprotocol.cpp:318`). `DCS` has no such packet.
+    /// `DPlus` members get it after every 21st frame
+    /// (`xlxd/src/cdplusprotocol.cpp:318`). `DExtra` members get the header when
+    /// they join ([`ActiveStreams::header_for`]), and `DCS` has it in every
+    /// frame.
     pub(crate) fn repeated_header(&self, protocol: ProtocolKind) -> Option<Vec<u8>> {
-        if !self.header_due {
+        if !self.header_due || protocol != ProtocolKind::DPlus {
             return None;
         }
-        let stream = StreamEncoder {
+        self.encoder(protocol).encode_header()
+    }
+
+    const fn encoder(&self, protocol: ProtocolKind) -> StreamEncoder {
+        StreamEncoder {
             protocol,
             stream_id: self.stream_id,
             header: self.header,
-        };
-        stream.encode_header()
+        }
+    }
+}
+
+/// A stream that has no module any more, although its station has not ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LostStream {
+    /// Module that it had.
+    pub(crate) module: Module,
+    /// Station that sent it.
+    pub(crate) source: StreamSource,
+    /// Its header.
+    pub(crate) header: DstarHeader,
+    stream_id: StreamId,
+    /// Number that its next frame would have had.
+    next: FrameSequence,
+}
+
+impl LostStream {
+    /// The report that the stream ended for `reason`.
+    pub(crate) const fn ended(&self, reason: VoiceEndReason) -> ServerEvent {
+        ServerEvent::ClientStreamEnded {
+            peer: self.source.peer,
+            module: self.module,
+            stream_id: self.stream_id,
+            reason,
+        }
+    }
+
+    /// The end that its station has not sent.
+    pub(crate) const fn end(&self) -> VoicePacket {
+        VoicePacket::End {
+            stream_id: self.stream_id,
+            // The bit marks the end.
+            seq: self.next.get() | 0x40,
+        }
     }
 }
 
 /// The streams of all modules, at most one for each.
 ///
 /// The station that starts a stream first has the module until the stream ends
-/// or stalls. What other stations send to the module in the meantime goes to
-/// nobody.
+/// or stalls, or until the link of the station ends. What other stations send
+/// to the module in the meantime goes to nobody. A stream of them that goes on
+/// afterwards can start late, for which the endpoint needs its header.
 #[derive(Debug, Default)]
 pub(crate) struct ActiveStreams(HashMap<Module, ActiveStream>);
 
@@ -62,8 +105,8 @@ struct ActiveStream {
     source: StreamSource,
     stream_id: StreamId,
     header: DstarHeader,
-    /// Place in the superframe by the number of received frames, whatever
-    /// their sequence bytes say.
+    /// Place of the next frame in its superframe by the number of received
+    /// frames, whatever their sequence bytes say.
     position: FrameSequence,
     last_heard: Instant,
 }
@@ -83,6 +126,11 @@ impl ActiveStream {
 }
 
 impl ActiveStreams {
+    /// Whether no station has `module`.
+    pub(crate) fn is_free(&self, module: Module) -> bool {
+        !self.0.contains_key(&module)
+    }
+
     /// Takes the next part of a stream that `source` sends to `module`.
     ///
     /// A header starts a stream and replaces an earlier one of the same station.
@@ -120,7 +168,7 @@ impl ActiveStreams {
                     .filter(|stream| stream.is(source, stream_id))?;
                 stream.position = stream.position.next();
                 stream.last_heard = stream.last_heard.max(now);
-                Some(stream.followed(stream.position.next() == FrameSequence::ZERO))
+                Some(stream.followed(stream.position == FrameSequence::ZERO))
             }
             VoicePacket::End { .. } => {
                 if !self.0.get(&module)?.is(source, stream_id) {
@@ -132,20 +180,48 @@ impl ActiveStreams {
         }
     }
 
-    /// Forgets every stream that has been silent for `timeout`.
-    pub(crate) fn expire(&mut self, now: Instant, timeout: Duration) {
-        self.0.retain(|module, stream| {
-            let silent = now.saturating_duration_since(stream.last_heard) >= timeout;
-            if silent {
-                tracing::info!(
-                    %module,
-                    stream_id = %stream.stream_id,
-                    source = ?stream.source,
-                    "gave up on a stream without an end"
-                );
+    /// Packets that let `listener`, who has just joined `module`, hear the stream
+    /// that runs there.
+    ///
+    /// Only `DExtra` needs them (`xlxd/src/cdextraprotocol.cpp:118-140`).
+    /// [`FollowedStream::repeated_header`] says how the others get the header.
+    /// The talker itself gets nothing.
+    pub(crate) fn header_for(&self, listener: StreamSource, module: Module) -> Vec<Vec<u8>> {
+        match self.0.get(&module) {
+            Some(stream)
+                if listener.protocol == ProtocolKind::DExtra && stream.source != listener =>
+            {
+                stream
+                    .followed(false)
+                    .encoder(listener.protocol)
+                    .encode_start()
             }
-            !silent
-        });
+            _ => Vec::new(),
+        }
+    }
+
+    /// Takes the module from every stream that has been silent for `timeout`.
+    pub(crate) fn expire(&mut self, now: Instant, timeout: Duration) -> Vec<LostStream> {
+        self.lose(|stream| now.saturating_duration_since(stream.last_heard) >= timeout)
+    }
+
+    /// Takes the module from the stream of `source`, if it has one.
+    pub(crate) fn release(&mut self, source: StreamSource) -> Option<LostStream> {
+        // A station is linked to one module.
+        self.lose(|stream| stream.source == source).pop()
+    }
+
+    fn lose(&mut self, is_over: impl Fn(&ActiveStream) -> bool) -> Vec<LostStream> {
+        self.0
+            .extract_if(|_, stream| is_over(stream))
+            .map(|(module, stream)| LostStream {
+                module,
+                source: stream.source,
+                header: stream.header,
+                stream_id: stream.stream_id,
+                next: stream.position,
+            })
+            .collect()
     }
 }
 
@@ -205,6 +281,18 @@ mod tests {
         }
     }
 
+    /// [`STREAM`] of [`FIRST`] without its module. `next` is the number of frames
+    /// that came.
+    fn lost(next: u8) -> LostStream {
+        LostStream {
+            module: Module::C,
+            source: FIRST,
+            header: header(*b"W1AW    "),
+            stream_id: STREAM,
+            next: FrameSequence::new(next).unwrap_or(FrameSequence::ZERO),
+        }
+    }
+
     /// Streams with one of [`FIRST`] on module C.
     fn started(now: Instant) -> ActiveStreams {
         let mut streams = ActiveStreams::default();
@@ -244,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn the_header_is_due_after_20_frames_and_then_after_every_21() {
+    fn the_header_is_due_after_every_21st_frame() {
         let now = Instant::now();
         let mut streams = started(now);
         let due: Vec<usize> = (1..=70)
@@ -254,11 +342,11 @@ mod tests {
                 followed.is_some_and(|stream| stream.header_due)
             })
             .collect();
-        assert_eq!(due, [20, 41, 62], "frames after which it is due");
+        assert_eq!(due, [21, 42, 63], "frames after which it is due");
     }
 
     #[test]
-    fn a_due_header_is_a_packet_of_the_protocol_that_the_members_speak() {
+    fn a_due_header_is_for_dplus_members() {
         let due = FollowedStream {
             header: header(*b"W1AW    "),
             stream_id: STREAM,
@@ -270,7 +358,7 @@ mod tests {
         };
         for (protocol, length) in [
             (ProtocolKind::DPlus, Some(58)),
-            (ProtocolKind::DExtra, Some(56)),
+            (ProtocolKind::DExtra, None),
             (ProtocolKind::Dcs, None),
         ] {
             let packet = due.repeated_header(protocol);
@@ -358,14 +446,39 @@ mod tests {
             let followed = streams.follow(Module::C, FIRST, &frame(seq), now);
             assert!(followed.is_some(), "frame {seq}");
         }
-        streams.expire(begin + TIMEOUT, TIMEOUT);
-        let followed = streams.follow(Module::C, FIRST, &frame(2), last);
-        assert!(
-            followed.is_some(),
+        assert_eq!(
+            streams.expire(begin + TIMEOUT, TIMEOUT),
+            [],
             "an earlier time does not shorten the wait"
         );
-        streams.expire(last + TIMEOUT, TIMEOUT);
+        let followed = streams.follow(Module::C, FIRST, &frame(2), last);
+        assert!(followed.is_some(), "the stream goes on");
+        assert_eq!(
+            streams.expire(last + TIMEOUT, TIMEOUT),
+            [lost(3)],
+            "the stream was silent for too long"
+        );
         let followed = streams.follow(Module::C, FIRST, &frame(3), last);
-        assert_eq!(followed, None, "the stream was silent for too long");
+        assert_eq!(followed, None, "it is over");
+        assert_eq!(streams.expire(last + 2 * TIMEOUT, TIMEOUT), [], "only once");
+    }
+
+    #[test]
+    fn a_station_that_is_gone_leaves_its_module() {
+        let now = Instant::now();
+        let mut streams = started(now);
+        let other = StreamSource {
+            protocol: ProtocolKind::Dcs,
+            ..FIRST
+        };
+        assert_eq!(streams.release(other), None, "it has no stream");
+        assert_eq!(streams.release(FIRST), Some(lost(0)), "its stream is over");
+        assert_eq!(streams.release(FIRST), None, "only once");
+        assert!(
+            streams
+                .follow(Module::C, other, &start(*b"N0CALL  "), now)
+                .is_some(),
+            "the module is free"
+        );
     }
 }

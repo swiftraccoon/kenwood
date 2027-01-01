@@ -12,10 +12,10 @@ use dstar_gateway_core::types::{Callsign, RoutingCallsign};
 use station::{STREAM, Station};
 
 use super::*;
+use crate::FrameRate;
 use crate::reflector::{
     AllowAllAuthorizer, DenyAllAuthorizer, ReadOnlyAuthorizer, ReflectorConfigBuilder,
 };
-use crate::{DEFAULT_TX_BUDGET_REFILL_PER_SEC, FrameRate};
 
 #[path = "../../tests/common/station.rs"]
 mod station;
@@ -115,8 +115,16 @@ impl<'a> Client<'a> {
         Ok(outcome)
     }
 
+    /// Datagram for the station.
+    fn gets(self, payload: &[u8]) -> Transmit {
+        Transmit {
+            dst: self.peer,
+            payload: payload.to_vec(),
+        }
+    }
+
     /// Answer to a request to link module C.
-    fn answer(self, accepted: bool) -> (Vec<u8>, SocketAddr) {
+    fn answer(self, accepted: bool) -> Transmit {
         let packet = match (self.station.protocol, accepted) {
             (ProtocolKind::DPlus, true) => b"\x08\xC0\x04\0OKRW".to_vec(),
             (ProtocolKind::DPlus, false) => b"\x08\xC0\x04\0BUSY".to_vec(),
@@ -126,8 +134,10 @@ impl<'a> Client<'a> {
                 [callsign.as_bytes().as_slice(), b"BC", word].concat()
             }
         };
-        (packet, self.peer)
+        self.gets(&packet)
     }
+
+    // Reports about the station on module C.
 
     fn linked(self) -> ServerEvent {
         ServerEvent::ClientLinked {
@@ -137,10 +147,88 @@ impl<'a> Client<'a> {
         }
     }
 
-    const fn rejected(self, reason: RejectReason) -> ServerEvent {
+    fn unlinked(self, reason: UnlinkReason) -> ServerEvent {
+        ServerEvent::ClientUnlinked {
+            peer: self.peer,
+            callsign: self.station.callsign.into(),
+            module: Module::C,
+            reason,
+        }
+    }
+
+    /// The refusal of a request, for `DPlus` the second one.
+    fn rejected(self, reason: RejectReason) -> ServerEvent {
         ServerEvent::ClientRejected {
             peer: self.peer,
+            callsign: Some(self.station.callsign.into()),
+            module: (self.station.protocol != ProtocolKind::DPlus).then_some(Module::C),
             reason,
+        }
+    }
+
+    fn started(self, stream_id: StreamId) -> ServerEvent {
+        ServerEvent::ClientStreamStarted {
+            peer: self.peer,
+            module: Module::C,
+            stream_id,
+            header: self.station.header(),
+        }
+    }
+
+    const fn frame(self, stream_id: StreamId, seq: u8) -> ServerEvent {
+        ServerEvent::ClientStreamFrame {
+            peer: self.peer,
+            module: Module::C,
+            stream_id,
+            seq,
+            frame: Station::voice(seq),
+        }
+    }
+
+    const fn ended(self, stream_id: StreamId, reason: VoiceEndReason) -> ServerEvent {
+        ServerEvent::ClientStreamEnded {
+            peer: self.peer,
+            module: Module::C,
+            stream_id,
+            reason,
+        }
+    }
+
+    fn unheard(self, stream_id: StreamId) -> ServerEvent {
+        ServerEvent::ClientStreamUnheard {
+            peer: self.peer,
+            module: Module::C,
+            stream_id,
+            header: self.station.header(),
+        }
+    }
+
+    /// Reports of the first packet of a stream that has the module. For `DCS`
+    /// it has a frame.
+    fn opening(self, stream_id: StreamId) -> Vec<ServerEvent> {
+        let mut events = vec![self.started(stream_id)];
+        if self.station.protocol == ProtocolKind::Dcs {
+            events.push(self.frame(stream_id, 0));
+        }
+        events
+    }
+
+    /// Number of frames in the first packet of a stream.
+    const fn frames_at_start(self) -> u8 {
+        match self.station.protocol {
+            ProtocolKind::DPlus | ProtocolKind::DExtra => 0,
+            ProtocolKind::Dcs => 1,
+        }
+    }
+
+    /// The end of [`STREAM`] that the members of module C get after `frames`
+    /// frames if the station sends none.
+    fn end_for_members(self, frames: u8) -> VoiceRoute {
+        VoiceRoute {
+            module: Module::C,
+            talker: self.peer,
+            stream_id: STREAM,
+            packets: vec![self.station.end(STREAM, frames)],
         }
     }
 
@@ -150,13 +238,11 @@ impl<'a> Client<'a> {
     }
 }
 
-/// Route of a voice packet to the members of module C.
-const fn route(stream_id: StreamId) -> VoiceRoute {
-    VoiceRoute {
-        module: Module::C,
-        stream_id,
-        repeated_header: None,
-    }
+/// Module and stream of the voice that is forwarded, of the last one if there
+/// are more.
+fn forwarded(outcome: &EndpointOutcome) -> Option<(Module, StreamId)> {
+    let route = outcome.voice.last()?;
+    Some((route.module, route.stream_id))
 }
 
 /// Checks that the `expected` datagrams arrive at `socket`, and no others.
@@ -188,9 +274,12 @@ async fn a_link_request_makes_a_client_and_is_answered() -> TestResult {
         let client = Client::w1aw(&endpoint);
         let now = Instant::now();
         let outcome = client.link(Module::C, now).await?;
-        assert_eq!(outcome.replies, [client.answer(true)], "{protocol}");
-        assert_eq!(outcome.events, [client.linked()], "{protocol}");
-        assert_eq!(outcome.voice_route, None, "{protocol}");
+        let expected = EndpointOutcome {
+            events: vec![client.linked()],
+            datagrams: vec![client.answer(true)],
+            voice: Vec::new(),
+        };
+        assert_eq!(outcome, expected, "{protocol}");
 
         let snapshot = ClientSnapshot {
             peer: client.peer,
@@ -216,12 +305,11 @@ async fn the_first_link_packet_of_dplus_gives_no_rights() -> TestResult {
     let now = Instant::now();
     let first = [0x05, 0x00, 0x18, 0x00, 0x01];
     let outcome = client.send(&first, now).await?;
-    assert_eq!(
-        outcome.replies,
-        [(first.to_vec(), client.peer)],
-        "the packet is returned"
-    );
-    assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+    let expected = EndpointOutcome {
+        datagrams: vec![client.gets(&first)],
+        ..EndpointOutcome::default()
+    };
+    assert_eq!(outcome, expected, "the packet is returned");
 
     let snapshot = client.snapshot().await.ok_or("no session")?;
     assert_eq!(snapshot.module, None, "no module");
@@ -233,10 +321,13 @@ async fn the_first_link_packet_of_dplus_gives_no_rights() -> TestResult {
         stream_id: STREAM,
     };
     assert_eq!(voice.events, [dropped], "voice needs a link");
-    assert!(
-        endpoint.handle_tick(now).await.is_empty(),
-        "a client without a link gets no keepalive"
-    );
+    let nothing = EndpointOutcome::default();
+    let tick = endpoint.handle_tick(now).await;
+    assert_eq!(tick, nothing, "no keepalive without a link");
+
+    let tick = endpoint.handle_tick(now + 60 * SECOND).await;
+    assert_eq!(endpoint.client_count().await, 0, "it is gone");
+    assert_eq!(tick, nothing, "a station without a link cannot unlink");
     Ok(())
 }
 
@@ -249,14 +340,14 @@ async fn an_unlinked_client_is_gone_and_can_link_again() -> TestResult {
         drop(client.link(Module::C, now).await?);
 
         let outcome = client.send(&client.station.unlink(), now).await?;
-        let unlinked = ServerEvent::ClientUnlinked { peer: client.peer };
+        let unlinked = client.unlinked(UnlinkReason::Requested);
         assert_eq!(outcome.events, [unlinked], "{protocol}");
         assert_eq!(endpoint.client_count().await, 0, "{protocol}");
         let members = endpoint.clients.members_of_module(Module::C).await;
         assert!(members.is_empty(), "{protocol}: {members:?}");
 
         let outcome = client.link(Module::C, now).await?;
-        assert_eq!(outcome.replies, [client.answer(true)], "{protocol}");
+        assert_eq!(outcome.datagrams, [client.answer(true)], "{protocol}");
         assert_eq!(outcome.events, [client.linked()], "{protocol}");
     }
     Ok(())
@@ -289,14 +380,8 @@ async fn a_stranger_can_only_ask_for_a_link() -> TestResult {
         }
         for datagram in datagrams {
             let outcome = stranger.send(&datagram, Instant::now()).await?;
-            let EndpointOutcome {
-                replies,
-                events,
-                voice_route,
-            } = outcome;
-            assert!(replies.is_empty(), "{protocol}: {datagram:?}");
-            assert!(events.is_empty(), "{protocol}: {datagram:?}");
-            assert_eq!(voice_route, None, "{protocol}: {datagram:?}");
+            let nothing = EndpointOutcome::default();
+            assert_eq!(outcome, nothing, "{protocol}: {datagram:?}");
         }
         assert_eq!(endpoint.client_count().await, 0, "{protocol}");
     }
@@ -338,13 +423,7 @@ async fn a_datagram_of_unknown_length_only_shows_that_the_client_is_there() -> T
         let before = client.snapshot().await.ok_or("no client")?;
 
         let outcome = client.send(&[0; 10], now + SECOND).await?;
-        assert!(outcome.replies.is_empty(), "{protocol}: it is not answered");
-        assert!(
-            outcome.events.is_empty(),
-            "{protocol}: {:?}",
-            outcome.events
-        );
-        assert_eq!(outcome.voice_route, None, "{protocol}: it is no voice");
+        assert_eq!(outcome, EndpointOutcome::default(), "{protocol}");
         let after = ClientSnapshot {
             last_heard: now + SECOND,
             ..before
@@ -355,28 +434,110 @@ async fn a_datagram_of_unknown_length_only_shows_that_the_client_is_there() -> T
 }
 
 #[tokio::test]
-async fn a_header_is_repeated_during_a_stream_except_for_dcs() -> TestResult {
+async fn one_header_of_a_station_is_enough_for_all_copies_of_the_members() -> TestResult {
     for protocol in ProtocolKind::ALL {
-        let endpoint = open_endpoint(protocol)?;
-        let client = Client::w1aw(&endpoint);
-        let now = Instant::now();
-        drop(client.link(Module::C, now).await?);
+        let copies = Client::w1aw(&open_endpoint(protocol)?)
+            .station
+            .header_copies();
+        // All copies arrive, or only the last one.
+        for lost in [0, copies.saturating_sub(1)] {
+            let endpoint = open_endpoint(protocol)?;
+            let client = Client::w1aw(&endpoint);
+            let now = Instant::now();
+            drop(client.link(Module::C, now).await?);
 
-        let mut forwarded = Vec::new();
-        for packet in client.station.transmission(45) {
-            let outcome = client.send(&packet, now).await?;
-            assert!(outcome.replies.is_empty(), "{protocol}");
-            let route = outcome.voice_route.ok_or("voice without a route")?;
+            let mut packets = Vec::new();
+            for packet in client.station.transmission(45).into_iter().skip(lost) {
+                let outcome = client.send(&packet, now).await?;
+                assert_eq!(outcome.datagrams, [], "{protocol}");
+                for route in outcome.voice {
+                    assert_eq!(
+                        (route.module, route.stream_id),
+                        (Module::C, STREAM),
+                        "{protocol}"
+                    );
+                    packets.extend(route.packets);
+                }
+            }
             assert_eq!(
-                (route.module, route.stream_id),
-                (Module::C, STREAM),
-                "{protocol}"
+                packets,
+                client.station.forwarded(45),
+                "{protocol} without {lost} headers"
             );
-            forwarded.push(packet);
-            forwarded.extend(route.repeated_header);
         }
-        assert_eq!(forwarded, client.station.forwarded(45), "{protocol}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_station_that_links_during_a_stream_gets_its_header() -> TestResult {
+    for protocol in ProtocolKind::ALL {
+        let now = Instant::now();
+        // DPlus members get the next copy, and DCS members each frame with it.
+        let copies = match protocol {
+            ProtocolKind::DExtra => 5,
+            ProtocolKind::DPlus | ProtocolKind::Dcs => 0,
+        };
+
+        // The talker speaks the same protocol, or another one.
+        for foreign_talker in [false, true] {
+            let endpoint = open_endpoint(protocol)?;
+            let socket = UdpSocket::bind(LOOPBACK).await?;
+            let talker = Client::w1aw(&endpoint);
+            let context = format!("{protocol}, other protocol: {foreign_talker}");
+            if foreign_talker {
+                let voice = VoicePacket::Header {
+                    stream_id: STREAM,
+                    header: talker.station.header(),
+                };
+                let mut event = foreign(voice);
+                event.source.protocol = match protocol {
+                    ProtocolKind::DPlus => ProtocolKind::Dcs,
+                    ProtocolKind::DExtra | ProtocolKind::Dcs => ProtocolKind::DPlus,
+                };
+                endpoint.serve_foreign_voice(&socket, &event, now).await;
+            } else {
+                drop(talker.link(Module::C, now).await?);
+                drop(talker.send(&talker.station.start(STREAM), now).await?);
+                let outcome = talker.link(Module::C, now).await?;
+                assert_eq!(
+                    outcome.datagrams,
+                    [talker.answer(true)],
+                    "{context}: a talker that repeats its request"
+                );
+            }
+
+            let listener = Client::n0call(&endpoint);
+            let mut expected = vec![listener.answer(true)];
+            expected.extend(vec![listener.gets(&talker.station.start(STREAM)); copies]);
+            for request in ["first request", "repeated request"] {
+                let outcome = listener.link(Module::C, now).await?;
+                assert_eq!(outcome.datagrams, expected, "{context}: {request}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_station_gets_no_header_of_a_stream_that_it_cannot_hear() -> TestResult {
+    let endpoint = open_endpoint(ProtocolKind::DExtra)?;
+    let talker = Client::w1aw(&endpoint);
+    let listener = Client::n0call(&endpoint);
+    let now = Instant::now();
+    drop(talker.link(Module::C, now).await?);
+    drop(talker.send(&talker.station.start(STREAM), now).await?);
+    let outcome = listener.link(Module::D, now).await?;
+    assert_eq!(
+        outcome.datagrams.len(),
+        1,
+        "the stream is on another module"
+    );
+    drop(listener.send(&listener.station.unlink(), now).await?);
+
+    drop(talker.send(&talker.station.end(STREAM, 0), now).await?);
+    let outcome = listener.link(Module::C, now).await?;
+    assert_eq!(outcome.datagrams, [listener.answer(true)], "it has ended");
     Ok(())
 }
 
@@ -386,33 +547,16 @@ async fn a_dcs_stream_starts_with_its_first_packet_and_ends_with_its_mark() -> T
     let client = Client::w1aw(&endpoint);
     let now = Instant::now();
     drop(client.link(Module::C, now).await?);
-    let peer = client.peer;
-    let started = |stream_id| ServerEvent::ClientStreamStarted {
-        peer,
-        stream_id,
-        header: client.station.header(),
-    };
-    let frame = |stream_id, seq, frame| ServerEvent::ClientStreamFrame {
-        peer,
-        stream_id,
-        seq,
-        frame,
-    };
 
     let first = client.send(&client.station.frame(STREAM, 0), now).await?;
-    let voice = Station::voice(0);
     assert_eq!(
         first.events,
-        [started(STREAM), frame(STREAM, 0, voice)],
+        [client.started(STREAM), client.frame(STREAM, 0)],
         "the first frame starts the stream"
     );
 
     let last = client.send(&client.station.end(STREAM, 1), now).await?;
-    let ended = ServerEvent::ClientStreamEnded {
-        peer,
-        stream_id: STREAM,
-        seq: 0x41,
-    };
+    let ended = client.ended(STREAM, VoiceEndReason::Eot);
     assert_eq!(last.events, [ended], "the last packet is no frame");
 
     let next = client
@@ -420,11 +564,14 @@ async fn a_dcs_stream_starts_with_its_first_packet_and_ends_with_its_mark() -> T
         .await?;
     assert_eq!(
         next.events,
-        [started(OTHER_STREAM), frame(OTHER_STREAM, 0, voice)],
+        [client.started(OTHER_STREAM), client.frame(OTHER_STREAM, 0)],
         "another stream can follow"
     );
-    let route = Some(route(OTHER_STREAM));
-    assert_eq!(next.voice_route, route, "and is heard");
+    assert_eq!(
+        forwarded(&next),
+        Some((Module::C, OTHER_STREAM)),
+        "and is heard"
+    );
     Ok(())
 }
 
@@ -442,21 +589,28 @@ async fn the_station_that_starts_first_has_the_module() -> TestResult {
                 drop(client.link(Module::C, now).await?);
             }
 
+            let heard = Some((Module::C, STREAM));
             let start = first.send(&first.station.start(STREAM), now).await?;
-            assert_eq!(start.voice_route, Some(route(STREAM)), "{protocol}");
-            for packet in [
-                second.station.start(second_stream),
-                second.station.frame(second_stream, 1),
-                second.station.end(second_stream, 2),
+            assert_eq!(forwarded(&start), heard, "{protocol}");
+            assert_eq!(start.events, first.opening(STREAM), "{protocol}");
+            for (packet, reported) in [
+                (
+                    second.station.start(second_stream),
+                    vec![second.unheard(second_stream)],
+                ),
+                (second.station.frame(second_stream, 1), Vec::new()),
+                (second.station.end(second_stream, 2), Vec::new()),
             ] {
                 let outcome = second.send(&packet, now).await?;
-                assert!(!outcome.events.is_empty(), "{protocol}: it is reported");
-                assert_eq!(outcome.voice_route, None, "{protocol}: it is not heard");
+                assert_eq!(outcome.events, reported, "{protocol}: reported once");
+                assert_eq!(outcome.voice, [], "{protocol}: it is not heard");
             }
             let frame = first.send(&first.station.frame(STREAM, 1), now).await?;
-            assert_eq!(frame.voice_route, Some(route(STREAM)), "{protocol}");
+            assert_eq!(forwarded(&frame), heard, "{protocol}");
             let end = first.send(&first.station.end(STREAM, 2), now).await?;
-            assert_eq!(end.voice_route, Some(route(STREAM)), "{protocol}");
+            assert_eq!(forwarded(&end), heard, "{protocol}");
+            let ended = first.ended(STREAM, VoiceEndReason::Eot);
+            assert_eq!(end.events, [ended], "{protocol}");
             while let Ok(event) = bus.try_recv() {
                 assert_eq!(event.source.peer, first.peer, "{protocol}: {event:?}");
             }
@@ -464,10 +618,79 @@ async fn the_station_that_starts_first_has_the_module() -> TestResult {
             let start = second.station.start(second_stream);
             let outcome = second.send(&start, now).await?;
             assert_eq!(
-                outcome.voice_route,
-                Some(route(second_stream)),
+                forwarded(&outcome),
+                Some((Module::C, second_stream)),
                 "{protocol}: the module is free again"
             );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_station_that_began_too_early_is_heard_when_the_module_is_free() -> TestResult {
+    for protocol in ProtocolKind::ALL {
+        let (sender, mut bus) = broadcast::channel(256);
+        let endpoint = open_endpoint(protocol)?.with_voice_bus(sender);
+        let first = Client::w1aw(&endpoint);
+        let second = Client::n0call(&endpoint);
+        let station = second.station;
+        let now = Instant::now();
+        for client in [first, second] {
+            drop(client.link(Module::C, now).await?);
+        }
+        drop(first.send(&first.station.start(STREAM), now).await?);
+        let header = station.start(OTHER_STREAM);
+        let early = second.send(&header, now).await?;
+        assert_eq!(early.events, [second.unheard(OTHER_STREAM)], "{protocol}");
+        let early = second.send(&header, now).await?;
+        assert_eq!(early.events, [], "{protocol}: the module is still taken");
+
+        drop(first.send(&first.station.end(STREAM, 1), now).await?);
+        while bus.try_recv().is_ok() {}
+        let mut without_effect = vec![station.start(STREAM)];
+        if protocol != ProtocolKind::Dcs {
+            without_effect.push(station.frame(OTHER_STREAM, 1));
+        }
+        for packet in without_effect {
+            // The header of another stream, and a frame without a header.
+            let outcome = second.send(&packet, now).await?;
+            let nothing = EndpointOutcome::default();
+            assert_eq!(outcome, nothing, "{protocol}: {}", packet.escape_ascii());
+        }
+
+        let outcome = second.send(&header, now).await?;
+        assert_eq!(outcome.events, second.opening(OTHER_STREAM), "{protocol}");
+        let copies = station.header_copies().max(1);
+        let route = VoiceRoute {
+            module: Module::C,
+            talker: second.peer,
+            stream_id: OTHER_STREAM,
+            packets: vec![header; copies],
+        };
+        assert_eq!(outcome.voice, [route], "{protocol}: it begins");
+        assert_eq!(
+            bus.try_recv()?.voice,
+            VoicePacket::Header {
+                stream_id: OTHER_STREAM,
+                header: station.header(),
+            },
+            "{protocol}: the other protocols are told"
+        );
+        for (packet, reported) in [
+            (
+                station.frame(OTHER_STREAM, 2),
+                second.frame(OTHER_STREAM, 2),
+            ),
+            (
+                station.end(OTHER_STREAM, 3),
+                second.ended(OTHER_STREAM, VoiceEndReason::Eot),
+            ),
+        ] {
+            let outcome = second.send(&packet, now).await?;
+            let heard = Some((Module::C, OTHER_STREAM));
+            assert_eq!(forwarded(&outcome), heard, "{protocol}: {reported:?}");
+            assert_eq!(outcome.events, [reported], "{protocol}");
         }
     }
     Ok(())
@@ -536,9 +759,11 @@ async fn a_client_that_may_only_listen_is_not_heard() -> TestResult {
                 peer: client.peer,
                 stream_id: STREAM,
             };
-            assert_eq!(outcome.events, [dropped], "{protocol}");
-            assert_eq!(outcome.voice_route, None, "{protocol}");
-            assert!(outcome.replies.is_empty(), "{protocol}: it is not told");
+            let expected = EndpointOutcome {
+                events: vec![dropped],
+                ..EndpointOutcome::default()
+            };
+            assert_eq!(outcome, expected, "{protocol}: it is not told");
         }
         assert!(bus.try_recv().is_err(), "{protocol}");
         let state = endpoint.clients.session_state(&client.peer).await;
@@ -551,7 +776,7 @@ async fn a_client_that_may_only_listen_is_not_heard() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_client_has_to_unlink_before_it_changes_its_module() -> TestResult {
+async fn a_client_that_asks_for_another_module_is_moved_there() -> TestResult {
     // DPlus requests do not name a module.
     for protocol in [ProtocolKind::DExtra, ProtocolKind::Dcs] {
         let authorizer = ScriptedAuthorizer::new();
@@ -563,21 +788,32 @@ async fn a_client_has_to_unlink_before_it_changes_its_module() -> TestResult {
         let client = Client::w1aw(&endpoint);
         let now = Instant::now();
         drop(client.link(Module::C, now).await?);
-        let before = client.snapshot().await;
+        drop(client.send(&client.station.start(STREAM), now).await?);
 
         authorizer.decide(Ok(AccessPolicy::ReadOnly));
         let outcome = client.link(Module::D, now).await?;
-        assert!(outcome.replies.is_empty(), "{protocol}");
-        assert!(outcome.events.is_empty(), "{protocol}");
-        assert_eq!(client.snapshot().await, before, "{protocol}");
-        let members = endpoint.clients.members_of_module(Module::D).await;
-        assert!(members.is_empty(), "{protocol}: {members:?}");
-
-        drop(client.send(&client.station.unlink(), now).await?);
-        let outcome = client.link(Module::D, now).await?;
-        assert_eq!(outcome.replies.len(), 1, "{protocol}");
+        let expected = EndpointOutcome {
+            events: vec![
+                client.ended(STREAM, VoiceEndReason::LinkEnded),
+                client.unlinked(UnlinkReason::Replaced),
+                ServerEvent::ClientLinked {
+                    peer: client.peer,
+                    callsign: client.station.callsign.into(),
+                    module: Module::D,
+                },
+            ],
+            datagrams: vec![client.gets(b"W1AW    BDACK\0")],
+            voice: vec![client.end_for_members(client.frames_at_start())],
+        };
+        assert_eq!(outcome, expected, "{protocol}");
+        for (module, members) in [(Module::C, vec![]), (Module::D, vec![client.peer])] {
+            assert_eq!(
+                endpoint.clients.members_of_module(module).await,
+                members,
+                "{protocol}: members of module {module}"
+            );
+        }
         let snapshot = client.snapshot().await.ok_or("no client")?;
-        assert_eq!(snapshot.module, Some(Module::D), "{protocol}");
         assert_eq!(snapshot.access, AccessPolicy::ReadOnly, "{protocol}");
     }
     Ok(())
@@ -598,17 +834,20 @@ async fn a_repeated_request_is_decided_again() -> TestResult {
 
         authorizer.decide(Ok(AccessPolicy::ReadOnly));
         let outcome = client.link(Module::C, now).await?;
-        assert_eq!(outcome.replies, [client.answer(true)], "{protocol}");
-        assert_eq!(outcome.events, [client.linked()], "{protocol}");
+        assert_eq!(outcome.datagrams, [client.answer(true)], "{protocol}");
+        assert_eq!(outcome.events, [], "{protocol}: it is linked already");
         let snapshot = client.snapshot().await.ok_or("no client")?;
         assert_eq!(snapshot.access, AccessPolicy::ReadOnly, "{protocol}");
 
         authorizer.decide(Err(RejectReason::Busy));
         let outcome = client.link(Module::C, now).await?;
-        assert_eq!(outcome.replies, [client.answer(false)], "{protocol}");
+        assert_eq!(outcome.datagrams, [client.answer(false)], "{protocol}");
         assert_eq!(
             outcome.events,
-            [client.rejected(RejectReason::Busy)],
+            [
+                client.unlinked(UnlinkReason::Refused),
+                client.rejected(RejectReason::Busy)
+            ],
             "{protocol}"
         );
         assert_eq!(endpoint.client_count().await, 0, "{protocol}: it is gone");
@@ -617,27 +856,41 @@ async fn a_repeated_request_is_decided_again() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_dplus_client_cannot_change_its_callsign() -> TestResult {
-    let authorizer = ScriptedAuthorizer::new();
-    let endpoint = ProtocolEndpoint::new(
-        ProtocolKind::DPlus,
-        config().build()?,
-        Arc::<ScriptedAuthorizer>::clone(&authorizer),
-    );
-    let client = Client::w1aw(&endpoint);
-    let now = Instant::now();
-    drop(client.link(Module::C, now).await?);
-    let before = client.snapshot().await;
+async fn a_request_with_another_callsign_replaces_the_link() -> TestResult {
+    for protocol in ProtocolKind::ALL {
+        let authorizer = ScriptedAuthorizer::new();
+        let endpoint = ProtocolEndpoint::new(
+            protocol,
+            config().build()?,
+            Arc::<ScriptedAuthorizer>::clone(&authorizer),
+        );
+        let client = Client::w1aw(&endpoint);
+        let now = Instant::now();
+        drop(client.link(Module::C, now).await?);
 
-    authorizer.decide(Ok(AccessPolicy::ReadOnly));
-    let renamed = Client {
-        station: Station::new(ProtocolKind::DPlus, *b"N0CALL "),
-        ..client
-    };
-    let outcome = renamed.link(Module::C, now).await?;
-    assert_eq!(outcome.replies, [client.answer(false)], "it is refused");
-    assert!(outcome.events.is_empty(), "{:?}", outcome.events);
-    assert_eq!(client.snapshot().await, before, "the access stays as well");
+        authorizer.decide(Ok(AccessPolicy::ReadOnly));
+        let renamed = Client {
+            station: Station::new(protocol, *b"N0CALL "),
+            ..client
+        };
+        let outcome = renamed.link(Module::C, now).await?;
+        let expected = EndpointOutcome {
+            events: vec![client.unlinked(UnlinkReason::Replaced), renamed.linked()],
+            datagrams: vec![renamed.answer(true)],
+            voice: Vec::new(),
+        };
+        assert_eq!(outcome, expected, "{protocol}");
+        let snapshot = client.snapshot().await.ok_or("no client")?;
+        assert_eq!(
+            (snapshot.client_callsign, snapshot.access),
+            (
+                Some(renamed.station.callsign.into()),
+                AccessPolicy::ReadOnly
+            ),
+            "{protocol}: the authorizer has decided about the new callsign"
+        );
+        assert_eq!(endpoint.client_count().await, 1, "{protocol}");
+    }
     Ok(())
 }
 
@@ -648,15 +901,18 @@ async fn a_refused_station_is_told_and_has_no_session() -> TestResult {
             ProtocolEndpoint::new(protocol, config().build()?, Arc::new(DenyAllAuthorizer));
         let client = Client::w1aw(&endpoint);
         let outcome = client.link(Module::C, Instant::now()).await?;
-        assert_eq!(outcome.replies, [client.answer(false)], "{protocol}");
+        assert_eq!(outcome.datagrams, [client.answer(false)], "{protocol}");
+        let [ServerEvent::ClientRejected { reason, .. }] = outcome.events.as_slice() else {
+            return Err(format!("{protocol}: {:?}", outcome.events).into());
+        };
         assert!(
-            matches!(
-                outcome.events.as_slice(),
-                [ServerEvent::ClientRejected { peer, reason: RejectReason::Banned { .. } }]
-                    if *peer == client.peer
-            ),
-            "{protocol}: {:?}",
-            outcome.events
+            matches!(reason, RejectReason::Banned { .. }),
+            "{protocol}: {reason:?}"
+        );
+        assert_eq!(
+            outcome.events,
+            [client.rejected(reason.clone())],
+            "{protocol}"
         );
         assert_eq!(endpoint.client_count().await, 0, "{protocol}");
     }
@@ -674,16 +930,15 @@ async fn an_unknown_module_is_refused_without_asking_the_authorizer() -> TestRes
         );
         let client = Client::w1aw(&endpoint);
         let outcome = client.link(Module::E, Instant::now()).await?;
-        assert_eq!(
-            outcome.replies,
-            [(b"W1AW    BENAK\0".to_vec(), client.peer)],
-            "{protocol}"
-        );
-        assert_eq!(
-            outcome.events,
-            [client.rejected(RejectReason::UnknownModule)],
-            "{protocol}"
-        );
+        let refusal = client.gets(b"W1AW    BENAK\0");
+        assert_eq!(outcome.datagrams, [refusal], "{protocol}");
+        let rejected = ServerEvent::ClientRejected {
+            peer: client.peer,
+            callsign: Some(client.station.callsign.into()),
+            module: Some(Module::E),
+            reason: RejectReason::UnknownModule,
+        };
+        assert_eq!(outcome.events, [rejected], "{protocol}");
         assert_eq!(endpoint.client_count().await, 0, "{protocol}");
         assert_eq!(authorizer.requests.load(Ordering::SeqCst), 0, "{protocol}");
     }
@@ -714,12 +969,23 @@ async fn the_number_of_clients_is_limited() -> TestResult {
                 }
             }
             let context = format!("{protocol}, {reason:?}");
-            assert_eq!(refused.replies, [second.answer(false)], "{context}");
-            assert_eq!(refused.events, [second.rejected(reason)], "{context}");
+            assert_eq!(refused.datagrams, [second.answer(false)], "{context}");
+            let rejected = if (protocol, &reason) == (ProtocolKind::DPlus, &RejectReason::Busy) {
+                // The first request is refused, and it names nobody.
+                ServerEvent::ClientRejected {
+                    peer: second.peer,
+                    callsign: None,
+                    module: None,
+                    reason,
+                }
+            } else {
+                second.rejected(reason)
+            };
+            assert_eq!(refused.events, [rejected], "{context}");
             assert_eq!(second.snapshot().await, None, "{context}");
 
             let repeated = first.link(Module::C, now).await?;
-            assert_eq!(repeated.replies, [first.answer(true)], "{context}");
+            assert_eq!(repeated.datagrams, [first.answer(true)], "{context}");
         }
     }
     Ok(())
@@ -780,11 +1046,9 @@ async fn concurrent_requests_cannot_exceed_the_limit() -> TestResult {
 
 #[tokio::test]
 async fn a_client_gets_the_configured_number_of_frames() -> TestResult {
-    for (rate, burst) in [
-        (FrameRate::new(2.0)?, 2),
-        (DEFAULT_TX_BUDGET_REFILL_PER_SEC, 60),
-    ] {
-        let config = config().tx_rate_limit_frames_per_sec(rate).build()?;
+    let two = config().tx_rate_limit_frames_per_sec(FrameRate::new(2.0)?);
+    for (config, burst) in [(two, 2), (config(), 60)] {
+        let config = config.build()?;
         let endpoint =
             ProtocolEndpoint::new(ProtocolKind::DExtra, config, Arc::new(AllowAllAuthorizer));
         let client = Client::w1aw(&endpoint);
@@ -813,7 +1077,7 @@ async fn a_client_gets_the_configured_number_of_frames() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_silent_client_is_evicted_and_reported_with_the_next_outcome() -> TestResult {
+async fn a_silent_client_is_removed() -> TestResult {
     for protocol in ProtocolKind::ALL {
         let timeout = 30 * SECOND;
         let config = config().keepalive_inactivity_timeout(timeout).build()?;
@@ -827,25 +1091,94 @@ async fn a_silent_client_is_evicted_and_reported_with_the_next_outcome() -> Test
         let poll = active.station.poll();
         drop(active.send(&poll, start + SECOND).await?);
 
-        drop(endpoint.handle_tick(start + 29 * SECOND).await);
-        assert_eq!(endpoint.client_count().await, 2, "{protocol}: too early");
-        drop(endpoint.handle_tick(start + timeout).await);
+        for (now, reported) in [
+            (start + 29 * SECOND, Vec::new()),
+            (start + timeout, vec![silent.unlinked(UnlinkReason::Silent)]),
+            (start + timeout, Vec::new()),
+        ] {
+            let outcome = endpoint.handle_tick(now).await;
+            assert_eq!(outcome.events, reported, "{protocol}: {:?}", now - start);
+        }
         let members = endpoint.clients.members_of_module(Module::C).await;
         assert_eq!(members, [active.peer], "{protocol}");
+    }
+    Ok(())
+}
 
-        // The datagram of a stranger has no other result.
-        let stranger = Client::new(&endpoint, *b"W1AW   ", 40003);
-        let outcome = stranger.send(b"?", start + timeout).await?;
-        assert!(
-            matches!(
-                outcome.events.as_slice(),
-                [ServerEvent::ClientEvicted { peer, .. }] if *peer == silent.peer
-            ),
-            "{protocol}: {:?}",
-            outcome.events
-        );
-        let outcome = active.send(&poll, start + timeout).await?;
-        assert!(outcome.events.is_empty(), "{protocol}: reported once");
+#[tokio::test]
+async fn the_stream_of_a_station_ends_with_its_link() -> TestResult {
+    for protocol in ProtocolKind::ALL {
+        for reason in [
+            UnlinkReason::Requested,
+            UnlinkReason::Refused,
+            UnlinkReason::Silent,
+        ] {
+            let timeout = 30 * SECOND;
+            let config = config()
+                .keepalive_inactivity_timeout(timeout)
+                .voice_inactivity_timeout(2 * timeout)
+                .build()?;
+            let authorizer = ScriptedAuthorizer::new();
+            let (sender, mut bus) = broadcast::channel(8);
+            let endpoint = ProtocolEndpoint::new(
+                protocol,
+                config,
+                Arc::<ScriptedAuthorizer>::clone(&authorizer),
+            )
+            .with_voice_bus(sender);
+            let talker = Client::w1aw(&endpoint);
+            let start = Instant::now();
+            drop(talker.link(Module::C, start).await?);
+            drop(talker.send(&talker.station.start(STREAM), start).await?);
+            while bus.try_recv().is_ok() {}
+
+            let mut outcome = match reason {
+                UnlinkReason::Requested => {
+                    let unlink = talker.station.unlink();
+                    talker.send(&unlink, start).await?
+                }
+                UnlinkReason::Refused => {
+                    authorizer.decide(Err(RejectReason::Busy));
+                    let mut outcome = talker.link(Module::C, start).await?;
+                    let rejected = Some(talker.rejected(RejectReason::Busy));
+                    assert_eq!(outcome.events.pop(), rejected, "{protocol}: comes last");
+                    authorizer.decide(Ok(AccessPolicy::ReadWrite));
+                    outcome
+                }
+                _ => endpoint.handle_tick(start + timeout).await,
+            };
+            outcome.datagrams.clear();
+            let frames = talker.frames_at_start();
+            let expected = EndpointOutcome {
+                events: vec![
+                    talker.ended(STREAM, VoiceEndReason::LinkEnded),
+                    talker.unlinked(reason),
+                ],
+                datagrams: Vec::new(),
+                voice: vec![talker.end_for_members(frames)],
+            };
+            assert_eq!(outcome, expected, "{protocol}: {reason}");
+            let end = CrossProtocolEvent {
+                source: endpoint.source(talker.peer),
+                module: Module::C,
+                header: talker.station.header(),
+                voice: VoicePacket::End {
+                    stream_id: STREAM,
+                    seq: 0x40 | frames,
+                },
+            };
+            assert_eq!(bus.try_recv()?, end, "{protocol}: the others are told");
+            assert!(bus.try_recv().is_err(), "{protocol}: they are told once");
+
+            let next = Client::n0call(&endpoint);
+            drop(next.link(Module::C, start).await?);
+            let outcome = next.send(&next.station.start(STREAM), start).await?;
+            assert_eq!(
+                outcome.events,
+                next.opening(STREAM),
+                "{protocol}: the module is free, {reason}"
+            );
+        }
     }
     Ok(())
 }
@@ -866,25 +1199,68 @@ async fn a_stream_without_an_end_frees_its_module() -> TestResult {
         let last = start + SECOND;
         drop(first.send(&first.station.frame(STREAM, 1), last).await?);
 
-        drop(endpoint.handle_tick(start + timeout).await);
+        let tick = endpoint.handle_tick(start + timeout).await;
+        assert_eq!(tick.events, [], "{protocol}: too early");
         let frame = first.station.frame(STREAM, 2);
         let outcome = first.send(&frame, last).await?;
         assert_eq!(
-            outcome.voice_route,
-            Some(route(STREAM)),
+            forwarded(&outcome),
+            Some((Module::C, STREAM)),
             "{protocol}: too early"
         );
 
-        drop(endpoint.handle_tick(last + timeout).await);
-        let outcome = first.send(&first.station.frame(STREAM, 3), last).await?;
-        assert_eq!(outcome.voice_route, None, "{protocol}: it is over");
+        let tick = endpoint.handle_tick(last + timeout).await;
+        let stalled = first.ended(STREAM, VoiceEndReason::Inactivity);
+        assert_eq!(tick.events, [stalled], "{protocol}: the end is reported");
+        let end = first.end_for_members(first.frames_at_start() + 2);
+        assert_eq!(tick.voice, [end], "{protocol}: the members get it");
+        if protocol != ProtocolKind::Dcs {
+            // A DCS frame has the header, which starts the stream again.
+            let outcome = first.send(&first.station.frame(STREAM, 3), last).await?;
+            assert_eq!(
+                outcome,
+                EndpointOutcome::default(),
+                "{protocol}: it is over"
+            );
+        }
+        let tick = endpoint.handle_tick(last + 2 * timeout).await;
+        assert_eq!(
+            (tick.events, tick.voice),
+            (vec![], vec![]),
+            "{protocol}: once"
+        );
         let begin = second.station.start(OTHER_STREAM);
         let outcome = second.send(&begin, last + timeout).await?;
         assert_eq!(
-            outcome.voice_route,
-            Some(route(OTHER_STREAM)),
+            forwarded(&outcome),
+            Some((Module::C, OTHER_STREAM)),
             "{protocol}: the next station can talk"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stream_that_stalled_begins_again_with_its_header() -> TestResult {
+    // Shorter than the silence after which a session gives up its stream.
+    let timeout = SECOND;
+    for protocol in ProtocolKind::ALL {
+        let config = config().voice_inactivity_timeout(timeout).build()?;
+        let endpoint = ProtocolEndpoint::new(protocol, config, Arc::new(AllowAllAuthorizer));
+        let client = Client::w1aw(&endpoint);
+        let start = Instant::now();
+        drop(client.link(Module::C, start).await?);
+        let header = client.station.start(STREAM);
+        drop(client.send(&header, start).await?);
+
+        let later = start + timeout;
+        let tick = endpoint.handle_tick(later).await;
+        let stalled = client.ended(STREAM, VoiceEndReason::Inactivity);
+        assert_eq!(tick.events, [stalled], "{protocol}: it has stopped");
+        let outcome = client.send(&header, later).await?;
+        assert_eq!(outcome.events, client.opening(STREAM), "{protocol}");
+        let heard = Some((Module::C, STREAM));
+        assert_eq!(forwarded(&outcome), heard, "{protocol}: it goes on");
     }
     Ok(())
 }
@@ -900,16 +1276,34 @@ async fn a_station_can_talk_again_after_a_stream_without_an_end() -> TestResult 
         drop(client.send(&station.start(STREAM), start).await?);
 
         let now = start + Duration::from_millis(500);
-        for packet in [
-            station.start(OTHER_STREAM),
-            station.frame(OTHER_STREAM, 1),
-            station.end(OTHER_STREAM, 2),
+        let mut opening = vec![client.ended(STREAM, VoiceEndReason::Inactivity)];
+        opening.extend(client.opening(OTHER_STREAM));
+        let end = client.end_for_members(client.frames_at_start());
+        for (packet, reported, end_before) in [
+            (station.start(OTHER_STREAM), opening, Some(end)),
+            (
+                station.frame(OTHER_STREAM, 1),
+                vec![client.frame(OTHER_STREAM, 1)],
+                None,
+            ),
+            (
+                station.end(OTHER_STREAM, 2),
+                vec![client.ended(OTHER_STREAM, VoiceEndReason::Eot)],
+                None,
+            ),
         ] {
-            let outcome = client.send(&packet, now).await?;
+            let mut outcome = client.send(&packet, now).await?;
             assert_eq!(
-                outcome.voice_route,
-                Some(route(OTHER_STREAM)),
+                forwarded(&outcome),
+                Some((Module::C, OTHER_STREAM)),
                 "{protocol}: the module waits for its other members only"
+            );
+            assert_eq!(outcome.events, reported, "{protocol}");
+            let _own = outcome.voice.pop();
+            let end_before: Vec<_> = end_before.into_iter().collect();
+            assert_eq!(
+                outcome.voice, end_before,
+                "{protocol}: the end of the first"
             );
         }
     }
@@ -938,17 +1332,15 @@ async fn every_linked_client_gets_one_keepalive_in_each_interval() -> TestResult
             (start + interval, true),
             (start + interval + SECOND, false),
         ] {
-            let mut packets = endpoint.handle_tick(now).await;
-            packets.sort_by_key(|(_, peer)| *peer);
+            let mut outcome = endpoint.handle_tick(now).await;
+            outcome.datagrams.sort_by_key(|datagram| datagram.dst);
             let expected = if due {
-                vec![
-                    (expected.to_vec(), first.peer),
-                    (expected.to_vec(), second.peer),
-                ]
+                vec![first.gets(expected), second.gets(expected)]
             } else {
                 Vec::new()
             };
-            assert_eq!(packets, expected, "{protocol}, {:?}", now - start);
+            let context = format!("{protocol}, {:?}", now - start);
+            assert_eq!(outcome.datagrams, expected, "{context}");
         }
     }
     Ok(())
@@ -1023,14 +1415,15 @@ async fn voice_of_the_other_protocols_is_translated() -> TestResult {
     Ok(())
 }
 
-/// Start or end of a stream that a `DPlus` station sends to module C.
-const fn foreign(voice: VoicePacket) -> CrossProtocolEvent {
+/// Part of a stream that a `DPlus` station sends to module C.
+fn foreign(voice: VoicePacket) -> CrossProtocolEvent {
     CrossProtocolEvent {
         source: StreamSource {
             protocol: ProtocolKind::DPlus,
             peer: SocketAddr::new(LOOPBACK.ip(), 40009),
         },
         module: Module::C,
+        header: voice.header().unwrap_or_else(foreign_header),
         voice,
     }
 }
@@ -1054,7 +1447,7 @@ async fn a_foreign_stream_has_the_module_like_a_local_one() -> TestResult {
     endpoint.serve_foreign_voice(&socket, &start, now).await;
     for packet in client.station.transmission(1) {
         let outcome = client.send(&packet, now).await?;
-        assert_eq!(outcome.voice_route, None, "the module is taken");
+        assert_eq!(outcome.voice, [], "the module is taken");
     }
     let end = foreign(VoicePacket::End {
         stream_id: OTHER_STREAM,
@@ -1062,9 +1455,69 @@ async fn a_foreign_stream_has_the_module_like_a_local_one() -> TestResult {
     });
     endpoint.serve_foreign_voice(&socket, &end, now).await;
     let outcome = client.send(&client.station.start(STREAM), now).await?;
-    let route = Some(route(STREAM));
-    assert_eq!(outcome.voice_route, route, "the module is free again");
+    let heard = Some((Module::C, STREAM));
+    assert_eq!(forwarded(&outcome), heard, "the module is free again");
+    drop(client.send(&client.station.end(STREAM, 0), now).await?);
+
+    // This one stops without an end.
+    endpoint.serve_foreign_voice(&socket, &start, now).await;
+    let later = now + 2 * SECOND;
+    let tick = endpoint.handle_tick(later).await;
+    assert_eq!(tick.events, [], "the endpoint of its protocol reports that");
+    let end = VoiceRoute {
+        module: Module::C,
+        talker: start.source.peer,
+        stream_id: OTHER_STREAM,
+        packets: vec![client.station.end(OTHER_STREAM, 0)],
+    };
+    assert_eq!(tick.voice, [end], "the members here get an end");
+    let outcome = client.send(&client.station.start(STREAM), later).await?;
+    assert_eq!(forwarded(&outcome), heard, "the module is free again");
     Ok(())
+}
+
+#[tokio::test]
+async fn a_foreign_stream_that_began_too_early_is_heard_when_the_module_is_free() -> TestResult {
+    let endpoint = open_endpoint(ProtocolKind::DExtra)?;
+    let socket = UdpSocket::bind(LOOPBACK).await?;
+    let listener = UdpSocket::bind(LOOPBACK).await?;
+    let now = Instant::now();
+    let talker = Client::w1aw(&endpoint);
+    let port = listener.local_addr()?.port();
+    let member = Client::new(&endpoint, *b"N0CALL ", port);
+    for client in [talker, member] {
+        drop(client.link(Module::C, now).await?);
+    }
+    let stream_id = OTHER_STREAM;
+    let frame = |seq| {
+        foreign(VoicePacket::Frame {
+            stream_id,
+            header: None,
+            seq,
+            frame: Station::voice(seq),
+        })
+    };
+
+    drop(talker.send(&talker.station.start(STREAM), now).await?);
+    let header = foreign_header();
+    for event in [foreign(VoicePacket::Header { stream_id, header }), frame(0)] {
+        endpoint.serve_foreign_voice(&socket, &event, now).await;
+    }
+    drop(talker.send(&talker.station.end(STREAM, 0), now).await?);
+    let end = foreign(VoicePacket::End {
+        stream_id,
+        seq: 0x43,
+    });
+    // A second end starts nothing.
+    for event in [frame(1), frame(2), end, end] {
+        endpoint.serve_foreign_voice(&socket, &event, now).await;
+    }
+
+    let source = Station::new(ProtocolKind::DExtra, *b"N0CALL ");
+    let mut expected = vec![source.start(stream_id); source.header_copies()];
+    expected.extend([1, 2].map(|index| source.frame(stream_id, index)));
+    expected.push(source.end(stream_id, 3));
+    assert_receives(&listener, &expected).await
 }
 
 #[tokio::test]
@@ -1099,8 +1552,9 @@ async fn local_and_foreign_voice_share_the_budget_of_a_client() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_client_that_cannot_be_reached_is_evicted() -> TestResult {
-    let endpoint = open_endpoint(ProtocolKind::DExtra)?;
+async fn a_client_that_cannot_be_reached_is_removed() -> TestResult {
+    let (sender, mut events) = broadcast::channel(8);
+    let endpoint = open_endpoint(ProtocolKind::DExtra)?.with_events(sender);
     // A socket for IPv4 cannot send to this address.
     let socket = UdpSocket::bind(LOOPBACK).await?;
     let client = Client {
@@ -1114,22 +1568,52 @@ async fn a_client_that_cannot_be_reached_is_evicted() -> TestResult {
         endpoint
             .serve_datagram(&socket, &poll, client.peer, now)
             .await;
-        let snapshot = client.snapshot().await.ok_or("evicted too early")?;
+        let snapshot = client.snapshot().await.ok_or("removed too early")?;
         assert_eq!(snapshot.send_failure_count, failures, "failures");
     }
     endpoint
         .serve_datagram(&socket, &poll, client.peer, now)
         .await;
     assert_eq!(client.snapshot().await, None, "after five failures");
-    let outcome = client.send(&poll, now).await?;
-    assert!(
-        matches!(
-            outcome.events.as_slice(),
-            [ServerEvent::ClientEvicted { peer, .. }] if *peer == client.peer
-        ),
-        "{:?}",
-        outcome.events
-    );
+    let unlinked = ReflectorEvent {
+        protocol: ProtocolKind::DExtra,
+        event: client.unlinked(UnlinkReason::Unreachable),
+    };
+    assert_eq!(events.try_recv()?, unlinked, "the program learns it");
+    assert!(events.try_recv().is_err(), "it learns it once");
+    Ok(())
+}
+
+/// A socket that has just learned that the port at the address is closed.
+async fn refused_socket() -> Result<(UdpSocket, SocketAddr), Box<dyn std::error::Error>> {
+    let closed = UdpSocket::bind(LOOPBACK).await?.local_addr()?;
+    let socket = UdpSocket::bind(LOOPBACK).await?;
+    // macOS tells only a connected socket.
+    socket.connect(closed).await?;
+    let _sent = socket.send(b"W1AW").await?;
+    let _told = tokio::time::timeout(SECOND / 10, socket.readable()).await;
+    Ok((socket, closed))
+}
+
+#[tokio::test]
+async fn a_station_that_closes_its_port_does_not_stop_the_endpoint() -> TestResult {
+    let endpoint = open_endpoint(ProtocolKind::DExtra)?;
+    let (socket, closed) = refused_socket().await?;
+    let (stop, stopped) = watch::channel(false);
+    let serving = async { TestResult::Ok(endpoint.run(&socket, stopped).await?) };
+    let linking = async {
+        let station = UdpSocket::bind(closed).await?;
+        let _sent = station
+            .send_to(b"W1AW    BC\0", socket.local_addr()?)
+            .await?;
+        while endpoint.client_count().await == 0 {
+            tokio::task::yield_now().await;
+        }
+        stop.send(true)?;
+        TestResult::Ok(())
+    };
+    let both = async { tokio::try_join!(serving, linking) };
+    let ((), ()) = tokio::time::timeout(5 * SECOND, both).await??;
     Ok(())
 }
 

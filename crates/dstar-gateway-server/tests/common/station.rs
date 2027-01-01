@@ -100,7 +100,8 @@ impl Station {
         }
     }
 
-    /// First packet of a stream: the header, or for `DCS` the first frame.
+    /// First packet of a stream: one copy of the header, or for `DCS` the first
+    /// frame.
     pub(crate) fn start(self, stream_id: StreamId) -> Vec<u8> {
         self.stream(stream_id)
             .encode_header()
@@ -124,25 +125,32 @@ impl Station {
         self.stream(stream_id).encode_end(sequence(index))
     }
 
-    /// Packets of a transmission of `frames` frames, from the start to the end.
-    pub(crate) fn transmission(self, frames: u8) -> Vec<Vec<u8>> {
-        // The first packet of a DCS stream is its first frame.
-        let first = u8::from(self.protocol == ProtocolKind::Dcs);
-        std::iter::once(self.start(STREAM))
-            .chain((first..frames).map(|index| self.frame(STREAM, index)))
-            .chain(std::iter::once(self.end(STREAM, frames)))
-            .collect()
+    /// How often the station sends the header before the first frame.
+    pub(crate) const fn header_copies(self) -> usize {
+        match self.protocol {
+            ProtocolKind::DPlus | ProtocolKind::DExtra => 5,
+            ProtocolKind::Dcs => 0,
+        }
     }
 
-    /// What the other members of the module get for a [`Self::transmission`]:
-    /// the same packets, and the header again after 20 frames and then after
-    /// every 21. The packets of `DCS` contain the header already.
+    /// Packets of a transmission of `frames` frames, from the start to the end.
+    pub(crate) fn transmission(self, frames: u8) -> Vec<Vec<u8>> {
+        let mut packets = vec![self.start(STREAM); self.header_copies()];
+        packets.extend((0..frames).map(|index| self.frame(STREAM, index)));
+        packets.push(self.end(STREAM, frames));
+        packets
+    }
+
+    /// What each of the other members of the module gets for a
+    /// [`Self::transmission`]: the same packets, and in `DPlus` the header again
+    /// after every 21st frame.
     pub(crate) fn forwarded(self, frames: u8) -> Vec<Vec<u8>> {
         let mut packets = self.transmission(frames);
-        if self.protocol != ProtocolKind::Dcs {
-            for index in (0..frames).filter(|index| index % 21 == 19).rev() {
-                // Behind the header at 0 and the frame of this index.
-                packets.insert(usize::from(index) + 2, self.start(STREAM));
+        if self.protocol == ProtocolKind::DPlus {
+            for index in (0..frames).filter(|index| index % 21 == 20).rev() {
+                // Behind the headers and the frame of this index.
+                let place = self.header_copies() + usize::from(index) + 1;
+                packets.insert(place, self.start(STREAM));
             }
         }
         packets

@@ -10,7 +10,7 @@ use dstar_gateway_core::types::{Callsign, Module, ProtocolKind};
 /// This one lets everybody listen and one station talk:
 ///
 /// ```
-/// use dstar_gateway_core::{Callsign, RejectReason};
+/// use dstar_gateway_core::{Callsign, Module, ProtocolKind, RejectReason};
 /// use dstar_gateway_server::{AccessPolicy, ClientAuthorizer, LinkAttempt};
 ///
 /// struct OneTalker(Callsign);
@@ -24,6 +24,16 @@ use dstar_gateway_core::types::{Callsign, Module, ProtocolKind};
 ///         })
 ///     }
 /// }
+///
+/// let request = LinkAttempt {
+///     protocol: ProtocolKind::DExtra,
+///     callsign: "N0CALL".parse()?,
+///     peer: "192.0.2.1:30001".parse()?,
+///     module: Module::C,
+/// };
+/// let access = OneTalker("W1AW".parse()?).authorize(&request);
+/// assert_eq!(access, Ok(AccessPolicy::ReadOnly));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub trait ClientAuthorizer: Send + Sync + 'static {
     /// Returns what a station that asks for a link may do.
@@ -46,7 +56,8 @@ pub trait ClientAuthorizer: Send + Sync + 'static {
 }
 
 /// A request for a link, for a [`ClientAuthorizer`].
-#[non_exhaustive]
+///
+/// A program makes one to test its own authorizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LinkAttempt {
     /// Protocol of the station.

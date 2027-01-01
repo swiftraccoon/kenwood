@@ -22,7 +22,6 @@ use dstar_gateway_server::{
 
 // Dependencies that this example does not use.
 use checked_newtype as _;
-use cli_console as _;
 use tracing as _;
 use trybuild as _;
 
@@ -113,6 +112,27 @@ mod tests {
             let found = rules.get(&callsign.parse()?);
             assert_eq!(found, Some(&rule), "{callsign}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_station_without_a_rule_may_talk() -> Result<(), Box<dyn Error>> {
+        let access: AccessList = "ban W1AW\nlisten N0CALL\n".parse()?;
+        let decide = |callsign: &str| -> Result<_, Box<dyn Error>> {
+            Ok(access.authorize(&LinkAttempt {
+                protocol: ProtocolKind::DExtra,
+                callsign: callsign.parse()?,
+                peer: "192.0.2.1:30001".parse()?,
+                module: Module::A,
+            }))
+        };
+        let banned = decide("W1AW")?;
+        assert!(
+            matches!(banned, Err(RejectReason::Banned { .. })),
+            "{banned:?}"
+        );
+        assert_eq!(decide("N0CALL")?, Ok(AccessPolicy::ReadOnly), "a listener");
+        assert_eq!(decide("N1CALL")?, Ok(AccessPolicy::ReadWrite), "others");
         Ok(())
     }
 
