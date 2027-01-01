@@ -138,7 +138,9 @@ pub struct MemoryForm {
     pub number: u16,
     /// Name of at most 16 printable ASCII characters.
     pub name: String,
-    /// Receive frequency in MHz, such as `145.500000`.
+    /// Receive frequency in MHz, such as `145.500000`. If
+    /// [`MemoryField::Reverse`] is on, this is the frequency without reverse, on
+    /// which the radio transmits.
     pub receive_mhz: String,
     /// Offset in MHz, or the transmit frequency if [`MemoryField::Split`] is on.
     pub transmit_mhz: String,
@@ -152,9 +154,15 @@ pub struct MemoryForm {
     pub selections: Vec<MemorySelection>,
 }
 
-impl From<&ChannelDraft> for MemoryForm {
-    fn from(draft: &ChannelDraft) -> Self {
+impl TryFrom<&ChannelDraft> for MemoryForm {
+    type Error = AutomationError;
+
+    fn try_from(draft: &ChannelDraft) -> Result<Self, Self::Error> {
         let record = &draft.record;
+        let mut normal = record.clone();
+        normal
+            .set_reverse(false)
+            .map_err(|error| invalid(format_args!("Memory {}: {error}", draft.number)))?;
         let selections = [
             (MemoryField::Band, draft.band.to_wire_code()),
             (MemoryField::Group, draft.group.as_raw()),
@@ -166,7 +174,7 @@ impl From<&ChannelDraft> for MemoryForm {
             (MemoryField::FineStep, record.fine_step.into()),
             (MemoryField::Split, u8::from(record.split)),
             (MemoryField::Shift, record.shift.into()),
-            (MemoryField::Reverse, u8::from(record.reverse)),
+            (MemoryField::Reverse, u8::from(record.reverse())),
             (MemoryField::Signaling, record.tone_mode.into()),
             (MemoryField::Tone, record.tone_code.as_raw()),
             (MemoryField::Ctcss, record.ctcss_code.as_raw()),
@@ -181,16 +189,16 @@ impl From<&ChannelDraft> for MemoryForm {
         .into_iter()
         .map(|(field, value)| MemorySelection { field, value })
         .collect();
-        Self {
+        Ok(Self {
             number: draft.number.as_raw(),
             name: draft.name.as_str().to_owned(),
-            receive_mhz: format!("{:.6}", record.receive_frequency.as_mhz()),
+            receive_mhz: format!("{:.6}", normal.receive_frequency.as_mhz()),
             transmit_mhz: format!("{:.6}", record.transmit_offset_or_frequency.as_mhz()),
             ur_call: record.ur_call.as_str().to_owned(),
             rpt1: record.rpt1.as_str().to_owned(),
             rpt2: record.rpt2.as_str().to_owned(),
             selections,
-        }
+        })
     }
 }
 
@@ -203,7 +211,7 @@ impl MemoryForm {
             MemoryChannelBand::Vhf,
         )
         .map_err(invalid)?;
-        let mut form = Self::from(&draft);
+        let mut form = Self::try_from(&draft)?;
         form.receive_mhz.clear();
         Ok(form)
     }
@@ -213,7 +221,7 @@ impl MemoryForm {
             return Ok(None);
         }
         let draft = ChannelDraft::from_entry(entry).map_err(invalid)?;
-        Ok(Some(Self::from(&draft)))
+        Self::try_from(&draft).map(Some)
     }
 
     pub(super) fn entry(&self) -> Result<ChannelEntry, AutomationError> {
@@ -224,7 +232,7 @@ impl MemoryForm {
             MemoryChannelBand::Vhf,
         )
         .map_err(invalid)?;
-        let mut expected: BTreeSet<_> = Self::from(&draft)
+        let mut expected: BTreeSet<_> = Self::try_from(&draft)?
             .selections
             .iter()
             .map(|selection| selection.field)
@@ -235,6 +243,7 @@ impl MemoryForm {
         record.ur_call = DstarCallsign::new(&self.ur_call).map_err(invalid)?;
         record.rpt1 = DstarCallsign::new(&self.rpt1).map_err(invalid)?;
         record.rpt2 = DstarCallsign::new(&self.rpt2).map_err(invalid)?;
+        let mut reverse = false;
         for &MemorySelection { field, value } in &self.selections {
             if !expected.remove(&field) || title(field, value).is_none() {
                 return Err(invalid(format_args!(
@@ -262,7 +271,7 @@ impl MemoryForm {
                 MemoryField::Shift => {
                     record.shift = ShiftDirection::try_from(value).map_err(invalid)?;
                 }
-                MemoryField::Reverse => record.reverse = value == 1,
+                MemoryField::Reverse => reverse = value == 1,
                 MemoryField::Signaling => {
                     record.tone_mode = ToneMode::try_from(value).map_err(invalid)?;
                 }
@@ -285,6 +294,8 @@ impl MemoryForm {
         if !expected.is_empty() {
             return Err(invalid("Missing memory selections."));
         }
+        // The form has the frequencies without reverse.
+        record.set_reverse(reverse).map_err(invalid)?;
         draft.into_entry().map_err(invalid)
     }
 }

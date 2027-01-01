@@ -1,8 +1,9 @@
-//! Changes of memories and of the frequency that still have a recovery file.
+//! Changes of memories, settings and the frequency that still have a recovery
+//! file.
 //!
 //! Each radio has a directory of its own, named after its serial number in
-//! hexadecimal, with `channels.journal` for memories and `tune.journal` for the
-//! frequency.
+//! hexadecimal, with `channels.journal` for memories, `settings.journal` for
+//! settings and `tune.journal` for the frequency.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use kenwood_thd75::recovery::{RecoveryJournal, RecoveryKind, RecoveryOutcome, Re
 use kenwood_thd75::types::SerialNumber;
 use kenwood_transport::Transport;
 
+use crate::early_end::TransferError;
 use crate::{AutomationError, VfoBand};
 
 #[cfg(test)]
@@ -28,6 +30,8 @@ pub(crate) fn test_journal() -> RecoveryJournal {
 pub enum ChangeKind {
     /// Memories or names of memory groups.
     Memories,
+    /// Settings of the menus.
+    Settings,
     /// The frequency of a band.
     Tuning,
 }
@@ -117,6 +121,7 @@ impl PendingChange {
             serial: summary.identity.serial_number().to_string(),
             kind: match summary.kind {
                 RecoveryKind::Channels => ChangeKind::Memories,
+                RecoveryKind::Pages => ChangeKind::Settings,
                 RecoveryKind::DirectTune => ChangeKind::Tuning,
             },
             pages: summary.pages.iter().map(|page| page.as_raw()).collect(),
@@ -156,7 +161,7 @@ impl PendingChange {
             .file
             .recover_if(radio, &self.summary)
             .await
-            .map_err(failure)?
+            .map_err(|error| error.ended_early().unwrap_or_else(|| failure(error)))?
         {
             RecoveryOutcome::Unchanged => Ok(ChangeResult::Unchanged),
             RecoveryOutcome::Restored => Ok(ChangeResult::Restored),
@@ -167,6 +172,7 @@ impl PendingChange {
 #[derive(Debug)]
 pub(crate) struct ChangeFiles {
     pub(crate) channels: RecoveryJournal,
+    settings: RecoveryJournal,
     pub(crate) tuning: RecoveryJournal,
 }
 
@@ -185,21 +191,37 @@ impl ChangeFiles {
         let root = directory.join(key);
         Self {
             channels: RecoveryJournal::new(root.join("channels.journal")),
+            settings: RecoveryJournal::new(root.join("settings.journal")),
             tuning: RecoveryJournal::new(root.join("tune.journal")),
+        }
+    }
+
+    /// Files that no other test uses.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            channels: test_journal(),
+            settings: test_journal(),
+            tuning: test_journal(),
         }
     }
 
     pub(crate) const fn file(&self, kind: ChangeKind) -> &RecoveryJournal {
         match kind {
             ChangeKind::Memories => &self.channels,
+            ChangeKind::Settings => &self.settings,
             ChangeKind::Tuning => &self.tuning,
         }
     }
 
     pub(crate) fn pending(&self) -> Result<Vec<Arc<PendingChange>>, AutomationError> {
-        [ChangeKind::Memories, ChangeKind::Tuning]
-            .into_iter()
-            .filter_map(|kind| PendingChange::inspect(self.file(kind)).transpose())
-            .collect()
+        [
+            ChangeKind::Memories,
+            ChangeKind::Settings,
+            ChangeKind::Tuning,
+        ]
+        .into_iter()
+        .filter_map(|kind| PendingChange::inspect(self.file(kind)).transpose())
+        .collect()
     }
 }

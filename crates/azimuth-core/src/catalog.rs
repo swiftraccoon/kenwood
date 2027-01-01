@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use kenwood_schema::{CodecSpec, FieldValue, StringEncoding};
+use kenwood_thd75::McpPage;
 use kenwood_thd75::memory::{MCP_D75_MENU_FIELDS, MenuField, PatchPlanner, PatchSet, menu_field};
 
 use crate::SettingSnapshotId;
@@ -67,8 +68,8 @@ pub enum SettingTextEncoding {
 pub enum SettingPresentation {
     /// As it is stored.
     Direct,
-    /// Converted by [`decode_setting_display_value`] and
-    /// [`encode_setting_display_value`].
+    /// As a number in another unit, which
+    /// [`SettingRecord::storage_transform`] converts.
     ScaledInteger,
     /// As a picture: the one that the radio shows when it starts.
     Blob,
@@ -159,13 +160,11 @@ pub struct SettingRecord {
     presentation: SettingPresentation,
     offset: u64,
     byte_length: u64,
-    bit_mask: Option<u8>,
-    bit_shift: Option<u8>,
+    pages: Vec<u16>,
     unsigned_min: Option<u64>,
     unsigned_max: Option<u64>,
     signed_min: Option<i64>,
     signed_max: Option<i64>,
-    enum_type: Option<String>,
     options: Vec<Arc<SettingOption>>,
     allowed_values: Vec<u64>,
     storage_transform: Option<Arc<SettingStorageTransform>>,
@@ -224,16 +223,12 @@ impl SettingRecord {
     pub const fn byte_length(&self) -> u64 {
         self.byte_length
     }
-    /// Return the bits of the byte that belong to the setting, if not all do.
+    /// Return the numbers of the memory pages with the value. An error such as
+    /// [`AutomationError::EndedEarly`](crate::AutomationError::EndedEarly) names
+    /// the changed pages.
     #[must_use]
-    pub const fn bit_mask(&self) -> Option<u8> {
-        self.bit_mask
-    }
-    /// Return the number of the lowest bit of a number that has a
-    /// [`Self::bit_mask`].
-    #[must_use]
-    pub const fn bit_shift(&self) -> Option<u8> {
-        self.bit_shift
+    pub fn pages(&self) -> Vec<u16> {
+        self.pages.clone()
     }
     /// Return the smallest number, for settings without a sign.
     #[must_use]
@@ -254,11 +249,6 @@ impl SettingRecord {
     #[must_use]
     pub const fn signed_max(&self) -> Option<i64> {
         self.signed_max
-    }
-    /// Return the name of the list of choices that the setting shares with others.
-    #[must_use]
-    pub fn enum_type(&self) -> Option<String> {
-        self.enum_type.clone()
     }
     /// Return the choices.
     #[must_use]
@@ -342,39 +332,6 @@ impl SettingLifecycle {
         requires_reconnect: false,
         write_restriction: None,
     };
-}
-
-/// Why a value could not be converted.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
-pub enum SettingConversionError {
-    /// There is no setting with this identifier.
-    #[error("unknown setting identifier {setting_id}")]
-    UnknownSetting {
-        /// Identifier that was given.
-        setting_id: String,
-    },
-    /// The setting is shown as it is stored.
-    #[error("setting {setting_id} does not use a scaled display value")]
-    NoTransform {
-        /// Identifier of the setting.
-        setting_id: String,
-    },
-    /// The number is not finite, is negative or is too large.
-    #[error("invalid display value for {setting_id}: {detail}")]
-    InvalidDisplayValue {
-        /// Identifier of the setting.
-        setting_id: String,
-        /// What is wrong.
-        detail: String,
-    },
-    /// The setting does not take the converted number.
-    #[error("the value for {setting_id} is not allowed: {detail}")]
-    OutOfRange {
-        /// Identifier of the setting.
-        setting_id: String,
-        /// What the setting takes.
-        detail: String,
-    },
 }
 
 /// Value of a setting as the radio stores it.
@@ -485,63 +442,6 @@ pub fn setting_catalog() -> Result<Vec<Arc<SettingRecord>>, SettingCatalogError>
     MCP_D75_MENU_FIELDS.iter().map(setting_record).collect()
 }
 
-/// Convert a stored number to the one that a user sees.
-///
-/// Only the GPS coordinates need it: seconds with one decimal place.
-///
-/// # Errors
-///
-/// Returns [`SettingConversionError`] if the setting is unknown or is shown as
-/// it is stored.
-#[uniffi::export]
-pub fn decode_setting_display_value(
-    setting_id: String,
-    raw_value: u64,
-) -> Result<f64, SettingConversionError> {
-    let field = transformed_field(&setting_id)?;
-    let transform = field
-        .storage_transform
-        .ok_or_else(|| SettingConversionError::NoTransform {
-            setting_id: setting_id.clone(),
-        })?;
-    transform
-        .decode_display(raw_value)
-        .ok_or_else(|| SettingConversionError::InvalidDisplayValue {
-            setting_id,
-            detail: "the stored number has no value on the display".to_owned(),
-        })
-}
-
-/// Convert the number that a user enters to the stored one.
-///
-/// # Errors
-///
-/// Returns [`SettingConversionError`] if the setting is unknown or is shown as
-/// it is stored, or if it does not take the number.
-#[uniffi::export]
-pub fn encode_setting_display_value(
-    setting_id: String,
-    display_value: f64,
-) -> Result<u64, SettingConversionError> {
-    let field = transformed_field(&setting_id)?;
-    let transform = field
-        .storage_transform
-        .ok_or_else(|| SettingConversionError::NoTransform {
-            setting_id: setting_id.clone(),
-        })?;
-    let raw = transform.encode_display(display_value).ok_or_else(|| {
-        SettingConversionError::InvalidDisplayValue {
-            setting_id: setting_id.clone(),
-            detail: "display value is not representable through the storage transform (it must \
-                     be finite and scale to a nonnegative exact integer)"
-                .to_owned(),
-        }
-    })?;
-    validate_value(field, &SettingValue::Unsigned { value: raw })
-        .map_err(|detail| SettingConversionError::OutOfRange { setting_id, detail })?;
-    Ok(raw)
-}
-
 /// Check changes without the radio.
 ///
 /// There must be at least one change. All name the same set of values, each
@@ -623,18 +523,6 @@ fn validate_change(change: &SettingChange) -> Result<(), String> {
         .map_err(|error| format!("invalid desired value: {error}"))
 }
 
-fn transformed_field(setting_id: &str) -> Result<&'static MenuField, SettingConversionError> {
-    let field = menu_field(setting_id).ok_or_else(|| SettingConversionError::UnknownSetting {
-        setting_id: setting_id.to_owned(),
-    })?;
-    if field.storage_transform.is_none() {
-        return Err(SettingConversionError::NoTransform {
-            setting_id: setting_id.to_owned(),
-        });
-    }
-    Ok(field)
-}
-
 fn validate_value(field: &MenuField, value: &SettingValue) -> Result<(), String> {
     let mut planner = PatchPlanner::new();
     field
@@ -689,11 +577,6 @@ fn validate_batch(changes: &[SettingChange]) -> Result<(), String> {
 fn setting_record(field: &MenuField) -> Result<Arc<SettingRecord>, SettingCatalogError> {
     let codec = field.descriptor.codec;
     let lifecycle = setting_lifecycle(field.descriptor.name);
-    let (bit_mask, bit_shift) = match codec.spec() {
-        CodecSpec::BitBool { mask } => (Some(mask), None),
-        CodecSpec::BitField { mask, shift, .. } => (Some(mask), Some(shift)),
-        _ => (None, None),
-    };
     let (unsigned_min, unsigned_max) = match codec.spec() {
         CodecSpec::Byte { min, max } | CodecSpec::BitField { min, max, .. } => {
             (Some(u64::from(min)), Some(u64::from(max)))
@@ -711,16 +594,12 @@ fn setting_record(field: &MenuField) -> Result<Arc<SettingRecord>, SettingCatalo
             setting_id: field.descriptor.name.to_owned(),
             menu: field.menu.to_owned(),
         })?;
-    let offset = u64::try_from(field.descriptor.offset).map_err(|_error| {
-        SettingCatalogError::UnrepresentableLayout {
-            setting_id: field.descriptor.name.to_owned(),
-        }
-    })?;
-    let byte_length = u64::try_from(codec.encoded_len()).map_err(|_error| {
-        SettingCatalogError::UnrepresentableLayout {
-            setting_id: field.descriptor.name.to_owned(),
-        }
-    })?;
+    let too_large = || SettingCatalogError::UnrepresentableLayout {
+        setting_id: field.descriptor.name.to_owned(),
+    };
+    let offset = u64::try_from(field.descriptor.offset).map_err(|_error| too_large())?;
+    let byte_length = u64::try_from(codec.encoded_len()).map_err(|_error| too_large())?;
+    let pages = field.descriptor.pages().map_err(|_error| too_large())?;
 
     Ok(Arc::new(SettingRecord {
         id: field.descriptor.name.to_owned(),
@@ -748,13 +627,11 @@ fn setting_record(field: &MenuField) -> Result<Arc<SettingRecord>, SettingCatalo
         },
         offset,
         byte_length,
-        bit_mask,
-        bit_shift,
+        pages: pages.into_iter().map(McpPage::as_raw).collect(),
         unsigned_min,
         unsigned_max,
         signed_min,
         signed_max,
-        enum_type: field.enum_type.map(str::to_owned),
         options: field
             .options
             .iter()
@@ -879,6 +756,12 @@ mod tests {
             assert_eq!(
                 record.byte_length,
                 u64::try_from(field.descriptor.codec.encoded_len())?
+            );
+            let last_byte = record.offset + record.byte_length - 1;
+            let pages: Vec<u64> = record.pages().into_iter().map(u64::from).collect();
+            assert_eq!(
+                pages,
+                (record.offset / 256..=last_byte / 256).collect::<Vec<_>>()
             );
             assert_eq!(record.options.len(), field.options.len());
             assert_eq!(record.allowed_values, field.allowed_values);
@@ -1108,13 +991,18 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_coordinate_converts_to_seconds_and_back() -> TestResult {
-        let identifier = "gps.MyPositionList[0].LatitudeSecondEncoded".to_owned();
-        let raw = encode_setting_display_value(identifier.clone(), 30.0)?;
-        let seconds = decode_setting_display_value(identifier, raw)?;
+    fn a_coordinate_tells_how_its_seconds_are_stored() -> TestResult {
+        let catalog = setting_catalog()?;
+        let seconds = catalog
+            .iter()
+            .find(|record| record.id == "gps.MyPositionList[0].LatitudeSecondEncoded")
+            .and_then(|record| record.storage_transform())
+            .ok_or("no conversion")?;
 
-        assert_eq!(raw, 5_000);
-        assert!((seconds - 30.0).abs() < f64::EPSILON);
+        assert_eq!(seconds.input_unit(), "seconds", "unit");
+        assert_eq!(seconds.numerator(), 10_000, "parts of a minute");
+        assert_eq!(seconds.denominator(), 60, "seconds of a minute");
+        assert_eq!(seconds.display_decimal_places(), 1, "decimal places");
         Ok(())
     }
 

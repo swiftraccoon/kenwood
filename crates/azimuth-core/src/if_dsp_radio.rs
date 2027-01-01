@@ -61,7 +61,7 @@ pub(crate) enum EngageIfDspError {
 
 /// Turn the IF output on without an automation session.
 #[cfg(test)]
-async fn engage_if_dsp_radio<T: Transport>(
+pub(crate) async fn engage_if_dsp_radio<T: Transport>(
     radio: &mut Radio<T>,
 ) -> Result<SavedIfDspRadioState, EngageIfDspError> {
     let config = IfTapConfig::new(OperatingMode::Usb)
@@ -196,15 +196,33 @@ fn is_current_mode_unavailable(error: &Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kenwood_transport::MockTransport;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// Expect the commands that put back what [`queue_engage_script`] changes. The
+    /// squelch is read as `squelch` at the end, which was `2`.
+    pub(crate) fn queue_restore_script(mock: &mut MockTransport, squelch: u8) {
+        mock.expect(b"IO 0\r", b"IO 0\r");
+        mock.expect(b"IO\r", b"IO 0\r");
+        mock.expect(b"SF 1,5\r", b"SF 1,5\r");
+        mock.expect(b"SF 1\r", b"SF 1,5\r");
+        mock.expect(b"FQ 1\r", b"FQ 1,0145240000\r");
+        mock.expect(b"SQ 1,2\r", b"SQ 1,2\r");
+        mock.expect(b"SQ 1\r", format!("SQ 1,{squelch}\r").into_bytes());
+        mock.expect(b"MD 1,0\r", b"MD 1,0\r");
+        mock.expect(b"MD 1\r", b"MD 1,0\r");
+        mock.expect(b"DL 0\r", b"DL 0\r");
+        mock.expect(b"DL\r", b"DL 0\r");
+        mock.expect(b"BC 0\r", b"BC 0\r");
+        mock.expect(b"BC\r", b"BC 0\r");
+    }
+
     /// Expect the commands that set the IF output up: USB mode, open squelch and
     /// steps of 5 kHz.
-    fn queue_engage_script(mock: &mut MockTransport) {
+    pub(crate) fn queue_engage_script(mock: &mut MockTransport) {
         mock.expect(b"VM 1\r", b"VM 1,0\r");
         mock.expect(b"BC\r", b"BC 0\r");
         mock.expect(b"DL\r", b"DL 0\r");
@@ -326,19 +344,7 @@ mod tests {
     async fn a_setting_that_could_not_be_put_back_is_named() -> TestResult {
         let mut mock = MockTransport::new();
         queue_engage_script(&mut mock);
-        mock.expect(b"IO 0\r", b"IO 0\r");
-        mock.expect(b"IO\r", b"IO 0\r");
-        mock.expect(b"SF 1,5\r", b"SF 1,5\r");
-        mock.expect(b"SF 1\r", b"SF 1,5\r");
-        mock.expect(b"FQ 1\r", b"FQ 1,0145240000\r");
-        mock.expect(b"SQ 1,2\r", b"SQ 1,2\r");
-        mock.expect(b"SQ 1\r", b"SQ 1,0\r");
-        mock.expect(b"MD 1,0\r", b"MD 1,0\r");
-        mock.expect(b"MD 1\r", b"MD 1,0\r");
-        mock.expect(b"DL 0\r", b"DL 0\r");
-        mock.expect(b"DL\r", b"DL 0\r");
-        mock.expect(b"BC 0\r", b"BC 0\r");
-        mock.expect(b"BC\r", b"BC 0\r");
+        queue_restore_script(&mut mock, 0);
         let mut radio = Radio::new(mock);
 
         let saved = engage_if_dsp_radio(&mut radio)
@@ -348,7 +354,7 @@ mod tests {
         assert!(!report.is_exact());
         assert_eq!(report.failed_steps.len(), 1);
         assert!(
-            report.summary().contains("Band B squelch level"),
+            report.summary().contains("squelch level of Band B"),
             "the failed step must be named: {}",
             report.summary()
         );

@@ -18,7 +18,7 @@ use kenwood_thd75::transport::BluetoothTransport;
 use kenwood_thd75::{
     Radio,
     error::Error as RadioError,
-    radio::programming::DetachedMcpPageUpdate,
+    radio::programming::{DetachedMcpPageUpdate, DetachedMcpPageUpdateError},
     types::{PcOutputInterface, SerialNumber},
 };
 #[cfg(target_os = "macos")]
@@ -26,6 +26,7 @@ use kenwood_transport::bluetooth::{self, BluetoothOpenCancellation, PairedBlueto
 use kenwood_transport::{Transport, TransportError};
 
 use crate::aprs::{AprsKissInterface, TncDataBand};
+use crate::firmware::{UnsupportedFirmware, read_identity, require_firmware};
 use crate::transport::{ByteTransport, SwiftByteTransport};
 
 #[cfg(target_os = "macos")]
@@ -258,6 +259,7 @@ fn fixed_channel_open_result<T>(
                 stage:
                     BluetoothOpenStage::ContextAllocation
                     | BluetoothOpenStage::SdpStart
+                    | BluetoothOpenStage::ConnectDeadline
                     | BluetoothOpenStage::SdpCompletion
                     | BluetoothOpenStage::SdpDeadline
                     | BluetoothOpenStage::RfcommStart
@@ -452,9 +454,10 @@ async fn query_bluetooth_device_identity<T: Transport>(
         return Err(DvGatewayRecoveryError::Cancelled);
     };
     if let Err(error) = model_identity {
-        return Ok(BluetoothDeviceProbe::IdentityFailed(format!(
-            "could not read the model: {error}"
-        )));
+        return Ok(BluetoothDeviceProbe::IdentityFailed(match error {
+            RadioError::OtherModel { .. } => error.to_string(),
+            other => format!("could not read the model: {other}"),
+        }));
     }
     let identity = {
         let query = radio.get_serial_information();
@@ -557,7 +560,7 @@ async fn select_matching_bluetooth_device(
     if let Some(reason) = stopped_reason {
         return Err(DvGatewayRecoveryError::BluetoothIdentityUnavailable {
             detail: format!(
-                "only {attempted} of {} paired devices were asked for their serial number: {reason}; no setting was changed",
+                "only {attempted} of {} paired devices were asked for their serial number: {reason}",
                 devices.len()
             ),
         });
@@ -632,63 +635,6 @@ pub(crate) async fn open_selected_bluetooth_transport(
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
-async fn verify_matching_radio_serial<T: Transport>(
-    radio: &mut Radio<T>,
-    expected: &SerialNumber,
-    cancellation: &RecoveryCancellation,
-) -> Result<(), DvGatewayRecoveryError> {
-    cancellation.check()?;
-    let result = {
-        let query = radio.get_serial_information();
-        tokio::pin!(query);
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => None,
-            result = &mut query => Some(result),
-        }
-    };
-    let actual = result
-        .ok_or(DvGatewayRecoveryError::Cancelled)?
-        .map_err(
-            |error| DvGatewayRecoveryError::BluetoothIdentityUnavailable {
-                detail: error.to_string(),
-            },
-        )?
-        .into_parts()
-        .0;
-    if &actual == expected {
-        Ok(())
-    } else {
-        Err(DvGatewayRecoveryError::RadioIdentityMismatch {
-            expected: expected.to_string(),
-            actual: actual.to_string(),
-        })
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-async fn verify_schema_target_before_mcp<T: Transport>(
-    radio: &mut Radio<T>,
-    cancellation: &RecoveryCancellation,
-) -> Result<(), DvGatewayRecoveryError> {
-    cancellation.check()?;
-    let result = {
-        let verification = radio.verify_mcp_schema_target();
-        tokio::pin!(verification);
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => None,
-            result = &mut verification => Some(result),
-        }
-    };
-    result
-        .ok_or(DvGatewayRecoveryError::Cancelled)?
-        .map_err(|error| DvGatewayRecoveryError::RadioOperation {
-            detail: error.to_string(),
-        })
-}
-
 /// Whether [`DvGatewayUsbRoutingOperation::run`] changed the radio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DvGatewayUsbRoutingOutcome {
@@ -705,16 +651,6 @@ impl From<DetachedMcpPageUpdate> for DvGatewayUsbRoutingOutcome {
             DetachedMcpPageUpdate::UnchangedCatReady => Self::AlreadyRouted,
         }
     }
-}
-
-/// Result of [`DvGatewayUsbRoutingOperation::run`].
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct DvGatewayUsbRoutingResult {
-    /// Whether settings were changed.
-    pub outcome: DvGatewayUsbRoutingOutcome,
-    /// Serial number of the radio. Expect the same over Bluetooth after the
-    /// restart.
-    pub radio_serial_number: String,
 }
 
 /// Result of
@@ -766,8 +702,8 @@ pub enum AprsCurrentModeRecoveryError {
         /// What is wrong.
         detail: String,
     },
-    /// The radio did not tell its serial number.
-    #[error("could not read the serial number of the radio: {detail}")]
+    /// The radio did not tell its model, firmware or serial number.
+    #[error("the radio did not say which one it is: {detail}")]
     CatIdentityUnavailable {
         /// What went wrong.
         detail: String,
@@ -780,10 +716,16 @@ pub enum AprsCurrentModeRecoveryError {
         /// Serial number of the radio.
         actual: String,
     },
-    /// Model or firmware is another one, or APRS, IF-DSP or the dashboard runs.
-    #[error("the radio is not ready for this: {detail}")]
-    RadioQualification {
-        /// What is different, or what runs.
+    /// Azimuth does not work with the firmware of the radio.
+    #[error("{firmware}; no setting was changed")]
+    UnsupportedFirmware {
+        /// The firmware.
+        firmware: UnsupportedFirmware,
+    },
+    /// APRS, IF-DSP or the dashboard runs. Stop it first.
+    #[error("the radio is in use, because {detail}; no setting was changed")]
+    RadioBusy {
+        /// What runs.
         detail: String,
     },
     /// Menu 983 names the other interface.
@@ -822,15 +764,15 @@ pub enum AprsCurrentModeRecoveryError {
         /// What went wrong at the end.
         detail: String,
     },
-    /// A write failed. Menu 650 can have changed. The radio takes commands again.
-    #[error("could not prepare the radio for APRS: {detail}")]
-    RadioOperation {
-        /// What went wrong.
-        detail: String,
-    },
     /// The exchange failed before a write.
     #[error("could not prepare the radio for APRS; no setting was changed: {detail}")]
     NoSettingChanged {
+        /// What went wrong.
+        detail: String,
+    },
+    /// A write failed. Menu 650 can have changed. The radio takes commands again.
+    #[error("Menu 650 can have changed: {detail}; look at Menu 650 before you try again")]
+    RadioOperation {
         /// What went wrong.
         detail: String,
     },
@@ -892,8 +834,8 @@ pub enum RecoveryOperationFailure {
         /// What is wrong.
         detail: String,
     },
-    /// The radio did not tell its serial number.
-    #[error("could not read the serial number of the radio: {detail}")]
+    /// The radio did not tell its model, firmware or serial number.
+    #[error("the radio did not say which one it is: {detail}")]
     CatIdentityUnavailable {
         /// What went wrong.
         detail: String,
@@ -906,20 +848,26 @@ pub enum RecoveryOperationFailure {
         /// Serial number of the radio.
         actual: String,
     },
-    /// Model or firmware is another one.
-    #[error("the radio is not ready for this: {detail}")]
-    RadioQualification {
-        /// What is different.
+    /// Azimuth does not work with the firmware of the radio.
+    #[error("{firmware}; no setting was changed")]
+    UnsupportedFirmware {
+        /// The firmware.
+        firmware: UnsupportedFirmware,
+    },
+    /// The exchange failed before a write.
+    #[error("the exchange with the radio failed; no setting was changed: {detail}")]
+    NoSettingChanged {
+        /// What went wrong.
         detail: String,
     },
-    /// The exchange failed. The radio takes commands again.
-    #[error("the exchange with the radio failed: {detail}")]
+    /// A write failed. Settings can have changed. The radio takes commands again.
+    #[error("settings can have changed: {detail}")]
     RadioOperation {
         /// What went wrong.
         detail: String,
     },
     /// A write failed, and the programming mode could not be ended.
-    #[error("settings can have changed: {detail}")]
+    #[error("settings can have changed, and the radio has to be switched off and on: {detail}")]
     OutcomeUncertain {
         /// What went wrong.
         detail: String,
@@ -949,8 +897,8 @@ pub enum DvGatewayCatDisableError {
         /// What is wrong.
         detail: String,
     },
-    /// The radio did not tell its serial number.
-    #[error("could not read the serial number of the radio: {detail}")]
+    /// The radio did not tell its model, firmware or serial number.
+    #[error("the radio did not say which one it is: {detail}")]
     CatIdentityUnavailable {
         /// What went wrong.
         detail: String,
@@ -963,15 +911,26 @@ pub enum DvGatewayCatDisableError {
         /// Serial number of the radio.
         actual: String,
     },
-    /// Model or firmware is another one, or APRS, IF-DSP or the dashboard runs.
-    #[error("the radio is not ready for this: {detail}")]
-    RadioQualification {
-        /// What is different, or what runs.
+    /// Azimuth does not work with the firmware of the radio.
+    #[error("{firmware}; no setting was changed")]
+    UnsupportedFirmware {
+        /// The firmware.
+        firmware: UnsupportedFirmware,
+    },
+    /// APRS, IF-DSP or the dashboard runs. Stop it first.
+    #[error("the radio is in use, because {detail}; no setting was changed")]
+    RadioBusy {
+        /// What runs.
         detail: String,
     },
-    /// The exchange failed. If `detail` does not say that nothing was changed, Menu
-    /// 650 can have changed.
-    #[error("could not turn Menu 650 (DV Gateway) off: {detail}")]
+    /// The exchange failed before a write.
+    #[error("could not turn Menu 650 (DV Gateway) off; no setting was changed: {detail}")]
+    NoSettingChanged {
+        /// What went wrong.
+        detail: String,
+    },
+    /// A write failed. Menu 650 can have changed. The radio takes commands again.
+    #[error("Menu 650 can have changed: {detail}; look at Menu 650 before you try again")]
     RadioOperation {
         /// What went wrong.
         detail: String,
@@ -1004,23 +963,198 @@ pub enum DvGatewayCatDisableError {
     },
 }
 
-fn check_cat_disable_cancellation(
+/// Why a menu of the radio was not changed, or can have changed.
+#[derive(Debug)]
+enum ChangeFailure {
+    /// The call was cancelled before the exchange.
+    Cancelled,
+    /// The radio did not say which one it is.
+    NoIdentity { detail: String },
+    /// The radio has another serial number.
+    OtherRadio { expected: String, actual: String },
+    /// Azimuth does not work with the firmware of the radio.
+    OtherFirmware { firmware: UnsupportedFirmware },
+    /// The exchange failed before a write.
+    NothingWritten { detail: String },
+    /// A write had begun. The radio takes commands again.
+    MaybeWritten { detail: String },
+    /// A write had begun, and the programming mode could not be ended.
+    MaybeWrittenAndNotEnded { detail: String },
+}
+
+impl From<ChangeFailure> for DvGatewayCatDisableError {
+    fn from(failure: ChangeFailure) -> Self {
+        match failure {
+            ChangeFailure::Cancelled => Self::Cancelled,
+            ChangeFailure::NoIdentity { detail } => Self::CatIdentityUnavailable { detail },
+            ChangeFailure::OtherRadio { expected, actual } => {
+                Self::RadioIdentityMismatch { expected, actual }
+            }
+            ChangeFailure::OtherFirmware { firmware } => Self::UnsupportedFirmware { firmware },
+            ChangeFailure::NothingWritten { detail } => Self::NoSettingChanged { detail },
+            ChangeFailure::MaybeWritten { detail } => Self::RadioOperation { detail },
+            ChangeFailure::MaybeWrittenAndNotEnded { detail } => Self::OutcomeUncertain { detail },
+        }
+    }
+}
+
+impl From<ChangeFailure> for AprsCurrentModeRecoveryError {
+    fn from(failure: ChangeFailure) -> Self {
+        match failure {
+            ChangeFailure::Cancelled => Self::Cancelled,
+            ChangeFailure::NoIdentity { detail } => Self::CatIdentityUnavailable { detail },
+            ChangeFailure::OtherRadio { expected, actual } => {
+                Self::RadioIdentityMismatch { expected, actual }
+            }
+            ChangeFailure::OtherFirmware { firmware } => Self::UnsupportedFirmware { firmware },
+            ChangeFailure::NothingWritten { detail } => Self::NoSettingChanged { detail },
+            ChangeFailure::MaybeWritten { detail } => Self::RadioOperation { detail },
+            ChangeFailure::MaybeWrittenAndNotEnded { detail } => Self::OutcomeUncertain { detail },
+        }
+    }
+}
+
+impl From<ChangeFailure> for DvGatewayUsbRoutingError {
+    fn from(failure: ChangeFailure) -> Self {
+        match failure {
+            ChangeFailure::Cancelled => Self::Cancelled,
+            ChangeFailure::NoIdentity { detail } => Self::UsbCatIdentityUnavailable { detail },
+            ChangeFailure::OtherRadio { expected, actual } => {
+                Self::RadioIdentityMismatch { expected, actual }
+            }
+            ChangeFailure::OtherFirmware { firmware } => Self::UnsupportedFirmware { firmware },
+            ChangeFailure::NothingWritten { detail } => Self::NoSettingChanged { detail },
+            ChangeFailure::MaybeWritten { detail } => Self::RadioOperation { detail },
+            ChangeFailure::MaybeWrittenAndNotEnded { detail } => Self::OutcomeUncertain { detail },
+        }
+    }
+}
+
+impl From<ChangeFailure> for DvGatewayRecoveryError {
+    fn from(failure: ChangeFailure) -> Self {
+        match failure {
+            ChangeFailure::Cancelled => Self::Cancelled,
+            ChangeFailure::NoIdentity { detail } => Self::BluetoothIdentityUnavailable { detail },
+            ChangeFailure::OtherRadio { expected, actual } => {
+                Self::RadioIdentityMismatch { expected, actual }
+            }
+            ChangeFailure::OtherFirmware { firmware } => Self::UnsupportedFirmware { firmware },
+            ChangeFailure::NothingWritten { detail } => Self::NoSettingChanged { detail },
+            ChangeFailure::MaybeWritten { detail } => Self::RadioOperation { detail },
+            ChangeFailure::MaybeWrittenAndNotEnded { detail } => Self::OutcomeUncertain { detail },
+        }
+    }
+}
+
+/// Check that the radio has this serial number and that Azimuth works with its
+/// firmware. Every operation here does it before it enters programming mode.
+///
+/// Another serial number is reported first, whatever the firmware is.
+async fn check_radio<T: Transport>(
+    radio: &mut Radio<T>,
+    expected: &SerialNumber,
     cancellation: &RecoveryCancellation,
-) -> Result<(), DvGatewayCatDisableError> {
-    cancellation
-        .check()
-        .map_err(|_cancelled| DvGatewayCatDisableError::Cancelled)
-}
-
-fn detached_update_has_possible_writes(error: &RadioError) -> bool {
-    let RadioError::DetachedMcpPageUpdate(error) = error else {
-        return false;
+) -> Result<(), ChangeFailure> {
+    let identity = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Err(ChangeFailure::Cancelled),
+        identity = read_identity(radio) => identity,
     };
-    !error.possibly_written_pages().is_empty()
+    let (actual, firmware) = identity.map_err(|detail| ChangeFailure::NoIdentity { detail })?;
+    if &actual != expected {
+        return Err(ChangeFailure::OtherRadio {
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        });
+    }
+    require_firmware(&firmware).map_err(|firmware| ChangeFailure::OtherFirmware { firmware })
 }
 
-fn exchange_and_end_failed(exchange: &RadioError, end: &RadioError) -> String {
-    format!("{exchange}; ending the programming mode failed too: {end}")
+/// End the programming mode after an exchange that failed with `error`, and
+/// tell what this means for the settings.
+async fn end_failed_exchange<T: Transport>(
+    radio: &mut Radio<T>,
+    error: &RadioError,
+) -> ChangeFailure {
+    let maybe_written = matches!(
+        error,
+        RadioError::DetachedMcpPageUpdate(update) if !update.possibly_written_pages().is_empty()
+    );
+    let exchange = exchange_failure(error);
+    match end_programming(radio).await {
+        Ok(()) if maybe_written => ChangeFailure::MaybeWritten { detail: exchange },
+        Ok(()) => ChangeFailure::NothingWritten { detail: exchange },
+        // The text of this outcome says to switch the radio off and on.
+        Err(end) if maybe_written => ChangeFailure::MaybeWrittenAndNotEnded {
+            detail: format!("{exchange}; {}", end_failure(&end)),
+        },
+        Err(end) => ChangeFailure::NothingWritten {
+            detail: format!("{exchange}; {}; {LEAVE_PROGRAMMING}", end_failure(&end)),
+        },
+    }
+}
+
+/// End a programming mode that can still be on.
+///
+/// The library also returns an error if the radio did not confirm the end but
+/// takes commands again. Then it has left programming mode, and this succeeds.
+async fn end_programming<T: Transport>(radio: &mut Radio<T>) -> Result<(), RadioError> {
+    match radio.recover_from_interrupted_mcp().await {
+        Err(error) if radio.cat_recovery_required() => Err(error),
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
+/// What to do if the radio can still be in programming mode.
+const LEAVE_PROGRAMMING: &str =
+    "if its display shows PROG MCP, switch it off and on before you connect again";
+
+/// Why an exchange ended after
+/// [`AutomationController::end_early`](crate::AutomationController::end_early).
+const NO_TIME: &str = "the app had no more time";
+
+/// Why an exchange failed, without the memory pages and without what became of
+/// the programming mode afterwards.
+fn exchange_failure(error: &RadioError) -> String {
+    match error {
+        RadioError::McpOperationAndCleanupFailed { operation, .. } => exchange_failure(operation),
+        RadioError::DetachedMcpPageUpdate(update) => match update {
+            DetachedMcpPageUpdateError::Entry { source } => entry_failure(source),
+            DetachedMcpPageUpdateError::Operation { source, .. }
+            | DetachedMcpPageUpdateError::OperationAndCleanup {
+                operation: source, ..
+            } => exchange_failure(source),
+            DetachedMcpPageUpdateError::Cleanup { source, .. } => end_failure(source),
+            _ => update.to_string(),
+        },
+        RadioError::McpEndedEarly => NO_TIME.to_owned(),
+        _ => error.to_string(),
+    }
+}
+
+/// Why the exchange did not begin. After a refusal the radio takes commands as
+/// before. After anything else it can be in programming mode.
+fn entry_failure(error: &RadioError) -> String {
+    match error {
+        RadioError::McpOperationAndCleanupFailed { operation, .. } => entry_failure(operation),
+        RadioError::McpRefused { .. } => "the radio refused programming mode".to_owned(),
+        RadioError::McpEndedEarly => NO_TIME.to_owned(),
+        _ => format!("the radio did not confirm programming mode: {error}"),
+    }
+}
+
+/// Why the programming mode could not be ended.
+fn end_failure(error: &RadioError) -> String {
+    match error {
+        RadioError::McpStoppedMidExchange => {
+            "the radio can still be in programming mode".to_owned()
+        }
+        RadioError::NoCatAfterMcp { cause } => {
+            format!("the radio does not answer commands after programming mode: {cause}")
+        }
+        RadioError::McpOperationAndCleanupFailed { operation, .. } => end_failure(operation),
+        _ => format!("ending the programming mode failed: {error}"),
+    }
 }
 
 fn end_failed_twice(first: &str, second: &RadioError) -> String {
@@ -1029,50 +1163,6 @@ fn end_failed_twice(first: &str, second: &RadioError) -> String {
 
 fn close_failed_too(before: &impl std::fmt::Display, close: &RadioError) -> String {
     format!("{before}; closing the connection failed too: {close}")
-}
-
-async fn verify_cat_disable_schema<T: Transport>(
-    radio: &mut Radio<T>,
-    cancellation: &RecoveryCancellation,
-) -> Result<(), DvGatewayCatDisableError> {
-    check_cat_disable_cancellation(cancellation)?;
-    let result = {
-        let verification = radio.verify_mcp_schema_target();
-        tokio::pin!(verification);
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => None,
-            result = &mut verification => Some(result),
-        }
-    };
-    result
-        .ok_or(DvGatewayCatDisableError::Cancelled)?
-        .map_err(|error| DvGatewayCatDisableError::RadioQualification {
-            detail: error.to_string(),
-        })
-}
-
-async fn verify_cat_disable_serial<T: Transport>(
-    radio: &mut Radio<T>,
-    cancellation: &RecoveryCancellation,
-) -> Result<SerialNumber, DvGatewayCatDisableError> {
-    check_cat_disable_cancellation(cancellation)?;
-    let result = {
-        let query = radio.get_serial_information();
-        tokio::pin!(query);
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => None,
-            result = &mut query => Some(result),
-        }
-    };
-    Ok(result
-        .ok_or(DvGatewayCatDisableError::Cancelled)?
-        .map_err(|error| DvGatewayCatDisableError::CatIdentityUnavailable {
-            detail: error.to_string(),
-        })?
-        .into_parts()
-        .0)
 }
 
 pub(crate) async fn disable_dv_gateway_over_cat<T: Transport>(
@@ -1099,45 +1189,19 @@ async fn disable_dv_gateway_over_cat_inner<T: Transport>(
     expected_radio_serial_number: &SerialNumber,
     cancellation: &RecoveryCancellation,
 ) -> Result<DvGatewayCatDisableResult, DvGatewayCatDisableError> {
-    verify_cat_disable_schema(radio, cancellation).await?;
-    let radio_serial_number = verify_cat_disable_serial(radio, cancellation).await?;
-    if radio_serial_number != *expected_radio_serial_number {
-        return Err(DvGatewayCatDisableError::RadioIdentityMismatch {
-            expected: expected_radio_serial_number.to_string(),
-            actual: radio_serial_number.to_string(),
-        });
-    }
+    check_radio(radio, expected_radio_serial_number, cancellation).await?;
 
     cancellation
         .begin_mcp_operation()
         .map_err(|_cancelled| DvGatewayCatDisableError::Cancelled)?;
-    let update = match radio.disable_dv_gateway_detached_unverified().await {
+    let update = match radio.disable_dv_gateway_detached().await {
         Ok(update) => update,
-        Err(operation_error) => {
-            let possibly_wrote = detached_update_has_possible_writes(&operation_error);
-            let recovery = radio.recover_from_interrupted_mcp().await;
-            return match recovery {
-                Ok(()) => Err(DvGatewayCatDisableError::RadioOperation {
-                    detail: operation_error.to_string(),
-                }),
-                Err(recovery_error) if possibly_wrote => {
-                    Err(DvGatewayCatDisableError::OutcomeUncertain {
-                        detail: exchange_and_end_failed(&operation_error, &recovery_error),
-                    })
-                }
-                Err(recovery_error) => Err(DvGatewayCatDisableError::RadioOperation {
-                    detail: format!(
-                        "{}; no setting was changed",
-                        exchange_and_end_failed(&operation_error, &recovery_error)
-                    ),
-                }),
-            };
-        }
+        Err(error) => return Err(end_failed_exchange(radio, &error).await.into()),
     };
 
     Ok(DvGatewayCatDisableResult {
         outcome: update.into(),
-        radio_serial_number: radio_serial_number.to_string(),
+        radio_serial_number: expected_radio_serial_number.to_string(),
     })
 }
 
@@ -1174,8 +1238,12 @@ fn cat_disable_release_failure(
         DvGatewayCatDisableError::RadioIdentityMismatch { expected, actual } => {
             RecoveryOperationFailure::RadioIdentityMismatch { expected, actual }
         }
-        DvGatewayCatDisableError::RadioQualification { detail } => {
-            RecoveryOperationFailure::RadioQualification { detail }
+        DvGatewayCatDisableError::UnsupportedFirmware { firmware } => {
+            RecoveryOperationFailure::UnsupportedFirmware { firmware }
+        }
+        DvGatewayCatDisableError::RadioBusy { detail }
+        | DvGatewayCatDisableError::NoSettingChanged { detail } => {
+            RecoveryOperationFailure::NoSettingChanged { detail }
         }
         DvGatewayCatDisableError::RadioOperation { detail } => {
             RecoveryOperationFailure::RadioOperation { detail }
@@ -1188,60 +1256,6 @@ fn cat_disable_release_failure(
         operation,
         release_detail: release_error.to_string(),
     }
-}
-
-fn check_aprs_recovery_cancellation(
-    cancellation: &RecoveryCancellation,
-) -> Result<(), AprsCurrentModeRecoveryError> {
-    cancellation
-        .check()
-        .map_err(|_cancelled| AprsCurrentModeRecoveryError::Cancelled)
-}
-
-async fn verify_aprs_recovery_schema<T: Transport>(
-    radio: &mut Radio<T>,
-    cancellation: &RecoveryCancellation,
-) -> Result<(), AprsCurrentModeRecoveryError> {
-    check_aprs_recovery_cancellation(cancellation)?;
-    let result = {
-        let verification = radio.verify_mcp_schema_target();
-        tokio::pin!(verification);
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => None,
-            result = &mut verification => Some(result),
-        }
-    };
-    result
-        .ok_or(AprsCurrentModeRecoveryError::Cancelled)?
-        .map_err(|error| AprsCurrentModeRecoveryError::RadioQualification {
-            detail: error.to_string(),
-        })
-}
-
-async fn verify_aprs_recovery_serial<T: Transport>(
-    radio: &mut Radio<T>,
-    cancellation: &RecoveryCancellation,
-) -> Result<SerialNumber, AprsCurrentModeRecoveryError> {
-    check_aprs_recovery_cancellation(cancellation)?;
-    let result = {
-        let query = radio.get_serial_information();
-        tokio::pin!(query);
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => None,
-            result = &mut query => Some(result),
-        }
-    };
-    Ok(result
-        .ok_or(AprsCurrentModeRecoveryError::Cancelled)?
-        .map_err(
-            |error| AprsCurrentModeRecoveryError::CatIdentityUnavailable {
-                detail: error.to_string(),
-            },
-        )?
-        .into_parts()
-        .0)
 }
 
 /// A wrong Menu 983 or 506, found before anything was written.
@@ -1358,20 +1372,13 @@ async fn recover_aprs_current_mode_over_cat_inner<T: Transport>(
         AprsKissInterface::Usb => PcOutputInterface::Usb,
         AprsKissInterface::Bluetooth => PcOutputInterface::Bluetooth,
     };
-    verify_aprs_recovery_schema(radio, cancellation).await?;
-    let radio_serial_number = verify_aprs_recovery_serial(radio, cancellation).await?;
-    if radio_serial_number != *expected_radio_serial_number {
-        return Err(AprsCurrentModeRecoveryError::RadioIdentityMismatch {
-            expected: expected_radio_serial_number.to_string(),
-            actual: radio_serial_number.to_string(),
-        });
-    }
+    check_radio(radio, expected_radio_serial_number, cancellation).await?;
 
     cancellation
         .begin_mcp_operation()
         .map_err(|_cancelled| AprsCurrentModeRecoveryError::Cancelled)?;
     let recovery_update = match radio
-        .disable_dv_gateway_for_kiss_interface_detached_unverified(expected_interface)
+        .disable_dv_gateway_for_kiss_interface_detached(expected_interface)
         .await
     {
         Ok(update) => update,
@@ -1388,7 +1395,7 @@ async fn recover_aprs_current_mode_over_cat_inner<T: Transport>(
                         expected,
                         actual,
                         cleanup,
-                    } => match radio.recover_from_interrupted_mcp().await {
+                    } => match end_programming(radio).await {
                         Ok(()) => Err(AprsCurrentModeRecoveryError::KissInterfaceMismatch {
                             expected,
                             actual,
@@ -1407,7 +1414,7 @@ async fn recover_aprs_current_mode_over_cat_inner<T: Transport>(
                     ZeroWriteAprsRecoveryMismatch::InvalidTncDataBandCleanupFailed {
                         actual,
                         cleanup,
-                    } => match radio.recover_from_interrupted_mcp().await {
+                    } => match end_programming(radio).await {
                         Ok(()) => Err(AprsCurrentModeRecoveryError::InvalidTncDataBand { actual }),
                         Err(recovery) => Err(
                             AprsCurrentModeRecoveryError::InvalidTncDataBandAndCleanupFailed {
@@ -1418,41 +1425,16 @@ async fn recover_aprs_current_mode_over_cat_inner<T: Transport>(
                     },
                 };
             }
-            let recovery = radio.recover_from_interrupted_mcp().await;
-            return Err(classify_aprs_recovery_operation_failure(
-                &operation_error,
-                recovery,
-            ));
+            return Err(end_failed_exchange(radio, &operation_error).await.into());
         }
     };
 
     Ok(AprsCurrentModeRecoveryResult {
         outcome: recovery_update.update.into(),
-        radio_serial_number: radio_serial_number.to_string(),
+        radio_serial_number: expected_radio_serial_number.to_string(),
         kiss_interface_raw_value: expected_kiss_interface.as_raw(),
         data_band: recovery_update.data_band.into(),
     })
-}
-
-fn classify_aprs_recovery_operation_failure(
-    operation_error: &RadioError,
-    recovery: Result<(), RadioError>,
-) -> AprsCurrentModeRecoveryError {
-    let possibly_wrote = detached_update_has_possible_writes(operation_error);
-    match recovery {
-        Ok(()) if possibly_wrote => AprsCurrentModeRecoveryError::RadioOperation {
-            detail: operation_error.to_string(),
-        },
-        Ok(()) => AprsCurrentModeRecoveryError::NoSettingChanged {
-            detail: operation_error.to_string(),
-        },
-        Err(recovery_error) if possibly_wrote => AprsCurrentModeRecoveryError::OutcomeUncertain {
-            detail: exchange_and_end_failed(operation_error, &recovery_error),
-        },
-        Err(recovery_error) => AprsCurrentModeRecoveryError::NoSettingChanged {
-            detail: exchange_and_end_failed(operation_error, &recovery_error),
-        },
-    }
 }
 
 fn aprs_recovery_release_failure(
@@ -1503,14 +1485,23 @@ fn aprs_recovery_release_failure(
         | AprsCurrentModeRecoveryError::InvalidExpectedRadioSerial { .. }
         | AprsCurrentModeRecoveryError::CatIdentityUnavailable { .. }
         | AprsCurrentModeRecoveryError::RadioIdentityMismatch { .. }
-        | AprsCurrentModeRecoveryError::RadioQualification { .. }) => {
+        | AprsCurrentModeRecoveryError::UnsupportedFirmware { .. }
+        | AprsCurrentModeRecoveryError::RadioBusy { .. }) => {
             AprsCurrentModeRecoveryError::NoSettingChanged {
                 detail: close_failed_too(&error, release_error),
             }
         }
-        other => AprsCurrentModeRecoveryError::RadioOperation {
-            detail: close_failed_too(&other, release_error),
-        },
+        AprsCurrentModeRecoveryError::RadioOperation { detail } => {
+            AprsCurrentModeRecoveryError::RadioOperation {
+                detail: close_failed_too(&detail, release_error),
+            }
+        }
+        AprsCurrentModeRecoveryError::CompletedButReleaseFailed { result, detail } => {
+            AprsCurrentModeRecoveryError::CompletedButReleaseFailed {
+                result,
+                detail: close_failed_too(&detail, release_error),
+            }
+        }
     }
 }
 
@@ -1525,21 +1516,41 @@ pub enum DvGatewayUsbRoutingError {
     /// The object was used before. Make a new one.
     #[error("the object was used before; make a new one")]
     OperationAlreadyRun,
-    /// The radio did not tell its serial number.
-    #[error("could not read the serial number of the radio: {detail}")]
+    /// The given serial number has the wrong form.
+    #[error("the given serial number is not valid: {detail}")]
+    InvalidExpectedRadioSerial {
+        /// What is wrong.
+        detail: String,
+    },
+    /// The radio did not tell its model, firmware or serial number.
+    #[error("the radio did not say which one it is: {detail}")]
     UsbCatIdentityUnavailable {
         /// What went wrong.
         detail: String,
     },
-    /// Model or firmware is another one.
-    #[error("the radio is not ready for this: {detail}")]
-    RadioQualification {
-        /// What is different.
+    /// It is another radio.
+    #[error("the USB radio has serial number {actual}, not {expected}; no setting was changed")]
+    RadioIdentityMismatch {
+        /// Serial number that was given.
+        expected: String,
+        /// Serial number of the radio.
+        actual: String,
+    },
+    /// Azimuth does not work with the firmware of the radio.
+    #[error("{firmware}; no setting was changed")]
+    UnsupportedFirmware {
+        /// The firmware.
+        firmware: UnsupportedFirmware,
+    },
+    /// The exchange failed before a write.
+    #[error("could not move DV Gateway to USB; no setting was changed: {detail}")]
+    NoSettingChanged {
+        /// What went wrong.
         detail: String,
     },
-    /// The exchange failed. If `detail` does not say that nothing was changed,
-    /// Menus 985 and 650 can have changed.
-    #[error("could not move DV Gateway to USB: {detail}")]
+    /// A write failed. Menus 985 and 650 can have changed. The radio takes commands
+    /// again.
+    #[error("Menus 985 and 650 can have changed: {detail}; look at both before you try again")]
     RadioOperation {
         /// What went wrong.
         detail: String,
@@ -1557,7 +1568,7 @@ pub enum DvGatewayUsbRoutingError {
     #[error("DV Gateway uses USB, but closing the connection failed: {detail}")]
     CompletedButReleaseFailed {
         /// The result.
-        result: DvGatewayUsbRoutingResult,
+        outcome: DvGatewayUsbRoutingOutcome,
         /// Why the connection could not be closed.
         detail: String,
     },
@@ -1577,21 +1588,42 @@ pub enum DvGatewayUsbRoutingError {
 #[derive(Debug, uniffi::Object)]
 pub struct DvGatewayUsbRoutingOperation {
     transport: Arc<dyn ByteTransport>,
+    expected_radio_serial_number: SerialNumber,
     cancellation: RecoveryCancellation,
     run_once: RunOnce,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl DvGatewayUsbRoutingOperation {
-    /// Make an operation for the radio at `transport`, an open USB connection that
-    /// answers CAT commands.
+    /// Make an operation for the radio with this serial number at `transport`, an
+    /// open USB connection that answers CAT commands.
+    ///
+    /// The D-STAR modem that answers over Bluetooth tells no serial number, so
+    /// another TH-D75 can be at the USB port. Read the number with
+    /// [`RadioLinkCheck::identify`](crate::RadioLinkCheck::identify), and let the
+    /// user confirm that it is the same radio.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DvGatewayUsbRoutingError::InvalidExpectedRadioSerial`] if the
+    /// serial number has the wrong form.
     #[uniffi::constructor]
-    pub fn new(transport: Arc<dyn ByteTransport>) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(
+        transport: Arc<dyn ByteTransport>,
+        expected_radio_serial_number: String,
+    ) -> Result<Arc<Self>, DvGatewayUsbRoutingError> {
+        let expected_radio_serial_number = SerialNumber::try_from(expected_radio_serial_number)
+            .map_err(
+                |error| DvGatewayUsbRoutingError::InvalidExpectedRadioSerial {
+                    detail: error.to_string(),
+                },
+            )?;
+        Ok(Arc::new(Self {
             transport,
+            expected_radio_serial_number,
             cancellation: RecoveryCancellation::default(),
             run_once: RunOnce::default(),
-        })
+        }))
     }
 
     /// Cancel [`Self::run`] unless the radio is in programming mode already.
@@ -1605,7 +1637,7 @@ impl DvGatewayUsbRoutingOperation {
     ///
     /// Checks model, firmware and serial number first. The connection is closed at
     /// the end, also after an error, and the radio restarts. Then open Bluetooth
-    /// again and compare the serial number with the returned one.
+    /// again and compare the serial number.
     ///
     /// # Errors
     ///
@@ -1613,80 +1645,34 @@ impl DvGatewayUsbRoutingOperation {
     /// have changed.
     pub async fn run(
         self: Arc<Self>,
-    ) -> Result<DvGatewayUsbRoutingResult, DvGatewayUsbRoutingError> {
+    ) -> Result<DvGatewayUsbRoutingOutcome, DvGatewayUsbRoutingError> {
         if !self.run_once.begin() {
             return Err(DvGatewayUsbRoutingError::OperationAlreadyRun);
         }
-        check_usb_routing_cancellation(&self.cancellation)?;
+        self.cancellation
+            .check()
+            .map_err(|_cancelled| DvGatewayUsbRoutingError::Cancelled)?;
         let radio = Radio::new(SwiftByteTransport::new(Arc::clone(&self.transport)));
-        route_dv_gateway_to_usb(radio, &self.cancellation).await
+        route_dv_gateway_to_usb(
+            radio,
+            &self.expected_radio_serial_number,
+            &self.cancellation,
+        )
+        .await
     }
-}
-
-fn check_usb_routing_cancellation(
-    cancellation: &RecoveryCancellation,
-) -> Result<(), DvGatewayUsbRoutingError> {
-    cancellation
-        .check()
-        .map_err(|_cancelled| DvGatewayUsbRoutingError::Cancelled)
-}
-
-async fn verify_usb_cat_serial<T: Transport>(
-    radio: &mut Radio<T>,
-    cancellation: &RecoveryCancellation,
-) -> Result<SerialNumber, DvGatewayUsbRoutingError> {
-    check_usb_routing_cancellation(cancellation)?;
-    let result = {
-        let query = radio.get_serial_information();
-        tokio::pin!(query);
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => None,
-            result = &mut query => Some(result),
-        }
-    };
-    Ok(result
-        .ok_or(DvGatewayUsbRoutingError::Cancelled)?
-        .map_err(
-            |error| DvGatewayUsbRoutingError::UsbCatIdentityUnavailable {
-                detail: error.to_string(),
-            },
-        )?
-        .into_parts()
-        .0)
-}
-
-async fn verify_usb_routing_schema<T: Transport>(
-    radio: &mut Radio<T>,
-    cancellation: &RecoveryCancellation,
-) -> Result<(), DvGatewayUsbRoutingError> {
-    check_usb_routing_cancellation(cancellation)?;
-    let result = {
-        let verification = radio.verify_mcp_schema_target();
-        tokio::pin!(verification);
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => None,
-            result = &mut verification => Some(result),
-        }
-    };
-    result
-        .ok_or(DvGatewayUsbRoutingError::Cancelled)?
-        .map_err(|error| DvGatewayUsbRoutingError::RadioQualification {
-            detail: error.to_string(),
-        })
 }
 
 async fn route_dv_gateway_to_usb<T: Transport>(
     mut radio: Radio<T>,
+    expected_serial: &SerialNumber,
     cancellation: &RecoveryCancellation,
-) -> Result<DvGatewayUsbRoutingResult, DvGatewayUsbRoutingError> {
-    let result = route_dv_gateway_to_usb_inner(&mut radio, cancellation).await;
+) -> Result<DvGatewayUsbRoutingOutcome, DvGatewayUsbRoutingError> {
+    let result = route_dv_gateway_to_usb_inner(&mut radio, expected_serial, cancellation).await;
     let release = radio.disconnect().await;
     match (result, release) {
         (result, Ok(())) => result,
-        (Ok(result), Err(error)) => Err(DvGatewayUsbRoutingError::CompletedButReleaseFailed {
-            result,
+        (Ok(outcome), Err(error)) => Err(DvGatewayUsbRoutingError::CompletedButReleaseFailed {
+            outcome,
             detail: error.to_string(),
         }),
         (Err(error), Err(release)) => Err(usb_routing_release_failure(error, &release)),
@@ -1695,10 +1681,10 @@ async fn route_dv_gateway_to_usb<T: Transport>(
 
 async fn route_dv_gateway_to_usb_inner<T: Transport>(
     radio: &mut Radio<T>,
+    expected_serial: &SerialNumber,
     cancellation: &RecoveryCancellation,
-) -> Result<DvGatewayUsbRoutingResult, DvGatewayUsbRoutingError> {
-    verify_usb_routing_schema(radio, cancellation).await?;
-    let radio_serial_number = verify_usb_cat_serial(radio, cancellation).await?;
+) -> Result<DvGatewayUsbRoutingOutcome, DvGatewayUsbRoutingError> {
+    check_radio(radio, expected_serial, cancellation).await?;
 
     // From here on a cancellation has no effect: programming mode must not be
     // left in the middle of an exchange.
@@ -1706,36 +1692,14 @@ async fn route_dv_gateway_to_usb_inner<T: Transport>(
         .begin_mcp_operation()
         .map_err(|_cancelled| DvGatewayUsbRoutingError::Cancelled)?;
     let update = match radio
-        .set_reflector_terminal_mode_detached_unverified(PcOutputInterface::Usb)
+        .set_reflector_terminal_mode_detached(PcOutputInterface::Usb)
         .await
     {
         Ok(update) => update,
-        Err(operation_error) => {
-            let possibly_wrote = detached_update_has_possible_writes(&operation_error);
-            let recovery = radio.recover_from_interrupted_mcp().await;
-            return match recovery {
-                Ok(()) => Err(DvGatewayUsbRoutingError::RadioOperation {
-                    detail: operation_error.to_string(),
-                }),
-                Err(recovery_error) if possibly_wrote => {
-                    Err(DvGatewayUsbRoutingError::OutcomeUncertain {
-                        detail: exchange_and_end_failed(&operation_error, &recovery_error),
-                    })
-                }
-                Err(recovery_error) => Err(DvGatewayUsbRoutingError::RadioOperation {
-                    detail: format!(
-                        "{}; no setting was changed",
-                        exchange_and_end_failed(&operation_error, &recovery_error)
-                    ),
-                }),
-            };
-        }
+        Err(error) => return Err(end_failed_exchange(radio, &error).await.into()),
     };
 
-    Ok(DvGatewayUsbRoutingResult {
-        outcome: update.into(),
-        radio_serial_number: radio_serial_number.to_string(),
-    })
+    Ok(update.into())
 }
 
 fn usb_routing_release_failure(
@@ -1744,11 +1708,20 @@ fn usb_routing_release_failure(
 ) -> DvGatewayUsbRoutingError {
     let operation = match error {
         DvGatewayUsbRoutingError::Cancelled => RecoveryOperationFailure::Cancelled,
+        DvGatewayUsbRoutingError::InvalidExpectedRadioSerial { detail } => {
+            RecoveryOperationFailure::InvalidExpectedRadioSerial { detail }
+        }
         DvGatewayUsbRoutingError::UsbCatIdentityUnavailable { detail } => {
             RecoveryOperationFailure::CatIdentityUnavailable { detail }
         }
-        DvGatewayUsbRoutingError::RadioQualification { detail } => {
-            RecoveryOperationFailure::RadioQualification { detail }
+        DvGatewayUsbRoutingError::RadioIdentityMismatch { expected, actual } => {
+            RecoveryOperationFailure::RadioIdentityMismatch { expected, actual }
+        }
+        DvGatewayUsbRoutingError::UnsupportedFirmware { firmware } => {
+            RecoveryOperationFailure::UnsupportedFirmware { firmware }
+        }
+        DvGatewayUsbRoutingError::NoSettingChanged { detail } => {
+            RecoveryOperationFailure::NoSettingChanged { detail }
         }
         DvGatewayUsbRoutingError::RadioOperation { detail } => {
             RecoveryOperationFailure::RadioOperation { detail }
@@ -1756,9 +1729,9 @@ fn usb_routing_release_failure(
         DvGatewayUsbRoutingError::OutcomeUncertain { detail } => {
             RecoveryOperationFailure::OutcomeUncertain { detail }
         }
-        DvGatewayUsbRoutingError::CompletedButReleaseFailed { result, detail } => {
+        DvGatewayUsbRoutingError::CompletedButReleaseFailed { outcome, detail } => {
             return DvGatewayUsbRoutingError::CompletedButReleaseFailed {
-                result,
+                outcome,
                 detail: close_failed_too(&detail, release),
             };
         }
@@ -1841,9 +1814,9 @@ pub enum DvGatewayRecoveryError {
         /// What is wrong.
         detail: String,
     },
-    /// The radio did not tell its serial number, or none of the paired devices has
-    /// the given one.
-    #[error("could not find the radio by its serial number: {detail}")]
+    /// The radio did not tell its model, firmware or serial number, or none of the
+    /// paired devices has the given serial number.
+    #[error("could not find the radio: {detail}")]
     BluetoothIdentityUnavailable {
         /// What went wrong.
         detail: String,
@@ -1858,9 +1831,20 @@ pub enum DvGatewayRecoveryError {
         /// Serial number of the radio.
         actual: String,
     },
-    /// Model or firmware is another one, or the exchange failed. In the second case
-    /// Menu 650 can have changed, unless `detail` says that nothing was.
-    #[error("could not turn Menu 650 (DV Gateway) off: {detail}")]
+    /// Azimuth does not work with the firmware of the radio.
+    #[error("{firmware}; no setting was changed")]
+    UnsupportedFirmware {
+        /// The firmware.
+        firmware: UnsupportedFirmware,
+    },
+    /// The radio took no commands, or the exchange failed before a write.
+    #[error("could not turn Menu 650 (DV Gateway) off; no setting was changed: {detail}")]
+    NoSettingChanged {
+        /// What went wrong.
+        detail: String,
+    },
+    /// A write failed. Menu 650 can have changed. The radio takes commands again.
+    #[error("Menu 650 can have changed: {detail}; look at Menu 650 before you try again")]
     RadioOperation {
         /// What went wrong.
         detail: String,
@@ -1965,7 +1949,7 @@ impl DvGatewayRecoveryOperation {
     /// Turn Menu 650 off if it is on.
     ///
     /// Close the USB connection first. The call opens Bluetooth, ends packet mode,
-    /// compares serial number, model and firmware, and closes Bluetooth at the end.
+    /// checks model, firmware and serial number, and closes Bluetooth at the end.
     /// Wait for the restart of the radio before you open USB again.
     ///
     /// # Errors
@@ -2022,8 +2006,8 @@ async fn disable_dv_gateway_mode_via_bluetooth(
     let Some(connected) = connected else {
         return Err(DvGatewayRecoveryError::Cancelled);
     };
-    let radio = connected.map_err(|error| DvGatewayRecoveryError::RadioOperation {
-        detail: format!("could not end the packet mode of the radio: {error}"),
+    let radio = connected.map_err(|error| DvGatewayRecoveryError::NoSettingChanged {
+        detail: error.to_string(),
     })?;
     disable_dv_gateway_over_bluetooth(radio, expected_serial, cancellation).await
 }
@@ -2053,34 +2037,14 @@ async fn disable_dv_gateway_over_bluetooth_inner<T: Transport>(
     expected_serial: &SerialNumber,
     cancellation: &RecoveryCancellation,
 ) -> Result<DvGatewayRecoveryOutcome, DvGatewayRecoveryError> {
-    verify_matching_radio_serial(radio, expected_serial, cancellation).await?;
-    verify_schema_target_before_mcp(radio, cancellation).await?;
+    check_radio(radio, expected_serial, cancellation).await?;
 
     // From here on a cancellation has no effect: programming mode must not be
     // left in the middle of an exchange.
     cancellation.begin_mcp_operation()?;
-    let update = match radio.disable_dv_gateway_detached_unverified().await {
+    let update = match radio.disable_dv_gateway_detached().await {
         Ok(update) => update,
-        Err(operation_error) => {
-            let possibly_wrote = detached_update_has_possible_writes(&operation_error);
-            let recovery = radio.recover_from_interrupted_mcp().await;
-            return match recovery {
-                Ok(()) => Err(DvGatewayRecoveryError::RadioOperation {
-                    detail: operation_error.to_string(),
-                }),
-                Err(recovery_error) if possibly_wrote => {
-                    Err(DvGatewayRecoveryError::OutcomeUncertain {
-                        detail: exchange_and_end_failed(&operation_error, &recovery_error),
-                    })
-                }
-                Err(recovery_error) => Err(DvGatewayRecoveryError::RadioOperation {
-                    detail: format!(
-                        "{}; no setting was changed",
-                        exchange_and_end_failed(&operation_error, &recovery_error)
-                    ),
-                }),
-            };
-        }
+        Err(error) => return Err(end_failed_exchange(radio, &error).await.into()),
     };
 
     Ok(update.into())
@@ -2113,6 +2077,12 @@ fn bluetooth_recovery_release_failure(
         }
         DvGatewayRecoveryError::RadioIdentityMismatch { expected, actual } => {
             RecoveryOperationFailure::RadioIdentityMismatch { expected, actual }
+        }
+        DvGatewayRecoveryError::UnsupportedFirmware { firmware } => {
+            RecoveryOperationFailure::UnsupportedFirmware { firmware }
+        }
+        DvGatewayRecoveryError::NoSettingChanged { detail } => {
+            RecoveryOperationFailure::NoSettingChanged { detail }
         }
         DvGatewayRecoveryError::RadioOperation { detail } => {
             RecoveryOperationFailure::RadioOperation { detail }
@@ -2152,6 +2122,7 @@ mod tests {
     };
     use kenwood_transport::MockTransport;
 
+    use crate::script::{EndsAt, SharedScript};
     use crate::transport::ByteTransportError;
 
     const GATEWAY_INTERFACE_PAGE: u16 = 0x10;
@@ -2205,79 +2176,6 @@ mod tests {
         (radio, closes)
     }
 
-    #[tokio::test]
-    async fn routing_closes_the_connection_and_reports_both_errors()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for fail_close in [false, true] {
-            let mut script = MockTransport::new();
-            script.expect(b"ID\r", b"ID TH-D75\r");
-            script.expect(b"FV\r", b"FV 1.04\r");
-            let (radio, closes) = closing_radio(script, fail_close);
-            let result = route_dv_gateway_to_usb(radio, &RecoveryCancellation::default()).await;
-            assert_eq!(closes.load(Ordering::Acquire), 1);
-            let error = result.err().ok_or("unsupported firmware was accepted")?;
-            if fail_close {
-                assert!(
-                    matches!(
-                        error,
-                        DvGatewayUsbRoutingError::OperationAndReleaseFailed {
-                            operation: RecoveryOperationFailure::RadioQualification { .. },
-                            ..
-                        }
-                    ),
-                    "{error:?}"
-                );
-            } else {
-                assert!(
-                    matches!(error, DvGatewayUsbRoutingError::RadioQualification { .. }),
-                    "{error:?}"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn turning_off_over_cat_reports_a_wrong_radio_and_a_failed_close()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut script = MockTransport::new();
-        script.expect(b"ID\r", b"ID TH-D75\r");
-        script.expect(b"FV\r", b"FV 1.03.AZM\r");
-        script.expect(b"AE\r", b"AE SYN00002,K01\r");
-        let (radio, closes) = closing_radio(script, true);
-        let expected = SerialNumber::new("SYN00001")?;
-        let result =
-            disable_dv_gateway_over_cat(radio, &expected, &RecoveryCancellation::default()).await;
-        assert_eq!(closes.load(Ordering::Acquire), 1);
-        assert!(
-            matches!(result, Err(DvGatewayCatDisableError::OperationAndReleaseFailed {
-            operation: RecoveryOperationFailure::RadioIdentityMismatch { ref expected, ref actual }, ..
-        }) if expected == "SYN00001" && actual == "SYN00002"),
-            "{result:?}"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn turning_off_over_bluetooth_reports_a_wrong_radio_and_a_failed_close()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut script = MockTransport::new();
-        script.expect(b"AE\r", b"AE SYN00002,K01\r");
-        let (radio, closes) = closing_radio(script, true);
-        let expected = SerialNumber::new("SYN00001")?;
-        let result =
-            disable_dv_gateway_over_bluetooth(radio, &expected, &RecoveryCancellation::default())
-                .await;
-        assert_eq!(closes.load(Ordering::Acquire), 1);
-        assert!(
-            matches!(result, Err(DvGatewayRecoveryError::OperationAndReleaseFailed {
-            operation: RecoveryOperationFailure::RadioIdentityMismatch { ref expected, ref actual }, ..
-        }) if expected == "SYN00001" && actual == "SYN00002"),
-            "{result:?}"
-        );
-        Ok(())
-    }
-
     #[test]
     fn the_search_goes_on_after_a_device_that_does_not_open()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2286,6 +2184,7 @@ mod tests {
         for stage in [
             BluetoothOpenStage::ContextAllocation,
             BluetoothOpenStage::SdpStart,
+            BluetoothOpenStage::ConnectDeadline,
             BluetoothOpenStage::SdpCompletion,
             BluetoothOpenStage::SdpDeadline,
             BluetoothOpenStage::RfcommStart,
@@ -2470,9 +2369,9 @@ mod tests {
     async fn turning_off_over_bluetooth_reports_the_result_and_a_failed_close()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut script = MockTransport::new();
-        script.expect(b"AE\r", b"AE SYN00001,K01\r");
         script.expect(b"ID\r", b"ID TH-D75\r");
         script.expect(b"FV\r", b"FV 1.03.AZM\r");
+        script.expect(b"AE\r", b"AE SYN00001,K01\r");
         expect_gateway_disable_update(&mut script)?;
         let (radio, closes) = closing_radio(script, true);
         let expected = SerialNumber::new("SYN00001")?;
@@ -2516,12 +2415,18 @@ mod tests {
         expect_mcp_page_read(&mut script, interface_page, &after);
         script.expect(&[programming::EXIT], &[programming::ACK]);
         let (radio, closes) = closing_radio(script, true);
-        let result = route_dv_gateway_to_usb(radio, &RecoveryCancellation::default()).await;
+        let expected = SerialNumber::new("SYN00001")?;
+        let cancellation = RecoveryCancellation::default();
+        let result = route_dv_gateway_to_usb(radio, &expected, &cancellation).await;
         assert_eq!(closes.load(Ordering::Acquire), 1);
         assert!(
-            matches!(result, Err(DvGatewayUsbRoutingError::CompletedButReleaseFailed {
-            result: DvGatewayUsbRoutingResult { outcome: DvGatewayUsbRoutingOutcome::ChangedRadioRebooting, ref radio_serial_number }, ..
-        }) if radio_serial_number == "SYN00001"),
+            matches!(
+                result,
+                Err(DvGatewayUsbRoutingError::CompletedButReleaseFailed {
+                    outcome: DvGatewayUsbRoutingOutcome::ChangedRadioRebooting,
+                    ..
+                })
+            ),
             "{result:?}"
         );
         Ok(())
@@ -2539,30 +2444,389 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_failure_before_a_write_says_that_nothing_was_changed() {
-        use kenwood_thd75::radio::programming::DetachedMcpPageUpdateError;
+    const STILL_PROGRAMMING: &str = "the radio can still be in programming mode";
 
-        let entry_failure = RadioError::DetachedMcpPageUpdate(DetachedMcpPageUpdateError::Entry {
-            source: Box::new(RadioError::Timeout(std::time::Duration::from_secs(1))),
-        });
-        let read_failure =
-            RadioError::DetachedMcpPageUpdate(DetachedMcpPageUpdateError::Operation {
-                possibly_written_pages: Vec::new(),
-                verified_written_pages: Vec::new(),
-                source: Box::new(RadioError::Timeout(std::time::Duration::from_secs(1))),
-            });
+    /// The operations that change a menu in programming mode.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Operation {
+        OffOverCat,
+        OffForAprs,
+        OffOverBluetooth,
+        Routing,
+    }
 
-        for operation_error in [&entry_failure, &read_failure] {
-            let classified = classify_aprs_recovery_operation_failure(operation_error, Ok(()));
-            assert!(
-                matches!(
-                    classified,
-                    AprsCurrentModeRecoveryError::NoSettingChanged { .. }
-                ),
-                "a zero-write failure followed by successful MCP recovery must retain its no-write proof: {classified:?}"
-            );
+    /// How the radio fails in the exchange.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fault {
+        /// It refuses programming mode.
+        RefusedEntry,
+        /// Its answer to the start of programming mode says nothing.
+        UnclearEntry,
+        /// It sends another page than the one that was asked for.
+        OtherPage,
+        /// It confirms a write, but the page keeps its old bytes.
+        LostWrite,
+        /// It does not confirm a write.
+        RefusedWrite,
+    }
+
+    impl Operation {
+        const ALL: [Self; 4] = [
+            Self::OffOverCat,
+            Self::OffForAprs,
+            Self::OffOverBluetooth,
+            Self::Routing,
+        ];
+
+        /// The pages that it reads, in this order.
+        const fn pages(self) -> &'static [u16] {
+            match self {
+                Self::OffOverCat | Self::OffOverBluetooth => &[GATEWAY_MODE_PAGE],
+                Self::OffForAprs => &[
+                    GATEWAY_INTERFACE_PAGE,
+                    TNC_DATA_BAND_PAGE,
+                    GATEWAY_MODE_PAGE,
+                ],
+                Self::Routing => &[GATEWAY_INTERFACE_PAGE, GATEWAY_MODE_PAGE],
+            }
         }
+
+        /// Script a radio in DV Gateway mode over Bluetooth, which then has
+        /// `fault`.
+        fn script(self, fault: Fault) -> Result<MockTransport, Box<dyn std::error::Error>> {
+            let mut script = MockTransport::new();
+            script.expect(b"ID\r", b"ID TH-D75\r");
+            script.expect(b"FV\r", b"FV 1.03.AZM\r");
+            script.expect(b"AE\r", b"AE SYN00001,K01\r");
+            let entry: &[u8] = match fault {
+                Fault::RefusedEntry => b"N\r",
+                Fault::UnclearEntry => b"0X\r",
+                _ => programming::ENTER_RESPONSE,
+            };
+            script.expect(programming::ENTER_PROGRAMMING, entry);
+            if entry != programming::ENTER_RESPONSE {
+                // The radio is silent now. Without that, `N` is no refusal.
+                script.pend_when_empty();
+                return Ok(script);
+            }
+
+            let stored = |page: u16| {
+                let mut data = [0_u8; programming::PAGE_SIZE];
+                if page == GATEWAY_INTERFACE_PAGE {
+                    data[GATEWAY_INTERFACE_BYTE] = u8::from(PcOutputInterface::Bluetooth);
+                } else if page == GATEWAY_MODE_PAGE {
+                    data[GATEWAY_MODE_BYTE] = 1;
+                }
+                data
+            };
+            if fault == Fault::OtherPage {
+                let asked = *self.pages().first().ok_or("no page")?;
+                let other = McpPage::new(asked + 1)?;
+                for _attempt in 0..2 {
+                    script.expect(
+                        &programming::build_read_command(McpPage::new(asked)?),
+                        mcp_read_response(other.as_raw(), &stored(other.as_raw())),
+                    );
+                    script.expect(&[programming::ACK], &[programming::ACK]);
+                }
+            } else {
+                for &page in self.pages() {
+                    expect_mcp_page_read(&mut script, McpPage::new(page)?, &stored(page));
+                }
+                let written = if self == Self::Routing {
+                    GATEWAY_INTERFACE_PAGE
+                } else {
+                    GATEWAY_MODE_PAGE
+                };
+                let write = programming::build_write_command(
+                    WritableMcpPage::new(written)?,
+                    &[0_u8; programming::PAGE_SIZE],
+                );
+                if fault == Fault::RefusedWrite {
+                    script.expect(&write, b"\x15");
+                    return Ok(script);
+                }
+                script.expect(&write, &[programming::ACK]);
+                expect_mcp_page_read(&mut script, McpPage::new(written)?, &stored(written));
+            }
+            // The exchange was completed, so the radio leaves programming mode and
+            // answers CAT commands again.
+            script.expect(&[programming::EXIT], &[programming::ACK]);
+            script.expect(b"ID\r", b"ID TH-D75\r");
+            script.expect(b"AE\r", b"AE SYN00001,K01\r");
+            Ok(script)
+        }
+
+        /// Run it, and return its error as text. The four errors have the same
+        /// names for the same outcome.
+        async fn error<T: Transport>(
+            self,
+            radio: Radio<T>,
+            cancellation: &RecoveryCancellation,
+        ) -> Result<String, Box<dyn std::error::Error>> {
+            let serial_number = SerialNumber::new("SYN00001")?;
+            let error = match self {
+                Self::OffOverCat => {
+                    disable_dv_gateway_over_cat(radio, &serial_number, cancellation)
+                        .await
+                        .err()
+                        .map(|error| format!("{error:?}"))
+                }
+                Self::OffForAprs => recover_aprs_current_mode_over_cat(
+                    radio,
+                    &serial_number,
+                    AprsKissInterface::Usb,
+                    cancellation,
+                )
+                .await
+                .err()
+                .map(|error| format!("{error:?}")),
+                Self::OffOverBluetooth => {
+                    disable_dv_gateway_over_bluetooth(radio, &serial_number, cancellation)
+                        .await
+                        .err()
+                        .map(|error| format!("{error:?}"))
+                }
+                Self::Routing => route_dv_gateway_to_usb(radio, &serial_number, cancellation)
+                    .await
+                    .err()
+                    .map(|error| format!("{error:?}")),
+            };
+            Ok(error.ok_or("the operation succeeded")?)
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_given_radio_with_the_firmware_of_azimuth_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const AZIMUTH: &str = "FV 1.03.AZM\r";
+        const GIVEN: &str = "AE SYN00001,K01\r";
+        const OTHER: &str = "AE SYN00002,K01\r";
+        const MISMATCH: &str =
+            r#"RadioIdentityMismatch { expected: "SYN00001", actual: "SYN00002" }"#;
+        for (firmware, serial_number, variant, text) in [
+            (
+                "FV 1.03\r",
+                GIVEN,
+                r#"UnsupportedFirmware { actual: "1.03", required: "1.03.AZM" }"#,
+                "firmware 1.03, and Azimuth works only with 1.03.AZM",
+            ),
+            (
+                "FV 1.03.000\r",
+                GIVEN,
+                r#"UnsupportedFirmware { actual: "1.03.000", required: "1.03.AZM" }"#,
+                "firmware 1.03.000, and Azimuth works only with 1.03.AZM",
+            ),
+            (
+                "FV 1.04\r",
+                GIVEN,
+                r#"UnsupportedFirmware { actual: "1.04", required: "1.03.AZM" }"#,
+                "firmware 1.04, and Azimuth works only with 1.03.AZM",
+            ),
+            (AZIMUTH, OTHER, MISMATCH, "SYN00002, not SYN00001"),
+            // It has to be another radio, not this one with another firmware.
+            ("FV 1.03\r", OTHER, MISMATCH, "SYN00002, not SYN00001"),
+            (
+                AZIMUTH,
+                "AE NOT-A-SERIAL,K01\r",
+                r#"IdentityUnavailable { detail: "could not read the serial number"#,
+                "could not read the serial number",
+            ),
+        ] {
+            for operation in Operation::ALL {
+                for fail_close in [false, true] {
+                    // The radio takes only the questions. Any other byte, such as the
+                    // start of programming mode, would give another error.
+                    let mut script = MockTransport::new();
+                    script.expect(b"ID\r", b"ID TH-D75\r");
+                    script.expect(b"FV\r", firmware.as_bytes());
+                    script.expect(b"AE\r", serial_number.as_bytes());
+                    let (radio, closes) = closing_radio(script, fail_close);
+
+                    let error = operation
+                        .error(radio, &RecoveryCancellation::default())
+                        .await?;
+
+                    let context = format!("{operation:?} after {firmware:?}, {serial_number:?}");
+                    assert_eq!(closes.load(Ordering::Acquire), 1, "{context}: closed");
+                    // The APRS operation has both reasons in one text.
+                    let expected = if fail_close && operation == Operation::OffForAprs {
+                        text
+                    } else {
+                        variant
+                    };
+                    assert!(error.contains(expected), "{context}: {error}");
+                    assert_eq!(
+                        error.contains("connection lost"),
+                        fail_close,
+                        "{context}: tells whether the connection was closed: {error}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancellation_ends_the_questions_at_once() -> Result<(), Box<dyn std::error::Error>> {
+        let moment = std::time::Duration::from_secs(1);
+        for operation in Operation::ALL {
+            let mut silent = MockTransport::new();
+            silent.expect(b"ID\r", b"");
+            silent.pend_when_empty();
+            let cancellation = RecoveryCancellation::default();
+            let start = tokio::time::Instant::now();
+            let (error, ()) =
+                tokio::join!(operation.error(Radio::new(silent), &cancellation), async {
+                    tokio::time::sleep(moment).await;
+                    cancellation.request();
+                });
+            assert_eq!(error?, "Cancelled", "{operation:?}");
+            assert_eq!(start.elapsed(), moment, "{operation:?} ends at once");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_error_tells_whether_a_setting_can_have_changed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for operation in Operation::ALL {
+            for (fault, variant, ended) in [
+                (Fault::RefusedEntry, "NoSettingChanged", true),
+                (Fault::UnclearEntry, "NoSettingChanged", false),
+                (Fault::OtherPage, "NoSettingChanged", true),
+                (Fault::LostWrite, "RadioOperation", true),
+                (Fault::RefusedWrite, "OutcomeUncertain", false),
+            ] {
+                let radio = Radio::new(operation.script(fault)?);
+                let error = operation
+                    .error(radio, &RecoveryCancellation::default())
+                    .await?;
+                assert!(
+                    error.starts_with(variant),
+                    "{operation:?} after {fault:?} is {variant}: {error}"
+                );
+                assert_eq!(
+                    error.contains(STILL_PROGRAMMING),
+                    !ended,
+                    "{operation:?} after {fault:?} tells whether the mode has ended: {error}"
+                );
+                assert_eq!(
+                    error.contains(LEAVE_PROGRAMMING),
+                    !ended && variant == "NoSettingChanged",
+                    "{operation:?} after {fault:?} tells once what to do: {error}"
+                );
+                assert_eq!(
+                    error.contains("the radio refused programming mode"),
+                    fault == Fault::RefusedEntry,
+                    "{operation:?} after {fault:?} tells a refusal: {error}"
+                );
+                assert!(
+                    !error.contains("pages") && !error.contains("boundary"),
+                    "{operation:?} after {fault:?} tells only the reason: {error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The app can have no more time before the exchange or during it.
+    #[tokio::test(start_paused = true)]
+    async fn an_operation_without_time_changes_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let last_question = b"AE\r";
+        let page = programming::build_read_command(McpPage::new(GATEWAY_MODE_PAGE)?);
+        for operation in [Operation::OffOverCat, Operation::OffOverBluetooth] {
+            for (command, begins) in [(&last_question[..], false), (&page[..], true)] {
+                let mut script = MockTransport::new();
+                script.expect(b"ID\r", b"ID TH-D75\r");
+                script.expect(b"FV\r", b"FV 1.03.AZM\r");
+                script.expect(b"AE\r", b"AE SYN00001,K01\r");
+                if begins {
+                    script.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+                    let mut stored = [0_u8; programming::PAGE_SIZE];
+                    stored[GATEWAY_MODE_BYTE] = 1;
+                    expect_mcp_page_read(&mut script, McpPage::new(GATEWAY_MODE_PAGE)?, &stored);
+                    script.expect(&[programming::EXIT], &[programming::ACK]);
+                    script.expect_reopen(Ok(()));
+                    script.expect(b"ID\r", b"ID TH-D75\r");
+                    script.expect(b"AE\r", b"AE SYN00001,K01\r");
+                }
+                let connection = SharedScript::new(script);
+                let radio = EndsAt::radio(connection.clone(), command);
+
+                let error = operation
+                    .error(radio, &RecoveryCancellation::default())
+                    .await?;
+
+                let expected = format!("NoSettingChanged {{ detail: \"{NO_TIME}\" }}");
+                assert_eq!(error, expected, "{operation:?}, in the exchange: {begins}");
+                // The end of programming mode closes it too, and opens it again.
+                let closes = 1 + usize::from(begins);
+                assert_eq!(connection.finish().await, closes, "closed at the end");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_error_keeps_its_outcome_if_the_connection_does_not_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for operation in Operation::ALL {
+            for (fault, variant) in [
+                (Fault::RefusedEntry, "NoSettingChanged"),
+                (Fault::UnclearEntry, "NoSettingChanged"),
+                (Fault::RefusedWrite, "OutcomeUncertain"),
+            ] {
+                let (radio, _closes) = closing_radio(operation.script(fault)?, true);
+                let error = operation
+                    .error(radio, &RecoveryCancellation::default())
+                    .await?;
+                let (start, end) = if operation == Operation::OffForAprs {
+                    (variant.to_owned(), "closing the connection failed too")
+                } else {
+                    (
+                        format!("OperationAndReleaseFailed {{ operation: {variant}"),
+                        "release_detail",
+                    )
+                };
+                assert!(
+                    error.starts_with(&start) && error.contains(end),
+                    "{operation:?} after {fault:?}: {error}"
+                );
+                assert_eq!(
+                    error.contains(STILL_PROGRAMMING),
+                    fault != Fault::RefusedEntry,
+                    "{operation:?} after {fault:?} tells whether the mode has ended: {error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn programming_mode_has_ended_if_the_radio_takes_commands_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for found_again in [true, false] {
+            let mut script = MockTransport::new();
+            script.expect(b"ID\r", b"ID TH-D75\r");
+            script.expect(b"FV\r", b"FV 1.03.AZM\r");
+            script.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+            // This does not confirm the end.
+            script.expect(&[programming::EXIT], b"\x15");
+            if found_again {
+                script.expect_reopen(Ok(()));
+                script.expect(b"ID\r", b"ID TH-D75\r");
+            } else {
+                script.expect_reopen(Err(TransportError::NotFound));
+            }
+            let mut radio = Radio::new(script);
+            drop(radio.enter_mcp().await?);
+
+            let end = end_programming(&mut radio).await;
+
+            assert_eq!(end.is_ok(), found_again, "{end:?}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -2580,7 +2844,8 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_routing_does_nothing_and_cannot_run_again()
     -> Result<(), Box<dyn std::error::Error>> {
-        let operation = DvGatewayUsbRoutingOperation::new(Arc::new(UnusedByteTransport));
+        let transport = Arc::new(UnusedByteTransport);
+        let operation = DvGatewayUsbRoutingOperation::new(transport, "SYN00001".to_owned())?;
         operation.cancel();
 
         let first = Arc::clone(&operation).run().await;
@@ -2590,49 +2855,6 @@ mod tests {
             second,
             Err(DvGatewayUsbRoutingError::OperationAlreadyRun)
         ));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn routing_needs_a_serial_number() -> Result<(), Box<dyn std::error::Error>> {
-        let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"FV\r", b"FV 1.03.AZM\r");
-        transport.expect(b"AE\r", b"AE NOT-A-SERIAL,K01\r");
-        let radio = Radio::new(transport);
-        let cancellation = RecoveryCancellation::default();
-
-        let result = route_dv_gateway_to_usb(radio, &cancellation).await;
-
-        assert!(matches!(
-            result,
-            Err(DvGatewayUsbRoutingError::UsbCatIdentityUnavailable { .. })
-        ));
-        assert_eq!(
-            cancellation.state.load(Ordering::Acquire) & MCP_OPERATION_STARTED,
-            0
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn routing_needs_the_known_firmware() -> Result<(), Box<dyn std::error::Error>> {
-        let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"FV\r", b"FV 1.04\r");
-        let radio = Radio::new(transport);
-        let cancellation = RecoveryCancellation::default();
-
-        let result = route_dv_gateway_to_usb(radio, &cancellation).await;
-
-        assert!(matches!(
-            result,
-            Err(DvGatewayUsbRoutingError::RadioQualification { .. })
-        ));
-        assert_eq!(
-            cancellation.state.load(Ordering::Acquire) & MCP_OPERATION_STARTED,
-            0
-        );
         Ok(())
     }
 
@@ -2664,41 +2886,13 @@ mod tests {
         transport.expect(&[programming::EXIT], &[programming::ACK]);
 
         let radio = Radio::new(transport);
+        let expected = SerialNumber::new("SYN00001")?;
         let cancellation = RecoveryCancellation::default();
 
-        let result = route_dv_gateway_to_usb(radio, &cancellation).await?;
+        let outcome = route_dv_gateway_to_usb(radio, &expected, &cancellation).await?;
 
-        assert_eq!(
-            result,
-            DvGatewayUsbRoutingResult {
-                outcome: DvGatewayUsbRoutingOutcome::ChangedRadioRebooting,
-                radio_serial_number: "SYN00001".to_owned(),
-            }
-        );
+        assert_eq!(outcome, DvGatewayUsbRoutingOutcome::ChangedRadioRebooting);
         assert_ne!(
-            cancellation.state.load(Ordering::Acquire) & MCP_OPERATION_STARTED,
-            0
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn turning_off_over_cat_needs_the_known_firmware()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"FV\r", b"FV 1.04\r");
-        let radio = Radio::new(transport);
-        let cancellation = RecoveryCancellation::default();
-
-        let expected_serial = SerialNumber::new("SYN00001")?;
-        let result = disable_dv_gateway_over_cat(radio, &expected_serial, &cancellation).await;
-
-        assert!(matches!(
-            result,
-            Err(DvGatewayCatDisableError::RadioQualification { .. })
-        ));
-        assert_eq!(
             cancellation.state.load(Ordering::Acquire) & MCP_OPERATION_STARTED,
             0
         );
@@ -2897,33 +3091,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turning_off_over_cat_refuses_another_radio() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"FV\r", b"FV 1.03.AZM\r");
-        transport.expect(b"AE\r", b"AE SYN00002,K01\r");
-        let radio = Radio::new(transport);
-        let expected_serial = SerialNumber::new("SYN00001")?;
-        let cancellation = RecoveryCancellation::default();
-
-        let result = disable_dv_gateway_over_cat(radio, &expected_serial, &cancellation).await;
-
-        assert!(matches!(
-            result,
-            Err(DvGatewayCatDisableError::RadioIdentityMismatch {
-                expected,
-                actual,
-            }) if expected == "SYN00001" && actual == "SYN00002"
-        ));
-        assert_eq!(
-            cancellation.state.load(Ordering::Acquire) & MCP_OPERATION_STARTED,
-            0
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn a_cancelled_operation_does_nothing_and_cannot_run_again()
     -> Result<(), Box<dyn std::error::Error>> {
         let operation = DvGatewayRecoveryOperation::new("SYN00001".to_owned(), None)?;
@@ -2952,6 +3119,19 @@ mod tests {
             "{result:?}"
         );
         let operation = DvGatewayRecoveryOperation::new("SYN00001".to_owned(), None)?;
+        assert_eq!(operation.expected_radio_serial_number.as_str(), "SYN00001");
+
+        let transport = Arc::new(UnusedByteTransport);
+        let result =
+            DvGatewayUsbRoutingOperation::new(transport.clone(), "not-a-serial".to_owned());
+        assert!(
+            matches!(
+                result,
+                Err(DvGatewayUsbRoutingError::InvalidExpectedRadioSerial { .. })
+            ),
+            "{result:?}"
+        );
+        let operation = DvGatewayUsbRoutingOperation::new(transport, "SYN00001".to_owned())?;
         assert_eq!(operation.expected_radio_serial_number.as_str(), "SYN00001");
         Ok(())
     }
@@ -3066,32 +3246,6 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn another_serial_number_over_bluetooth_is_an_error()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut transport = MockTransport::new();
-        transport.expect(b"AE\r", b"AE SYN00002,K01\r");
-        let mut radio = Radio::new(transport);
-        let expected = SerialNumber::new("SYN00001")?;
-        let cancellation = RecoveryCancellation::default();
-
-        let Err(error) = verify_matching_radio_serial(&mut radio, &expected, &cancellation).await
-        else {
-            return Err("different physical radios were accepted".into());
-        };
-
-        assert!(
-            matches!(
-                &error,
-                DvGatewayRecoveryError::RadioIdentityMismatch { expected, actual }
-                    if expected == "SYN00001" && actual == "SYN00002"
-            ),
-            "the error does not have both serial numbers: {error}"
-        );
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
     async fn only_a_th_d75_is_asked_for_its_serial_number() -> Result<(), Box<dyn std::error::Error>>
     {
         let cancellation = RecoveryCancellation::default();
@@ -3113,31 +3267,18 @@ mod tests {
         assert!(matches!(
             other,
             BluetoothDeviceProbe::IdentityFailed(detail)
+                if detail == "the radio is a TH-D74, not a TH-D75"
+        ));
+
+        let mut silent_transport = MockTransport::new();
+        silent_transport.expect(b"ID\r", b"N\r");
+        let mut silent_radio = Radio::new(silent_transport);
+        let silent = query_bluetooth_device_identity(&mut silent_radio, &cancellation).await?;
+        assert!(matches!(
+            silent,
+            BluetoothDeviceProbe::IdentityFailed(detail)
                 if detail.contains("could not read the model")
         ));
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn turning_off_over_bluetooth_needs_the_known_firmware()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"FV\r", b"FV 1.04\r");
-        let mut radio = Radio::new(transport);
-        let cancellation = RecoveryCancellation::default();
-
-        let result = verify_schema_target_before_mcp(&mut radio, &cancellation).await;
-
-        assert!(matches!(
-            result,
-            Err(DvGatewayRecoveryError::RadioOperation { .. })
-        ));
-        assert_eq!(
-            cancellation.state.load(Ordering::Acquire) & MCP_OPERATION_STARTED,
-            0
-        );
         Ok(())
     }
 }

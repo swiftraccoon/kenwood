@@ -1,10 +1,11 @@
 //! Memories of a radio with prepared answers.
 
 use super::*;
-use crate::script::Script;
+use crate::script::{EndsAt, Script};
 use kenwood_thd75::WritableMcpPage;
 use kenwood_thd75::memory::ChannelEntry;
 use kenwood_thd75::protocol::programming::{self, ACK, PAGE_SIZE};
+use kenwood_thd75::types::ShiftDirection;
 use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -215,6 +216,43 @@ fn a_preview_checks_the_form_and_shows_the_difference() -> TestResult {
     Ok(())
 }
 
+fn select(form: &mut MemoryForm, field: MemoryField, value: u8) {
+    for selection in &mut form.selections {
+        if selection.field == field {
+            selection.value = value;
+        }
+    }
+}
+
+#[test]
+fn a_reversed_memory_shows_its_frequencies_without_reverse() -> TestResult {
+    let mut book = blank()?;
+    let mut form = book.new_memory(1)?;
+    form.receive_mhz = "146.940000".to_owned();
+    form.transmit_mhz = "0.600000".to_owned();
+    select(&mut form, MemoryField::Shift, ShiftDirection::Minus.into());
+    select(&mut form, MemoryField::Reverse, 1);
+    book.image = book.preview_memory(&form, true)?.after.clone();
+    let entry = book.image.channels().get(RegularChannel::new(1)?)?;
+    let record = entry.programmed().ok_or("memory 1 is empty")?;
+    assert_eq!(record.receive_frequency.as_hz(), 146_340_000, "receives");
+    assert_eq!(record.transmit_frequency()?.as_hz(), 146_940_000, "sends");
+
+    let shown = book.memories()?.pop().ok_or("memory 1 is not listed")?;
+    assert_eq!(shown, form, "the memory as a form");
+    assert_eq!(shown.entry()?, entry, "the form as a memory");
+
+    select(&mut form, MemoryField::Split, 1);
+    let refused = book.preview_memory(&form, false);
+    assert!(
+        matches!(&refused, Err(AutomationError::ChannelOperation { detail })
+            if detail.contains("has no reverse")),
+        "{:?}",
+        refused.err()
+    );
+    Ok(())
+}
+
 fn encoded(
     image: &MemoryImage,
     page: WritableMcpPage,
@@ -228,6 +266,10 @@ fn encoded(
 
 fn begin(mock: &mut MockTransport) {
     mock.expect(b"AE\r", AE);
+    enter(mock);
+}
+
+fn enter(mock: &mut MockTransport) {
     mock.expect(b"ID\r", b"ID TH-D75\r");
     mock.expect(b"FV\r", b"FV 1.03.AZM\r");
     mock.expect(b"AE\r", AE);
@@ -241,6 +283,26 @@ fn finish(mock: &mut MockTransport) {
     mock.expect(b"AE\r", AE);
 }
 
+fn read(mock: &mut MockTransport, image: &MemoryImage, pages: &[u16]) -> TestResult {
+    for &raw in pages {
+        let page = WritableMcpPage::new(raw)?;
+        mock.expect(
+            &programming::build_read_command(page.page()),
+            encoded(image, page)?,
+        );
+        mock.expect(&[ACK], &[ACK]);
+    }
+    Ok(())
+}
+
+fn write(mock: &mut MockTransport, image: &MemoryImage, pages: &[u16]) -> TestResult {
+    for &raw in pages {
+        mock.expect(encoded(image, WritableMcpPage::new(raw)?)?, &[ACK]);
+        read(mock, image, &[raw])?;
+    }
+    Ok(())
+}
+
 fn exchange(
     mock: &mut MockTransport,
     before: &MemoryImage,
@@ -248,23 +310,8 @@ fn exchange(
     order: [u16; 3],
 ) -> TestResult {
     begin(mock);
-    for raw in order {
-        let page = WritableMcpPage::new(raw)?;
-        mock.expect(
-            &programming::build_read_command(page.page()),
-            encoded(before, page)?,
-        );
-        mock.expect(&[ACK], &[ACK]);
-    }
-    for raw in order {
-        let page = WritableMcpPage::new(raw)?;
-        mock.expect(encoded(after, page)?, &[ACK]);
-        mock.expect(
-            &programming::build_read_command(page.page()),
-            encoded(after, page)?,
-        );
-        mock.expect(&[ACK], &[ACK]);
-    }
+    read(mock, before, &order)?;
+    write(mock, after, &order)?;
     finish(mock);
     Ok(())
 }
@@ -274,18 +321,12 @@ async fn reading_memories_reads_only_their_pages() -> TestResult {
     let preview = example()?;
     let mut mock = MockTransport::new();
     begin(&mut mock);
-    for raw in (0x20..=0x2F)
+    let pages: Vec<u16> = (0x20..=0x2F)
         .chain(0x40..=0xE6)
         .chain(0x100..=0x13E)
         .chain(0x148..=0x149)
-    {
-        let page = WritableMcpPage::new(raw)?;
-        mock.expect(
-            &programming::build_read_command(page.page()),
-            encoded(&preview.after, page)?,
-        );
-        mock.expect(&[ACK], &[ACK]);
-    }
+        .collect();
+    read(&mut mock, &preview.after, &pages)?;
     finish(&mut mock);
     let mut radio = Radio::new(Script(&mut mock));
     let book = MemoryRequest::checked(SERIAL, None)?
@@ -319,9 +360,9 @@ async fn a_change_and_its_undo_read_each_page_back() -> TestResult {
     )?;
     let mut radio = Radio::new(Script(&mut mock));
     let journal = crate::changes::test_journal();
-    let edited = MemoryRequest::checked(SERIAL, Some(preview))?
-        .execute(&mut radio, &journal)
-        .await?;
+    let request = MemoryRequest::checked(SERIAL, Some(preview))?;
+    assert!(!request.only_reads(), "`close` must not end it early");
+    let edited = request.execute(&mut radio, &journal).await?;
     let ticket = PendingChange::inspect(&journal)?.ok_or("missing persisted change")?;
     assert_eq!(ticket.details().serial, SERIAL);
     assert_eq!(ticket.details().pages, [0x20, 0x40, 0x100]);
@@ -338,6 +379,130 @@ async fn a_change_and_its_undo_read_each_page_back() -> TestResult {
     assert!(journal.inspect()?.is_none());
     assert!(restored.rollback_preview().is_none());
     assert_eq!(restored.memories()?, []);
+    radio.disconnect().await?;
+    mock.assert_complete();
+    mock.assert_reopen_script_complete();
+    Ok(())
+}
+
+/// Make a change over a connection of an app that has no more time when the
+/// radio gets `command`. Return the error and the recovery file.
+async fn ended_change(
+    preview: Arc<MemoryPreview>,
+    mut mock: MockTransport,
+    command: &[u8],
+) -> Result<(Option<AutomationError>, RecoveryJournal), Box<dyn std::error::Error>> {
+    let mut radio = EndsAt::radio(Script(&mut mock), command);
+    let journal = crate::changes::test_journal();
+    let request = MemoryRequest::checked(SERIAL, Some(preview))?;
+    let result = request.execute(&mut radio, &journal).await;
+    radio.disconnect().await?;
+    mock.assert_complete();
+    mock.assert_reopen_script_complete();
+    Ok((result.err(), journal))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_that_ends_early_names_its_pages_and_keeps_its_file() -> TestResult {
+    let preview = example()?;
+    let mut mock = MockTransport::new();
+    begin(&mut mock);
+    read(&mut mock, &preview.before, &[0x40, 0x100, 0x20])?;
+    write(&mut mock, &preview.after, &[0x40, 0x100])?;
+    finish(&mut mock);
+    let second = encoded(&preview.after, WritableMcpPage::new(0x100)?)?;
+
+    let (error, journal) = ended_change(preview, mock, &second).await?;
+
+    assert_eq!(
+        error,
+        Some(AutomationError::EndedEarly {
+            changed_pages: vec![0x40, 0x100],
+        })
+    );
+    let change = PendingChange::inspect(&journal)?.ok_or("no way back")?;
+    assert!(change.details().ready, "it can be restored");
+    let _kept = change.discard()?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_that_ends_before_its_first_write_leaves_no_file() -> TestResult {
+    let preview = example()?;
+    let mut mock = MockTransport::new();
+    begin(&mut mock);
+    read(&mut mock, &preview.before, &[0x40])?;
+    finish(&mut mock);
+    let first = programming::build_read_command(WritableMcpPage::new(0x40)?.page());
+
+    let (error, journal) = ended_change(preview, mock, &first).await?;
+
+    let nothing_changed = AutomationError::EndedEarly {
+        changed_pages: Vec::new(),
+    };
+    assert_eq!(error, Some(nothing_changed));
+    assert!(PendingChange::inspect(&journal)?.is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restoration_that_ends_early_can_be_repeated() -> TestResult {
+    let preview = example()?;
+    let (before, after) = (Arc::clone(&preview.before), Arc::clone(&preview.after));
+    let mut mock = MockTransport::new();
+    exchange(&mut mock, &before, &after, [0x40, 0x100, 0x20])?;
+    // It first finds out how much of the change is in the radio.
+    enter(&mut mock);
+    read(&mut mock, &after, &[0x20, 0x40, 0x100])?;
+    finish(&mut mock);
+    enter(&mut mock);
+    read(&mut mock, &after, &[0x20, 0x100, 0x40])?;
+    write(&mut mock, &before, &[0x20])?;
+    finish(&mut mock);
+    let first = encoded(&before, WritableMcpPage::new(0x20)?)?;
+    let mut radio = EndsAt::radio(Script(&mut mock), &first);
+    let journal = crate::changes::test_journal();
+    let _changed = MemoryRequest::checked(SERIAL, Some(preview))?
+        .execute(&mut radio, &journal)
+        .await?;
+    let change = PendingChange::inspect(&journal)?.ok_or("no way back")?;
+
+    let result = change.restore(&mut radio).await;
+
+    assert_eq!(
+        result.err(),
+        Some(AutomationError::EndedEarly {
+            changed_pages: vec![0x20],
+        })
+    );
+    change.verify(&journal)?;
+    let _kept = change.discard()?;
+    radio.disconnect().await?;
+    mock.assert_complete();
+    mock.assert_reopen_script_complete();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_ends_early_after_its_page() -> TestResult {
+    let preview = example()?;
+    let mut mock = MockTransport::new();
+    begin(&mut mock);
+    read(&mut mock, &preview.after, &[0x20, 0x21])?;
+    finish(&mut mock);
+    let second = programming::build_read_command(WritableMcpPage::new(0x21)?.page());
+    let mut radio = EndsAt::radio(Script(&mut mock), &second);
+
+    let result = MemoryRequest::checked(SERIAL, None)?
+        .execute(&mut radio, &crate::changes::test_journal())
+        .await;
+
+    assert_eq!(
+        result.err(),
+        Some(AutomationError::EndedEarly {
+            changed_pages: Vec::new(),
+        })
+    );
     radio.disconnect().await?;
     mock.assert_complete();
     mock.assert_reopen_script_complete();

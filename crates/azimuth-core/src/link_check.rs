@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use kenwood_thd75::error::Error as RadioError;
 use kenwood_thd75::{LinkDiagnosis, Radio};
+use kenwood_transport::TransportError;
 
+use crate::firmware::{UnsupportedFirmware, require_firmware};
 use crate::terminal_mode::{RecoveryCancellation, RunOnce, transport_error_detail};
 use crate::transport::{ByteTransport, SwiftByteTransport};
 
@@ -21,8 +23,22 @@ pub enum RadioAnswer {
     /// The D-STAR modem of a TH-D75: DV Gateway mode (Menu 650) uses this
     /// interface. The radio takes commands on its other one.
     DstarModem,
-    /// No TH-D75.
+    /// No TH-D75. Another model that takes commands is
+    /// [`RadioLinkCheckError::OtherModel`].
     Nothing,
+}
+
+/// Which TH-D75 it is.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RadioIdentity {
+    /// Its serial number.
+    pub serial_number: String,
+    /// Whether its Bluetooth is on (Menu 930). If not, it is no radio that just
+    /// answered over Bluetooth.
+    pub bluetooth_on: bool,
+    /// Its firmware, if Azimuth does not work with it. Then no session can begin
+    /// and no menu of this radio can be changed.
+    pub unsupported_firmware: Option<UnsupportedFirmware>,
 }
 
 /// Why a check has no result.
@@ -38,6 +54,18 @@ pub enum RadioLinkCheckError {
     #[error("the connection failed: {detail}")]
     ConnectionFailed {
         /// What the connection reported.
+        detail: String,
+    },
+    /// Another model answered, such as a TM-D750. Nothing else was asked.
+    #[error("the radio is a {model}, not a TH-D75")]
+    OtherModel {
+        /// The name of the model.
+        model: String,
+    },
+    /// [`RadioLinkCheck::identify`] got no answer, or a wrong one.
+    #[error("the radio did not say which one it is: {detail}")]
+    IdentityUnavailable {
+        /// What went wrong.
         detail: String,
     },
 }
@@ -107,6 +135,20 @@ impl RadioLinkCheck {
     pub async fn takes_commands(self: Arc<Self>) -> Result<bool, RadioLinkCheckError> {
         self.until_cancelled(takes_commands).await
     }
+
+    /// Return which TH-D75 takes the commands. Asks for the model (`ID`), the
+    /// firmware (`FV`), the serial number (`AE`) and Bluetooth (`BT`), and changes
+    /// nothing.
+    ///
+    /// The D-STAR modem of a radio tells no serial number. To find out whether two
+    /// connections reach the same radio, both have to take commands.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RadioLinkCheckError`].
+    pub async fn identify(self: Arc<Self>) -> Result<RadioIdentity, RadioLinkCheckError> {
+        self.until_cancelled(identify).await
+    }
 }
 
 impl RadioLinkCheck {
@@ -144,28 +186,54 @@ async fn takes_commands(mut radio: Radio<SwiftByteTransport>) -> Result<bool, Ra
     answered(radio.probe_cat().await)
 }
 
-/// Return whether a TH-D75 answered. A connection that failed stays an error.
+async fn identify(
+    mut radio: Radio<SwiftByteTransport>,
+) -> Result<RadioIdentity, RadioLinkCheckError> {
+    radio.probe_cat().await.map_err(no_identity)?;
+    let firmware = radio.get_firmware_version().await.map_err(no_identity)?;
+    let information = radio.get_serial_information().await.map_err(no_identity)?;
+    let bluetooth_on = radio.get_bluetooth().await.map_err(no_identity)?;
+    Ok(RadioIdentity {
+        serial_number: information.into_parts().0.to_string(),
+        bluetooth_on,
+        unsupported_firmware: require_firmware(&firmware).err(),
+    })
+}
+
+/// Return whether a TH-D75 answered. A connection that failed and another model
+/// stay errors.
 fn answered(result: Result<(), RadioError>) -> Result<bool, RadioLinkCheckError> {
     match result {
         Ok(()) => Ok(true),
-        Err(RadioError::Transport(error)) => Err(RadioLinkCheckError::ConnectionFailed {
-            detail: transport_error_detail(&error),
-        }),
+        Err(RadioError::Transport(error)) => Err(connection_failed(&error)),
+        Err(RadioError::OtherModel { model }) => Err(RadioLinkCheckError::OtherModel { model }),
         Err(_no_answer) => Ok(false),
+    }
+}
+
+fn no_identity(error: RadioError) -> RadioLinkCheckError {
+    match error {
+        RadioError::Transport(error) => connection_failed(&error),
+        RadioError::OtherModel { model } => RadioLinkCheckError::OtherModel { model },
+        other => RadioLinkCheckError::IdentityUnavailable {
+            detail: other.to_string(),
+        },
+    }
+}
+
+fn connection_failed(error: &TransportError) -> RadioLinkCheckError {
+    RadioLinkCheckError::ConnectionFailed {
+        detail: transport_error_detail(error),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use async_trait::async_trait;
-    use kenwood_transport::{MockTransport, Transport, TransportError};
-    use tokio::sync::Mutex;
+    use kenwood_transport::MockTransport;
     use tokio::time::{Instant, sleep, timeout};
 
     use super::*;
-    use crate::transport::{ByteTransportError, RadioConnection};
+    use crate::script::ScriptedConnection;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -175,6 +243,13 @@ mod tests {
     /// The end of packet mode, between two frames and in the middle of one.
     const END: &[u8] = b"\xC0\xFF\xC0";
     const END_IN_A_FRAME: &[u8] = b"\xC0\xC0\xFF\xC0";
+    /// The questions for firmware, serial number and Bluetooth, and the answers.
+    const FIRMWARE: &[u8] = b"FV\r";
+    const AZIMUTH_FIRMWARE: &[u8] = b"FV 1.03.AZM\r";
+    const SERIAL: &[u8] = b"AE\r";
+    const SYN00001: &[u8] = b"AE SYN00001,K01\r";
+    const BLUETOOTH: &[u8] = b"BT\r";
+    const BLUETOOTH_ON: &[u8] = b"BT 1\r";
     /// The question for the mode of the TNC, which changes nothing, and an answer.
     const TNC: &[u8] = b"TN\r";
     const TNC_OFF: &[u8] = b"TN 0,1\r";
@@ -185,60 +260,6 @@ mod tests {
     /// What is sent to a radio that never answers `ID`.
     const EVERYTHING: [&[u8]; 6] = [ID, END, TNC, END_IN_A_FRAME, TNC, VERSION];
 
-    /// A connection of the app to a radio that follows a script.
-    #[derive(Debug)]
-    struct ScriptedConnection {
-        radio: Mutex<MockTransport>,
-        /// Whether the core did more than reading and writing.
-        touched: AtomicBool,
-    }
-
-    impl ScriptedConnection {
-        fn touch(&self) {
-            self.touched.store(true, Ordering::Release);
-        }
-    }
-
-    fn app_error(error: &TransportError) -> ByteTransportError {
-        ByteTransportError::Platform {
-            message: transport_error_detail(error),
-        }
-    }
-
-    #[async_trait]
-    impl ByteTransport for ScriptedConnection {
-        fn connection(&self) -> RadioConnection {
-            RadioConnection::Usb
-        }
-
-        async fn write(&self, bytes: Vec<u8>) -> Result<(), ByteTransportError> {
-            let result = self.radio.lock().await.write(&bytes).await;
-            result.map_err(|error| app_error(&error))
-        }
-
-        async fn read(&self, max_length: u32) -> Result<Vec<u8>, ByteTransportError> {
-            let mut buffer = vec![0; usize::try_from(max_length).unwrap_or(usize::MAX)];
-            let result = self.radio.lock().await.read(&mut buffer).await;
-            buffer.truncate(result.map_err(|error| app_error(&error))?);
-            Ok(buffer)
-        }
-
-        async fn close(&self) -> Result<(), ByteTransportError> {
-            self.touch();
-            Ok(())
-        }
-
-        async fn reopen(&self) -> Result<(), ByteTransportError> {
-            self.touch();
-            Ok(())
-        }
-
-        fn set_baud_rate(&self, _baud: u32) -> Result<(), ByteTransportError> {
-            self.touch();
-            Ok(())
-        }
-    }
-
     /// A check of a radio that follows a script.
     struct Trial {
         connection: Arc<ScriptedConnection>,
@@ -246,12 +267,8 @@ mod tests {
     }
 
     impl Trial {
-        fn new(mut script: MockTransport) -> Self {
-            script.pend_when_empty();
-            let connection = Arc::new(ScriptedConnection {
-                radio: Mutex::new(script),
-                touched: AtomicBool::new(false),
-            });
+        fn new(script: MockTransport) -> Self {
+            let connection = ScriptedConnection::new(script);
             let check = RadioLinkCheck::new(connection.clone());
             Self { connection, check }
         }
@@ -264,12 +281,16 @@ mod tests {
             Arc::clone(&self.check).takes_commands().await
         }
 
+        async fn identify(&self) -> Result<RadioIdentity, RadioLinkCheckError> {
+            Arc::clone(&self.check).identify().await
+        }
+
         /// Return what was sent. Fails if the connection was closed or changed.
         async fn sent(&self) -> Result<Vec<Vec<u8>>, String> {
-            if self.connection.touched.load(Ordering::Acquire) {
+            if self.connection.touched() {
                 return Err("the check closed or changed the connection".to_owned());
             }
-            Ok(self.connection.radio.lock().await.writes().to_vec())
+            Ok(self.connection.sent().await)
         }
 
         /// Require this result after at most `seconds`, and that only `sent` was sent.
@@ -417,7 +438,6 @@ mod tests {
             &[b"?\rID TH-D75\r"],
             &[b"ID TH-D75\r?"],
             &[TH_D75, b"?"],
-            &[b"ID TM-D750\r"],
             &[b"?\r", b"?\r"],
             &[b"ABC"],
         ] {
@@ -476,6 +496,92 @@ mod tests {
         };
         slow().expect(RadioAnswer::Commands, 2, &[ID]).await?;
         slow().expect_gentle(true, &[ID]).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_radio_says_which_one_it_is() -> TestResult {
+        for (firmware, supported) in [("1.03.AZM", true), ("1.03", false), ("1.04", false)] {
+            for (bluetooth, bluetooth_on) in [(b"BT 0\r".as_slice(), false), (BLUETOOTH_ON, true)] {
+                let version = format!("FV {firmware}\r");
+                let trial = Trial::new(radio(&[
+                    (ID, TH_D75),
+                    (FIRMWARE, version.as_bytes()),
+                    (SERIAL, SYN00001),
+                    (BLUETOOTH, bluetooth),
+                ]));
+                let identity = RadioIdentity {
+                    serial_number: "SYN00001".to_owned(),
+                    bluetooth_on,
+                    unsupported_firmware: (!supported).then(|| UnsupportedFirmware {
+                        actual: firmware.to_owned(),
+                        required: "1.03.AZM".to_owned(),
+                    }),
+                };
+                assert_eq!(trial.identify().await, Ok(identity), "firmware {firmware}");
+                assert_eq!(
+                    trial.sent().await?,
+                    [ID, FIRMWARE, SERIAL, BLUETOOTH],
+                    "what was sent"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_radio_that_does_not_say_which_one_it_is_has_no_identity() -> TestResult {
+        for questions in [
+            [(ID, b"".as_slice())].as_slice(),
+            &[(ID, TH_D75), (FIRMWARE, b"N\r")],
+            &[(ID, TH_D75), (FIRMWARE, AZIMUTH_FIRMWARE), (SERIAL, b"N\r")],
+            &[
+                (ID, TH_D75),
+                (FIRMWARE, AZIMUTH_FIRMWARE),
+                (SERIAL, b"AE NOT-A-SERIAL,K01\r"),
+            ],
+            &[
+                (ID, TH_D75),
+                (FIRMWARE, AZIMUTH_FIRMWARE),
+                (SERIAL, SYN00001),
+                (BLUETOOTH, b""),
+            ],
+        ] {
+            let trial = Trial::new(radio(questions));
+            let result = timeout(Duration::from_secs(6), trial.identify()).await?;
+            assert!(
+                matches!(result, Err(RadioLinkCheckError::IdentityUnavailable { .. })),
+                "{questions:?}: {result:?}"
+            );
+            assert_eq!(trial.sent().await?.len(), questions.len(), "{questions:?}");
+        }
+
+        let mut script = radio(&[(ID, TH_D75), (FIRMWARE, AZIMUTH_FIRMWARE)]);
+        script.expect_eof(SERIAL);
+        let result = Trial::new(script).identify().await;
+        assert!(
+            matches!(result, Err(RadioLinkCheckError::ConnectionFailed { .. })),
+            "a connection that ends is an error of its own: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_model_is_named_and_asked_nothing_else() -> TestResult {
+        let trial = || Trial::new(radio(&[(ID, b"ID TM-D750\r")]));
+        let expected = RadioLinkCheckError::OtherModel {
+            model: "TM-D750".to_owned(),
+        };
+
+        let answer = trial();
+        assert_eq!(answer.run().await, Err(expected.clone()), "what answers");
+        assert_eq!(answer.sent().await?, [ID], "what was sent");
+        let gentle = trial();
+        assert_eq!(gentle.takes_commands().await, Err(expected.clone()));
+        assert_eq!(gentle.sent().await?, [ID], "what was sent");
+        let identity = trial();
+        assert_eq!(identity.identify().await, Err(expected));
+        assert_eq!(identity.sent().await?, [ID], "what was sent");
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

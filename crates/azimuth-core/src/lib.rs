@@ -17,11 +17,10 @@ pub use bluetooth_link::{
     BluetoothPairedDevice, discover_paired_bluetooth_devices,
 };
 pub use catalog::{
-    SettingCatalogError, SettingChange, SettingChangeValidation, SettingConversionError,
-    SettingMenu, SettingOption, SettingPlanValidation, SettingPresentation, SettingRecord,
-    SettingStorageTransform, SettingTextEncoding, SettingValue, SettingValueKind,
-    SettingWritePolicy, decode_setting_display_value, encode_setting_display_value,
-    setting_catalog, validate_setting_changes,
+    SettingCatalogError, SettingChange, SettingChangeValidation, SettingMenu, SettingOption,
+    SettingPlanValidation, SettingPresentation, SettingRecord, SettingStorageTransform,
+    SettingTextEncoding, SettingValue, SettingValueKind, SettingWritePolicy, setting_catalog,
+    validate_setting_changes,
 };
 pub use changes::{ChangeDecision, ChangeDetails, ChangeKind, ChangeResult, PendingChange};
 pub use dashboard::{DashboardBand, DashboardPosition, DashboardSession, DashboardSnapshot};
@@ -31,17 +30,18 @@ pub use editor::{
     MemoryField, MemoryForm, MemoryMove, MemoryOrder, MemoryPreview, MemorySelection,
     RepeaterDirectory, memory_choices,
 };
+pub use firmware::UnsupportedFirmware;
 pub use identifiers::{IdentifierError, ScreenLeaseId, SettingSnapshotId};
 pub use if_dsp::{
     IfDspConfiguration, IfDspError, IfDspFrame, IfDspMode, IfDspProcessor, IfDspSpectrum,
 };
-pub use link_check::{RadioAnswer, RadioLinkCheck, RadioLinkCheckError};
+pub use link_check::{RadioAnswer, RadioIdentity, RadioLinkCheck, RadioLinkCheckError};
 pub use terminal_mode::{
     AprsCurrentModeRecoveryError, AprsCurrentModeRecoveryResult, BluetoothRecoverySelector,
     DvGatewayCatDisableError, DvGatewayCatDisableResult, DvGatewayRecoveryError,
     DvGatewayRecoveryOperation, DvGatewayRecoveryOutcome, DvGatewayUsbRoutingError,
-    DvGatewayUsbRoutingOperation, DvGatewayUsbRoutingOutcome, DvGatewayUsbRoutingResult,
-    RecoveryOperationFailure, validate_bluetooth_recovery_helper,
+    DvGatewayUsbRoutingOperation, DvGatewayUsbRoutingOutcome, RecoveryOperationFailure,
+    validate_bluetooth_recovery_helper,
 };
 pub use transport::{ByteTransport, ByteTransportError, RadioConnection};
 pub use tuning::{VfoAction, VfoBand, VfoReport};
@@ -61,7 +61,11 @@ mod changes;
 #[forbid(unsafe_code)]
 mod dashboard;
 #[forbid(unsafe_code)]
+mod early_end;
+#[forbid(unsafe_code)]
 mod editor;
+#[forbid(unsafe_code)]
+mod firmware;
 #[forbid(unsafe_code)]
 mod identifiers;
 #[forbid(unsafe_code)]

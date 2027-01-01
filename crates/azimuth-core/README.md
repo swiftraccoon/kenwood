@@ -45,13 +45,22 @@ An `AutomationController` is a session with one radio, from `connect` to
 
 - `connect` reads model, firmware and serial number. It refuses every firmware
   but `1.03.AZM`.
-- A session does one call after the other; the next ones wait.
+- A session does one call after the other; the next ones wait. If the session
+  ends first, they throw `ControllerClosed`: nothing was sent for them.
 - APRS, IF capture and the dashboard keep the connection to themselves: other
   calls return an error until you stop them.
 - After these three, and after a change of settings, memories or frequency, the
   session checks the firmware again. If that fails, it has ended: connect again.
-- `close` finishes the calls before it, puts back what IF capture changed, and
-  reports errors. If you only drop the object, you learn of none.
+- `close` finishes the calls before it, ends APRS, puts back what IF capture
+  changed, and throws if something of that is left in the radio. A session that
+  ended by itself has done the same, and `close` tells how it ended. If you only
+  drop the object, you learn of nothing.
+- `close` does not wait for a whole read of settings or memories: it ends after
+  its page. A change is finished first; one of many memories takes minutes over
+  Bluetooth.
+- `endEarly` is for an app that has no more time. A change ends after its page
+  too, and the radio leaves programming mode within a second. The call throws
+  `EndedEarly` with the changed pages about five seconds later. Then `close`.
 
 ## Threads
 
@@ -87,10 +96,13 @@ case .nothing: explainConnection() // no TH-D75 answers
 
 - `run` also ends a packet mode (KISS) that another program left on.
   `takesCommands` only asks for the model: use it to wait for a radio that
-  restarts. `cancel` stops both.
+  restarts. `identify` tells which radio it is, whether its Bluetooth is on, and
+  whether Azimuth works with its firmware. `cancel` stops all three.
 - In DV Gateway mode (Menu 650) the radio takes commands on its other interface
   only. `disableDvGateway`, `DvGatewayRecoveryOperation` and
-  `DvGatewayUsbRoutingOperation` change the mode from there.
+  `DvGatewayUsbRoutingOperation` change the mode from there. Each needs the
+  serial number of the radio that it may change. The D-STAR modem tells none, so
+  let the user confirm the number that `identify` read on the other interface.
 
 ## Settings
 
@@ -106,7 +118,9 @@ let report = try await session.applySettingChanges(changes: [
 ])
 ```
 
-Nothing is written if the radio has other values than those that were read.
+Nothing is written if the radio has other values than those that were read. A
+change that was cut off can be undone: see [Recovery files](#recovery-files).
+
 `settingCatalog` lists all 400 settings with menu number, kind and choices,
 without a radio. Values are those in the radio's memory; for coordinates use
 `decodeSettingDisplayValue` and `encodeSettingDisplayValue`.
@@ -131,11 +145,15 @@ _ = try await session.vfo(action: .restore)
 `previewBatch` changes, moves, sorts and deletes many memories, and `repeaters`
 reads a `RepeaterBook` file.
 
-Before a change, the old state goes into a file in `recoveryDirectory`: one file
-for the memories and one for the frequency of each radio. Until it is gone, the
-next change of that kind is refused, also after a restart of the app. An undo
-removes it. `pendingChanges` lists these files, and `resolveChange` keeps or
-undoes the change of one.
+## Recovery files
+
+Before a change, the old state goes into a file in `recoveryDirectory`: one each
+for the memories, the settings and the frequency of a radio. Until it is gone,
+the next change of that kind is refused, also after a restart of the app.
+
+`pendingChanges` lists these files, and `resolveChange` keeps or undoes the
+change of one. An undo removes the file, and so does a change of settings that
+went well.
 
 ## Dashboard, APRS and IF capture
 
@@ -183,8 +201,8 @@ assert!(receive_only.source().is_none());
 
 ## Limits
 
-- Firmware `1.03.AZM` only. `DvGatewayRecoveryOperation` and
-  `DvGatewayUsbRoutingOperation` also accept `1.03`.
+- Firmware `1.03.AZM` only. No call changes a menu of a radio with another
+  firmware.
 - iPadOS 26 and macOS 26 or later. Bluetooth works on a Mac only, with one
   connection per process.
 - If the connection breaks during a write, a part of the change can remain. The

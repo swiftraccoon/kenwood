@@ -16,6 +16,7 @@ use kenwood_transport::Transport;
 use nmea_codec::FixKind;
 use tokio::sync::watch;
 
+use crate::automation::not_checked;
 use crate::{AutomationError, VfoBand};
 
 #[cfg(test)]
@@ -192,7 +193,7 @@ fn failure(error: impl std::fmt::Display) -> AutomationError {
 impl DashboardSession {
     pub(crate) fn claim(&self) -> Result<(), AutomationError> {
         if self.used.swap(true, Ordering::AcqRel) || *self.stopped.borrow() {
-            return Err(failure("Start a new dashboard session."));
+            return Err(failure("This dashboard was used before. Start it again."));
         }
         Ok(())
     }
@@ -218,14 +219,14 @@ impl DashboardSession {
         if temporary {
             let restore = radio.disable_auto_info_after_monitor().await;
             if let Err(error) = restore {
-                let detail = result
+                let before = result
                     .as_ref()
                     .err()
-                    .map_or_else(String::new, |e| format!("{e}. "));
-                return Err(AutomationError::AutomationRestoration {
-                    operation: "Live dashboard".to_owned(),
-                    detail: format!("{detail}Auto information may still be enabled. {error}"),
-                });
+                    .map_or_else(String::new, |e| format!("; before that: {e}"));
+                return Err(not_checked(
+                    "the dashboard",
+                    format!("it can still report its changes without being asked: {error}{before}"),
+                ));
             }
         }
         result.map_err(failure)

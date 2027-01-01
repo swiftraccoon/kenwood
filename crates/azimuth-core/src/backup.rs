@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use kenwood_thd75::memory::MemoryImage;
 use kenwood_thd75::memory::backup::ChannelQuery;
+use kenwood_thd75::memory::dstar::DstarRepeaterList;
 use kenwood_thd75::types::{CrossToneType, MemoryGroup, ShiftDirection, StoredChannel, ToneMode};
 
 /// A memory in a backup.
@@ -20,7 +21,8 @@ pub struct BackupChannel {
     /// Mode, such as `FM` or `DV`.
     pub mode: String,
     /// Where the memory transmits, such as `Simplex`, `-0.600000 MHz` or
-    /// `Split TX 146.520000 MHz`, with `reversed` behind it if reverse is on.
+    /// `Split TX 146.520000 MHz`. If reverse is on, the offset counts the other
+    /// way: `-0.600000 MHz reversed, TX 146.940000 MHz`.
     pub duplex: String,
     /// Tone or code, such as `CTCSS 88.5 Hz`, or `Tone off`.
     pub signaling: String,
@@ -83,9 +85,11 @@ fn signaling(channel: &StoredChannel) -> String {
     }
 }
 
+/// The repeater offset or the split of a memory. With reverse on, the offset
+/// counts the other way, so the transmit frequency follows.
 fn duplex(channel: &StoredChannel) -> String {
     let mhz = channel.transmit_offset_or_frequency.as_mhz();
-    let mut label = if channel.split {
+    let label = if channel.split {
         format!("Split TX {mhz:.6} MHz")
     } else {
         match channel.shift {
@@ -95,10 +99,13 @@ fn duplex(channel: &StoredChannel) -> String {
             direction => direction.to_string(),
         }
     };
-    if channel.reverse {
-        label.push_str(" reversed");
+    if !channel.reverse() || channel.split {
+        return label;
     }
-    label
+    channel.transmit_frequency().map_or_else(
+        |_none| format!("{label} reversed, no TX frequency"),
+        |frequency| format!("{label} reversed, TX {:.6} MHz", frequency.as_mhz()),
+    )
 }
 
 /// Read a backup: a memory image or a `.d75` file.
@@ -172,7 +179,10 @@ pub fn inspect_backup(name: String, bytes: Vec<u8>) -> Result<BackupReview, Back
             });
     Ok(BackupReview {
         channels,
-        repeater_count: image.dstar().repeater_count().ok(),
+        repeater_count: image
+            .dstar()
+            .repeater_count(DstarRepeaterList::Repeaters)
+            .ok(),
         position_source,
         beacon_mode: image
             .settings()
@@ -206,6 +216,26 @@ mod tests {
         channel.tone_code = ToneCode::TONE_1750HZ;
         channel.cross_tone = CrossToneType::ToneCtcss.into();
         assert_eq!(signaling(&channel), "TX 1750 Hz · RX 67.0 Hz");
+        Ok(())
+    }
+
+    #[test]
+    fn a_reversed_memory_shows_where_it_transmits() -> Result<(), Box<dyn std::error::Error>> {
+        let mut channel = StoredChannel::from_bytes(&[0; StoredChannel::BYTE_SIZE])?;
+        channel.receive_frequency = Frequency::new(146_940_000);
+        channel.transmit_offset_or_frequency = Frequency::new(600_000);
+        for (shift, plain, reversed) in [
+            (ShiftDirection::Minus, "-0.600000 MHz", "146.940000 MHz"),
+            (ShiftDirection::Plus, "+0.600000 MHz", "146.940000 MHz"),
+            (ShiftDirection::Simplex, "Simplex", "146.940000 MHz"),
+        ] {
+            channel.shift = shift;
+            assert_eq!(duplex(&channel), plain);
+            channel.set_reverse(true)?;
+            let expected = format!("{plain} reversed, TX {reversed}");
+            assert_eq!(duplex(&channel), expected);
+            channel.set_reverse(false)?;
+        }
         Ok(())
     }
 

@@ -15,6 +15,7 @@ use kenwood_thd75::recovery::{RecoveryError, RecoveryJournal};
 use kenwood_thd75::types::{MemoryGroup, RegularChannel, SerialNumber};
 use kenwood_transport::Transport;
 
+use crate::early_end::TransferError;
 use crate::{AutomationError, PendingChange};
 
 mod batch;
@@ -71,6 +72,9 @@ fn invalid(error: impl std::fmt::Display) -> AutomationError {
 }
 
 fn programming_error(error: &ChannelProgramError) -> AutomationError {
+    if let Some(ended) = error.ended_early() {
+        return ended;
+    }
     if let ChannelProgramError::Exchange(failure) = error {
         let count = failure.exchange().possibly_written_pages().len();
         if count != 0 {
@@ -249,6 +253,10 @@ impl MemoryRequest {
         Ok(Self { serial, preview })
     }
 
+    pub(crate) const fn only_reads(&self) -> bool {
+        self.preview.is_none()
+    }
+
     pub(crate) async fn execute<T: Transport>(
         self,
         radio: &mut Radio<T>,
@@ -298,7 +306,7 @@ impl MemoryRequest {
             image
                 .refresh_channel_and_group_pages(radio, &slots, &groups)
                 .await
-                .map_err(invalid)?;
+                .map_err(|error| error.ended_early().unwrap_or_else(|| invalid(error)))?;
             (Arc::new(image), None)
         };
         Ok(Arc::new(MemoryBook {

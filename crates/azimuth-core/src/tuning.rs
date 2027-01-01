@@ -9,6 +9,7 @@ use kenwood_transport::Transport;
 use std::sync::Arc;
 
 use crate::automation::AutomationError;
+use crate::early_end::TransferError;
 
 /// A band of the radio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -209,7 +210,10 @@ impl VfoState {
                         "Review the saved tuning operation before restoring.",
                     ));
                 }
-                let _verified = ticket.restore(radio).await.map_err(vfo_error)?;
+                let _verified = ticket.restore(radio).await.map_err(|error| match error {
+                    AutomationError::EndedEarly { .. } => error,
+                    _ => vfo_error(error),
+                })?;
                 let restored = saved.original().receive_frequency;
                 let restored_band = saved.band();
                 self.receipt = None;
@@ -245,8 +249,9 @@ impl VfoState {
         journal: &RecoveryJournal,
     ) -> Result<(), AutomationError> {
         if receipt.original().receive_frequency != receipt.target() {
-            let ticket = PendingChange::inspect(journal)?
-                .ok_or_else(|| vfo_error("No recovery file for the verified tune."))?;
+            let ticket = PendingChange::inspect(journal)?.ok_or_else(|| {
+                vfo_error("The band was tuned, but its recovery file is missing.")
+            })?;
             self.receipt = Some((receipt, ticket));
         }
         Ok(())
@@ -254,16 +259,27 @@ impl VfoState {
 }
 
 fn tuning_error(error: &RecoveryError) -> AutomationError {
-    vfo_error(format_args!("{error}. Read the VFO before another change."))
+    error
+        .ended_early()
+        .unwrap_or_else(|| vfo_error(format_args!("{error}. Read the VFO before another change.")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kenwood_transport::{MockTransport, TransportError};
+    use crate::script::{EndsAt, Script};
+    use kenwood_thd75::WritableMcpPage;
+    use kenwood_thd75::protocol::programming::{self, ACK, PAGE_SIZE};
+    use kenwood_thd75::radio::programming::McpStop;
+    use kenwood_transport::MockTransport;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The command that tunes Band B to 223.040 MHz.
+    const TUNE_223: &[u8] = b"FQ 1,0223040000\r";
 
     #[test]
-    fn only_a_plain_number_is_a_frequency() -> Result<(), Box<dyn std::error::Error>> {
+    fn only_a_plain_number_is_a_frequency() -> TestResult {
         let request = |mhz: &str| {
             VfoRequest::try_from(VfoAction::Tune {
                 band: VfoBand::B,
@@ -298,13 +314,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reading_and_a_restore_without_a_change_write_nothing()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn reading_and_a_restore_without_a_change_write_nothing() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect(b"BC\r", b"BC 1\r");
         mock.expect(b"FQ 1\r", b"FQ 1,0145240000\r");
         mock.expect(b"BL\r", b"BL 4\r");
-        let mut radio = Radio::new(Usb(mock));
+        let mut radio = Radio::new(Script(&mut mock));
         let mut state = VfoState::default();
         let journal = crate::changes::test_journal();
         let report = state
@@ -327,31 +342,18 @@ mod tests {
         );
         assert_eq!(radio.link_health().exchanges, 3);
         radio.disconnect().await?;
+        mock.assert_complete();
         Ok(())
     }
 
-    struct Usb(MockTransport);
-
-    impl Transport for Usb {
-        fn uses_usb_serial(&self) -> bool {
-            true
-        }
-
-        async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-            self.0.write(bytes).await
-        }
-
-        async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
-            self.0.read(buffer).await
-        }
-
-        async fn close(&mut self) -> Result<(), TransportError> {
-            self.0.assert_complete();
-            self.0.close().await
-        }
-    }
-
+    /// Expect the questions about all settings of Band B: at 223 MHz it is in DV
+    /// with 20 kHz steps, else in FM with 5 kHz steps.
     fn expect_snapshot(mock: &mut MockTransport, hz: u32) {
+        let (mode, step, shift) = if hz < 223_000_000 {
+            (0, 0, 2)
+        } else {
+            (1, 7, 0)
+        };
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"FV\r", b"FV 1.03.AZM\r");
         mock.expect(b"AE\r", b"AE SYN00001,K01\r");
@@ -363,31 +365,140 @@ mod tests {
         mock.expect(b"BC\r", b"BC 1\r");
         mock.expect(b"VM 0\r", b"VM 0,3\r");
         mock.expect(b"VM 1\r", b"VM 1,0\r");
-        mock.expect(b"MD 1\r", b"MD 1,0\r");
-        mock.expect(b"SF 1\r", b"SF 1,0\r");
+        mock.expect(b"MD 1\r", format!("MD 1,{mode}\r").into_bytes());
+        mock.expect(b"SF 1\r", format!("SF 1,{step}\r").into_bytes());
         mock.expect(b"FT\r", b"FT 0\r");
         mock.expect(b"FQ 1\r", format!("FQ 1,{hz:010}\r").into_bytes());
-        mock.expect(
-            b"FO 1\r",
-            format!("FO 1,{hz:010},0003000000,0,0,0,0,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00\r")
-                .into_bytes(),
+        let channel = format!(
+            "FO 1,{hz:010},0003000000,{step},{step},{mode},0,0,0,0,0,0,0,{shift},08,08,000,0,CQCQCQ,0,00\r"
         );
+        mock.expect(b"FO 1\r", channel.into_bytes());
+    }
+
+    /// Expect what comes before each use of page 7, which has the saved mode.
+    fn expect_questions_223(mock: &mut MockTransport, hz: u32) {
+        expect_snapshot(mock, hz);
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03.AZM\r");
+        mock.expect(b"BL\r", b"BL 3\r");
+    }
+
+    /// Expect programming mode with page 7. It has FM, or it has DV and gets FM.
+    fn expect_mode_page(mock: &mut MockTransport, gets_fm: bool) -> TestResult {
+        let page = WritableMcpPage::new(7)?;
+        let with_mode = |mode| {
+            let mut bytes = [0; PAGE_SIZE];
+            bytes[0x38..=0x39].copy_from_slice(&[7, mode]);
+            programming::build_write_command(page, &bytes)
+        };
+        let read = |mock: &mut MockTransport, mode| {
+            mock.expect(
+                &programming::build_read_command(page.page()),
+                with_mode(mode),
+            );
+            mock.expect(&[ACK], &[ACK]);
+        };
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        if gets_fm {
+            read(mock, 1);
+            mock.expect(with_mode(0), &[ACK]);
+        }
+        read(mock, 0);
+        mock.expect(&[programming::EXIT], &[ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+        Ok(())
+    }
+
+    /// Expect a change from 223.020 to 223.040 MHz until the saved mode, which is
+    /// FM, has to be written again.
+    fn expect_tune_223(mock: &mut MockTransport) -> TestResult {
+        expect_questions_223(mock, 223_020_000);
+        expect_mode_page(mock, false)?;
+        expect_snapshot(mock, 223_020_000);
+        mock.expect(b"MD 1,1\r", b"MD 1,1\r");
+        expect_snapshot(mock, 223_020_000);
+        mock.expect(TUNE_223, TUNE_223);
+        expect_snapshot(mock, 223_040_000);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tune_at_223_mhz_that_ends_early_tells_whether_it_changed_the_mode() -> TestResult {
+        for (command, changed_pages) in [(&b"BL\r"[..], vec![]), (TUNE_223, vec![7])] {
+            let is_changed = !changed_pages.is_empty();
+            let mut mock = MockTransport::new();
+            if is_changed {
+                expect_tune_223(&mut mock)?;
+            } else {
+                expect_questions_223(&mut mock, 223_020_000);
+            }
+            let journal = crate::changes::test_journal();
+
+            let result = VfoState::default()
+                .execute(
+                    VfoRequest::TuneUsb223(Frequency::new(223_040_000)),
+                    &mut EndsAt::radio(Script(&mut mock), command),
+                    &journal,
+                )
+                .await;
+
+            assert_eq!(
+                result.err(),
+                Some(AutomationError::EndedEarly { changed_pages })
+            );
+            let saved = PendingChange::inspect(&journal)?;
+            assert_eq!(saved.is_some(), is_changed, "it can be restored");
+            mock.assert_complete();
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restoration_at_223_mhz_that_ends_early_can_be_repeated() -> TestResult {
+        let mut mock = MockTransport::new();
+        expect_tune_223(&mut mock)?;
+        expect_mode_page(&mut mock, true)?;
+        expect_snapshot(&mut mock, 223_040_000);
+        expect_questions_223(&mut mock, 223_040_000);
+        let mut radio = Radio::new(Script(&mut mock));
+        let mut state = VfoState::default();
+        let journal = crate::changes::test_journal();
+        let tune = VfoRequest::TuneUsb223(Frequency::new(223_040_000));
+        let _tuned = state.execute(tune, &mut radio, &journal).await?;
+        let no_time = McpStop::default();
+        no_time.request();
+        radio.set_mcp_stop(no_time);
+
+        let result = state
+            .execute(VfoRequest::RestoreUsb223, &mut radio, &journal)
+            .await;
+
+        let nothing_changed = AutomationError::EndedEarly {
+            changed_pages: Vec::new(),
+        };
+        assert_eq!(result.err(), Some(nothing_changed));
+        assert!(PendingChange::inspect(&journal)?.is_some());
+        radio.disconnect().await?;
+        mock.assert_complete();
+        Ok(())
     }
 
     #[tokio::test]
-    async fn after_a_restart_a_restore_by_hand_is_noticed() -> Result<(), Box<dyn std::error::Error>>
-    {
+    async fn after_a_restart_a_restore_by_hand_is_noticed() -> TestResult {
         let mut mock = MockTransport::new();
         expect_snapshot(&mut mock, 145_240_000);
         mock.expect(b"FQ 1,0145245000\r", b"FQ 1,0145245000\r");
         expect_snapshot(&mut mock, 145_245_000);
-        let mut radio = Radio::new(Usb(mock));
+        let mut radio = Radio::new(Script(&mut mock));
         let journal = crate::changes::test_journal();
         let tune = VfoRequest::Tune(Band::B, Frequency::new(145_245_000));
         let _tuned = VfoState::default()
             .execute(tune, &mut radio, &journal)
             .await?;
         radio.disconnect().await?;
+        mock.assert_complete();
         let saved = RecoveryJournal::new(journal.path());
         let review = PendingChange::inspect(&saved)?.ok_or("missing journal")?;
         let details = review.details();
@@ -396,7 +507,7 @@ mod tests {
         assert_eq!(details.target_hz, Some(145_245_000));
         let mut after_restart = MockTransport::new();
         expect_snapshot(&mut after_restart, 145_240_000);
-        let mut reopened = Radio::new(Usb(after_restart));
+        let mut reopened = Radio::new(Script(&mut after_restart));
         assert_eq!(
             review.restore(&mut reopened).await?,
             crate::ChangeResult::Unchanged
@@ -404,12 +515,12 @@ mod tests {
         assert!(review.restore(&mut reopened).await.is_err());
         assert!(review.discard().is_err());
         reopened.disconnect().await?;
+        after_restart.assert_complete();
         Ok(())
     }
 
     #[tokio::test]
-    async fn one_change_blocks_the_next_until_it_is_restored()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn one_change_blocks_the_next_until_it_is_restored() -> TestResult {
         let mut mock = MockTransport::new();
         expect_snapshot(&mut mock, 145_240_000);
         mock.expect(b"FQ 1,0145245000\r", b"FQ 1,0145245000\r");
@@ -419,7 +530,7 @@ mod tests {
         mock.expect(b"FQ 1,0145240000\r", b"FQ 1,0145240000\r");
         expect_snapshot(&mut mock, 145_240_000);
 
-        let mut radio = Radio::new(Usb(mock));
+        let mut radio = Radio::new(Script(&mut mock));
         let mut state = VfoState::default();
         let journal = crate::changes::test_journal();
         let tune = || VfoRequest::Tune(Band::B, Frequency::new(145_245_000));
@@ -443,6 +554,7 @@ mod tests {
         assert_eq!(restored.restore_hz, None);
         assert_eq!(restored.restore_band, None);
         radio.disconnect().await?;
+        mock.assert_complete();
         Ok(())
     }
 }

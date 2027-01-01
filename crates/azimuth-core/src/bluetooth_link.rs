@@ -24,8 +24,8 @@ use crate::terminal_mode::canonicalize_bluetooth_address;
 use crate::terminal_mode::is_exact_bluetooth_address;
 #[cfg(target_os = "macos")]
 use crate::terminal_mode::{
-    RecoveryCancellation, bundled_bluetooth_helper_executable, enumerate_paired_bluetooth_devices,
-    open_selected_bluetooth_transport, transport_error_detail,
+    DvGatewayRecoveryError, RecoveryCancellation, bundled_bluetooth_helper_executable,
+    enumerate_paired_bluetooth_devices, open_selected_bluetooth_transport, transport_error_detail,
 };
 
 /// Most bytes of one read or write.
@@ -96,11 +96,9 @@ pub enum BluetoothLinkError {
     },
     /// The helper is missing or failed, no paired device has the serial number, or
     /// the device could not be opened, read or written.
-    #[error("Bluetooth {operation} failed: {detail}")]
+    #[error("Bluetooth failed: {detail}")]
     BluetoothUnavailable {
-        /// What was tried, in words.
-        operation: String,
-        /// What went wrong.
+        /// What failed, and why.
         detail: String,
     },
     /// The device did not tell the serial number of a TH-D75.
@@ -395,8 +393,10 @@ impl BluetoothByteTransport {
             let transport = slot.as_mut().ok_or(BluetoothLinkError::NotOpen)?;
             let result = transport.write(&bytes).await.map_err(|error| {
                 BluetoothLinkError::BluetoothUnavailable {
-                    operation: "write".to_owned(),
-                    detail: transport_error_detail(&error),
+                    detail: format!(
+                        "could not send to the radio: {}",
+                        transport_error_detail(&error)
+                    ),
                 }
             });
             drop(slot);
@@ -455,8 +455,10 @@ impl BluetoothByteTransport {
                 }
                 result = transport.read(&mut bytes) => {
                     result.map_err(|error| BluetoothLinkError::BluetoothUnavailable {
-                        operation: "read".to_owned(),
-                        detail: transport_error_detail(&error),
+                        detail: format!(
+                            "could not read from the radio: {}",
+                            transport_error_detail(&error)
+                        ),
                     })
                 }
             }?;
@@ -497,8 +499,10 @@ impl BluetoothByteTransport {
                     .close()
                     .await
                     .map_err(|error| BluetoothLinkError::BluetoothUnavailable {
-                        operation: "close".to_owned(),
-                        detail: transport_error_detail(&error),
+                        detail: format!(
+                            "could not close the connection: {}",
+                            transport_error_detail(&error)
+                        ),
                     })
             } else {
                 Ok(())
@@ -782,18 +786,10 @@ pub async fn discover_paired_bluetooth_devices()
 -> Result<BluetoothDeviceDiscovery, BluetoothLinkError> {
     #[cfg(target_os = "macos")]
     {
-        let helper = bundled_bluetooth_helper_executable().map_err(|error| {
-            BluetoothLinkError::BluetoothUnavailable {
-                operation: "helper".to_owned(),
-                detail: error.to_string(),
-            }
-        })?;
+        let helper = bundled_bluetooth_helper_executable().map_err(map_recovery_open_error)?;
         let native = enumerate_paired_bluetooth_devices(helper)
             .await
-            .map_err(|error| BluetoothLinkError::BluetoothUnavailable {
-                operation: "device list".to_owned(),
-                detail: error.to_string(),
-            })?;
+            .map_err(map_recovery_open_error)?;
         bluetooth_device_discovery_from_native(&native)
     }
 
@@ -830,8 +826,7 @@ fn bluetooth_device_discovery_from_native(
         .any(|pair| matches!(pair, [left, right] if left == right))
     {
         return Err(BluetoothLinkError::BluetoothUnavailable {
-            operation: "device list".to_owned(),
-            detail: "macOS gave one address to two devices".to_owned(),
+            detail: "two paired devices have the same address".to_owned(),
         });
     }
     Ok(BluetoothDeviceDiscovery { devices })
@@ -868,12 +863,7 @@ async fn open_native_transport(
     cached_expected_serial_address: Option<&str>,
     cancellation: &RecoveryCancellation,
 ) -> Result<OpenedNativeBluetoothTransport, BluetoothLinkError> {
-    let helper = bundled_bluetooth_helper_executable().map_err(|error| {
-        BluetoothLinkError::BluetoothUnavailable {
-            operation: "helper".to_owned(),
-            detail: error.to_string(),
-        }
-    })?;
+    let helper = bundled_bluetooth_helper_executable().map_err(map_recovery_open_error)?;
     match target {
         ValidatedBluetoothLinkTarget::ExactAddress(address)
         | ValidatedBluetoothLinkTarget::ExactAddressExpectedUsbSerial { address, .. } => {
@@ -922,8 +912,7 @@ async fn open_exact_address_transport(
     })
     .await
     .map_err(|error| BluetoothLinkError::BluetoothUnavailable {
-        operation: "helper".to_owned(),
-        detail: error.to_string(),
+        detail: format!("the task that opens the connection failed: {error}"),
     })?
     .map_err(map_open_transport_error)
 }
@@ -933,22 +922,19 @@ fn map_open_transport_error(error: TransportError) -> BluetoothLinkError {
     match error {
         TransportError::BluetoothOpenInterrupted => BluetoothLinkError::OpenInterrupted,
         other => BluetoothLinkError::BluetoothUnavailable {
-            operation: "open".to_owned(),
             detail: transport_error_detail(&other),
         },
     }
 }
 
 #[cfg(target_os = "macos")]
-fn map_recovery_open_error(
-    error: crate::terminal_mode::DvGatewayRecoveryError,
-) -> BluetoothLinkError {
+fn map_recovery_open_error(error: DvGatewayRecoveryError) -> BluetoothLinkError {
     match error {
-        crate::terminal_mode::DvGatewayRecoveryError::Cancelled => {
-            BluetoothLinkError::OpenInterrupted
+        DvGatewayRecoveryError::Cancelled => BluetoothLinkError::OpenInterrupted,
+        DvGatewayRecoveryError::BluetoothUnavailable { detail } => {
+            BluetoothLinkError::BluetoothUnavailable { detail }
         }
         other => BluetoothLinkError::BluetoothUnavailable {
-            operation: "search by serial number".to_owned(),
             detail: other.to_string(),
         },
     }
@@ -984,7 +970,7 @@ async fn recover_and_qualify_serial<T: Transport>(
     let mut radio = Radio::connect_with_tnc_exit(transport)
         .await
         .map_err(|error| BluetoothLinkError::CatIdentityUnavailable {
-            detail: format!("could not end the packet mode of the radio: {error}"),
+            detail: error.to_string(),
         })?;
     let actual = match radio.get_serial_information().await {
         Ok(information) => information.into_parts().0,
@@ -1005,7 +991,7 @@ async fn recover_and_qualify_serial<T: Transport>(
     let transport = match radio.into_raw_protocol_session() {
         Ok(transport) => transport,
         Err(failure) => {
-            let (radio, error) = *failure;
+            let (radio, error) = failure.into_parts();
             drop(radio.disconnect().await);
             return Err(BluetoothLinkError::CatIdentityUnavailable {
                 detail: format!("the answer of the radio did not end cleanly: {error}"),
@@ -1073,6 +1059,35 @@ mod tests {
             Err(BluetoothLinkError::InvalidAddress { .. })
         ));
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_search_tells_its_reason_once() {
+        for (error, expected) in [
+            (
+                DvGatewayRecoveryError::Cancelled,
+                BluetoothLinkError::OpenInterrupted,
+            ),
+            (
+                DvGatewayRecoveryError::BluetoothUnavailable {
+                    detail: "no device is paired".to_owned(),
+                },
+                BluetoothLinkError::BluetoothUnavailable {
+                    detail: "no device is paired".to_owned(),
+                },
+            ),
+            (
+                DvGatewayRecoveryError::BluetoothIdentityUnavailable {
+                    detail: "no paired device answered".to_owned(),
+                },
+                BluetoothLinkError::BluetoothUnavailable {
+                    detail: "could not find the radio: no paired device answered".to_owned(),
+                },
+            ),
+        ] {
+            assert_eq!(map_recovery_open_error(error), expected, "the reason");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1162,6 +1177,28 @@ mod tests {
         )
         .await
         .map_err(|_elapsed| "read interrupt notification was lost")?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_interruption_wakes_a_read_that_waits() -> TestResult {
+        let link = BluetoothByteTransport::new(BluetoothLinkTarget::ExactAddress {
+            address: "00-1A-7D-DA-71-13".to_owned(),
+        })?;
+        let generation = link.read_interrupt_generation.load(Ordering::Acquire);
+        let waiting = link.wait_for_read_interrupt(generation);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            () = &mut waiting => return Err("the read did not wait".into()),
+            () = std::future::ready(()) => {}
+        }
+
+        link.cancel_pending_read();
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .map_err(|_elapsed| "the read still waits")?;
         Ok(())
     }
 

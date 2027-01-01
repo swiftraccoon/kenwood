@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ax25_codec::Ax25Packet;
@@ -18,15 +19,17 @@ use kenwood_thd75::radio::automation::{
 use kenwood_thd75::radio::kiss::KissSession;
 use kenwood_thd75::radio::menu::MenuFieldSnapshot;
 use kenwood_thd75::radio::programming::{
-    McpPage, McpPageExchange, McpPageExchangeError, McpPageExchangeOperationError, WritableMcpPage,
+    McpPage, McpPageExchange, McpPageExchangeError, McpPageExchangeOperationError, McpStop,
+    WritableMcpPage,
 };
+use kenwood_thd75::recovery::RecoveryError;
 use kenwood_thd75::screen::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use kenwood_thd75::types::{
     FirmwareIdentity, SerialNumber, TncDataBand as RadioTncDataBand, TncMode, TncState,
 };
 use kenwood_transport::Transport as RadioTransport;
 use kiss_link::PacketPort;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::aprs::{
     AprsActivityRecord, AprsActivityStore, AprsConfiguration, AprsKissInterface,
@@ -35,7 +38,9 @@ use crate::aprs::{
 use crate::catalog::{SettingChange, SettingValue, build_patch_plan, validate_changes};
 use crate::changes::{self, ChangeDecision, ChangeFiles, ChangeKind, ChangeResult, PendingChange};
 use crate::dashboard::DashboardSession;
+use crate::early_end::{EarlyEnd, TransferError};
 use crate::editor::{MemoryBook, MemoryPreview, MemoryRequest};
+use crate::firmware::{UnsupportedFirmware, read_identity, require_firmware};
 use crate::identifiers::{ScreenLeaseId, SettingSnapshotId};
 use crate::if_dsp_radio::{
     EngageIfDspError, IF_CENTER_HZ, SavedIfDspRadioState, engage_if_dsp_session,
@@ -421,7 +426,8 @@ pub enum SettingApplyPhase {
     Preflight,
     /// Comparing, writing or reading back pages, or ending the programming mode.
     Exchange,
-    /// Everything was written and read back. Reading the values again failed.
+    /// Everything was written and read back. Reading the values again failed, or
+    /// [`AutomationController::close`] prevented it.
     LiveRefresh,
     /// The values were read again, but could not be decoded.
     LiveDecode,
@@ -459,27 +465,49 @@ pub enum AutomationError {
         /// What went wrong.
         detail: String,
     },
-    /// [`AutomationController::connect`] failed: no answer, another model or
-    /// firmware, or a failed check of the automation.
+    /// [`AutomationController::connect`] failed: no answer, another model, or a
+    /// failed check of the automation.
     #[error("could not start a session with the radio: {detail}")]
     AutomationQualification {
         /// Which check failed.
         detail: String,
     },
+    /// [`AutomationController::connect`] failed: Azimuth does not work with the
+    /// firmware of the radio.
+    #[error(transparent)]
+    UnsupportedFirmware {
+        /// The firmware.
+        firmware: UnsupportedFirmware,
+    },
     /// The radio could not be put back or checked after the call. The session has
-    /// ended. `detail` also says how the call itself went.
-    #[error("{operation} ended, but the radio could not be checked afterwards: {detail}")]
+    /// ended.
+    #[error(
+        "after {operation}, the radio could not be checked: {detail}{}",
+        .completed.then_some("; the call itself succeeded").unwrap_or_default()
+    )]
     AutomationRestoration {
-        /// Name of the call.
+        /// What the call did, in words that fit after "after".
         operation: String,
-        /// What went wrong.
+        /// Whether the call itself succeeded. What it wrote is in the radio.
+        completed: bool,
+        /// What went wrong, then the error of the call itself.
         detail: String,
     },
-    /// The session has ended. Connect again.
+    /// The session has ended before this call began. Nothing was sent for it.
+    /// Connect again.
     #[error("the session has ended; connect again")]
     ControllerClosed,
-    /// The session ended before it answered the call, or this library made a
-    /// mistake.
+    /// [`AutomationController::end_early`] ended the call, or
+    /// [`AutomationController::close`] did it because the call only read. The radio
+    /// has left programming mode.
+    #[error("the app ended the transfer early, after {} page writes", .changed_pages.len())]
+    EndedEarly {
+        /// Numbers of the memory pages that were changed, in the order of the
+        /// writes. None is half written.
+        changed_pages: Vec<u16>,
+    },
+    /// This library made a mistake. What became of the call is not known. Close the
+    /// session and connect again.
     #[error("internal error: {detail}")]
     Internal {
         /// What went wrong.
@@ -569,7 +597,7 @@ pub enum AutomationError {
         /// What went wrong first.
         detail: String,
     },
-    /// KISS, IF-DSP or the connection could not be ended.
+    /// The session has ended, but the connection was not closed.
     #[error("radio shutdown failed: {detail}")]
     Shutdown {
         /// What went wrong.
@@ -601,9 +629,25 @@ pub enum AutomationError {
         /// Which field is wrong.
         detail: String,
     },
-    /// KISS could not be started or ended, or a packet is wrong or was not sent.
+    /// KISS could not be started or ended, or a packet is wrong. No packet was
+    /// sent.
     #[error("APRS operation failed: {detail}")]
     AprsOperation {
+        /// What went wrong.
+        detail: String,
+    },
+    /// The connection failed while a packet was written. The radio can have got
+    /// all of it, and then it transmits it. The session has ended.
+    #[error("the radio can have transmitted the packet: {detail}")]
+    AprsTransmissionUncertain {
+        /// What went wrong.
+        detail: String,
+    },
+    /// The session has ended, but the radio can still be in KISS mode, where it
+    /// takes no commands. On a new connection
+    /// [`RadioLinkCheck::run`](crate::RadioLinkCheck::run) ends the mode.
+    #[error("KISS mode could not be ended: {detail}")]
+    AprsRestoration {
         /// What went wrong.
         detail: String,
     },
@@ -629,7 +673,9 @@ pub enum AutomationError {
         detail: String,
     },
     /// Settings of the radio could not be put back. Call
-    /// [`AutomationController::restore_if_dsp`] again.
+    /// [`AutomationController::restore_if_dsp`] again. From
+    /// [`AutomationController::close`] it is final: only a person can put them
+    /// back.
     #[error("the radio does not have all its settings again after IF-DSP: {detail}")]
     IfDspRestoration {
         /// Which settings are still changed.
@@ -656,7 +702,11 @@ pub enum AutomationError {
 #[derive(uniffi::Object)]
 pub struct AutomationController {
     files: ChangeFiles,
+    /// The session ends when this is dropped.
     commands: mpsc::Sender<ControllerCommand>,
+    /// How the session ended. `None` while it goes on.
+    ended: watch::Receiver<Option<Result<(), AutomationError>>>,
+    early_end: EarlyEnd,
     abi: AutomationAbiRecord,
     aprs: Arc<Mutex<AprsActivityStore>>,
     dv_gateway_disable_cancellation: Arc<RecoveryCancellation>,
@@ -671,15 +721,6 @@ impl std::fmt::Debug for AutomationController {
             .field("abi", &self.abi)
             .field("aprs", &aprs_status)
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for AutomationController {
-    fn drop(&mut self) {
-        drop(
-            self.commands
-                .try_send(ControllerCommand::Shutdown { reply: None }),
-        );
     }
 }
 
@@ -735,7 +776,7 @@ impl AutomationController {
             })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// End KISS mode. The other calls can be used again when this one has returned.
@@ -750,7 +791,7 @@ impl AutomationController {
             .send(ControllerCommand::StopAprs { reply })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Transmit an APRS message once. Ask the user before this call.
@@ -762,10 +803,11 @@ impl AutomationController {
     ///
     /// # Errors
     ///
-    /// Returns [`AutomationError::AprsModeInactive`] if APRS does not run, and
-    /// [`AutomationError::AprsOperation`] if the session has no callsign, an
-    /// argument is wrong or the write failed. After a failed write the packet can
-    /// still have been sent.
+    /// - Nothing was sent: [`AutomationError::AprsModeInactive`] if APRS does not
+    ///   run, and [`AutomationError::AprsOperation`] if the session has no callsign
+    ///   or an argument is wrong.
+    /// - [`AutomationError::AprsTransmissionUncertain`] if the write failed. The
+    ///   radio can have transmitted the packet.
     pub async fn send_aprs_message(
         self: Arc<Self>,
         addressee: String,
@@ -782,7 +824,7 @@ impl AutomationController {
             })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Transmit a position once. Ask the user before this call: the position
@@ -811,7 +853,7 @@ impl AutomationController {
             })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Let Band B send its intermediate frequency (IF) over USB audio.
@@ -835,7 +877,7 @@ impl AutomationController {
             .send(ControllerCommand::PrepareIfDsp { reply })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Cancel [`Self::disable_dv_gateway`] unless the radio is in programming mode
@@ -869,7 +911,7 @@ impl AutomationController {
         let retained =
             SerialNumber::try_from(self.abi.radio_serial_number.clone()).map_err(|error| {
                 DvGatewayCatDisableError::ControllerUnavailable {
-                    detail: format!("the serial number of the session is not valid: {error}"),
+                    detail: format!("the serial number of the radio is not valid: {error}"),
                 }
             })?;
         if expected != retained {
@@ -888,12 +930,12 @@ impl AutomationController {
             })
             .await
             .map_err(|_| DvGatewayCatDisableError::ControllerUnavailable {
-                detail: "the session has ended".to_owned(),
+                detail: "the connection to the radio has ended".to_owned(),
             })?;
         response
             .await
             .map_err(|_| DvGatewayCatDisableError::ControllerUnavailable {
-                detail: "the session ended during the call; look at Menu 650".to_owned(),
+                detail: "the connection to the radio ended meanwhile; look at Menu 650".to_owned(),
             })?
     }
 
@@ -933,7 +975,7 @@ impl AutomationController {
         let retained =
             SerialNumber::try_from(self.abi.radio_serial_number.clone()).map_err(|error| {
                 AprsCurrentModeRecoveryError::ControllerUnavailable {
-                    detail: format!("the serial number of the session is not valid: {error}"),
+                    detail: format!("the serial number of the radio is not valid: {error}"),
                 }
             })?;
         if expected != retained {
@@ -953,12 +995,12 @@ impl AutomationController {
             })
             .await
             .map_err(|_| AprsCurrentModeRecoveryError::ControllerUnavailable {
-                detail: "the session has ended".to_owned(),
+                detail: "the connection to the radio has ended".to_owned(),
             })?;
         response
             .await
             .map_err(|_| AprsCurrentModeRecoveryError::ControllerUnavailable {
-                detail: "the session ended during the call; look at Menu 650".to_owned(),
+                detail: "the connection to the radio ended meanwhile; look at Menu 650".to_owned(),
             })?
     }
 
@@ -966,15 +1008,14 @@ impl AutomationController {
     ///
     /// # Errors
     ///
-    /// Returns [`AutomationError::ControllerClosed`] or
-    /// [`AutomationError::Internal`] if the session has ended.
+    /// Returns [`AutomationError::ControllerClosed`] if the session has ended.
     pub async fn if_dsp_status(self: Arc<Self>) -> Result<IfDspRadioStatus, AutomationError> {
         let (reply, response) = oneshot::channel();
         self.commands
             .send(ControllerCommand::IfDspStatus { reply })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)
+        self.answer(response).await
     }
 
     /// Tune Band B, which sends its IF, to `frequency_hz`.
@@ -1003,7 +1044,7 @@ impl AutomationController {
             })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// End IF-DSP, put the radio's settings back and read each of them.
@@ -1019,7 +1060,7 @@ impl AutomationController {
             .send(ControllerCommand::RestoreIfDsp { reply })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Take a picture of the screen.
@@ -1037,7 +1078,7 @@ impl AutomationController {
             .send(ControllerCommand::Capture { reply })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Press and release a key if the screen is still that of picture `lease_id`.
@@ -1068,7 +1109,7 @@ impl AutomationController {
             })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Follow the state of both bands until [`DashboardSession::stop`].
@@ -1093,15 +1134,16 @@ impl AutomationController {
             .send(ControllerCommand::Dashboard { session, reply })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
-    /// Return the changes of memories and of the frequency that still have a
-    /// recovery file.
+    /// Return the changes that still have a recovery file.
     ///
-    /// The file of a change stays until [`Self::resolve_change`] or an undo removes
-    /// it, also after a change that went well and in later sessions. The radio is
-    /// not asked.
+    /// The file of a change of memories or of the frequency stays until
+    /// [`Self::resolve_change`] or an undo removes it, also after a change that
+    /// went well. That of a change of settings stays only if the change was
+    /// interrupted or failed. All files stay in later sessions. The radio is not
+    /// asked.
     ///
     /// # Errors
     ///
@@ -1136,7 +1178,7 @@ impl AutomationController {
             })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Read all memories, or write a change of them.
@@ -1166,7 +1208,7 @@ impl AutomationController {
             .send(ControllerCommand::Memory { request, reply })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Read, change or restore the frequency of the selected band.
@@ -1188,7 +1230,7 @@ impl AutomationController {
             .send(ControllerCommand::Vfo { request, reply })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Read settings in one programming session.
@@ -1210,7 +1252,7 @@ impl AutomationController {
             .send(ControllerCommand::ReadSettings { setting_ids, reply })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// Write settings, and read them back twice.
@@ -1222,7 +1264,12 @@ impl AutomationController {
     ///    compared with that set. Any difference ends the call before the first
     ///    write. The pages are then written, and each is read back.
     /// 3. A second programming session reads all settings of the set again. They
-    ///    are the next set.
+    ///    are the next set. [`Self::close`] prevents this session.
+    ///
+    /// The change has a recovery file from before its first write until the end of
+    /// step 2. If the call fails or the app ends in between, the file stays:
+    /// [`Self::pending_changes`] returns the change, and the next one is refused
+    /// until [`Self::resolve_change`] has kept or reversed it.
     ///
     /// # Errors
     ///
@@ -1232,6 +1279,10 @@ impl AutomationController {
     ///   [`AutomationError::SettingsSnapshotStale`].
     /// - [`AutomationError::SettingsApply`] names the phase and the pages that can
     ///   have been written. A change of several pages can stop between two of them.
+    /// - [`AutomationError::Journal`]: an earlier change waits for a decision, or
+    ///   the recovery file cannot be saved, and nothing was written. If the file
+    ///   could not be deleted after step 2, the text says that the settings were
+    ///   written.
     pub async fn apply_setting_changes(
         self: Arc<Self>,
         changes: Vec<SettingChange>,
@@ -1241,23 +1292,73 @@ impl AutomationController {
             .send(ControllerCommand::ApplySettings { changes, reply })
             .await
             .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.answer(response).await?
     }
 
     /// End the session: finish the calls before this one, leave KISS, put the
     /// settings that IF-DSP changed back and close the connection.
     ///
+    /// The app needs no new values any more. A call that only reads settings or
+    /// memories ends after the page that is being read, with
+    /// [`AutomationError::EndedEarly`]. [`Self::apply_setting_changes`] ends after
+    /// its write, with [`AutomationError::SettingsApply`] in the phase
+    /// [`SettingApplyPhase::LiveRefresh`].
+    ///
+    /// If the session had ended by itself, or another call ends it, this tells how
+    /// it ended.
+    ///
     /// # Errors
     ///
-    /// Returns [`AutomationError::Shutdown`] if one of these steps failed, and
-    /// [`AutomationError::ControllerClosed`] if the session had ended before.
+    /// - [`AutomationError::IfDspRestoration`] if the radio does not have its own
+    ///   settings again.
+    /// - [`AutomationError::AprsRestoration`] if it can still be in KISS mode.
+    /// - [`AutomationError::Shutdown`] if only the connection was not closed.
     pub async fn close(self: Arc<Self>) -> Result<(), AutomationError> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .send(ControllerCommand::Shutdown { reply: Some(reply) })
-            .await
-            .map_err(|_| AutomationError::ControllerClosed)?;
-        response.await.map_err(response_lost)?
+        self.early_end.reading.request();
+        // This fails only if the session has ended.
+        drop(self.commands.send(ControllerCommand::Shutdown).await);
+        let mut ended = self.ended.clone();
+        let result = ended.wait_for(Option::is_some).await;
+        result
+            .ok()
+            .and_then(|ended| ended.clone())
+            .unwrap_or(Err(AutomationError::ControllerClosed))
+    }
+
+    /// Let the radio leave programming mode as soon as possible, because the app
+    /// has to end now.
+    ///
+    /// A call that reads or writes the memory of the radio ends after the page that
+    /// runs, with [`AutomationError::EndedEarly`]. What it has written stays, and
+    /// the change then has its recovery file. No other transfer begins in this
+    /// session.
+    ///
+    /// This returns at once. The page and the end of programming mode take a
+    /// fraction of a second. The call that ran returns about five seconds later,
+    /// when the radio takes commands again. [`Self::close`] ends the session.
+    pub fn end_early(self: Arc<Self>) {
+        self.early_end.reading.request();
+        self.early_end.writing.request();
+    }
+}
+
+impl AutomationController {
+    /// Wait for the answer to a command.
+    ///
+    /// The task of the session answers every command that it has begun, unless it
+    /// panics. So if the session ends without an answer, the command was still
+    /// waiting.
+    async fn answer<T>(&self, response: oneshot::Receiver<T>) -> Result<T, AutomationError> {
+        if let Ok(answer) = response.await {
+            return Ok(answer);
+        }
+        let mut ended = self.ended.clone();
+        let ended_in_order = ended.wait_for(Option::is_some).await.is_ok();
+        Err(if ended_in_order {
+            AutomationError::ControllerClosed
+        } else {
+            session_failed()
+        })
     }
 }
 
@@ -1265,18 +1366,19 @@ impl AutomationController {
 impl AutomationController {
     /// Connect to a radio and check that its firmware is `1.03.AZM`.
     ///
-    /// Reads the serial number, compares model, firmware and the code of the
+    /// Reads model, firmware and serial number, compares the code of the
     /// automation in the radio's memory, and checks that the radio refuses a key
     /// without a picture.
     ///
     /// `recovery_directory` is the absolute path of a directory for this app only,
-    /// such as one in its application support directory. The recovery files for
-    /// memories and the frequency are kept there, by serial number.
+    /// such as one in its application support directory. The recovery files are
+    /// kept there, by serial number.
     ///
     /// # Errors
     ///
-    /// Returns [`AutomationError::AutomationQualification`] if the radio does not
-    /// answer or a check fails, and [`AutomationError::Journal`] if the path is not
+    /// Returns [`AutomationError::UnsupportedFirmware`] for another firmware,
+    /// [`AutomationError::AutomationQualification`] if the radio does not answer or
+    /// another check fails, and [`AutomationError::Journal`] if the path is not
     /// absolute.
     #[uniffi::constructor]
     pub async fn connect(
@@ -1291,21 +1393,29 @@ impl AutomationController {
         }
         let (commands, receiver) = mpsc::channel(8);
         let (ready, readiness) = oneshot::channel();
+        let (end, ended) = watch::channel(None);
+        let early_end = EarlyEnd::default();
         let aprs = Arc::new(Mutex::new(AprsActivityStore::default()));
-        let adapter = SwiftByteTransport::new(transport);
-        std::mem::drop(tokio::spawn(run_controller(
-            adapter,
+        let session = run_controller(
+            SwiftByteTransport::new(transport),
             receiver,
+            early_end.clone(),
             ready,
             aprs.clone(),
             directory.clone(),
-        )));
+        );
+        std::mem::drop(tokio::spawn(async move {
+            let result = session.await;
+            drop(end.send(Some(result)));
+        }));
 
-        let abi = readiness.await.map_err(response_lost)??;
+        let abi = readiness.await.map_err(|_| session_failed())??;
         let serial = SerialNumber::new(abi.radio_serial_number()).map_err(changes::failure)?;
         Ok(Arc::new(Self {
             files: ChangeFiles::new(&directory, &serial),
             commands,
+            ended,
+            early_end,
             abi,
             aprs,
             dv_gateway_disable_cancellation: Arc::new(RecoveryCancellation::default()),
@@ -1394,11 +1504,10 @@ enum ControllerCommand {
         cancellation: Arc<RecoveryCancellation>,
         reply: oneshot::Sender<Result<AprsCurrentModeRecoveryResult, AprsCurrentModeRecoveryError>>,
     },
-    Shutdown {
-        reply: Option<oneshot::Sender<Result<(), AutomationError>>>,
-    },
+    Shutdown,
 }
 
+/// What `run_controller` has to do without the automation.
 #[derive(Debug)]
 enum ActorBreak {
     Resolve {
@@ -1446,11 +1555,25 @@ enum ActorBreak {
         cancellation: Arc<RecoveryCancellation>,
         reply: oneshot::Sender<Result<AprsCurrentModeRecoveryResult, AprsCurrentModeRecoveryError>>,
     },
-    Shutdown {
-        reply: Option<oneshot::Sender<Result<(), AutomationError>>>,
-    },
-    Fatal,
-    SenderClosed,
+    /// `close` was called, the controller was dropped, or an exchange was broken
+    /// off.
+    End,
+}
+
+impl ActorBreak {
+    /// Return what ends the transfer of this call early.
+    fn stop(&self, early_end: &EarlyEnd) -> McpStop {
+        let only_reads = match self {
+            Self::ReadSettings { .. } => true,
+            Self::Memory { request, .. } => request.only_reads(),
+            _ => false,
+        };
+        if only_reads {
+            early_end.reading.clone()
+        } else {
+            early_end.writing.clone()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1524,68 +1647,36 @@ impl DeferredReply {
         }
     }
 
-    fn fail(self, detail: String, aprs: &Mutex<AprsActivityStore>) {
+    /// Report that the radio could not be checked after the call. `detail` says
+    /// why.
+    fn fail(self, detail: &str, aprs: &Mutex<AprsActivityStore>) {
         match self {
             Self::Resolve { reply, result } => {
-                let detail = match result {
-                    Ok(outcome) => format!("Recovery verified ({outcome:?}). {detail}"),
-                    Err(error) => format!("{error}. {detail}"),
-                };
-                drop(reply.send(Err(AutomationError::AutomationRestoration {
-                    operation: "Recovery".to_owned(),
-                    detail,
-                })));
+                drop(reply.send(Err(not_checked_after("the recovery", result, detail))));
             }
             Self::Dashboard { reply, result } => {
-                let detail = match result {
-                    Ok(()) => detail,
-                    Err(error) => format!("{error}. {detail}"),
-                };
-                drop(reply.send(Err(AutomationError::AutomationRestoration {
-                    operation: "Live dashboard".to_owned(),
-                    detail,
-                })));
+                drop(reply.send(Err(not_checked_after("the dashboard", result, detail))));
             }
             Self::Memory { reply, result } => {
-                let detail = match result {
-                    Ok(_) => format!("Memory transfer verified. {detail}"),
-                    Err(error) => format!("{error}. {detail}"),
-                };
-                drop(reply.send(Err(AutomationError::AutomationRestoration {
-                    operation: "Memory request".to_owned(),
-                    detail,
-                })));
+                let error = not_checked_after("the transfer of the memories", result, detail);
+                drop(reply.send(Err(error)));
             }
             Self::Vfo { reply, result } => {
-                let detail = match result {
-                    Ok(_) => detail,
-                    Err(error) => format!("{error}. The session could not go on. {detail}"),
-                };
-                drop(reply.send(Err(AutomationError::AutomationRestoration {
-                    operation: "VFO request".to_owned(),
-                    detail,
-                })));
+                drop(reply.send(Err(not_checked_after("the VFO request", result, detail))));
             }
+            // The values that were read are lost.
             Self::Read { reply, .. } => {
-                drop(reply.send(Err(AutomationError::AutomationRestoration {
-                    operation: "setting read".to_owned(),
-                    detail,
-                })));
+                drop(reply.send(Err(not_checked("reading the settings", detail.to_owned()))));
             }
-            Self::Apply { reply, .. } => {
-                drop(reply.send(Err(AutomationError::AutomationRestoration {
-                    operation: "setting apply".to_owned(),
-                    detail,
-                })));
+            Self::Apply { reply, result } => {
+                let error = not_checked_after("changing the settings", Ok(result), detail);
+                drop(reply.send(Err(error)));
             }
             Self::StopAprs { reply } => {
                 lock_aprs_store(aprs).mark_failed(format!(
                     "the radio could not be checked after KISS: {detail}"
                 ));
-                drop(reply.send(Err(AutomationError::AutomationRestoration {
-                    operation: "APRS stop".to_owned(),
-                    detail,
-                })));
+                drop(reply.send(Err(not_checked("the end of APRS", detail.to_owned()))));
             }
             Self::FailedAprsStart {
                 reply,
@@ -1593,10 +1684,7 @@ impl DeferredReply {
             } => {
                 let combined = format!("{start_detail}; the check of the radio failed: {detail}");
                 lock_aprs_store(aprs).mark_failed(combined.clone());
-                drop(reply.send(Err(AutomationError::AutomationRestoration {
-                    operation: "APRS start".to_owned(),
-                    detail: combined,
-                })));
+                drop(reply.send(Err(not_checked("the failed start of APRS", combined))));
             }
             Self::AbandonedAprsStart => {
                 lock_aprs_store(aprs).mark_failed(format!(
@@ -1604,6 +1692,38 @@ impl DeferredReply {
                 ));
             }
         }
+    }
+}
+
+/// Why a radio that has to be recovered first is not checked after a call.
+const EXCHANGE_BROKEN_OFF: &str = "an exchange with the radio was broken off";
+
+/// Return the error of a call that failed, or whose result is lost, and after
+/// which the radio could not be checked.
+///
+/// `operation` fits after "after".
+pub(crate) fn not_checked(operation: &str, detail: String) -> AutomationError {
+    AutomationError::AutomationRestoration {
+        operation: operation.to_owned(),
+        completed: false,
+        detail,
+    }
+}
+
+/// Return the error of a call that ended with `result`. `detail` says why the
+/// radio could not be checked after it.
+fn not_checked_after<T>(
+    operation: &str,
+    result: Result<T, AutomationError>,
+    detail: &str,
+) -> AutomationError {
+    match result {
+        Ok(_) => AutomationError::AutomationRestoration {
+            operation: operation.to_owned(),
+            completed: true,
+            detail: detail.to_owned(),
+        },
+        Err(error) => not_checked(operation, format!("{detail}; before that: {error}")),
     }
 }
 
@@ -1888,12 +2008,34 @@ async fn resolve_aprs_start_authority<T: RadioTransport>(
     }
 }
 
+/// The picture that the next key belongs to. `S` stands for it in a test.
 #[derive(Debug)]
-struct PendingScreen {
+struct PendingScreen<S = AutomationSnapshot> {
     lease_id: ScreenLeaseId,
-    snapshot: AutomationSnapshot,
+    snapshot: S,
 }
 
+/// Take the picture with the number `lease_id`. Another number leaves it there.
+fn take_screen<S>(
+    pending: &mut Option<PendingScreen<S>>,
+    lease_id: ScreenLeaseId,
+) -> Result<S, AutomationError> {
+    let screen = pending
+        .take()
+        .ok_or(AutomationError::ScreenLeaseUnavailable)?;
+    if screen.lease_id == lease_id {
+        return Ok(screen.snapshot);
+    }
+    let expected = screen.lease_id;
+    *pending = Some(screen);
+    Err(AutomationError::ScreenLeaseStale {
+        expected,
+        received: lease_id,
+    })
+}
+
+/// Run a session, and return how it ended, as [`AutomationController::close`]
+/// tells it.
 #[expect(
     clippy::too_many_lines,
     reason = "one task owns the radio and changes between CAT, KISS and the IF session"
@@ -1901,17 +2043,19 @@ struct PendingScreen {
 async fn run_controller(
     transport: SwiftByteTransport,
     mut receiver: mpsc::Receiver<ControllerCommand>,
+    early_end: EarlyEnd,
     ready: oneshot::Sender<Result<AutomationAbiRecord, AutomationError>>,
     aprs: Arc<Mutex<AprsActivityStore>>,
     directory: std::path::PathBuf,
-) {
+) -> Result<(), AutomationError> {
     let mut radio = Radio::new(transport);
-    let (serial, firmware) = match read_identity(&mut radio).await {
+    let (serial, firmware) = match accept_radio(&mut radio).await {
         Ok(identity) => identity,
-        Err(detail) => {
-            drop(ready.send(Err(AutomationError::AutomationQualification { detail })));
-            drop(radio.disconnect().await);
-            return;
+        Err(error) => {
+            // The app uses its connection again as soon as it has the answer.
+            let ended = end_session(radio, None).await;
+            drop(ready.send(Err(error)));
+            return ended;
         }
     };
     let files = ChangeFiles::new(&directory, &serial);
@@ -1931,36 +2075,26 @@ async fn run_controller(
                 .restore_cat_after_mode_exit()
                 .await
                 .map_err(|error| error.to_string())
+        } else if radio.cat_recovery_required() {
+            Err(EXCHANGE_BROKEN_OFF.to_owned())
         } else {
             Ok(())
         };
         let qualification = match cat_synchronization {
-            Ok(()) => qualify_automation(&mut radio).await,
+            Ok(()) => open_automation_session(&mut radio).await,
             Err(detail) => Err(detail),
         };
         let mut session = match qualification {
             Ok(session) => session,
             Err(detail) => {
-                let mut failure_detail = detail;
-                if let Some(active) = if_dsp_session.take() {
-                    let report = restore_if_dsp_radio(&mut radio, active.saved).await;
-                    if !report.is_exact() {
-                        failure_detail = format!(
-                            "{failure_detail}; IF-DSP could not be ended either: {}",
-                            report.summary()
-                        );
-                    }
-                }
-                if let Some(reply) = initial_ready.take() {
-                    drop(reply.send(Err(AutomationError::AutomationQualification {
-                        detail: failure_detail.clone(),
-                    })));
-                }
                 if let Some(reply) = deferred_reply.take() {
-                    reply.fail(failure_detail, &aprs);
+                    reply.fail(&detail, &aprs);
                 }
-                drop(radio.disconnect().await);
-                return;
+                let ended = end_session(radio, if_dsp_session).await;
+                if let Some(ready) = initial_ready.take() {
+                    drop(ready.send(Err(AutomationError::AutomationQualification { detail })));
+                }
+                return ended;
             }
         };
 
@@ -1981,37 +2115,24 @@ async fn run_controller(
             &aprs,
         )
         .await;
+        radio.set_mcp_stop(reason.stop(&early_end));
 
         match reason {
             ActorBreak::Dashboard { session, mut reply } => {
-                match dashboard_loop(&mut radio, &mut receiver, &session, &mut reply).await {
-                    DashboardExit::Resume(result) => {
-                        if matches!(result, Err(AutomationError::AutomationRestoration { .. })) {
-                            drop(radio.disconnect().await);
-                            drop(reply.send(result));
-                            return;
-                        }
-                        let pending = DeferredReply::Dashboard { reply, result };
-                        if radio.cat_recovery_required() {
-                            pending.fail("Reconnect before using the radio.".to_owned(), &aprs);
-                            drop(radio.disconnect().await);
-                            return;
-                        }
-                        deferred_reply = Some(pending);
+                let run = dashboard_loop(&mut radio, &mut receiver, &session, &mut reply).await;
+                match run {
+                    DashboardExit::Resume(result)
+                        if !matches!(
+                            result,
+                            Err(AutomationError::AutomationRestoration { .. })
+                        ) =>
+                    {
+                        deferred_reply = Some(DeferredReply::Dashboard { reply, result });
                     }
-                    DashboardExit::Close { shutdown, result } => {
-                        let closed =
-                            radio
-                                .disconnect()
-                                .await
-                                .map_err(|error| AutomationError::Shutdown {
-                                    detail: error.to_string(),
-                                });
-                        if let Some(shutdown) = shutdown {
-                            drop(shutdown.send(result.clone().and(closed)));
-                        }
+                    DashboardExit::Resume(result) | DashboardExit::End(result) => {
+                        let ended = end_session(radio, None).await;
                         drop(reply.send(result));
-                        return;
+                        return ended;
                     }
                 }
             }
@@ -2020,36 +2141,15 @@ async fn run_controller(
                 if change.kind() == ChangeKind::Tuning {
                     vfo = VfoState::default();
                 }
-                let pending = DeferredReply::Resolve { reply, result };
-                if radio.cat_recovery_required() {
-                    pending.fail("Reconnect before continuing.".to_owned(), &aprs);
-                    drop(radio.disconnect().await);
-                    return;
-                }
-                deferred_reply = Some(pending);
+                deferred_reply = Some(DeferredReply::Resolve { reply, result });
             }
             ActorBreak::Memory { request, reply } => {
                 let result = request.execute(&mut radio, &files.channels).await;
-                let pending = DeferredReply::Memory { reply, result };
-                if radio.cat_recovery_required() {
-                    pending.fail(
-                        "Restore the radio connection before continuing.".to_owned(),
-                        &aprs,
-                    );
-                    drop(radio.disconnect().await);
-                    return;
-                }
-                deferred_reply = Some(pending);
+                deferred_reply = Some(DeferredReply::Memory { reply, result });
             }
             ActorBreak::Vfo { request, reply } => {
                 let result = vfo.execute(request, &mut radio, &files.tuning).await;
-                let pending = DeferredReply::Vfo { reply, result };
-                if radio.cat_recovery_required() {
-                    pending.fail("Reconnect before using the radio.".to_owned(), &aprs);
-                    drop(radio.disconnect().await);
-                    return;
-                }
-                deferred_reply = Some(pending);
+                deferred_reply = Some(DeferredReply::Vfo { reply, result });
             }
             ActorBreak::ReadSettings { setting_ids, reply } => {
                 match read_settings(
@@ -2072,6 +2172,8 @@ async fn run_controller(
                     &mut settings_snapshot,
                     &mut next_settings_snapshot,
                     &changes,
+                    &files,
+                    &early_end.reading,
                 )
                 .await
                 {
@@ -2100,13 +2202,14 @@ async fn run_controller(
                     }
                 };
 
-                let ended = run_aprs(kiss, started, &checked, reply, &mut receiver, &aprs).await;
-                let Some((returned_radio, pending)) = ended else {
-                    return;
-                };
-                // The next turn of the loop checks the firmware.
-                radio = returned_radio;
-                deferred_reply = Some(pending);
+                match run_aprs(kiss, started, &checked, reply, &mut receiver, &aprs).await {
+                    // The next turn of the loop checks the firmware.
+                    ControlFlow::Continue((returned_radio, pending)) => {
+                        radio = returned_radio;
+                        deferred_reply = Some(pending);
+                    }
+                    ControlFlow::Break(ended) => return ended,
+                }
             }
             ActorBreak::FailedAprsTransition {
                 config,
@@ -2126,6 +2229,8 @@ async fn run_controller(
                 cancellation,
                 reply,
             } => {
+                // This closes the connection, and its result tells how the radio was
+                // left.
                 let result = disable_dv_gateway_over_cat(
                     radio,
                     &expected_radio_serial_number,
@@ -2133,7 +2238,7 @@ async fn run_controller(
                 )
                 .await;
                 drop(reply.send(result));
-                return;
+                return Ok(());
             }
             ActorBreak::RecoverAprsCurrentMode {
                 expected_radio_serial_number,
@@ -2141,6 +2246,7 @@ async fn run_controller(
                 cancellation,
                 reply,
             } => {
+                // As above.
                 let result = recover_aprs_current_mode_over_cat(
                     radio,
                     &expected_radio_serial_number,
@@ -2149,57 +2255,68 @@ async fn run_controller(
                 )
                 .await;
                 drop(reply.send(result));
-                return;
+                return Ok(());
             }
-            ActorBreak::Shutdown { reply } => {
-                let restoration_failure = if let Some(active) = if_dsp_session.take() {
-                    let report = restore_if_dsp_radio(&mut radio, active.saved).await;
-                    (!report.is_exact()).then(|| report.summary())
-                } else {
-                    None
-                };
-                let disconnect_result =
-                    radio
-                        .disconnect()
-                        .await
-                        .map_err(|error| AutomationError::Shutdown {
-                            detail: error.to_string(),
-                        });
-                let result = match (restoration_failure, disconnect_result) {
-                    (None, result) => result,
-                    (Some(detail), Ok(())) => Err(AutomationError::Shutdown {
-                        detail: format!("IF-DSP could not be ended: {detail}"),
-                    }),
-                    (Some(restore), Err(AutomationError::Shutdown { detail })) => {
-                        Err(AutomationError::Shutdown {
-                            detail: format!(
-                                "IF-DSP could not be ended ({restore}); closing the connection failed too: {detail}"
-                            ),
-                        })
-                    }
-                    (Some(_), Err(error)) => Err(error),
-                };
-                if let Some(reply) = reply {
-                    drop(reply.send(result));
-                }
-                return;
-            }
-            ActorBreak::Fatal | ActorBreak::SenderClosed => {
-                if let Some(active) = if_dsp_session.take() {
-                    drop(restore_if_dsp_radio(&mut radio, active.saved).await);
-                }
-                drop(radio.disconnect().await);
-                return;
-            }
+            ActorBreak::End => return end_session(radio, if_dsp_session).await,
         }
     }
 }
 
-async fn qualify_automation(
+/// End a session outside of KISS mode: put the settings that IF-DSP changed
+/// back, and close the connection.
+async fn end_session<T: RadioTransport>(
+    mut radio: Radio<T>,
+    if_dsp: Option<ActiveIfDspSession>,
+) -> Result<(), AutomationError> {
+    let still_changed = match if_dsp {
+        Some(active) => put_settings_back(&mut radio, active.saved).await.err(),
+        None => None,
+    };
+    let closed = radio.disconnect().await;
+    match (still_changed, closed) {
+        (None, closed) => closed.map_err(|error| AutomationError::Shutdown {
+            detail: format!("the connection was not closed: {error}"),
+        }),
+        (Some(detail), Ok(())) => Err(AutomationError::IfDspRestoration { detail }),
+        (Some(detail), Err(error)) => Err(AutomationError::IfDspRestoration {
+            detail: format!("{detail}; the connection was not closed either: {error}"),
+        }),
+    }
+}
+
+/// Put the settings that IF-DSP changed back. The error says which are left.
+///
+/// After an exchange without a complete answer the library sends no command
+/// until the radio was found again. So this looks for it first, and tries a
+/// second time if an answer is lost here.
+async fn put_settings_back<T: RadioTransport>(
+    radio: &mut Radio<T>,
+    saved: SavedIfDspRadioState,
+) -> Result<(), String> {
+    let mut left = "none of them was put back".to_owned();
+    for _attempt in 0..2 {
+        if radio.cat_recovery_required()
+            && let Err(error) = radio.recover_cat().await
+        {
+            return Err(format!("{left}; the radio did not answer again: {error}"));
+        }
+        let report = restore_if_dsp_radio(radio, saved.clone()).await;
+        if report.is_exact() {
+            return Ok(());
+        }
+        left = report.summary();
+        if !radio.cat_recovery_required() {
+            break;
+        }
+    }
+    Err(left)
+}
+
+async fn open_automation_session(
     radio: &mut Radio<SwiftByteTransport>,
 ) -> Result<AutomationSession<'_, SwiftByteTransport>, String> {
     let mut session = radio
-        .qualify_automation()
+        .open_automation_session()
         .await
         .map_err(|error| error.to_string())?;
     let canary = session
@@ -2210,19 +2327,16 @@ async fn qualify_automation(
     Ok(session)
 }
 
-/// Ask the radio for its serial number and its firmware version.
-async fn read_identity<T: RadioTransport>(
+/// Ask the radio which one it is, and refuse it if Azimuth does not work with
+/// its firmware.
+async fn accept_radio<T: RadioTransport>(
     radio: &mut Radio<T>,
-) -> Result<(SerialNumber, FirmwareIdentity), String> {
-    let (serial, _model_code) = radio
-        .get_serial_information()
+) -> Result<(SerialNumber, FirmwareIdentity), AutomationError> {
+    let (serial, firmware) = read_identity(radio)
         .await
-        .map_err(|error| format!("could not read the serial number: {error}"))?
-        .into_parts();
-    let firmware = radio
-        .get_firmware_version()
-        .await
-        .map_err(|error| format!("could not read the firmware version: {error}"))?;
+        .map_err(|detail| AutomationError::AutomationQualification { detail })?;
+    require_firmware(&firmware)
+        .map_err(|firmware| AutomationError::UnsupportedFirmware { firmware })?;
     Ok((serial, firmware))
 }
 
@@ -2341,7 +2455,7 @@ async fn automation_loop(
                 let valid = session.is_valid();
                 drop(reply.send(result));
                 if !valid {
-                    return ActorBreak::Fatal;
+                    return ActorBreak::End;
                 }
             }
             ControllerCommand::GuardedTap {
@@ -2365,7 +2479,7 @@ async fn automation_loop(
                 let valid = session.is_valid();
                 drop(reply.send(result));
                 if !valid {
-                    return ActorBreak::Fatal;
+                    return ActorBreak::End;
                 }
             }
             ControllerCommand::ReadSettings { setting_ids, reply } => {
@@ -2411,7 +2525,7 @@ async fn automation_loop(
                     Err(error) => {
                         drop(reply.send(Err(error)));
                         if !session.is_valid() {
-                            return ActorBreak::Fatal;
+                            return ActorBreak::End;
                         }
                         continue;
                     }
@@ -2461,7 +2575,7 @@ async fn automation_loop(
                         drop(restore_if_dsp_in_session(session, if_dsp_session).await);
                     }
                     if !session.is_valid() {
-                        return ActorBreak::Fatal;
+                        return ActorBreak::End;
                     }
                 }
             }
@@ -2481,7 +2595,7 @@ async fn automation_loop(
                         retune_if_dsp_in_session(session, if_dsp_session, frequency_hz).await;
                     drop(reply.send(result));
                     if !session.is_valid() {
-                        return ActorBreak::Fatal;
+                        return ActorBreak::End;
                     }
                 } else {
                     drop(reply.send(Err(AutomationError::IfDspModeInactive)));
@@ -2493,7 +2607,7 @@ async fn automation_loop(
                     let result = restore_if_dsp_in_session(session, if_dsp_session).await;
                     drop(reply.send(result));
                     if !session.is_valid() {
-                        return ActorBreak::Fatal;
+                        return ActorBreak::End;
                     }
                 } else {
                     drop(reply.send(Err(AutomationError::IfDspModeInactive)));
@@ -2505,11 +2619,9 @@ async fn automation_loop(
                 reply,
             } => {
                 if if_dsp_active {
-                    drop(
-                        reply.send(Err(DvGatewayCatDisableError::RadioQualification {
-                            detail: "IF-DSP is running; no setting was changed".to_owned(),
-                        })),
-                    );
+                    drop(reply.send(Err(DvGatewayCatDisableError::RadioBusy {
+                        detail: "IF-DSP is running".to_owned(),
+                    })));
                 } else {
                     return ActorBreak::DisableDvGateway {
                         expected_radio_serial_number,
@@ -2525,11 +2637,9 @@ async fn automation_loop(
                 reply,
             } => {
                 if if_dsp_active {
-                    drop(
-                        reply.send(Err(AprsCurrentModeRecoveryError::RadioQualification {
-                            detail: "IF-DSP is running; no setting was changed".to_owned(),
-                        })),
-                    );
+                    drop(reply.send(Err(AprsCurrentModeRecoveryError::RadioBusy {
+                        detail: "IF-DSP is running".to_owned(),
+                    })));
                 } else {
                     return ActorBreak::RecoverAprsCurrentMode {
                         expected_radio_serial_number,
@@ -2539,18 +2649,18 @@ async fn automation_loop(
                     };
                 }
             }
-            ControllerCommand::Shutdown { reply } => return ActorBreak::Shutdown { reply },
+            ControllerCommand::Shutdown => break,
         }
     }
-    ActorBreak::SenderClosed
+    ActorBreak::End
 }
 
+/// How the dashboard ended, and what the session does next.
+#[derive(Debug)]
 enum DashboardExit {
     Resume(Result<(), AutomationError>),
-    Close {
-        shutdown: Option<oneshot::Sender<Result<(), AutomationError>>>,
-        result: Result<(), AutomationError>,
-    },
+    /// The session ends too.
+    End(Result<(), AutomationError>),
 }
 
 /// Run the dashboard until it ends, and refuse all other commands meanwhile.
@@ -2572,26 +2682,17 @@ async fn dashboard_loop<T: RadioTransport>(
                 session.stop();
                 return DashboardExit::Resume(run.await);
             }
-            command = receiver.recv() => command,
+            // Without a controller nobody can call `close`.
+            command = receiver.recv() => command.unwrap_or(ControllerCommand::Shutdown),
         };
-        let Some(command) = command else {
-            session.stop();
-            return DashboardExit::Close {
-                shutdown: None,
-                result: run.await,
-            };
-        };
-        let detail = "Stop the live dashboard before using other radio controls.".to_owned();
         let error = AutomationError::Dashboard {
-            detail: detail.clone(),
+            detail: "Stop the live dashboard before using other radio controls.".to_owned(),
         };
+        let detail = "the dashboard is running".to_owned();
         match command {
-            ControllerCommand::Shutdown { reply: shutdown } => {
+            ControllerCommand::Shutdown => {
                 session.stop();
-                return DashboardExit::Close {
-                    shutdown,
-                    result: run.await,
-                };
+                return DashboardExit::End(run.await);
             }
             ControllerCommand::Dashboard { reply, .. } => drop(reply.send(Err(error))),
             ControllerCommand::Resolve { reply, .. } => drop(reply.send(Err(error))),
@@ -2613,33 +2714,32 @@ async fn dashboard_loop<T: RadioTransport>(
                 let _sent = reply.send(IfDspRadioStatus::inactive());
             }
             ControllerCommand::DisableDvGateway { reply, .. } => {
-                drop(reply.send(Err(DvGatewayCatDisableError::RadioQualification { detail })));
+                drop(reply.send(Err(DvGatewayCatDisableError::RadioBusy { detail })));
             }
-            ControllerCommand::RecoverAprsCurrentMode { reply, .. } => drop(reply.send(Err(
-                AprsCurrentModeRecoveryError::RadioQualification { detail },
-            ))),
+            ControllerCommand::RecoverAprsCurrentMode { reply, .. } => {
+                drop(reply.send(Err(AprsCurrentModeRecoveryError::RadioBusy { detail })));
+            }
         }
     }
 }
 
+/// Why APRS ends.
 #[derive(Debug)]
 enum AprsBreak {
     Stop {
         reply: oneshot::Sender<Result<AprsSessionStatus, AutomationError>>,
     },
-    Shutdown {
-        reply: Option<oneshot::Sender<Result<(), AutomationError>>>,
-    },
-    Fatal,
-    SenderClosed,
+    /// The session ends too: `close` was called, the controller was dropped, or
+    /// the connection has failed.
+    End,
 }
 
 /// Set up the TNC, run APRS until a command or a failure ends it, and leave
 /// KISS mode. `started` is the result of opening the journal, `reply` waits for
 /// the start.
 ///
-/// Return the radio, ready for commands, and the answer that waits for the
-/// check of its firmware. Return `None` if the session has ended.
+/// Go on with the radio, ready for commands, and the answer that waits for the
+/// check of its firmware. Or break with the end of the session.
 async fn run_aprs<T: RadioTransport + 'static>(
     mut kiss: KissSession<T>,
     started: Result<(), AutomationError>,
@@ -2647,7 +2747,7 @@ async fn run_aprs<T: RadioTransport + 'static>(
     reply: oneshot::Sender<Result<AprsSessionStatus, AutomationError>>,
     receiver: &mut mpsc::Receiver<ControllerCommand>,
     aprs: &Mutex<AprsActivityStore>,
-) -> Option<(Radio<T>, DeferredReply)> {
+) -> ControlFlow<Result<(), AutomationError>, (Radio<T>, DeferredReply)> {
     let configured = match started {
         Ok(()) => kiss
             .configure(config.modem())
@@ -2657,7 +2757,7 @@ async fn run_aprs<T: RadioTransport + 'static>(
     };
     let pending = if let Err(error) = configured {
         let detail = format!("could not apply KISS parameters: {error}");
-        DeferredReply::FailedAprsStart { reply, detail }
+        Some(DeferredReply::FailedAprsStart { reply, detail })
     } else {
         let status = {
             let mut store = lock_aprs_store(aprs);
@@ -2666,60 +2766,54 @@ async fn run_aprs<T: RadioTransport + 'static>(
             store.status()
         };
         if reply.send(Ok(status)).is_err() {
-            DeferredReply::AbandonedAprsStart
+            Some(DeferredReply::AbandonedAprsStart)
         } else {
             match aprs_loop(&mut kiss, receiver, aprs).await {
-                AprsBreak::Stop { reply } => DeferredReply::StopAprs { reply },
-                AprsBreak::Shutdown { reply } => {
-                    lock_aprs_store(aprs).mark_restoring();
-                    let result = shut_down_after_kiss(kiss).await;
-                    if let Some(reply) = reply {
-                        drop(reply.send(result));
-                    }
-                    return None;
-                }
-                AprsBreak::Fatal | AprsBreak::SenderClosed => {
-                    drop(shut_down_after_kiss(kiss).await);
-                    return None;
-                }
+                AprsBreak::Stop { reply } => Some(DeferredReply::StopAprs { reply }),
+                AprsBreak::End => None,
             }
         }
     };
-
-    lock_aprs_store(aprs).mark_restoring();
-    match kiss.exit().await {
-        Ok(radio) => Some((radio, pending)),
-        Err(failed) => {
-            let (radio, error) = failed.into_parts();
-            pending.fail(error.to_string(), aprs);
-            drop(radio.disconnect().await);
-            None
-        }
+    if pending.is_some() {
+        lock_aprs_store(aprs).mark_restoring();
     }
-}
 
-/// End KISS mode and close the connection.
-async fn shut_down_after_kiss<T: RadioTransport + 'static>(
-    kiss: KissSession<T>,
-) -> Result<(), AutomationError> {
-    match kiss.exit().await {
-        Ok(radio) => radio
-            .disconnect()
-            .await
-            .map_err(|error| AutomationError::Shutdown {
+    let (radio, left) = leave_kiss(kiss).await;
+    let problem = match (left, pending) {
+        (Ok(()), Some(pending)) => return ControlFlow::Continue((radio, pending)),
+        (Ok(()), None) => None,
+        (Err(error), pending) => {
+            if let Some(pending) = pending {
+                pending.fail(&error.to_string(), aprs);
+            }
+            Some(AutomationError::AprsRestoration {
                 detail: error.to_string(),
-            }),
-        Err(failed) => {
-            let (radio, error) = failed.into_parts();
-            drop(radio.disconnect().await);
-            Err(AutomationError::Shutdown {
-                detail: format!("leaving KISS failed: {error}"),
             })
         }
+    };
+    let closed = end_session(radio, None).await;
+    ControlFlow::Break(problem.map_or(closed, Err))
+}
+
+/// End KISS mode. If the connection has failed, open it again for that.
+async fn leave_kiss<T: RadioTransport + 'static>(
+    kiss: KissSession<T>,
+) -> (Radio<T>, Result<(), RadioError>) {
+    match kiss.exit().await {
+        Ok(radio) => (radio, Ok(())),
+        Err(failed) => {
+            let (mut radio, error) = failed.into_parts();
+            // Only then the library has not done so itself.
+            let left = if matches!(error, RadioError::Kiss(_)) {
+                radio.recover_cat().await
+            } else {
+                Err(error)
+            };
+            (radio, left)
+        }
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "one arm for each command")]
 async fn aprs_loop<P>(
     kiss: &mut P,
     receiver: &mut mpsc::Receiver<ControllerCommand>,
@@ -2733,13 +2827,12 @@ where
         tokio::select! {
             biased;
             command = receiver.recv() => {
-                let Some(command) = command else {
-                    return AprsBreak::SenderClosed;
-                };
-                match command {
+                // Without a controller nobody can call `close`.
+                match command.unwrap_or(ControllerCommand::Shutdown) {
                     ControllerCommand::StopAprs { reply } => return AprsBreak::Stop { reply },
-                    ControllerCommand::Shutdown { reply } => {
-                        return AprsBreak::Shutdown { reply };
+                    ControllerCommand::Shutdown => {
+                        lock_aprs_store(activity_store).mark_restoring();
+                        return AprsBreak::End;
                     }
                     ControllerCommand::StartAprs { reply, .. } => {
                         drop(reply.send(Err(AutomationError::AprsModeActive)));
@@ -2777,16 +2870,14 @@ where
                         let _send_result = reply.send(IfDspRadioStatus::inactive());
                     }
                     ControllerCommand::DisableDvGateway { reply, .. } => {
-                        drop(reply.send(Err(DvGatewayCatDisableError::RadioQualification {
-                            detail: "APRS is running; no setting was changed".to_owned(),
+                        drop(reply.send(Err(DvGatewayCatDisableError::RadioBusy {
+                            detail: "APRS is running".to_owned(),
                         })));
                     }
                     ControllerCommand::RecoverAprsCurrentMode { reply, .. } => {
-                        drop(reply.send(Err(
-                            AprsCurrentModeRecoveryError::RadioQualification {
-                                detail: "APRS is running; no setting was changed".to_owned(),
-                            },
-                        )));
+                        drop(reply.send(Err(AprsCurrentModeRecoveryError::RadioBusy {
+                            detail: "APRS is running".to_owned(),
+                        })));
                     }
                     ControllerCommand::SendAprsMessage {
                         addressee,
@@ -2824,7 +2915,7 @@ where
                         lock_aprs_store(activity_store).mark_failed(format!(
                             "KISS receive failed: {error}"
                         ));
-                        return AprsBreak::Fatal;
+                        return AprsBreak::End;
                     }
                 }
             }
@@ -2844,15 +2935,21 @@ where
     P::Error: std::fmt::Display,
 {
     let packet = packet?;
-    let sent = match kiss.queue_packet(&packet) {
-        Ok(()) => kiss.flush().await,
-        Err(error) => Err(error),
-    };
-    if let Err(error) = sent {
+    let record_failure = |error: P::Error| {
         let detail = format!("{kind} transmit failed: {error}");
         lock_aprs_store(activity_store).push_operation_error(detail.clone());
-        return Err(AutomationError::AprsOperation { detail });
-    }
+        detail
+    };
+    // This fails only if the connection has failed before.
+    kiss.queue_packet(&packet)
+        .map_err(|error| AutomationError::AprsOperation {
+            detail: record_failure(error),
+        })?;
+    kiss.flush()
+        .await
+        .map_err(|error| AutomationError::AprsTransmissionUncertain {
+            detail: record_failure(error),
+        })?;
     Ok(lock_aprs_store(activity_store).push_transmitted(&packet))
 }
 
@@ -2886,20 +2983,9 @@ async fn guarded_tap(
     lease_id: ScreenLeaseId,
     key: FrontPanelKey,
 ) -> Result<GuardedTapResult, AutomationError> {
-    let Some(pending) = pending_screen.take() else {
-        return Err(AutomationError::ScreenLeaseUnavailable);
-    };
-    if pending.lease_id != lease_id {
-        let expected = pending.lease_id;
-        *pending_screen = Some(pending);
-        return Err(AutomationError::ScreenLeaseStale {
-            expected,
-            received: lease_id,
-        });
-    }
-
+    let snapshot = take_screen(pending_screen, lease_id)?;
     let outcome = session
-        .guarded_tap_key(&pending.snapshot, key.into())
+        .guarded_tap_key(&snapshot, key.into())
         .await
         .map_err(map_guarded_error)?;
     let disposition = match outcome.kind() {
@@ -2956,8 +3042,8 @@ fn render_rgba8888(frame: &kenwood_thd75::screen::ScreenFrame) -> Vec<u8> {
     output
 }
 
-async fn read_settings(
-    radio: &mut Radio<SwiftByteTransport>,
+async fn read_settings<T: RadioTransport>(
+    radio: &mut Radio<T>,
     requested_ids: Option<&[String]>,
     next_snapshot_id: &mut u64,
 ) -> Result<(SettingReadResult, SettingsSnapshot), AutomationError> {
@@ -2965,12 +3051,13 @@ async fn read_settings(
     ensure_settings_target(radio, false).await?;
     let fields = select_fields(requested_ids)?;
     let pages = pages_for_fields(&fields)?;
-    let live_pages = radio
-        .read_sparse_memory_pages(&pages)
-        .await
-        .map_err(|error| AutomationError::SettingsRead {
-            detail: error.to_string(),
-        })?;
+    let live_pages = radio.read_memory_pages(&pages).await.map_err(|error| {
+        error
+            .ended_early()
+            .unwrap_or_else(|| AutomationError::SettingsRead {
+                detail: error.to_string(),
+            })
+    })?;
     let page_map: BTreeMap<u16, [u8; PAGE_SIZE]> = live_pages
         .into_iter()
         .map(|(page, data)| (page.as_raw(), data))
@@ -2997,7 +3084,10 @@ async fn apply_settings<T: RadioTransport>(
     cached_snapshot: &mut Option<SettingsSnapshot>,
     next_snapshot_id: &mut u64,
     changes: &[SettingChange],
+    files: &ChangeFiles,
+    reading: &McpStop,
 ) -> Result<SettingApplyReport, AutomationError> {
+    let journal = files.file(ChangeKind::Settings);
     if *next_snapshot_id == 0 {
         return Err(AutomationError::IdentifierExhausted);
     }
@@ -3025,6 +3115,10 @@ async fn apply_settings<T: RadioTransport>(
     }
 
     verify_setting_preconditions(changes, &fields, snapshot, &patches)?;
+    // The set can still be used if the earlier change is accepted.
+    if journal.inspect().map_err(changes::failure)?.is_some() {
+        return Err(changes::failure(RecoveryError::Pending));
+    }
     ensure_settings_target(radio, true).await?;
 
     let consumed = cached_snapshot
@@ -3051,13 +3145,25 @@ async fn apply_settings<T: RadioTransport>(
             .collect::<Result<_, AutomationError>>()?;
 
     let pages_written: Vec<u16> = radio
-        .compare_exchange_memory_pages(&exchanges)
+        .compare_exchange_memory_pages_journaled(&exchanges, journal)
         .await
-        .map_err(|error| map_exchange_error(&error))?
+        .map_err(|error| match error {
+            RecoveryError::Pages(error) => map_exchange_error(&error),
+            error => changes::failure(error),
+        })?
         .into_iter()
         .map(WritableMcpPage::as_raw)
         .collect();
+    // Every page was read back, so nothing is left to undo. A change that wrote
+    // nothing has no file.
+    if !pages_written.is_empty() {
+        journal
+            .discard()
+            .map_err(|error| changes::failure(format!("the settings were written, but {error}")))?;
+    }
 
+    // From here on this only reads.
+    radio.set_mcp_stop(reading.clone());
     let (refreshed_values, refreshed_snapshot) =
         refresh_settings_after_apply(radio, consumed, next_snapshot_id, &pages_written).await?;
     let verified_changes =
@@ -3088,29 +3194,26 @@ async fn refresh_settings_after_apply<T: RadioTransport>(
                 phase: SettingApplyPhase::LiveRefresh,
                 possibly_written_pages: pages_written.to_vec(),
                 cleanup_detail: None,
-                detail: format!(
-                    "the settings were written, but page 0x{page:04X} cannot be read again: {error}"
-                ),
+                detail: format!("page 0x{page:04X} cannot be read again: {error}"),
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
     let refreshed_pages = radio
-        .read_sparse_memory_pages(&refresh_pages)
+        .read_memory_pages(&refresh_pages)
         .await
         .map_err(|error| map_refresh_error(&error, pages_written))?
         .into_iter()
         .map(|(page, data)| (page.as_raw(), data))
         .collect::<BTreeMap<_, _>>();
-    let refreshed_records = decode_values(&consumed.field_ids, &refreshed_pages).map_err(|error| {
-        AutomationError::SettingsApply {
-            phase: SettingApplyPhase::LiveDecode,
-            possibly_written_pages: pages_written.to_vec(),
-            cleanup_detail: None,
-            detail: format!(
-                "the settings were written and read again, but the values could not be decoded: {error}"
-            ),
-        }
-    })?;
+    let refreshed_records =
+        decode_values(&consumed.field_ids, &refreshed_pages).map_err(|error| {
+            AutomationError::SettingsApply {
+                phase: SettingApplyPhase::LiveDecode,
+                possibly_written_pages: pages_written.to_vec(),
+                cleanup_detail: None,
+                detail: format!("the values could not be decoded: {error}"),
+            }
+        })?;
     let refreshed_snapshot_id = SettingSnapshotId::from_nonzero(take_identifier(next_snapshot_id)?);
     let refreshed_values = SettingReadResult {
         snapshot_id: refreshed_snapshot_id,
@@ -3357,7 +3460,7 @@ fn replacement_pages(
 
 fn map_refresh_error(error: &RadioError, pages_written: &[u16]) -> AutomationError {
     let cleanup_detail = match error {
-        RadioError::McpCleanupNotProved { cleanup }
+        RadioError::NoCatAfterMcp { cause: cleanup }
         | RadioError::McpOperationAndCleanupFailed { cleanup, .. } => Some(cleanup.to_string()),
         _ => None,
     };
@@ -3365,13 +3468,14 @@ fn map_refresh_error(error: &RadioError, pages_written: &[u16]) -> AutomationErr
         phase: SettingApplyPhase::LiveRefresh,
         possibly_written_pages: pages_written.to_vec(),
         cleanup_detail,
-        detail: format!(
-            "pages {pages_written:?} were written and read back, but reading the settings again failed: {error}; connect again and read them before another change"
-        ),
+        detail: error.to_string(),
     }
 }
 
 fn map_exchange_error(error: &McpPageExchangeError) -> AutomationError {
+    if let Some(ended) = error.ended_early() {
+        return ended;
+    }
     if matches!(
         &error,
         McpPageExchangeError::Operation { operation, .. }
@@ -3381,12 +3485,6 @@ fn map_exchange_error(error: &McpPageExchangeError) -> AutomationError {
             detail: error.to_string(),
         };
     }
-    let possibly_written = error.possibly_written_pages();
-    let detail = if possibly_written.is_empty() {
-        error.to_string()
-    } else {
-        format!("{error}; pages {possibly_written:?} can have been written")
-    };
     let cleanup_detail = match error {
         McpPageExchangeError::Cleanup { cleanup, .. }
         | McpPageExchangeError::OperationAndCleanup { cleanup, .. } => Some(cleanup.to_string()),
@@ -3394,9 +3492,13 @@ fn map_exchange_error(error: &McpPageExchangeError) -> AutomationError {
     };
     AutomationError::SettingsApply {
         phase: SettingApplyPhase::Exchange,
-        possibly_written_pages: possibly_written.iter().map(|page| page.as_raw()).collect(),
+        possibly_written_pages: error
+            .possibly_written_pages()
+            .iter()
+            .map(|page| page.as_raw())
+            .collect(),
         cleanup_detail,
-        detail,
+        detail: error.to_string(),
     }
 }
 
@@ -3411,9 +3513,10 @@ fn map_guarded_error(error: GuardedKeyError) -> AutomationError {
     }
 }
 
-fn response_lost(_error: oneshot::error::RecvError) -> AutomationError {
+/// The task of a session has panicked.
+fn session_failed() -> AutomationError {
     AutomationError::Internal {
-        detail: "the session ended before it answered".to_owned(),
+        detail: "the connection to the radio ended before the answer came".to_owned(),
     }
 }
 
@@ -3430,10 +3533,13 @@ const fn take_identifier(next: &mut u64) -> Result<NonZeroU64, AutomationError> 
 mod tests {
     use super::*;
     use crate::aprs::{AprsActivityDirection, AprsActivityKind, AprsSessionPhase};
+    use crate::if_dsp_radio::engage_if_dsp_radio;
+    use crate::if_dsp_radio::tests::{queue_engage_script, queue_restore_script};
+    use crate::script::{EndsAt, Script, ScriptedConnection, SharedScript};
     use kenwood_thd75::protocol::programming;
     use kenwood_thd75::screen::{SCREEN_BYTES, ScreenFrame};
     use kenwood_thd75::types::{Band, TncDataBand};
-    use kenwood_transport::MockTransport;
+    use kenwood_transport::{MockTransport, TransportError};
     use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -3448,7 +3554,7 @@ mod tests {
     fn a_failed_second_read_names_the_written_pages_and_the_cleanup() {
         let failure = RadioError::McpOperationAndCleanupFailed {
             operation: Box::new(RadioError::McpInterrupted),
-            cleanup: Box::new(RadioError::MemoryReadStreamPoisoned),
+            cleanup: Box::new(RadioError::MemoryReadUnfinished),
         };
         let mapped = map_refresh_error(&failure, &[0x10, 0x11]);
         assert!(
@@ -3456,8 +3562,8 @@ mod tests {
                 phase: SettingApplyPhase::LiveRefresh,
                 possibly_written_pages, cleanup_detail: Some(cleanup), detail,
             } if possibly_written_pages == [0x10, 0x11]
-                && cleanup == RadioError::MemoryReadStreamPoisoned.to_string()
-                && detail.contains("reading the settings again failed")),
+                && cleanup == RadioError::MemoryReadUnfinished.to_string()
+                && detail == failure.to_string()),
             "the written pages or the failed cleanup are missing"
         );
     }
@@ -3471,14 +3577,14 @@ mod tests {
                 page,
                 source: Box::new(RadioError::McpInterrupted),
             }),
-            cleanup: Box::new(RadioError::MemoryReadStreamPoisoned),
+            cleanup: Box::new(RadioError::MemoryReadUnfinished),
         };
         let mapped = map_exchange_error(&failure);
         assert!(
             matches!(mapped, AutomationError::SettingsApply {
             phase: SettingApplyPhase::Exchange,
             possibly_written_pages, cleanup_detail: Some(cleanup), detail,
-        } if possibly_written_pages == [0x10] && !cleanup.is_empty() && detail.contains("verified write")),
+        } if possibly_written_pages == [0x10] && !cleanup.is_empty() && detail == failure.to_string()),
             "write or cleanup outcome was flattened"
         );
         Ok(())
@@ -3496,33 +3602,56 @@ mod tests {
     #[tokio::test]
     async fn a_session_keeps_what_the_radio_says_about_itself() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+        mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"FV\r", b"FV 1.03.AZM\r");
-        let (serial, firmware) = read_identity(&mut Radio::new(mock)).await?;
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+        let (serial, firmware) = accept_radio(&mut Radio::new(mock)).await?;
         let abi = AutomationAbiRecord::new(AutomationAbi::SUPPORTED, &serial, &firmware);
         assert_eq!(abi, reported()?);
         assert_eq!(abi.radio_serial_number(), "SYN00001");
         assert_eq!(abi.firmware(), "1.03.AZM");
+        Ok(())
+    }
 
-        for (script, missing) in [
-            ([(b"AE\r", b"?\r".as_slice())].as_slice(), "serial number"),
-            (
-                &[
-                    (b"AE\r", b"AE SYN00001,K01\r".as_slice()),
-                    (b"FV\r", b"?\r"),
-                ],
-                "firmware version",
-            ),
+    #[tokio::test]
+    async fn no_session_begins_with_another_firmware_or_without_an_answer() -> TestResult {
+        let unsupported = |version: &str| AutomationError::UnsupportedFirmware {
+            firmware: UnsupportedFirmware {
+                actual: version.to_owned(),
+                required: "1.03.AZM".to_owned(),
+            },
+        };
+        for (firmware, expected) in [
+            ("FV 1.03\r", Some(unsupported("1.03"))),
+            ("FV 1.03.000\r", Some(unsupported("1.03.000"))),
+            ("FV 1.04\r", Some(unsupported("1.04"))),
+            ("?\r", None),
         ] {
-            let mut mock = MockTransport::new();
-            for (question, answer) in script {
-                mock.expect(*question, *answer);
+            let mut script = MockTransport::new();
+            script.expect(b"ID\r", b"ID TH-D75\r");
+            script.expect(b"FV\r", firmware.as_bytes());
+            script.expect(b"AE\r", b"AE SYN00001,K01\r");
+            let connection = ScriptedConnection::new(script);
+            let directory = std::env::temp_dir().display().to_string();
+
+            let error = AutomationController::connect(connection.clone(), directory)
+                .await
+                .err()
+                .ok_or("a session began")?;
+
+            let mut questions = vec![b"ID\r".to_vec(), b"FV\r".to_vec(), b"AE\r".to_vec()];
+            if let Some(expected) = expected {
+                assert_eq!(error, expected, "after {firmware:?}");
+            } else {
+                assert!(
+                    matches!(&error, AutomationError::AutomationQualification { detail }
+                        if detail.contains("firmware version")),
+                    "after {firmware:?}: {error:?}"
+                );
+                questions.truncate(2);
             }
-            let result = read_identity(&mut Radio::new(mock)).await;
-            assert!(
-                matches!(&result, Err(detail) if detail.contains(missing)),
-                "{result:?}"
-            );
+            assert_eq!(connection.sent().await, questions, "after {firmware:?}");
+            assert!(connection.touched(), "it is still open after {firmware:?}");
         }
         Ok(())
     }
@@ -3547,9 +3676,7 @@ mod tests {
                     Err(AutomationError::Dashboard { .. })
                 ));
                 if close {
-                    commands
-                        .send(ControllerCommand::Shutdown { reply: None })
-                        .await?;
+                    commands.send(ControllerCommand::Shutdown).await?;
                 } else {
                     drop(waiting.take());
                 }
@@ -3565,25 +3692,167 @@ mod tests {
             requests?;
             assert!(matches!(
                 (close, exit),
-                (true, DashboardExit::Close { result: Ok(()), .. })
-                    | (false, DashboardExit::Resume(Ok(())))
+                (true, DashboardExit::End(Ok(()))) | (false, DashboardExit::Resume(Ok(())))
             ));
             mock.assert_complete();
         }
         Ok(())
     }
 
-    #[tokio::test]
-    async fn an_error_afterwards_keeps_the_error_of_the_tuning() -> TestResult {
-        let (commands, mut receiver) = mpsc::channel(1);
+    /// The calls that a session gets.
+    type Calls = mpsc::Receiver<ControllerCommand>;
+
+    /// Where a session leaves its result.
+    type End = watch::Sender<Option<Result<(), AutomationError>>>;
+
+    /// Return a controller for a session that the test plays.
+    fn controller() -> Result<(Arc<AutomationController>, Calls, End), Box<dyn std::error::Error>> {
+        let (commands, receiver) = mpsc::channel(8);
+        let (end, ended) = watch::channel(None);
         let controller = Arc::new(AutomationController {
             commands,
+            ended,
+            early_end: EarlyEnd::default(),
             files: ChangeFiles::new(&std::env::temp_dir(), &SerialNumber::new("SYN00001")?),
             abi: reported()?,
             aprs: Arc::new(Mutex::new(AprsActivityStore::default())),
             dv_gateway_disable_cancellation: Arc::new(RecoveryCancellation::default()),
             aprs_current_mode_recovery_cancellation: Arc::new(RecoveryCancellation::default()),
         });
+        Ok((controller, receiver, end))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_close_waits_for_the_end_and_tells_how_it_was() -> TestResult {
+        let left = AutomationError::IfDspRestoration {
+            detail: "not put back: squelch level of Band B".to_owned(),
+        };
+        let (controller, mut receiver, end) = controller()?;
+        let session = async {
+            let command = receiver.recv().await;
+            assert!(
+                matches!(command, Some(ControllerCommand::Shutdown)),
+                "{command:?}"
+            );
+            // It puts the settings back.
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            drop(receiver);
+            end.send(Some(Err(left.clone())))
+        };
+        let begin = tokio::time::Instant::now();
+        let closes = async {
+            let both = tokio::join!(controller.clone().close(), controller.clone().close());
+            (both, begin.elapsed())
+        };
+        let (((first, second), waited), sent) =
+            tokio::time::timeout(Duration::from_secs(60), async {
+                tokio::join!(closes, session)
+            })
+            .await?;
+        sent?;
+        assert_eq!(waited, Duration::from_secs(9), "the session has ended");
+        assert_eq!(first, Err(left.clone()), "the first call");
+        assert_eq!(second, Err(left.clone()), "a call while it ends");
+        assert_eq!(controller.close().await, Err(left), "a call afterwards");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_ends_only_reads_early_and_end_early_ends_every_transfer() -> TestResult {
+        let reads = [
+            ActorBreak::ReadSettings {
+                setting_ids: None,
+                reply: oneshot::channel().0,
+            },
+            ActorBreak::Memory {
+                request: MemoryRequest::checked("SYN00001", None)?,
+                reply: oneshot::channel().0,
+            },
+        ];
+        let writes = [
+            ActorBreak::ApplySettings {
+                changes: Vec::new(),
+                reply: oneshot::channel().0,
+            },
+            ActorBreak::Vfo {
+                request: VfoRequest::Restore,
+                reply: oneshot::channel().0,
+            },
+        ];
+        // Which reads and which writes are told to end early.
+        let told = |controller: &AutomationController| {
+            [&reads, &writes].map(|calls| {
+                calls
+                    .each_ref()
+                    .map(|call| call.stop(&controller.early_end).is_requested())
+            })
+        };
+
+        let (closing, receiver, end) = controller()?;
+        assert_eq!(told(&closing), [[false; 2], [false; 2]], "before");
+        drop(receiver);
+        end.send(Some(Ok(())))?;
+        closing.clone().close().await?;
+        assert_eq!(told(&closing), [[true; 2], [false; 2]], "`close`");
+
+        let (without_time, _receiver, _end) = controller()?;
+        without_time.clone().end_early();
+        assert_eq!(told(&without_time), [[true; 2], [true; 2]], "`end_early`");
+        Ok(())
+    }
+
+    /// The user has to know whether a call that got no answer can have changed the
+    /// radio.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_without_an_answer_tells_whether_it_began() -> TestResult {
+        for ends_in_order in [true, false] {
+            let (controller, receiver, end) = controller()?;
+            let call = controller.clone().apply_setting_changes(Vec::new());
+            let session = async move {
+                while receiver.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                // The call still waits when the session ends.
+                drop(receiver);
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                if ends_in_order {
+                    end.send(Some(Ok(())))
+                } else {
+                    drop(end);
+                    Ok(())
+                }
+            };
+            let (result, sent) = tokio::time::timeout(Duration::from_secs(60), async {
+                tokio::join!(call, session)
+            })
+            .await?;
+            sent?;
+            match result {
+                Err(AutomationError::ControllerClosed) if ends_in_order => {}
+                Err(AutomationError::Internal { .. }) if !ends_in_order => {}
+                other => return Err(format!("{ends_in_order}: {other:?}").into()),
+            }
+            let later = controller.if_dsp_status().await;
+            assert_eq!(
+                later,
+                Err(AutomationError::ControllerClosed),
+                "a later call"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_ends_when_its_controller_is_dropped() -> TestResult {
+        let (controller, mut receiver, _end) = controller()?;
+        drop(controller);
+        assert!(receiver.recv().await.is_none(), "a way to call it is left");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_error_afterwards_keeps_the_error_of_the_tuning() -> TestResult {
+        let (controller, mut receiver, _end) = controller()?;
         let operation = controller.clone().vfo(VfoAction::Restore);
         tokio::pin!(operation);
         let command = tokio::select! {
@@ -3603,27 +3872,47 @@ mod tests {
                 detail: "Readback mismatch".to_owned(),
             }),
         };
-        deferred.fail("No CAT response".to_owned(), &controller.aprs);
-        let result = operation.await;
-        assert!(
-            matches!(&result, Err(AutomationError::AutomationRestoration { detail, .. })
-                if detail.contains("Readback mismatch") && detail.contains("No CAT response")),
-            "{result:?}"
+        deferred.fail("no answer", &controller.aprs);
+        assert_eq!(
+            operation.await.err(),
+            Some(AutomationError::AutomationRestoration {
+                operation: "the VFO request".to_owned(),
+                completed: false,
+                detail: "no answer; before that: VFO operation failed: Readback mismatch"
+                    .to_owned(),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_that_succeeded_says_so_if_the_radio_cannot_be_checked() -> TestResult {
+        let aprs = Mutex::new(AprsActivityStore::default());
+        let (reply, mut response) = oneshot::channel();
+        let deferred = DeferredReply::Resolve {
+            reply,
+            result: Ok(ChangeResult::Restored),
+        };
+        deferred.fail("no answer", &aprs);
+        let error = response.try_recv()?.err().ok_or("no error")?;
+        assert_eq!(
+            error,
+            AutomationError::AutomationRestoration {
+                operation: "the recovery".to_owned(),
+                completed: true,
+                detail: "no answer".to_owned(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "after the recovery, the radio could not be checked: no answer; the call itself succeeded"
         );
         Ok(())
     }
 
     #[tokio::test]
     async fn wrong_aprs_arguments_are_refused_before_the_session_gets_them() -> TestResult {
-        let (commands, mut receiver) = mpsc::channel(8);
-        let controller = Arc::new(AutomationController {
-            commands,
-            files: ChangeFiles::new(&std::env::temp_dir(), &SerialNumber::new("SYN00001")?),
-            abi: reported()?,
-            aprs: Arc::new(Mutex::new(AprsActivityStore::default())),
-            dv_gateway_disable_cancellation: Arc::new(RecoveryCancellation::default()),
-            aprs_current_mode_recovery_cancellation: Arc::new(RecoveryCancellation::default()),
-        });
+        let (controller, mut receiver, _end) = controller()?;
         let invalid = AprsSessionConfig {
             tx_delay_10ms: 121,
             ..Default::default()
@@ -3691,6 +3980,37 @@ mod tests {
         transport.expect(b"ID\r", b"ID TH-D75\r");
     }
 
+    /// The end of a session of a radio whose serial number was read before.
+    fn expect_mcp_exit_of_known_radio(transport: &mut MockTransport) {
+        expect_mcp_exit(transport);
+        transport.expect(b"AE\r", b"AE SYN00001,K01\r");
+    }
+
+    /// What a recovery file, or the way back with one, begins with.
+    fn expect_identity(transport: &mut MockTransport) {
+        transport.expect(b"ID\r", b"ID TH-D75\r");
+        transport.expect(b"FV\r", b"FV 1.03.AZM\r");
+        transport.expect(b"AE\r", b"AE SYN00001,K01\r");
+    }
+
+    /// What is asked before settings are written.
+    fn expect_settings_target(transport: &mut MockTransport) {
+        transport.expect(b"ID\r", b"ID TH-D75\r");
+        transport.expect(b"FV\r", b"FV 1.03.AZM\r");
+        expect_identity(transport);
+    }
+
+    /// Keeps the changes that wait for a decision, as a session does it, and tells
+    /// what they wrote.
+    fn keep_pending(files: &ChangeFiles) -> Result<Vec<ChangeKind>, AutomationError> {
+        let pending = files.pending()?;
+        for change in &pending {
+            change.verify(files.file(change.kind()))?;
+            let _kept = change.discard()?;
+        }
+        Ok(pending.iter().map(|change| change.kind()).collect())
+    }
+
     fn expect_mcp_page_exchange(
         transport: &mut MockTransport,
         page: McpPage,
@@ -3703,7 +4023,7 @@ mod tests {
             programming::build_write_command(WritableMcpPage::new(page.as_raw())?, replacement);
         transport.expect(&write, &[programming::ACK]);
         expect_mcp_page_read(transport, page, replacement);
-        expect_mcp_exit(transport);
+        expect_mcp_exit_of_known_radio(transport);
         Ok(())
     }
 
@@ -3768,14 +4088,13 @@ mod tests {
             .ok_or("beep byte missing from MCP page")? = 1;
 
         let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"FV\r", b"FV 1.03.AZM\r");
+        expect_settings_target(&mut transport);
         expect_mcp_page_exchange(&mut transport, page, &before, &requested)?;
 
         // The second session finds the old value.
         transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
         expect_mcp_page_read(&mut transport, page, &before);
-        expect_mcp_exit(&mut transport);
+        expect_mcp_exit_of_known_radio(&mut transport);
 
         let mut radio = Radio::new(transport);
         let mut cached_snapshot = Some(SettingsSnapshot {
@@ -3790,12 +4109,15 @@ mod tests {
             expected_value: SettingValue::Boolean { value: false },
             desired_value: SettingValue::Boolean { value: true },
         }];
+        let files = ChangeFiles::for_test();
 
         let result = apply_settings(
             &mut radio,
             &mut cached_snapshot,
             &mut next_snapshot_id,
             &changes,
+            &files,
+            &McpStop::default(),
         )
         .await;
 
@@ -3819,6 +4141,7 @@ mod tests {
             Some(&SettingValue::Boolean { value: false }),
             "the retained snapshot must contain the radio's actual value"
         );
+        assert!(keep_pending(&files)?.is_empty(), "the write was complete");
         Ok(())
     }
 
@@ -3869,12 +4192,11 @@ mod tests {
             .ok_or("beep-volume byte missing from MCP page")? = 3;
 
         let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"FV\r", b"FV 1.03.AZM\r");
+        expect_settings_target(&mut transport);
         expect_mcp_page_exchange(&mut transport, page, &before, &requested)?;
         transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
         expect_mcp_page_read(&mut transport, page, &post_exit);
-        expect_mcp_exit(&mut transport);
+        expect_mcp_exit_of_known_radio(&mut transport);
 
         let field_ids = vec!["radio.Beep".to_owned(), "radio.BeepVolume".to_owned()];
         let mut radio = Radio::new(transport);
@@ -3890,15 +4212,22 @@ mod tests {
             expected_value: SettingValue::Boolean { value: false },
             desired_value: SettingValue::Boolean { value: true },
         }];
+        let files = ChangeFiles::for_test();
 
         let report = apply_settings(
             &mut radio,
             &mut cached_snapshot,
             &mut next_snapshot_id,
             &changes,
+            &files,
+            &McpStop::default(),
         )
         .await?;
 
+        assert!(
+            keep_pending(&files)?.is_empty(),
+            "a change that went well needs no decision"
+        );
         assert_eq!(report.pages_written, [page.as_raw()]);
         assert_eq!(
             report.changes.first().map(|result| &result.value),
@@ -3935,8 +4264,7 @@ mod tests {
             .ok_or("beep byte missing from MCP page")? = 1;
 
         let mut transport = MockTransport::new();
-        transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"FV\r", b"FV 1.03.AZM\r");
+        expect_settings_target(&mut transport);
         expect_mcp_page_exchange(&mut transport, page, &before, &requested)?;
         transport.expect(
             programming::ENTER_PROGRAMMING,
@@ -3957,12 +4285,15 @@ mod tests {
             expected_value: SettingValue::Boolean { value: false },
             desired_value: SettingValue::Boolean { value: true },
         }];
+        let files = ChangeFiles::for_test();
 
         let result = apply_settings(
             &mut radio,
             &mut cached_snapshot,
             &mut next_snapshot_id,
             &changes,
+            &files,
+            &McpStop::default(),
         )
         .await;
 
@@ -3979,6 +4310,231 @@ mod tests {
             "a failed live refresh must not retain synthesized replacement bytes"
         );
         assert_eq!(next_snapshot_id, 62);
+        assert!(keep_pending(&files)?.is_empty(), "the write was complete");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_closes_reads_no_settings_after_a_write() -> TestResult {
+        let page = McpPage::new(0x10)?;
+        let before = [0_u8; PAGE_SIZE];
+        let mut requested = before;
+        *requested
+            .get_mut(0x71)
+            .ok_or("beep byte missing from MCP page")? = 1;
+        let mut mock = MockTransport::new();
+        expect_settings_target(&mut mock);
+        // One programming session, and no byte after it.
+        expect_mcp_page_exchange(&mut mock, page, &before, &requested)?;
+        let mut cached_snapshot = Some(SettingsSnapshot {
+            id: SettingSnapshotId::new(81)?,
+            pages: BTreeMap::from([(page.as_raw(), before)]),
+            field_ids: vec!["radio.Beep".to_owned()],
+        });
+        let changes = [SettingChange {
+            setting_id: "radio.Beep".to_owned(),
+            snapshot_id: SettingSnapshotId::new(81)?,
+            expected_value: SettingValue::Boolean { value: false },
+            desired_value: SettingValue::Boolean { value: true },
+        }];
+
+        let reading = McpStop::default();
+        reading.request();
+        let files = ChangeFiles::for_test();
+
+        let result = apply_settings(
+            &mut Radio::new(Script(&mut mock)),
+            &mut cached_snapshot,
+            &mut 82,
+            &changes,
+            &files,
+            &reading,
+        )
+        .await;
+
+        assert_eq!(
+            result.err(),
+            Some(AutomationError::SettingsApply {
+                phase: SettingApplyPhase::LiveRefresh,
+                possibly_written_pages: vec![0x10],
+                cleanup_detail: None,
+                detail: RadioError::McpEndedEarly.to_string(),
+            }),
+            "the radio has the new value"
+        );
+        mock.assert_complete();
+        assert!(keep_pending(&files)?.is_empty(), "the write was complete");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_of_settings_that_ends_early_names_its_pages() -> TestResult {
+        let (first, second) = (McpPage::new(0x10)?, McpPage::new(0x12)?);
+        let before = [0_u8; PAGE_SIZE];
+        let mut beep = before;
+        beep[0x71] = 1;
+        let compare = programming::build_read_command(second).to_vec();
+        let write = programming::build_write_command(WritableMcpPage::new(0x10)?, &beep);
+        for (command, changed_pages) in [(&compare, vec![]), (&write, vec![0x10])] {
+            let mut mock = MockTransport::new();
+            expect_settings_target(&mut mock);
+            mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+            expect_mcp_page_read(&mut mock, first, &before);
+            expect_mcp_page_read(&mut mock, second, &before);
+            if !changed_pages.is_empty() {
+                mock.expect(&write, &[programming::ACK]);
+                expect_mcp_page_read(&mut mock, first, &beep);
+            }
+            expect_mcp_exit_of_known_radio(&mut mock);
+            let snapshot_id = SettingSnapshotId::new(91)?;
+            let mut cached_snapshot = Some(SettingsSnapshot {
+                id: snapshot_id,
+                pages: BTreeMap::from([(0x10, before), (0x12, before)]),
+                field_ids: vec!["radio.Beep".to_owned(), "aprs.TncDataBand".to_owned()],
+            });
+            let changes = [
+                SettingChange {
+                    setting_id: "radio.Beep".to_owned(),
+                    snapshot_id,
+                    expected_value: SettingValue::Boolean { value: false },
+                    desired_value: SettingValue::Boolean { value: true },
+                },
+                SettingChange {
+                    setting_id: "aprs.TncDataBand".to_owned(),
+                    snapshot_id,
+                    expected_value: SettingValue::Unsigned { value: 0 },
+                    desired_value: SettingValue::Unsigned { value: 1 },
+                },
+            ];
+
+            let files = ChangeFiles::for_test();
+
+            let result = apply_settings(
+                &mut EndsAt::radio(Script(&mut mock), command),
+                &mut cached_snapshot,
+                &mut 92,
+                &changes,
+                &files,
+                &McpStop::default(),
+            )
+            .await;
+
+            let to_decide: &[ChangeKind] = if changed_pages.is_empty() {
+                &[]
+            } else {
+                &[ChangeKind::Settings]
+            };
+            assert_eq!(
+                result.err(),
+                Some(AutomationError::EndedEarly { changed_pages })
+            );
+            mock.assert_complete();
+            assert_eq!(keep_pending(&files)?, to_decide);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_undecided_change_of_settings_refuses_the_next_one() -> TestResult {
+        let page = McpPage::new(0x10)?;
+        let before = [0_u8; PAGE_SIZE];
+        let mut beep = before;
+        beep[0x71] = 1;
+        let mut mock = MockTransport::new();
+        expect_settings_target(&mut mock);
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        expect_mcp_page_read(&mut mock, page, &before);
+        let write = programming::build_write_command(WritableMcpPage::new(0x10)?, &beep);
+        mock.expect(&write, &[programming::ACK]);
+        // What was written is not what is read.
+        expect_mcp_page_read(&mut mock, page, &before);
+        expect_mcp_exit_of_known_radio(&mut mock);
+        // Nothing is sent for the next change. The rest takes the first one back.
+        expect_identity(&mut mock);
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        expect_mcp_page_read(&mut mock, page, &beep);
+        expect_mcp_exit_of_known_radio(&mut mock);
+        expect_identity(&mut mock);
+        expect_mcp_page_exchange(&mut mock, page, &beep, &before)?;
+        let mut radio = Radio::new(Script(&mut mock));
+        let files = ChangeFiles::for_test();
+
+        let mut ends = Vec::new();
+        for number in [111, 121] {
+            let snapshot_id = SettingSnapshotId::new(number)?;
+            let mut cached_snapshot = Some(SettingsSnapshot {
+                id: snapshot_id,
+                pages: BTreeMap::from([(0x10, before)]),
+                field_ids: vec!["radio.Beep".to_owned()],
+            });
+            let changes = [SettingChange {
+                setting_id: "radio.Beep".to_owned(),
+                snapshot_id,
+                expected_value: SettingValue::Boolean { value: false },
+                desired_value: SettingValue::Boolean { value: true },
+            }];
+            let result = apply_settings(
+                &mut radio,
+                &mut cached_snapshot,
+                &mut (number + 1),
+                &changes,
+                &files,
+                &McpStop::default(),
+            )
+            .await;
+            ends.push((result.err(), cached_snapshot.is_some()));
+        }
+
+        assert!(
+            matches!(
+                ends.as_slice(),
+                [
+                    (Some(AutomationError::SettingsApply {
+                        phase: SettingApplyPhase::Exchange,
+                        possibly_written_pages,
+                        ..
+                    }), false),
+                    (Some(AutomationError::Journal { .. }), true),
+                ] if possibly_written_pages == &[0x10]
+            ),
+            "{ends:?}"
+        );
+        let pending = files.pending()?;
+        let change = pending.first().ok_or("no change is pending")?;
+        assert_eq!(change.kind(), ChangeKind::Settings);
+        assert_eq!(change.restore(&mut radio).await?, ChangeResult::Restored);
+        assert!(files.pending()?.is_empty(), "the file is still there");
+        drop(radio);
+        mock.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_of_settings_ends_early_after_its_page() -> TestResult {
+        let page = McpPage::new(0x10)?;
+        let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03.AZM\r");
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        expect_mcp_page_read(&mut mock, page, &[0; PAGE_SIZE]);
+        expect_mcp_exit(&mut mock);
+        let command = programming::build_read_command(page);
+        let two_pages = ["radio.Beep".to_owned(), "aprs.TncDataBand".to_owned()];
+
+        let result = read_settings(
+            &mut EndsAt::radio(Script(&mut mock), &command),
+            Some(&two_pages),
+            &mut 101,
+        )
+        .await;
+
+        assert!(
+            matches!(&result, Err(AutomationError::EndedEarly { changed_pages })
+                if changed_pages.is_empty()),
+            "{:?}",
+            result.err()
+        );
+        mock.assert_complete();
         Ok(())
     }
 
@@ -4149,6 +4705,139 @@ mod tests {
         Ok(())
     }
 
+    /// End a session in which IF-DSP runs, perhaps after an answer was lost.
+    /// `after` is what the radio gets then. Return the result, and how often the
+    /// connection was closed.
+    async fn end_of_if_dsp(
+        answer_lost: bool,
+        after: impl FnOnce(&mut MockTransport),
+    ) -> Result<(Result<(), AutomationError>, usize), Box<dyn std::error::Error>> {
+        let mut script = MockTransport::new();
+        queue_engage_script(&mut script);
+        if answer_lost {
+            script.expect(b"BC\r", b"");
+        }
+        after(&mut script);
+        let connection = SharedScript::new(script);
+        let mut radio = Radio::new(connection.clone());
+        let saved = engage_if_dsp_radio(&mut radio)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        if answer_lost {
+            let answer = radio.get_band().await;
+            assert!(
+                answer.is_err() && radio.cat_recovery_required(),
+                "{answer:?}"
+            );
+        }
+        let active = ActiveIfDspSession {
+            current_frequency_hz: saved.band_b_frequency_hz(),
+            saved,
+            output_verified: true,
+        };
+        let limit = Duration::from_secs(600);
+        let ended = tokio::time::timeout(limit, end_session(radio, Some(active))).await?;
+        Ok((ended, connection.finish().await))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_session_puts_the_settings_back() -> TestResult {
+        let (ended, closes) = end_of_if_dsp(false, |script| {
+            queue_restore_script(script, 2);
+        })
+        .await?;
+        assert_eq!((ended, closes), (Ok(()), 1), "the radio answers");
+
+        let (ended, closes) = end_of_if_dsp(true, |script| {
+            script.expect(b"ID\r", b"ID TH-D75\r");
+            queue_restore_script(script, 2);
+        })
+        .await?;
+        assert_eq!((ended, closes), (Ok(()), 1), "after a lost answer");
+
+        let (ended, closes) = end_of_if_dsp(false, |script| {
+            script.expect(b"IO 0\r", b"");
+            script.expect(b"ID\r", b"ID TH-D75\r");
+            queue_restore_script(script, 2);
+        })
+        .await?;
+        assert_eq!((ended, closes), (Ok(()), 1), "an answer is lost meanwhile");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_session_tells_which_settings_are_left() -> TestResult {
+        let (ended, closes) = end_of_if_dsp(false, |script| {
+            queue_restore_script(script, 0);
+        })
+        .await?;
+        assert!(
+            matches!(&ended, Err(AutomationError::IfDspRestoration { detail })
+                if detail.contains("squelch level of Band B") && !detail.contains("frequency")),
+            "only the squelch is left: {ended:?}"
+        );
+        assert_eq!(closes, 1, "the connection is closed all the same");
+
+        let (ended, closes) = end_of_if_dsp(true, |script| {
+            script.expect(b"ID\r", b"N\r");
+            expect_kiss_end(script);
+            script.expect(b"ID\r", b"N\r");
+            script.expect_reopen(Err(TransportError::NotFound));
+        })
+        .await?;
+        assert!(
+            matches!(&ended, Err(AutomationError::IfDspRestoration { detail })
+                if detail.starts_with("none of them was put back")),
+            "the radio has gone: {ended:?}"
+        );
+        assert_eq!(closes, 2, "before it was opened again, and at the end");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_session_closes_the_connection() -> TestResult {
+        // The radio gets nothing.
+        let connection = SharedScript::new(MockTransport::new());
+        end_session(Radio::new(connection.clone()), None).await?;
+        assert_eq!(connection.finish().await, 1, "closed connections");
+
+        let ended = end_session(Radio::new(connection.stuck()), None).await;
+        assert!(
+            matches!(&ended, Err(AutomationError::Shutdown { detail })
+                if detail.starts_with("the connection was not closed: ")),
+            "{ended:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_needs_the_latest_picture_and_uses_it_up() -> TestResult {
+        let (old, latest) = (ScreenLeaseId::new(7)?, ScreenLeaseId::new(8)?);
+        let mut pending = Some(PendingScreen {
+            lease_id: latest,
+            snapshot: "the latest picture",
+        });
+        assert_eq!(
+            take_screen(&mut pending, old),
+            Err(AutomationError::ScreenLeaseStale {
+                expected: latest,
+                received: old,
+            }),
+            "an older picture"
+        );
+        assert_eq!(
+            take_screen(&mut pending, latest),
+            Ok("the latest picture"),
+            "it stays usable"
+        );
+        assert_eq!(
+            take_screen(&mut pending, latest),
+            Err(AutomationError::ScreenLeaseUnavailable),
+            "only one key"
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_caller_that_has_gone_is_noticed() {
         let (reply, response) = oneshot::channel::<Result<AprsSessionStatus, AutomationError>>();
@@ -4251,9 +4940,18 @@ mod tests {
         Ok(())
     }
 
+    /// The last value of the default configuration.
+    const LAST_KISS_VALUE: [u8; 4] = [FEND, 6, 0, FEND];
+
     /// Expect the start of KISS mode on Band A and the values of the default
     /// configuration. `heard` is what the radio receives after that.
     fn expect_kiss_setup(transport: &mut MockTransport, heard: &[u8]) {
+        expect_kiss_setup_without_last(transport);
+        transport.expect(&LAST_KISS_VALUE, heard);
+    }
+
+    /// As [`expect_kiss_setup`], without [`LAST_KISS_VALUE`].
+    fn expect_kiss_setup_without_last(transport: &mut MockTransport) {
         transport.expect(b"TN\r", b"TN 0,0\r");
         transport.expect(b"TN 2,0\r", b"TN 2,0\r");
         expect_kiss_end(transport);
@@ -4261,7 +4959,6 @@ mod tests {
         for (command, value) in [(1, 50), (2, 128), (3, 10), (4, 3), (5, 0)] {
             transport.expect(&[FEND, command, value, FEND], b"");
         }
-        transport.expect(&[FEND, 6, 0, FEND], heard);
     }
 
     /// Expect the end of KISS mode, and the question whether the radio takes
@@ -4271,41 +4968,160 @@ mod tests {
         transport.expect(b"TN\r", b"TN 0,0\r");
     }
 
-    /// Run APRS on a radio with this script. `commands` gets the way to the
-    /// session when it waits for packets, and its result is returned with the
-    /// answer to the start.
+    /// Expect a radio that does not answer a command in KISS mode, but gets out
+    /// of it.
+    fn expect_recovery_from_kiss(transport: &mut MockTransport) {
+        transport.expect(b"ID\r", b"");
+        expect_kiss_end(transport);
+        transport.expect(b"ID\r", b"ID TH-D75\r");
+    }
+
+    /// How [`run_aprs`] went on a radio with a script.
+    #[derive(Debug)]
+    struct ScriptedAprs<O> {
+        ended: ControlFlow<Result<(), AutomationError>, (Radio<SharedScript>, DeferredReply)>,
+        /// The answer to the start.
+        start: Result<AprsSessionStatus, AutomationError>,
+        /// What `commands` returned.
+        commanded: O,
+        /// How often the connection was closed.
+        closes: usize,
+    }
+
+    /// Run APRS on a radio that gets exactly this script. `commands` gets the way
+    /// to the session when it waits for packets. If that is dropped, the session
+    /// ends.
     async fn run_scripted_aprs<F, O>(
-        transport: MockTransport,
+        script: MockTransport,
         store: &Mutex<AprsActivityStore>,
         config: AprsSessionConfig,
         commands: impl FnOnce(mpsc::Sender<ControllerCommand>) -> F,
-    ) -> Result<
-        (
-            Option<(Radio<MockTransport>, DeferredReply)>,
-            Result<AprsSessionStatus, AutomationError>,
-            O,
-        ),
-        Box<dyn std::error::Error>,
-    >
+    ) -> Result<ScriptedAprs<O>, Box<dyn std::error::Error>>
     where
         F: Future<Output = O>,
     {
         let checked = config.validate()?;
         let started = lock_aprs_store(store).begin_start(config);
-        let kiss = Radio::new(transport).enter_kiss(TncDataBand::A).await?;
+        let connection = SharedScript::new(script);
+        let radio = Radio::new(connection.clone());
+        let kiss = radio.enter_kiss(TncDataBand::A).await?;
         let (reply, start) = oneshot::channel();
         let (sender, mut receiver) = mpsc::channel(1);
-        let (ended, commanded) = tokio::join!(
-            run_aprs(kiss, started, &checked, reply, &mut receiver, store),
-            async {
-                // The clock is paused, so this is over when the session waits.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                commands(sender.clone()).await
-            }
+        let (ended, commanded) = tokio::time::timeout(Duration::from_secs(600), async {
+            tokio::join!(
+                run_aprs(kiss, started, &checked, reply, &mut receiver, store),
+                async {
+                    // The clock is paused, so this is over when the session waits.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    commands(sender).await
+                }
+            )
+        })
+        .await?;
+        Ok(ScriptedAprs {
+            ended,
+            start: start.await?,
+            commanded,
+            closes: connection.finish().await,
+        })
+    }
+
+    /// Stop APRS, and return where the answer arrives.
+    async fn stop_aprs(
+        commands: mpsc::Sender<ControllerCommand>,
+    ) -> Result<
+        oneshot::Receiver<Result<AprsSessionStatus, AutomationError>>,
+        Box<dyn std::error::Error>,
+    > {
+        let (reply, stopped) = oneshot::channel();
+        commands.send(ControllerCommand::StopAprs { reply }).await?;
+        Ok(stopped)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_session_ends_kiss_mode_before_the_connection() -> TestResult {
+        for dropped in [false, true] {
+            let mut script = MockTransport::new();
+            expect_kiss_setup(&mut script, b"");
+            expect_kiss_end(&mut script);
+            let store = Mutex::new(AprsActivityStore::default());
+            let run = run_scripted_aprs(
+                script,
+                &store,
+                AprsSessionConfig::default(),
+                async |commands| {
+                    if dropped {
+                        drop(commands);
+                        return Ok(());
+                    }
+                    commands.send(ControllerCommand::Shutdown).await
+                },
+            )
+            .await?;
+            run.commanded?;
+            assert_eq!(run.start?.phase, AprsSessionPhase::Active, "{dropped}");
+            assert!(
+                matches!(run.ended, ControlFlow::Break(Ok(()))),
+                "controller dropped: {dropped}: {:?}",
+                run.ended
+            );
+            assert_eq!(run.closes, 1, "controller dropped: {dropped}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kiss_mode_is_ended_also_after_the_connection_has_failed() -> TestResult {
+        let mut script = MockTransport::new();
+        expect_kiss_setup_without_last(&mut script);
+        script.expect_eof(&LAST_KISS_VALUE);
+        expect_recovery_from_kiss(&mut script);
+        let store = Mutex::new(AprsActivityStore::default());
+        let config = AprsSessionConfig::default();
+        // The controller stays, so that only the connection ends the session.
+        let run = run_scripted_aprs(script, &store, config, async |commands| commands).await?;
+        assert_eq!(run.start?.phase, AprsSessionPhase::Active, "the start");
+        assert!(
+            matches!(run.ended, ControlFlow::Break(Ok(()))),
+            "KISS mode is off: {:?}",
+            run.ended
         );
-        // The session ends too when nobody can send it a command any more.
-        drop(sender);
-        Ok((ended, start.await?, commanded))
+        assert_eq!(run.closes, 1, "closed connections");
+        let status = lock_aprs_store(&store).status();
+        assert_eq!(status.phase, AprsSessionPhase::Failed, "the state");
+        assert!(
+            status
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.starts_with("KISS receive failed")),
+            "the reason is shown: {status:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_succeeds_although_its_first_write_fails() -> TestResult {
+        let mut script = MockTransport::new();
+        expect_kiss_setup(&mut script, b"");
+        // The end of KISS mode is another write than this, so it fails.
+        script.expect(b"-", b"");
+        expect_recovery_from_kiss(&mut script);
+        let store = Mutex::new(AprsActivityStore::default());
+        let run =
+            run_scripted_aprs(script, &store, AprsSessionConfig::default(), stop_aprs).await?;
+        assert_eq!(run.start?.phase, AprsSessionPhase::Active, "the start");
+        let ControlFlow::Continue((radio, pending)) = run.ended else {
+            return Err(format!("the session has ended: {:?}", run.ended).into());
+        };
+        assert!(!radio.cat_recovery_required(), "it takes commands");
+        assert_eq!(run.closes, 0, "closed connections");
+        pending.complete(&store);
+        assert_eq!(
+            run.commanded?.await??.phase,
+            AprsSessionPhase::Inactive,
+            "the stop"
+        );
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -4315,25 +5131,14 @@ mod tests {
         let mut heard = vec![FEND, 0, FESC, 0, FEND, FEND, 0, 1, FEND, FEND, 0];
         heard.extend_from_slice(&packet.to_bytes());
         heard.push(FEND);
-        let mut transport = MockTransport::new();
-        transport.pend_when_empty();
-        expect_kiss_setup(&mut transport, &heard);
-        expect_kiss_end(&mut transport);
-        transport.expect(b"TN\r", b"TN 0,0\r");
+        let mut script = MockTransport::new();
+        expect_kiss_setup(&mut script, &heard);
+        expect_kiss_end(&mut script);
 
         let store = Mutex::new(AprsActivityStore::default());
-        let (ended, start, stopped) = run_scripted_aprs(
-            transport,
-            &store,
-            AprsSessionConfig::default(),
-            async |commands| {
-                let (reply, stopped) = oneshot::channel();
-                let sent = commands.send(ControllerCommand::StopAprs { reply }).await;
-                sent.map(|()| stopped)
-            },
-        )
-        .await?;
-        assert_eq!(start?.phase, AprsSessionPhase::Active, "the start");
+        let run =
+            run_scripted_aprs(script, &store, AprsSessionConfig::default(), stop_aprs).await?;
+        assert_eq!(run.start?.phase, AprsSessionPhase::Active, "the start");
         let received = lock_aprs_store(&store).snapshot(None);
         let kinds: Vec<_> = received
             .activities
@@ -4351,8 +5156,10 @@ mod tests {
             "one row for each frame, in order"
         );
 
-        let (mut radio, pending) = ended.ok_or("the session has ended")?;
-        assert_eq!(radio.get_tnc_mode().await?.mode, TncMode::Off, "KISS mode");
+        let ControlFlow::Continue((radio, pending)) = run.ended else {
+            return Err(format!("the session has ended: {:?}", run.ended).into());
+        };
+        assert!(!radio.cat_recovery_required(), "it takes commands");
         assert_eq!(
             received.status.phase,
             AprsSessionPhase::Restoring,
@@ -4360,7 +5167,7 @@ mod tests {
         );
         pending.complete(&store);
         assert_eq!(
-            stopped?.await??.phase,
+            run.commanded?.await??.phase,
             AprsSessionPhase::Inactive,
             "the stop"
         );
@@ -4369,16 +5176,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_connection_that_fails_ends_aprs_and_the_session() -> TestResult {
-        let mut transport = MockTransport::new();
-        transport.pend_when_empty();
-        expect_kiss_setup(&mut transport, b"");
+        let mut script = MockTransport::new();
+        expect_kiss_setup(&mut script, b"");
         // The connection fails while the packet is written: it is not scripted.
         let store = Mutex::new(AprsActivityStore::default());
         let config = AprsSessionConfig {
             station_callsign: "N0CALL".to_owned(),
             ..AprsSessionConfig::default()
         };
-        let (ended, start, sent) = run_scripted_aprs(transport, &store, config, async |commands| {
+        let run = run_scripted_aprs(script, &store, config, async |commands| {
             let (reply, sent) = oneshot::channel();
             let command = ControllerCommand::SendAprsMessage {
                 addressee: "W1AW".to_owned(),
@@ -4386,16 +5192,25 @@ mod tests {
                 message_id: None,
                 reply,
             };
-            commands.send(command).await.map(|()| sent)
+            // The controller stays, so that only the connection ends the session.
+            commands.send(command).await.map(|()| (commands, sent))
         })
         .await?;
-        assert_eq!(start?.phase, AprsSessionPhase::Active, "the start");
-        assert!(ended.is_none(), "the session has ended: {ended:?}");
-        let sent = sent?.await?;
+        assert_eq!(run.start?.phase, AprsSessionPhase::Active, "the start");
         assert!(
-            matches!(&sent, Err(AutomationError::AprsOperation { detail })
+            matches!(
+                &run.ended,
+                ControlFlow::Break(Err(AutomationError::AprsRestoration { .. }))
+            ),
+            "{:?}",
+            run.ended
+        );
+        let (_controller, sent) = run.commanded?;
+        let sent = sent.await?;
+        assert!(
+            matches!(&sent, Err(AutomationError::AprsTransmissionUncertain { detail })
                 if detail.starts_with("message transmit failed")),
-            "{sent:?}"
+            "the radio can have got the packet: {sent:?}"
         );
         let snapshot = lock_aprs_store(&store).snapshot(None);
         assert_eq!(snapshot.status.phase, AprsSessionPhase::Failed, "the state");
@@ -4412,28 +5227,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stop_tells_that_the_radio_did_not_come_back() -> TestResult {
-        let mut transport = MockTransport::new();
-        transport.pend_when_empty();
-        expect_kiss_setup(&mut transport, b"");
-        // The end of KISS mode is not scripted: the connection fails there.
+        let mut script = MockTransport::new();
+        expect_kiss_setup(&mut script, b"");
+        // The end of KISS mode is not scripted: the connection fails there, and
+        // another time after it was opened again.
         let store = Mutex::new(AprsActivityStore::default());
-        let (ended, start, stopped) = run_scripted_aprs(
-            transport,
-            &store,
-            AprsSessionConfig::default(),
-            async |commands| {
-                let (reply, stopped) = oneshot::channel();
-                let sent = commands.send(ControllerCommand::StopAprs { reply }).await;
-                sent.map(|()| stopped)
-            },
-        )
-        .await?;
-        assert_eq!(start?.phase, AprsSessionPhase::Active, "the start");
-        assert!(ended.is_none(), "the session has ended: {ended:?}");
-        let stopped = stopped?.await?;
+        let run =
+            run_scripted_aprs(script, &store, AprsSessionConfig::default(), stop_aprs).await?;
+        assert_eq!(run.start?.phase, AprsSessionPhase::Active, "the start");
+        assert!(
+            matches!(
+                &run.ended,
+                ControlFlow::Break(Err(AutomationError::AprsRestoration { .. }))
+            ),
+            "{:?}",
+            run.ended
+        );
+        let stopped = run.commanded?.await?;
         assert!(
             matches!(&stopped, Err(AutomationError::AutomationRestoration { operation, .. })
-                if operation == "APRS stop"),
+                if operation == "the end of APRS"),
             "{stopped:?}"
         );
         let status = lock_aprs_store(&store).status();
@@ -4462,7 +5275,7 @@ mod tests {
             crate::aprs::AprsSessionPhase::Restoring
         );
 
-        // `run_controller` calls this after `qualify_automation`.
+        // `run_controller` calls this after `open_automation_session`.
         deferred.complete(&store);
         let status = response.try_recv()??;
         assert_eq!(status.phase, crate::aprs::AprsSessionPhase::Inactive);
@@ -4480,7 +5293,7 @@ mod tests {
             journal.mark_restoring();
         }
         let (reply, mut response) = oneshot::channel();
-        DeferredReply::StopAprs { reply }.fail("canary rejected".to_owned(), &store);
+        DeferredReply::StopAprs { reply }.fail("canary rejected", &store);
 
         let Err(error) = response.try_recv()? else {
             return Err("restoration unexpectedly succeeded".into());
@@ -4488,7 +5301,8 @@ mod tests {
         assert_eq!(
             error,
             AutomationError::AutomationRestoration {
-                operation: "APRS stop".to_owned(),
+                operation: "the end of APRS".to_owned(),
+                completed: false,
                 detail: "canary rejected".to_owned(),
             }
         );
