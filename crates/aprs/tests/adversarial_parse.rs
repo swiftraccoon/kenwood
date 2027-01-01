@@ -4,8 +4,9 @@
 //! Anyone can send any bytes: reading them ends with a result or an error, and
 //! never with a panic.
 
+use aprs::frequency::FrequencyInfo;
 use aprs::{AprsData, AprsPosition};
-use proptest::prelude::{ProptestConfig, any, prop_assert, proptest};
+use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq, proptest};
 
 use ax25_codec as _;
 use checked_newtype as _;
@@ -47,6 +48,31 @@ proptest! {
         info.extend_from_slice(&rest);
         let parsed = AprsData::from_bytes_with_destination(&info, &dest);
         prop_assert!(parsed.is_ok() || parsed.is_err());
+        // Random bytes announce no frequency.
+        let announced = parsed.ok().and_then(|data| data.frequency());
+        prop_assert_eq!(announced, None);
+    }
+
+    /// Texts that begin like the announcement of a frequency.
+    #[test]
+    fn announcements_of_any_fields_never_panic(
+        frequency in "[0-9A-O][0-9]{2}\\.[0-9]{2}[0-9 ]MHz",
+        fields in "([ /]?[+\\-A-Za-z0-9][0-9A-Za-z]{0,7}){0,6}\\PC{0,16}",
+    ) {
+        let text = format!("{frequency}{fields}");
+        let packets = [
+            format!(">{text}"),
+            format!("!4903.50N/07201.75Wr{text}"),
+            format!(";{frequency:9.9}*111111z4903.50N/07201.75Wr{fields}"),
+        ];
+        for packet in packets {
+            let parsed = AprsData::from_bytes(packet.as_bytes());
+            let Some(info) = parsed.ok().and_then(|data| data.frequency()) else {
+                continue;
+            };
+            let written = info.to_string();
+            prop_assert_eq!(FrequencyInfo::from_text(&written), Some(info), "{}", written);
+        }
     }
 
     /// Texts that look like a position, with numbers out of range.

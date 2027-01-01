@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::error::AprsError;
+use crate::frequency::FrequencyInfo;
 use crate::packet::{AprsReportTimestamp, AprsReportTimestampFormat, MaidenheadGrid};
 use crate::text::{free_text, without_line_end};
 use crate::{AprsSymbol, SymbolTable};
@@ -106,6 +107,11 @@ impl AprsStatus {
     #[must_use]
     pub const fn symbol(&self) -> Option<AprsSymbol> {
         self.symbol
+    }
+    /// Return the frequency that the text announces.
+    #[must_use]
+    pub fn frequency(&self) -> Option<FrequencyInfo> {
+        FrequencyInfo::from_text(&self.text)
     }
     /// Read the information of a status, which begins with `>`. Spaces behind
     /// the text are left out.

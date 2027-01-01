@@ -12,6 +12,7 @@ use checked_newtype::{checked_integer_traits, checked_string_traits, full_range_
 use nmea_codec::{Position, Sentence};
 
 use crate::error::{AprsError, AprsWireTextField};
+use crate::frequency::FrequencyInfo;
 use crate::item::{AprsItem, AprsObject};
 use crate::message::{AnnouncementLetter, AprsMessage, BulletinGroup, BulletinNumber};
 use crate::position::AprsPosition;
@@ -891,7 +892,19 @@ pub enum MessageKind {
 
 /// A Maidenhead locator with four or six characters, for example `EM13` or
 /// `EM13qc`.
+///
+/// A [`Position`] gives its own:
+///
+/// ```
+/// use aprs::MaidenheadGrid;
+/// use nmea_codec::Position;
+///
+/// let grid = MaidenheadGrid::from(Position::new(41.714_63, -72.727_13)?);
+/// assert_eq!(grid.as_str(), "FN31PR");
+/// # Ok::<(), nmea_codec::CoordinateError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[doc(alias("grid square", "QTH locator"))]
 pub struct MaidenheadGrid(String);
 
 impl MaidenheadGrid {
@@ -934,6 +947,14 @@ impl MaidenheadGrid {
 }
 
 checked_string_traits!(MaidenheadGrid, AprsError);
+
+/// The six characters of [`Position::grid_locator`]. Their letters are capital,
+/// as APRS 1.0.1 chapter 16 wants them to be sent.
+impl From<Position> for MaidenheadGrid {
+    fn from(position: Position) -> Self {
+        Self(position.grid_locator().to_string())
+    }
+}
 
 /// The first character of [raw weather data](AprsData::RawWeather).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1195,6 +1216,19 @@ impl AprsData {
             _ => None,
         }
     }
+
+    /// Return the frequency that the packet announces: in a status, in the
+    /// comment of a position, or in the name or comment of an object or item.
+    #[must_use]
+    pub fn frequency(&self) -> Option<FrequencyInfo> {
+        match self {
+            Self::Position(report) => report.frequency(),
+            Self::Status(status) => status.frequency(),
+            Self::Object(object) => object.frequency(),
+            Self::Item(item) => item.frequency(),
+            _ => None,
+        }
+    }
 }
 
 fn parse_third_party(body: &[u8]) -> Result<ThirdPartyPacket, AprsError> {
@@ -1432,6 +1466,24 @@ mod tests {
             MaidenheadGrid::try_from(String::from("ZZ00")).is_err(),
             "Z is behind the last field"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_grid_locator_of_a_position_can_be_sent() -> TestResult {
+        for (latitude, longitude, locator) in [
+            (0.0, 0.0, "JJ00AA"),
+            (-90.0, -180.0, "AA00AA"),
+            (90.0, 180.0, "AR09AX"),
+            (90.0, 179.999_999, "RR99XX"),
+        ] {
+            let grid = MaidenheadGrid::from(Position::new(latitude, longitude)?);
+            assert_eq!(grid.as_str(), locator, "{latitude}, {longitude}");
+            assert_eq!(
+                AprsData::from_bytes(format!("[{grid}").as_bytes())?,
+                AprsData::Grid(grid)
+            );
+        }
         Ok(())
     }
 

@@ -5,6 +5,7 @@ use nmea_codec::Position;
 
 use crate::coordinates::{read_compressed, read_uncompressed};
 use crate::error::{AprsError, AprsWireTextField};
+use crate::frequency::{FrequencyInfo, behind_extension, behind_mice_type};
 use crate::mic_e::{MiceMessage, MiceTelemetry};
 use crate::packet::{AprsDataExtension, AprsReportTimestamp, CourseSpeed, PositionAmbiguity};
 use crate::text::{decode_wire_ascii, free_text, without_line_end};
@@ -36,6 +37,8 @@ pub struct AprsPosition {
     weather: Option<AprsWeather>,
     /// The values in `comment`, with the altitude of a compressed position.
     extensions: AprsDataExtension,
+    /// Whether `comment` is that of a Mic-E report.
+    is_mice: bool,
     mice_message: Option<MiceMessage>,
     mice_altitude_m: Option<i32>,
     mice_telemetry: Option<MiceTelemetry>,
@@ -156,6 +159,7 @@ impl AprsPosition {
             comment: String::new(),
             weather: None,
             extensions: AprsDataExtension::default(),
+            is_mice: false,
             mice_message: None,
             mice_altitude_m: None,
             mice_telemetry: None,
@@ -274,6 +278,22 @@ impl AprsPosition {
     pub const fn weather(&self) -> Option<&AprsWeather> {
         self.weather.as_ref()
     }
+    /// Return the frequency that the comment announces.
+    ///
+    /// It can stand behind the course and speed or another data extension, and
+    /// behind the characters that a Mic-E report has in front of its text.
+    #[must_use]
+    pub fn frequency(&self) -> Option<FrequencyInfo> {
+        FrequencyInfo::from_text(self.free_comment())
+    }
+    /// The comment behind the values that it can begin with.
+    pub(crate) fn free_comment(&self) -> &str {
+        if self.is_mice {
+            behind_mice_type(&self.comment)
+        } else {
+            behind_extension(&self.comment)
+        }
+    }
     /// Return the values in the comment. The altitude of a compressed position
     /// is among them, rounded to a foot. The wind of a weather station is not.
     #[must_use]
@@ -356,6 +376,7 @@ impl AprsPosition {
         telemetry: Option<MiceTelemetry>,
         ambiguity: PositionAmbiguity,
     ) -> Self {
+        self.is_mice = true;
         self.mice_message = message;
         self.mice_altitude_m = altitude;
         self.mice_telemetry = telemetry;

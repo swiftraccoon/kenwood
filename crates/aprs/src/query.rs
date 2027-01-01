@@ -54,6 +54,7 @@ pub enum AprsQuery {
     /// `?APRSO`: the objects of the asked station.
     Objects,
     /// `?APRSP`: the position of the asked station.
+    #[doc(alias = "Position Request")]
     Position,
     /// `?APRSS`: the status of the asked station.
     Status,

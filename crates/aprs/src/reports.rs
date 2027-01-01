@@ -252,6 +252,7 @@ pub struct TelemetryReport {
 /// assert_eq!(packet.header.destination.to_string(), "TY0S5P");
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[doc(alias = "MicEncoder")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MiceReport {
     pub(crate) position: Position,

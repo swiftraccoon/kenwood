@@ -9,7 +9,7 @@ license = "GPL-2.0-or-later"
 publish = false
 repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
-description = "Fuzz target for the D-PRS sentence reader"
+description = "Fuzz targets for the readers of D-PRS sentences and announced frequencies"
 
 [package.metadata]
 cargo-fuzz = true
@@ -81,4 +81,11 @@ bench = false
 doc = false
 name = "dprs_parse"
 path = "fuzz_targets/dprs_parse.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "frequency_info"
+path = "fuzz_targets/frequency_info.rs"
 test = false

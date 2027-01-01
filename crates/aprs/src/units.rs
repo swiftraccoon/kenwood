@@ -551,6 +551,7 @@ impl Fahrenheit {
 ///
 /// The names are registered. `APZ` with up to three more characters is free for
 /// experiments.
+#[doc(alias = "UNPROTOCOL")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Tocall(Callsign);
 

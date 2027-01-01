@@ -59,6 +59,7 @@ pub use weather::{
 };
 
 pub mod dprs;
+pub mod frequency;
 
 mod build;
 mod coordinates;

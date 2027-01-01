@@ -47,6 +47,9 @@ in the root `AGENTS.md` section `Workspace boundaries`.
 - A clock that goes back ends no wait and forgets no duplicate.
 - `!DAO!` begins with the datum. Keep the digits of an unknown one, without a
   scale. `AprsPosition::position` includes the digits of a known one.
+- The module `frequency` is the one reader and writer of an announced frequency.
+  The first text that is no field ends the reading and is no error. Its types
+  hold only values that have a form in the text, so that each can be written.
 - `dprs` has only what a D-PRS sentence adds to a packet: the checksum, sources
   that are no AX.25 addresses, and the limit of 300 bytes. How a line gets out
   of the slow data of D-STAR belongs to `dstar-gateway-core`.

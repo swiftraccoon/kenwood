@@ -1,6 +1,7 @@
 //! Objects and items (APRS 1.2, chapter 11).
 
 use crate::error::AprsError;
+use crate::frequency::FrequencyInfo;
 use crate::packet::AprsReportTimestamp;
 use crate::position::AprsPosition;
 use crate::text::{ItemName, ObjectName, decode_wire_ascii, without_line_end};
@@ -61,6 +62,24 @@ impl AprsObject {
     pub fn from_bytes(info: &[u8]) -> Result<Self, AprsError> {
         parse_aprs_object(info)
     }
+    /// Return the frequency that the name or the comment announces.
+    ///
+    /// If both have one, the object transmits on that in its name and listens on
+    /// the other.
+    ///
+    /// ```
+    /// use aprs::AprsObject;
+    ///
+    /// let object = AprsObject::from_bytes(b";146.94-W1*111111z4903.50N/07201.75WrT107 R25m Net")?;
+    /// let info = object.frequency().ok_or("no frequency")?;
+    /// assert_eq!(info.frequency.kilohertz(), 146_940);
+    /// assert_eq!(info.to_string(), "146.940MHz T107 R25m");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn frequency(&self) -> Option<FrequencyInfo> {
+        FrequencyInfo::from_report(self.name.as_str(), &self.report)
+    }
 }
 
 /// A received item report, information that begins with `)`.
@@ -87,6 +106,12 @@ impl AprsItem {
     /// position as [`AprsPosition::from_bytes`] has them.
     pub fn from_bytes(info: &[u8]) -> Result<Self, AprsError> {
         parse_aprs_item(info)
+    }
+    /// Return the frequency that the name or the comment announces, as
+    /// [`AprsObject::frequency`] does.
+    #[must_use]
+    pub fn frequency(&self) -> Option<FrequencyInfo> {
+        FrequencyInfo::from_report(self.name.as_str(), &self.report)
     }
 }
 

@@ -29,6 +29,7 @@ jobs:
       matrix:
         include:
           - { crate: aprs, target: dprs_parse }
+          - { crate: aprs, target: frequency_info }
           - { crate: dstar-gateway-core, target: dplus_parse_auth_response }
           - { crate: dstar-gateway-core, target: header_decode }
           - { crate: dstar-gateway-core, target: packet_decode }

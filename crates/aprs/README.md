@@ -118,6 +118,7 @@ Each of these has an example in its documentation.
 | send it when it is worth it, depending on speed and turns | `SmartBeaconing` |
 | place something else on the map | `ObjectReport`, `ItemReport` |
 | send a status or a bulletin | `AprsFrameHeader::status`, `bulletin` |
+| know on which frequency to call a station, or announce your own | `frequency::FrequencyInfo` |
 | send weather | `AprsWeather`, `WeatherReport` |
 | send telemetry | `TelemetryReport` |
 | know what received telemetry means | `TelemetryDefinition` |
@@ -131,8 +132,9 @@ Each of these has an example in its documentation.
 - The formats are those of [APRS 1.0.1](https://www.aprs.org/doc/APRS101.PDF),
   with these of [later proposals](https://www.aprs.org/aprs12.html):
   acknowledgements in replies, analog telemetry up to 999 (any number if it is
-  received), and the added digits of [`!DAO!`](https://www.aprs.org/datum.txt),
-  which are read and not written.
+  received), [frequencies](https://www.aprs.org/info/freqspec.txt), and the
+  added digits of [`!DAO!`](https://www.aprs.org/datum.txt), which are read and
+  not written.
 - Texts to send are ASCII, those of messages at most 67 bytes. Received texts
   are UTF-8 of any length.
 - The API is experimental and changes without notice.
