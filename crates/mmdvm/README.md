@@ -100,7 +100,7 @@ Nothing else is transmitted, unless you switch the echo on:
 | events that your program has not read | 256 | The oldest are lost. `Event::EventsDropped` says how many, and the next event is the oldest of those that are left. |
 | frames that wait to be sent | 64 | `ShellError::BufferFull`: the new frame is not queued. |
 | voice of a call to the echo | 60 s | `DstarEvent::EchoRecordingAborted`: nothing is sent back. |
-| answer to a new mode or configuration | 2 s | `ShellError::ResponseTimeout`. Until the modem has answered, the next one is refused. |
+| answer to a new mode or configuration | 2 s | `ShellError::ResponseTimeout`. If the command was written, the next one is refused until the modem has answered. |
 | one write | 5 s | `Event::Fatal`: the task has ended, and the stream is lost. |
 | frames that wait at `shutdown` | 2 s | They are not sent. `ShutdownSummary::dropped_frames` counts them. |
 

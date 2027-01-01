@@ -478,7 +478,7 @@ impl Transport for ReadyNoiseTransport {
                 return Poll::Ready(Ok(0));
             }
             // Never pending: the limit has to hold also when bytes are always there.
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(100));
             self.remaining_noise_reads -= 1;
             self.noise_reads += 1;
             *target = b'x';
@@ -494,7 +494,7 @@ impl Transport for ReadyNoiseTransport {
 #[tokio::test]
 async fn always_ready_version_noise_stops_before_its_finite_input_is_exhausted() {
     let mut transport = ReadyNoiseTransport::new(&[]);
-    let budget = Duration::from_millis(50);
+    let budget = Duration::from_millis(500);
     let result = probe_version(&mut transport, budget).await;
     assert!(matches!(result, Err(ProbeError::Timeout { timeout }) if timeout == budget));
     assert!(transport.noise_reads > 0);
@@ -505,7 +505,7 @@ async fn always_ready_version_noise_stops_before_its_finite_input_is_exhausted()
 #[tokio::test]
 async fn always_ready_status_noise_stops_before_its_finite_input_is_exhausted() -> TestResult {
     let mut transport = ReadyNoiseTransport::new(VERSION);
-    let budget = Duration::from_millis(50);
+    let budget = Duration::from_millis(500);
     let result = probe_diagnostics(&mut transport, budget).await?;
     assert_eq!(result.version.description(), "TEST");
     assert!(matches!(result.status, Err(ProbeError::Timeout { timeout }) if timeout == budget));

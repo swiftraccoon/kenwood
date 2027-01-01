@@ -3,6 +3,9 @@
 use mmdvm_core::{Command, ModemStatus, NakReason, VersionResponse};
 
 /// What [`AsyncModem::next_event`](super::AsyncModem::next_event) returns.
+///
+/// When the task ends by itself, its last event says why:
+/// [`Self::TransportClosed`] or [`Self::Fatal`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
@@ -67,8 +70,8 @@ pub enum Event {
     },
     /// The task has ended while frames were in its queue. They were not sent.
     ///
-    /// This event comes before [`Self::Fatal`] or after [`Self::TransportClosed`].
-    /// A frame whose write failed is not counted; a part of it may have arrived.
+    /// Only the reason for the end can follow. A frame whose write failed is not
+    /// counted; a part of it may have arrived.
     TxDropped {
         /// The number of frames.
         frames: usize,

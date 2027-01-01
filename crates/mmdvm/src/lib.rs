@@ -5,7 +5,6 @@
 #![doc = include_str!("../README.md")]
 
 pub use error::ShellError;
-pub use mmdvm_core as core;
 #[cfg(feature = "runtime")]
 pub use tokio_shell::{
     AsyncModem, ConfigurationError, DstarConfiguration, Event, ModemShutdown, ShutdownFailure,

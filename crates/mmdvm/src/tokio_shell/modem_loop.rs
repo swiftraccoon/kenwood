@@ -68,6 +68,14 @@ enum PendingConfiguration {
     Written(Reply),
 }
 
+/// Why the task ends without an error.
+enum End {
+    /// The handle asked for it, or was dropped.
+    Asked,
+    /// The other end closed the stream.
+    Closed,
+}
+
 /// What the version of the modem decides: the layout of its status, and which
 /// configuration fits.
 #[derive(Clone, Copy)]
@@ -118,6 +126,9 @@ impl<T: Transport> ModemLoop<T> {
     }
 
     /// Run the task to its end. It returns the stream unless that failed.
+    ///
+    /// The last events are the number of the lost frames, and after it why the
+    /// task has ended.
     pub(crate) async fn run(mut self) -> TaskCompletion<T> {
         let result = self.run_inner().await;
 
@@ -135,10 +146,17 @@ impl<T: Transport> ModemLoop<T> {
         }
 
         match &result {
-            Ok(()) => tracing::debug!(
+            Ok(End::Asked) => tracing::debug!(
                 target: "mmdvm::tokio_shell",
                 "modem loop exited cleanly"
             ),
+            Ok(End::Closed) => {
+                tracing::debug!(
+                    target: "mmdvm::tokio_shell",
+                    "transport EOF; modem loop exited"
+                );
+                self.emit_event(Event::TransportClosed);
+            }
             Err(e) => {
                 tracing::warn!(
                     target: "mmdvm::tokio_shell",
@@ -151,12 +169,12 @@ impl<T: Transport> ModemLoop<T> {
             }
         }
         TaskCompletion {
-            transport: result.map(|()| self.transport),
+            transport: result.map(|_end| self.transport),
             dropped_frames: undelivered,
         }
     }
 
-    async fn run_inner(&mut self) -> Result<(), ShellError> {
+    async fn run_inner(&mut self) -> Result<End, ShellError> {
         self.write_frame(&MmdvmFrame::new(Command::GET_VERSION))
             .await?;
         self.write_frame(&MmdvmFrame::new(Command::GET_STATUS))
@@ -180,7 +198,7 @@ impl<T: Transport> ModemLoop<T> {
                         target: "mmdvm::tokio_shell",
                         "shutdown complete; exiting loop"
                     );
-                    return Ok(());
+                    return Ok(End::Asked);
                 }
                 if self
                     .flush_deadline
@@ -190,7 +208,7 @@ impl<T: Transport> ModemLoop<T> {
                         target: "mmdvm::tokio_shell",
                         "shutdown flush deadline expired with frames still queued"
                     );
-                    return Ok(());
+                    return Ok(End::Asked);
                 }
             }
 
@@ -210,7 +228,7 @@ impl<T: Transport> ModemLoop<T> {
                         if let Some(end) = self.tx_queue.take_echo_end() {
                             self.write_queued(end).await?;
                         }
-                        return Ok(());
+                        return Ok(End::Asked);
                     };
                     self.apply_command(cmd).await?;
                 }
@@ -227,14 +245,7 @@ impl<T: Transport> ModemLoop<T> {
 
                 read = self.transport.read(&mut read_chunk) => {
                     match read {
-                        Ok(0) => {
-                            tracing::debug!(
-                                target: "mmdvm::tokio_shell",
-                                "transport EOF; exiting loop"
-                            );
-                            self.emit_event(Event::TransportClosed);
-                            return Ok(());
-                        }
+                        Ok(0) => return Ok(End::Closed),
                         Ok(n) => {
                             if let Some(slice) = read_chunk.get(..n) {
                                 self.received.push(slice);
@@ -263,9 +274,14 @@ impl<T: Transport> ModemLoop<T> {
                 deadline,
                 reply,
             } => {
-                if self.pending_configuration.is_some() {
+                if matches!(
+                    self.pending_configuration,
+                    Some(PendingConfiguration::Written(_))
+                ) {
                     let _send_result = reply.send(Err(ShellError::ConfigurationPending));
                 } else {
+                    // The handle waits for one configuration at a time. So one that is
+                    // not written yet was given up, and this one takes its place.
                     self.pending_configuration = Some(PendingConfiguration::WaitingVersion {
                         configuration,
                         deadline,

@@ -18,9 +18,9 @@ directly. The layering rule is in the root `AGENTS.md` section
 - The fields of `MmdvmFrame` stay private, so that no frame has more than 506
   bytes of payload. Both forms decode from any prefix, and encoding takes the
   short form up to 252 bytes. Restrictions on single commands belong to `mmdvm`.
-- `FrameReader` skips damage in a stream; do not write that search again. Only
-  `mmdvm::probe` reads without it, because it leaves everything behind its one
-  frame in the stream.
+- `FrameReader` skips damage in a stream; do not write that search again. To
+  leave everything behind a frame in the stream, push single bytes until it
+  returns the frame, as `mmdvm::probe` does.
 - `VersionResponse` accepts versions 1 and 2 only. Version 2 needs all twenty
   bytes before the description. A description that is not UTF-8 is an error;
   never put replacement characters into it.

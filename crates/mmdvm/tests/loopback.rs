@@ -672,6 +672,49 @@ async fn cancelled_or_timed_out_mode_change_cannot_be_overwritten() -> TestResul
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_configuration_that_was_never_written_does_not_block_the_next_one() -> TestResult {
+    let (client, mut peer) = duplex_pair();
+    let mut modem = AsyncModem::spawn(client);
+    let configuration = mmdvm::DstarConfiguration::th_d75_terminal();
+    let _questions =
+        collect_frames_until(&mut peer, |_| None::<()>, Duration::from_millis(15)).await;
+
+    // It waits for the version of the modem, and is given up before that comes.
+    let given_up = timeout(
+        Duration::from_millis(1),
+        modem.configure_dstar(configuration),
+    )
+    .await;
+    assert!(given_up.is_err(), "no version has arrived: {given_up:?}");
+
+    let (configured, written) = tokio::join!(modem.configure_dstar(configuration), async {
+        let version =
+            MmdvmFrame::with_payload(Command::GET_VERSION, b"\x01TH-D75 RTM1.00".to_vec())?;
+        modem_write(&mut peer, &version).await?;
+        let (frames, _) = collect_frames_until(
+            &mut peer,
+            |frame| (frame.command() == Command::SET_CONFIG).then_some(()),
+            Duration::from_millis(50),
+        )
+        .await
+        .ok_or("no frame")?;
+        let done = MmdvmFrame::with_payload(Command::ACK, vec![Command::SET_CONFIG.get()])?;
+        modem_write(&mut peer, &done).await?;
+        let (later, _) = collect_frames_until(&mut peer, |_| None::<()>, Duration::from_millis(50))
+            .await
+            .ok_or("no frame")?;
+        Ok::<_, Box<dyn std::error::Error>>([frames, later].concat())
+    });
+    assert!(configured.is_ok(), "the second one counts: {configured:?}");
+    let written = written?
+        .iter()
+        .filter(|frame| frame.command() == Command::SET_CONFIG)
+        .count();
+    assert_eq!(written, 1, "the first one is never written");
+    Ok(())
+}
+
 /// Takes the first questions, and then every write fails.
 #[derive(Debug)]
 struct FailThirdWrite {
@@ -1063,8 +1106,17 @@ async fn transport_error_emits_fatal_event() -> TestResult {
     Ok(())
 }
 
+/// Read all events that are left, up to the end of the task.
+async fn all_events<T: mmdvm::Transport + 'static>(modem: &mut AsyncModem<T>) -> Vec<Event> {
+    let mut events = Vec::new();
+    while let Some(event) = modem.next_event().await {
+        events.push(event);
+    }
+    events
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn queued_frames_dropped_on_eof_surface_tx_dropped() -> TestResult {
+async fn frames_that_wait_when_the_stream_ends_are_reported_before_its_end() -> TestResult {
     let (client_side, mut modem_side) = duplex_pair();
     let mut modem = AsyncModem::spawn(client_side);
 
@@ -1079,20 +1131,30 @@ async fn queued_frames_dropped_on_eof_surface_tx_dropped() -> TestResult {
     // The end of the stream.
     drop(modem_side);
 
-    let mut dropped = None;
-    let mut saw_closed = false;
-    while let Some(event) = modem.next_event().await {
-        match event {
-            Event::TxDropped { frames } => dropped = Some(frames),
-            Event::TransportClosed => saw_closed = true,
-            _ => {}
-        }
-    }
-    assert!(saw_closed, "EOF must still emit TransportClosed");
-    assert_eq!(
-        dropped,
-        Some(2),
-        "discarded TX frames must surface as TxDropped"
+    let events = all_events(&mut modem).await;
+    assert!(
+        events.ends_with(&[Event::TxDropped { frames: 2 }, Event::TransportClosed]),
+        "the end is the last event: {events:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn frames_that_wait_when_the_stream_fails_are_reported_before_the_failure() -> TestResult {
+    let mut modem = AsyncModem::spawn(FailThirdWrite {
+        attempts: std::sync::Arc::default(),
+    });
+    modem.send_dstar_data([1u8; 12]).await?;
+    modem.send_dstar_data([2u8; 12]).await?;
+
+    // The next question for the status fails.
+    let events = all_events(&mut modem).await;
+    assert!(
+        matches!(
+            events.as_slice(),
+            [.., Event::TxDropped { frames: 2 }, Event::Fatal { .. }]
+        ),
+        "the failure is the last event: {events:?}"
     );
     Ok(())
 }

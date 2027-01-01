@@ -31,9 +31,7 @@
 use std::time::Duration;
 
 use kenwood_transport::{Transport, TransportError};
-use mmdvm_core::{
-    Command, MIN_FRAME_LEN, MMDVM_FRAME_START, MmdvmError, MmdvmFrame, ModemStatus, VersionResponse,
-};
+use mmdvm_core::{Command, FrameReader, MmdvmError, MmdvmFrame, ModemStatus, VersionResponse};
 
 #[cfg(test)]
 mod diagnostic_tests;
@@ -66,21 +64,16 @@ pub enum ProbeError {
     /// The connection was closed before the answer was complete.
     #[error("MMDVM endpoint closed before a complete response")]
     UnexpectedEof,
-    /// The connection reports more bytes than fit into the buffer. Its
+    /// The connection reports more bytes than the one that was asked for. Its
     /// implementation of [`Transport`] is wrong.
-    #[error("transport reported {reported} bytes for a {capacity}-byte probe buffer")]
+    #[error("transport reported {reported} bytes for a one-byte probe buffer")]
     InvalidReadCount {
         /// The number that it reports.
         reported: usize,
-        /// The size of the buffer.
-        capacity: usize,
     },
     /// The version or the status is not valid.
     #[error("invalid MMDVM response frame: {0}")]
     Frame(#[from] MmdvmError),
-    /// A frame is shorter than its length says.
-    #[error("MMDVM response did not decode as one complete frame")]
-    IncompleteFrame,
 }
 
 /// The version of a modem, with its status or the reason why that is missing.
@@ -194,7 +187,7 @@ async fn read_status<T: Transport>(
             .payload()
             .get(mode_offset)
             .copied()
-            .ok_or(ProbeError::IncompleteFrame)?;
+            .unwrap_or_else(|| unreachable!("a status that was parsed has its mode"));
         if status.mode.as_byte() != mode {
             return Err(ProbeError::UnknownStatusMode { mode });
         }
@@ -245,72 +238,35 @@ impl Deadline {
         self.ensure_remaining()
     }
 
+    /// Wait for the next frame, and skip bytes that are no frame.
+    ///
+    /// Each byte is read alone, so that everything behind the frame stays in the
+    /// stream.
     async fn read_frame<T: Transport>(self, transport: &mut T) -> Result<MmdvmFrame, ProbeError> {
+        let mut received = FrameReader::new();
         loop {
-            let mut start = [0_u8; 1];
-            self.read_exact(transport, &mut start).await?;
-            if start[0] != MMDVM_FRAME_START {
-                continue;
-            }
-            let mut length = [0_u8; 1];
-            self.read_exact(transport, &mut length).await?;
-            let mut wire = vec![MMDVM_FRAME_START, length[0]];
-            let frame_len = if length[0] == 0 {
-                let mut extended = [0_u8; 1];
-                self.read_exact(transport, &mut extended).await?;
-                wire.push(extended[0]);
-                usize::from(extended[0]) + 255
-            } else {
-                let frame_len = usize::from(length[0]);
-                if frame_len < usize::from(MIN_FRAME_LEN) {
-                    continue;
+            received.push(&[self.read_byte(transport).await?]);
+            while let Some(result) = received.next_frame() {
+                if let Ok(frame) = result {
+                    tracing::debug!(?frame, "complete MMDVM probe response frame");
+                    return Ok(frame);
                 }
-                frame_len
-            };
-            let consumed = wire.len();
-            wire.resize(frame_len, 0);
-            let remaining = wire
-                .get_mut(consumed..)
-                .ok_or(ProbeError::IncompleteFrame)?;
-            self.read_exact(transport, remaining).await?;
-            let (frame, consumed) =
-                MmdvmFrame::from_bytes(&wire)?.ok_or(ProbeError::IncompleteFrame)?;
-            if consumed != wire.len() {
-                return Err(ProbeError::IncompleteFrame);
             }
-            tracing::debug!(?wire, "complete MMDVM probe response frame");
-            return Ok(frame);
         }
     }
 
-    async fn read_exact<T: Transport>(
-        self,
-        transport: &mut T,
-        target: &mut [u8],
-    ) -> Result<(), ProbeError> {
-        let mut filled = 0;
-        while filled < target.len() {
-            self.ensure_remaining()?;
-            let remaining = target
-                .get_mut(filled..)
-                .ok_or(ProbeError::IncompleteFrame)?;
-            let capacity = remaining.len();
-            let count = tokio::time::timeout_at(self.at, transport.read(remaining))
-                .await
-                .map_err(|_| self.expired())??;
-            self.ensure_remaining()?;
-            if count == 0 {
-                return Err(ProbeError::UnexpectedEof);
-            }
-            if count > capacity {
-                return Err(ProbeError::InvalidReadCount {
-                    reported: count,
-                    capacity,
-                });
-            }
-            filled += count;
+    async fn read_byte<T: Transport>(self, transport: &mut T) -> Result<u8, ProbeError> {
+        self.ensure_remaining()?;
+        let mut buffer = [0_u8; 1];
+        let count = tokio::time::timeout_at(self.at, transport.read(&mut buffer))
+            .await
+            .map_err(|_| self.expired())??;
+        self.ensure_remaining()?;
+        match count {
+            0 => Err(ProbeError::UnexpectedEof),
+            1 => Ok(buffer[0]),
+            reported => Err(ProbeError::InvalidReadCount { reported }),
         }
-        Ok(())
     }
 }
 
@@ -440,6 +396,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bytes_that_are_no_frame_are_skipped() -> TestResult {
+        for damage in [
+            b"x".as_slice(),
+            b"\xE0\x01",
+            b"\xE0\x02",
+            b"\x00\xE0\x02\xFF",
+        ] {
+            let mut transport = MockTransport::new();
+            transport.expect(REQUEST, [damage, VERSION, b"next"].concat());
+            let version = probe_version(&mut transport, BUDGET).await?;
+            assert_eq!(version.description(), "TEST", "after {damage:02X?}");
+            let mut following = [0; 4];
+            let count = transport.read(&mut following).await?;
+            assert_eq!(count, following.len(), "after {damage:02X?}");
+            assert_eq!(following, *b"next", "after {damage:02X?}");
+            transport.assert_complete();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn non_version_frames_do_not_prove_identity() -> TestResult {
         let mut transport = MockTransport::new();
         transport.expect_reads(
@@ -527,10 +504,7 @@ mod tests {
         let result = probe_version(&mut transport, BUDGET).await;
         assert!(matches!(
             result,
-            Err(ProbeError::InvalidReadCount {
-                reported: 2,
-                capacity: 1
-            })
+            Err(ProbeError::InvalidReadCount { reported: 2 })
         ));
         assert_eq!(transport.writes, [REQUEST]);
         assert_eq!(transport.reads, 1);

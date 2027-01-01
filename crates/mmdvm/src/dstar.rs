@@ -70,7 +70,6 @@ use std::time::{Duration, Instant};
 use dstar_gateway_core::{
     Callsign, DSTAR_SYNC_BYTES, DstarHeader, FrameSequence, Module, ReflectorCallsign, SlowData,
     SlowDataCollector, SlowDataTextMessage, Suffix, TypeError, UrCallAction, VoiceFrame,
-    WireTextError,
 };
 use mmdvm_core::{ModemMode, ModemStatus};
 
@@ -361,76 +360,19 @@ pub enum DstarStatusReflectorError {
     },
 }
 
-/// A callsign as it was received.
-///
-/// After a disturbed reception it can have bytes that are no text. They are
-/// kept, and formatting shows them as escapes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ObservedDstarCallsign(Callsign);
-
-impl ObservedDstarCallsign {
-    /// Return the eight bytes.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 8] {
-        self.0.as_bytes()
-    }
-
-    /// Return the callsign without the spaces at its end.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WireTextError`] when a byte is no printable ASCII.
-    pub fn text(&self) -> Result<&str, WireTextError> {
-        self.0.text()
-    }
-}
-
-impl From<Callsign> for ObservedDstarCallsign {
-    fn from(callsign: Callsign) -> Self {
-        Self(callsign)
-    }
-}
-
-impl From<ObservedDstarCallsign> for Callsign {
-    fn from(callsign: ObservedDstarCallsign) -> Self {
-        callsign.0
-    }
-}
-
-impl AsRef<[u8]> for ObservedDstarCallsign {
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl std::fmt::Display for ObservedDstarCallsign {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl std::fmt::Debug for ObservedDstarCallsign {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_tuple("ObservedDstarCallsign")
-            .field(&self.0)
-            .finish()
-    }
-}
-
 /// A station that was heard, with its latest call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LastHeardEntry {
     /// The station (MY).
-    pub callsign: ObservedDstarCallsign,
+    pub callsign: Callsign,
     /// The suffix of its callsign.
     pub suffix: Suffix,
     /// Whom it called (UR).
-    pub destination: ObservedDstarCallsign,
+    pub destination: Callsign,
     /// The first repeater (RPT1).
-    pub repeater1: ObservedDstarCallsign,
+    pub repeater1: Callsign,
     /// The second repeater (RPT2).
-    pub repeater2: ObservedDstarCallsign,
+    pub repeater2: Callsign,
     /// When [`DstarModem`] read the header of the call.
     pub timestamp: Instant,
 }
@@ -872,11 +814,11 @@ impl<S: Transport + 'static> DstarModem<S> {
         self.rx_header = Some(header);
 
         let entry = LastHeardEntry {
-            callsign: header.my_call.into(),
+            callsign: header.my_call,
             suffix: header.my_suffix,
-            destination: header.ur_call.into(),
-            repeater1: header.rpt1.into(),
-            repeater2: header.rpt2.into(),
+            destination: header.ur_call,
+            repeater1: header.rpt1,
+            repeater2: header.rpt2,
             timestamp: Instant::now(),
         };
         self.update_last_heard(entry);
@@ -1239,9 +1181,10 @@ fn log_noise_event(event: &Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dstar_gateway_core::SlowDataBlock;
+    use dstar_gateway_core::{SlowDataBlock, WireTextError};
     use kenwood_transport::{MockTransport, StreamAdapter};
     use mmdvm_core::{Command, MmdvmFrame};
+    use tokio::io::AsyncWriteExt;
 
     /// A station with the echo.
     fn test_config() -> Result<DstarModemConfig, BoxTestErr> {
@@ -1373,11 +1316,11 @@ mod tests {
     #[test]
     fn last_heard_entry_debug() -> Result<(), Box<dyn std::error::Error>> {
         let entry = LastHeardEntry {
-            callsign: "W1AW".parse::<Callsign>()?.into(),
+            callsign: "W1AW".parse()?,
             suffix: Suffix::EMPTY,
-            destination: "CQCQCQ".parse::<Callsign>()?.into(),
-            repeater1: "DIRECT".parse::<Callsign>()?.into(),
-            repeater2: "DIRECT".parse::<Callsign>()?.into(),
+            destination: "CQCQCQ".parse()?,
+            repeater1: "DIRECT".parse()?,
+            repeater2: "DIRECT".parse()?,
             timestamp: Instant::now(),
         };
         let debug = format!("{entry:?}");
@@ -1390,11 +1333,11 @@ mod tests {
     {
         let t0 = Instant::now();
         let entry = LastHeardEntry {
-            callsign: "W1AW".parse::<Callsign>()?.into(),
+            callsign: "W1AW".parse()?,
             suffix: Suffix::EMPTY,
-            destination: "CQCQCQ".parse::<Callsign>()?.into(),
-            repeater1: "DIRECT".parse::<Callsign>()?.into(),
-            repeater2: "DIRECT".parse::<Callsign>()?.into(),
+            destination: "CQCQCQ".parse()?,
+            repeater1: "DIRECT".parse()?,
+            repeater2: "DIRECT".parse()?,
             timestamp: t0,
         };
         assert_eq!(
@@ -1458,6 +1401,14 @@ mod tests {
         Ok(())
     }
 
+    /// The version of a modem with protocol 2.
+    fn test_version() -> Result<MmdvmFrame, BoxTestErr> {
+        let mut version = vec![2];
+        version.resize(20, 0);
+        version.extend_from_slice(b"TEST");
+        Ok(MmdvmFrame::with_payload(Command::GET_VERSION, version)?)
+    }
+
     /// A modem in D-STAR whose connection plays a script.
     ///
     /// `extra_reads` come after the answers to the configuration and the mode, each
@@ -1469,11 +1420,7 @@ mod tests {
         mock.expect_any_write();
         // The modem task reads all the time.
         mock.pend_when_empty();
-        let mut version = vec![0_u8; 20];
-        *version.first_mut().ok_or("version header byte")? = 2;
-        version.extend_from_slice(b"TEST");
-        let version = MmdvmFrame::with_payload(Command::GET_VERSION, version)?.to_bytes();
-        mock.queue_read_delayed(&version, Duration::ZERO);
+        mock.queue_read_delayed(test_version()?.to_bytes(), Duration::ZERO);
         // The answers to the configuration (0x02) and to the mode (0x03). An answer
         // counts only after its question was written.
         mock.queue_read_delayed(&[0xE0, 4, 0x70, 0x02], Duration::from_millis(20));
@@ -1508,11 +1455,7 @@ mod tests {
     fn initialization_transport(config_response: &[u8]) -> Result<MockTransport, BoxTestErr> {
         let mut mock = MockTransport::new();
         mock.pend_when_empty();
-        let mut version = vec![0_u8; 20];
-        *version.first_mut().ok_or("version header byte")? = 2;
-        version.extend_from_slice(b"TEST");
-        let version = MmdvmFrame::with_payload(Command::GET_VERSION, version)?.to_bytes();
-        mock.expect(&[0xE0, 3, 0x00], &version);
+        mock.expect(&[0xE0, 3, 0x00], test_version()?.to_bytes());
         mock.expect(&[0xE0, 3, 0x01], &[]);
         mock.expect(
             &[
@@ -1955,7 +1898,7 @@ mod tests {
                         .first()
                         .unwrap_or_else(|| unreachable!("one station was just recorded"))
                         .callsign,
-                    "W1AW".parse::<Callsign>()?.into()
+                    "W1AW".parse::<Callsign>()?
                 );
                 Ok(())
             })
@@ -2310,6 +2253,49 @@ mod tests {
                 Ok(())
             })
             .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frames_that_were_not_sent_are_reported_before_the_end() -> Result<(), BoxTestErr> {
+        let (stream, mut device) = tokio::io::duplex(4096);
+        let answers = async {
+            for answer in [
+                test_version()?,
+                MmdvmFrame::with_payload(Command::ACK, vec![Command::SET_CONFIG.get()])?,
+                MmdvmFrame::with_payload(Command::ACK, vec![Command::SET_MODE.get()])?,
+            ] {
+                // An answer counts only after its question was written.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                device.write_all(&answer.to_bytes()).await?;
+            }
+            Ok::<_, BoxTestErr>(device)
+        };
+        let modem = AsyncModem::spawn(stream);
+        let (gateway, device) = tokio::join!(
+            DstarModem::initialize(modem, test_config()?, test_wire_config()?),
+            answers
+        );
+        let mut gateway = gateway.map_err(|(_, error)| error)?;
+        // The modem has reported no space for it.
+        gateway.send_eot().await?;
+        drop(device?);
+
+        let mut last = None;
+        let end = loop {
+            match gateway.next_event().await {
+                Ok(event) => last = event.or(last),
+                Err(error) => break error,
+            }
+        };
+        assert!(
+            matches!(
+                last,
+                Some(DstarEvent::ModemEvent(Event::TxDropped { frames: 1 }))
+            ),
+            "the last event before the end: {last:?}"
+        );
+        assert!(matches!(end, DstarError::TransportClosed), "{end:?}");
+        Ok(())
     }
 
     #[tokio::test]
