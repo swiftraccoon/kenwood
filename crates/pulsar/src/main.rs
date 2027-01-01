@@ -9,8 +9,11 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use cli_console::logging::Logging;
+use cli_console::runtime::Runtime;
+use cli_console::signals::EndSignals;
 use cli_console::{Exit, aprintln};
 use pulsar::config::{Config, ConfigError};
+use pulsar::session::Recorder;
 
 // These packages do their work in the library.
 use checked_newtype as _;
@@ -25,7 +28,6 @@ use serde_json as _;
 use tempfile as _;
 use thiserror as _;
 use toml as _;
-use tracing as _;
 
 /// End of a command. `main` prints the error.
 type CommandResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -42,14 +44,15 @@ NAME.json the description. It never transmits and does not decode the audio.
 The password of a server comes from the environment variable that its
 password_env names.
 
-Ctrl-C saves the calls that are still open and ends Pulsar. A recording that
-cannot be saved, or a call with more packets than max_capture_records_per_call,
-ends it with an error. After a lost connection or a refused login it tries
-again, within a second at first and within a minute later.
+Ctrl-C and SIGTERM save the calls that are still open and end Pulsar. A
+recording that cannot be saved, or a call with more packets than
+max_capture_records_per_call, ends it with an error. After a lost connection or
+a refused login it tries again, within a second at first and within a minute
+later.
 
 Events and errors go to stderr. A filter in the environment variable RUST_LOG,
 such as pulsar=debug,warn, replaces the choice of --verbose. The exit code is 0
-after Ctrl-C and after a check without errors, 1 after a failure and 2 for a
+after Ctrl-C, SIGTERM and a check without errors, 1 after a failure and 2 for a
 wrong command line.";
 
 /// The arguments of the program.
@@ -84,10 +87,9 @@ enum Command {
 }
 
 fn main() -> Exit {
-    cli_console::run(|args: Args| run(&args))
+    cli_console::run(|args: Args| -> CommandResult { Runtime::new()?.block_on(run(&args)) })
 }
 
-#[tokio::main]
 async fn run(args: &Args) -> CommandResult {
     let filter = if args.verbose { "debug" } else { "info" };
     let _log = Logging::on_stderr(filter).start(env!("CARGO_PKG_NAME"));
@@ -98,8 +100,19 @@ async fn run(args: &Args) -> CommandResult {
     })?;
     match args.command {
         Some(Command::Check) => check(&config),
-        None => Ok(pulsar::session::record(config).await?),
+        None => record(config).await,
     }
+}
+
+/// Record until a signal comes or the recorder fails.
+async fn record(config: Config) -> CommandResult {
+    let mut signals = EndSignals::new()?;
+    let mut recorder = Recorder::start(config)?;
+    tokio::select! {
+        ended = recorder.wait() => return Ok(ended?),
+        signal = signals.recv() => tracing::info!(%signal, "stopping"),
+    }
+    Ok(recorder.shutdown().await?)
 }
 
 fn check(config: &Config) -> CommandResult {

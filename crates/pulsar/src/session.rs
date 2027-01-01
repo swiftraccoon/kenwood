@@ -61,9 +61,6 @@ pub enum Error {
         #[source]
         source: PasswordError,
     },
-    /// The process cannot wait for Ctrl-C.
-    #[error("wait for Ctrl-C: {0}")]
-    Signal(#[source] std::io::Error),
     /// The task of a server ended without a request and without an error.
     #[error("master worker {master:?} stopped unexpectedly")]
     WorkerStopped {
@@ -240,39 +237,6 @@ enum PumpOutcome {
 enum EventDisposition {
     Continue,
     Dropped,
-}
-
-/// Record until Ctrl-C, then stop like [`Recorder::shutdown`].
-///
-/// This is what the program `pulsar` does. Dropping the future has the effect
-/// of dropping a [`Recorder`].
-///
-/// # Errors
-///
-/// Returns the errors of [`Recorder::start`] and [`Recorder::wait`]. If the
-/// process cannot wait for Ctrl-C, the recorder is stopped and
-/// [`Error::Signal`] is returned.
-pub async fn record(config: Config) -> Result<(), Error> {
-    let mut recorder = Recorder::start(config)?;
-    record_until(&mut recorder, tokio::signal::ctrl_c()).await
-}
-
-async fn record_until(
-    recorder: &mut Recorder,
-    signal: impl Future<Output = std::io::Result<()>>,
-) -> Result<(), Error> {
-    let signal_result = tokio::select! {
-        result = recorder.wait() => return result,
-        signal = signal => signal,
-    };
-    let drained = recorder.shutdown().await;
-    if let Err(error) = signal_result {
-        if let Err(error) = drained {
-            tracing::error!(%error, "recorder failed while draining after signal error");
-        }
-        return Err(Error::Signal(error));
-    }
-    drained
 }
 
 async fn run_prepared(
@@ -1205,39 +1169,6 @@ mod tests {
         let raw = fs::read(raw_path)?;
         assert_eq!(raw.len(), 50);
         assert_eq!(raw.get(23..50), Some(&[0xA5; 27][..]));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn signal_failure_requests_shutdown_and_waits_for_draining() -> TestResult {
-        let (shutdown, mut receiver) = watch::channel(false);
-        let (release, wait) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            wait_for_shutdown(&mut receiver).await;
-            let _released = wait.await;
-            Ok(())
-        });
-        let mut recorder = Recorder {
-            shutdown,
-            task: Some(task),
-        };
-        let mut operation = Box::pin(record_until(
-            &mut recorder,
-            std::future::ready(Err(io::Error::other("fixture signal failure"))),
-        ));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut operation)
-                .await
-                .is_err(),
-            "signal failure must wait for the coordinator"
-        );
-        release.send(()).map_err(|()| "drain receiver dropped")?;
-        let result = operation.await;
-        assert!(matches!(result, Err(Error::Signal(_))), "{result:?}");
-        assert!(
-            recorder.task.is_none(),
-            "completion must be collected before signal failure returns"
-        );
         Ok(())
     }
 

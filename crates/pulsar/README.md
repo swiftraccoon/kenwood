@@ -38,10 +38,10 @@ record:
 valid: 1 master connection(s), 2 subscription(s), output dmr-recordings, max 20000 capture records/call
 ```
 
-Pulsar records until Ctrl-C, which saves the calls that are still open. An event
-on stderr names the JSON file of each saved call. After a lost connection Pulsar
-logs in again. `cargo run -p pulsar -- --help` has the options and the exit
-codes, and says what else ends the program.
+Pulsar records until Ctrl-C or SIGTERM. Both save the calls that are still open.
+An event on stderr names the JSON file of each saved call. After a lost
+connection Pulsar logs in again. `cargo run -p pulsar -- --help` has the options
+and the exit codes, and says what else ends the program.
 
 ## Settings
 
