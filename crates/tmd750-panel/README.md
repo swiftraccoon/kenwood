@@ -90,15 +90,17 @@ a drop-in for that unit from the partition.
 ## Guard the panel profile
 
 `/etc/profile` sources `/etc/profile.d/ex5240-head.sh` for every login shell.
-The script starts `ex5240-Head_main`, so an interactive SSH login starts a
-second panel program unless the script checks for a running one.
+The script makes the system partition writable for a moment and starts
+`ex5240-Head_main`. An interactive SSH login does both once more, also after the
+panel program has ended, unless the script begins with a guard:
 
 ```rust
-use tmd750_panel::profile::guard_head_launch;
+use tmd750_panel::profile::{guard_head_profile, unguard_head_profile};
 
-let script = "/usr/bin/ex5240-Head_main -diSTM0 &\n";
-let guarded = guard_head_launch(script)?;
-assert!(guarded.contains("[e]x5240-Head_main"));
+let script = "#!/bin/sh\n/usr/bin/ex5240-Head_main -diSTM0 &\n";
+let guarded = guard_head_profile(script)?;
+assert!(guarded.starts_with("#!/bin/sh\nif ps -ef | grep"));
+assert_eq!(unguard_head_profile(&guarded).as_deref(), Some(script));
 # Ok::<(), tmd750_panel::Error>(())
 ```
 
