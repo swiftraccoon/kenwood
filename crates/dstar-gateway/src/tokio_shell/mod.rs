@@ -11,6 +11,8 @@
 //! 3. [`AsyncSession::spawn`] starts the task that keeps the link.
 
 pub(crate) use command::{Command, Reply};
+#[cfg(feature = "blocking")]
+pub(crate) use connect::finish;
 pub use connect::{ConnectError, drive_connecting};
 pub use error::ShellError;
 pub(crate) use error::disconnect_result;

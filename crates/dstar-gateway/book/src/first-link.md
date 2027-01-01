@@ -4,7 +4,7 @@ The workspace has a reflector for tests, which needs neither the internet nor a
 registered callsign. Start it in a terminal:
 
 ```bash
-cargo run -p dstar-gateway-server --bin polaris
+cargo run -p polaris
 ```
 
 Link to its module A in a second one:
@@ -45,8 +45,7 @@ This is `connect`:
 - `next_event` returns what happens. It can be cancelled, as `timeout_at` does
   here, without losing an event. After the end of the session it returns `None`.
 - `disconnect` ends the link and waits up to two seconds for the reflector to
-  confirm. This reflector speaks `DExtra` and does not confirm; the link is over
-  all the same.
+  confirm. Without an answer the link is over all the same.
 
 ## Another reflector
 

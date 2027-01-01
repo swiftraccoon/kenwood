@@ -26,7 +26,7 @@ mod session;
 const BUFFER_BYTES: usize = 2048;
 
 /// Waits for a datagram until `wake`, but at least a millisecond. `None` means
-/// that none came. On Windows, the loss of a datagram ends the wait, too.
+/// that none came. The loss of a datagram can end the wait, too.
 fn receive<'a>(
     socket: &UdpSocket,
     buffer: &'a mut [u8; BUFFER_BYTES],
@@ -79,6 +79,19 @@ mod tests {
         let wake = Instant::now() + Duration::from_millis(50);
         let received = receive(&socket, &mut buffer, wake)?;
         assert_eq!(received, None, "nobody answers");
+        Ok(())
+    }
+
+    /// Unix tells only a connected socket that the port is closed.
+    #[test]
+    fn a_closed_port_is_no_failure_of_a_connected_socket() -> TestResult {
+        let closed = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        socket.connect(closed)?;
+        let _sent = socket.send(b"W1AW")?;
+        let mut buffer = [0; BUFFER_BYTES];
+        let wake = Instant::now() + Duration::from_millis(100);
+        assert_eq!(receive(&socket, &mut buffer, wake)?, None, "no datagram");
         Ok(())
     }
 

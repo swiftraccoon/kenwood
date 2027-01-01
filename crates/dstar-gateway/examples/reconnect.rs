@@ -37,7 +37,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 while let Some(event) = link.session.next_event().await {
                     println!("{event:?}");
                 }
-                println!("the link is down: {:?}", link.session.join().await);
+                if let Err(error) = link.session.join().await {
+                    println!("the socket failed: {error}");
+                }
             }
             Err(error) => println!("no link: {error}"),
         }

@@ -4,7 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dstar_gateway_core::NullSink;
 use dstar_gateway_core::codec::dplus::{AuthResponseError, parse_auth_response};
@@ -12,6 +12,7 @@ use dstar_gateway_core::hosts::HostDirectory;
 use dstar_gateway_core::types::Callsign;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout, timeout_at};
 
 #[cfg(test)]
 #[path = "client_tests.rs"]
@@ -170,7 +171,7 @@ impl AuthClient {
             "authentication endpoint resolved to no addresses",
         );
         for address in addresses {
-            match tokio::time::timeout(ADDRESS_TIMEOUT, TcpStream::connect(address)).await {
+            match timeout(ADDRESS_TIMEOUT, TcpStream::connect(address)).await {
                 Ok(Ok(stream)) => return Ok(stream),
                 Ok(Err(error)) => last_error = error,
                 Err(_) => {
@@ -199,7 +200,7 @@ impl AuthClient {
         let mut response = Vec::new();
         let mut buffer = [0_u8; 4096];
         loop {
-            let count = tokio::time::timeout_at(
+            let count = timeout_at(
                 cutoff,
                 within(self.idle_timeout, AuthPhase::Read, stream.read(&mut buffer)),
             )
@@ -228,10 +229,9 @@ impl AuthClient {
 }
 
 /// The end of a time that begins now.
-fn deadline(duration: Duration, phase: AuthPhase) -> Result<tokio::time::Instant, AuthError> {
+fn deadline(duration: Duration, phase: AuthPhase) -> Result<Instant, AuthError> {
     Instant::now()
         .checked_add(duration)
-        .map(tokio::time::Instant::from_std)
         .ok_or(AuthError::DeadlineOverflow { duration, phase })
 }
 
@@ -247,7 +247,7 @@ async fn within<F: Future>(
             phase,
         });
     }
-    tokio::time::timeout_at(deadline(duration, phase)?, operation)
+    timeout_at(deadline(duration, phase)?, operation)
         .await
         .map_err(|_| AuthError::Timeout {
             elapsed: duration,

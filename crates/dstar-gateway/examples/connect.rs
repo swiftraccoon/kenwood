@@ -10,7 +10,7 @@
 //! ```
 //!
 //! This address is that of the test reflector in this workspace, which runs
-//! with `cargo run -p dstar-gateway-server --bin polaris`.
+//! with `cargo run -p polaris`.
 
 use std::env;
 use std::error::Error;

@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dstar_gateway::tokio_shell::{AsyncSession, drive_connecting};
-use dstar_gateway_core::session::Driver as _;
 use dstar_gateway_core::session::client::{Connected, DExtra, Session};
+use dstar_gateway_core::session::{Driver as _, is_datagram_error};
 use dstar_gateway_core::types::Module;
 use tokio::net::UdpSocket;
 use tokio::time::timeout_at;
@@ -71,7 +71,7 @@ async fn record(
     file: &mut impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let end = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut buffer = [0_u8; 2048];
+    let mut buffer = [0; 2048];
     while tokio::time::Instant::now() < end {
         session.handle_timeout(Instant::now());
         while let Some(packet) = session.poll_transmit() {
@@ -83,12 +83,16 @@ async fn record(
         let wake = session
             .poll_timeout()
             .map_or(end, |due| tokio::time::Instant::from_std(due).min(end));
-        if let Ok(received) = timeout_at(wake, socket.recv_from(&mut buffer)).await {
-            let (length, source) = received?;
-            let packet = buffer.get(..length).ok_or("length of the packet")?;
-            file.write_all(&u32::try_from(length)?.to_be_bytes())?;
-            file.write_all(packet)?;
-            session.handle_input(Instant::now(), source, packet)?;
+        match timeout_at(wake, socket.recv_from(&mut buffer)).await {
+            Ok(Ok((length, source))) => {
+                let packet = buffer.get(..length).ok_or("length of the packet")?;
+                file.write_all(&u32::try_from(length)?.to_be_bytes())?;
+                file.write_all(packet)?;
+                session.handle_input(Instant::now(), source, packet)?;
+            }
+            Ok(Err(error)) if is_datagram_error(&error) => {}
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_elapsed) => {}
         }
     }
     Ok(())

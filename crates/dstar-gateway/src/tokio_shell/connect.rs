@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use dstar_gateway_core::session::client::{
-    ClientStateKind, Connected, Connecting, Protocol, Session, StateError,
+    ClientStateKind, Connected, Connecting, DisconnectReason, Protocol, Session, StateError,
 };
 use dstar_gateway_core::session::{Driver as _, is_datagram_error};
 use tokio::net::UdpSocket;
@@ -14,15 +14,14 @@ use super::now;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConnectError {
-    /// The reflector refused the link. If the limit is longer than
-    /// [`ProtocolKind::inactivity_timeout`], a reflector that does not answer
-    /// has the same result.
-    ///
-    /// [`ProtocolKind::inactivity_timeout`]: dstar_gateway_core::ProtocolKind::inactivity_timeout
-    #[error("the reflector rejected the connection")]
+    /// The reflector refused the link.
+    #[error("the reflector refused the link")]
     Rejected,
 
-    /// The reflector did not answer within this time.
+    /// The reflector did not accept the link within this time: that of the
+    /// caller, or [`ProtocolKind::inactivity_timeout`] if that is shorter.
+    ///
+    /// [`ProtocolKind::inactivity_timeout`]: dstar_gateway_core::ProtocolKind::inactivity_timeout
     #[error("the reflector did not answer within {0:?}")]
     TimedOut(Duration),
 
@@ -67,10 +66,8 @@ pub async fn drive_connecting<P: Protocol>(
 
     loop {
         session.handle_timeout(now());
-        match session.state_kind() {
-            ClientStateKind::Connected => break,
-            ClientStateKind::Closed => return Err(ConnectError::Rejected),
-            _ => {}
+        if session.state_kind() != ClientStateKind::Connecting {
+            return finish(session);
         }
 
         if tokio::time::Instant::now() >= cutoff {
@@ -93,11 +90,24 @@ pub async fn drive_connecting<P: Protocol>(
                 };
                 session.handle_input(now(), src, bytes)?;
             }
+            // The reflector can still open its port.
             Ok(Err(error)) if is_datagram_error(&error) => {}
             Ok(Err(error)) => return Err(ConnectError::Io(error)),
             Err(_elapsed) => {}
         }
     }
+}
 
-    session.promote().map_err(|failed| failed.error.into())
+/// The result of a handshake that is over, for both shells.
+pub(crate) fn finish<P: Protocol>(
+    session: Session<P, Connecting>,
+) -> Result<Session<P, Connected>, ConnectError> {
+    match session.disconnect_reason() {
+        Some(DisconnectReason::Rejected) => Err(ConnectError::Rejected),
+        Some(DisconnectReason::KeepaliveInactivity) => {
+            Err(ConnectError::TimedOut(P::KIND.inactivity_timeout()))
+        }
+        Some(DisconnectReason::ClockRange) => Err(StateError::DeadlineOverflow.into()),
+        _ => session.promote().map_err(|failed| failed.error.into()),
+    }
 }

@@ -87,6 +87,20 @@ async fn default_client_accepts_a_complete_loopback_response() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_limit_runs_on_the_clock_of_tokio() {
+    // Tokio's clock is now a minute ahead of that of the computer.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let start = Instant::now();
+    let limit = Duration::from_secs(5);
+    let result = within(limit, AuthPhase::Read, std::future::pending::<()>()).await;
+    assert!(
+        matches!(result, Err(AuthError::Timeout { elapsed, .. }) if elapsed == limit),
+        "{result:?}"
+    );
+    assert_eq!(start.elapsed(), limit, "the wait");
+}
+
 #[tokio::test]
 async fn continuous_partial_data_cannot_renew_the_response_deadline() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -168,7 +182,7 @@ async fn unrepresentable_configuration_fails_before_any_connection() -> TestResu
         "invalid configuration must be rejected before connecting: {result:?}"
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+        timeout(Duration::from_millis(20), listener.accept())
             .await
             .is_err(),
         "invalid configuration must not open a TCP connection"

@@ -16,14 +16,14 @@ How the three D-STAR crates share the work, and why, is in `ARCHITECTURE.md`.
 
 ## Sessions
 
-- A session in `tokio_shell` gets the time from `tokio_shell::now`, which reads
-  tokio's clock, so that a test can pause it. `blocking_shell` calls
-  `Instant::now()`.
+- Everything but `blocking_shell` reads tokio's clock, so that a test can pause
+  it. A session in `tokio_shell` gets the time from `tokio_shell::now`.
 - An error of `Session::handle_input` ends the session. A datagram that cannot
   be read is not one: the core ignores it. Keep that decision in the core, and
   do not catch errors in the loop.
-- On Windows, receiving fails when a sent datagram found no program. Ask
-  `is_datagram_error` of the core before an error of a socket ends anything.
+- Receiving fails when a sent datagram found no program: on Windows always, on
+  other systems if the socket is connected. Ask `is_datagram_error` of the core
+  before an error of a socket ends anything.
 - These lines in the log tell what happened to a session:
 
 | Line | Meaning |

@@ -31,7 +31,7 @@ speaks:
 3. Both sides send keepalives. A side that hears nothing for a while gives the
    link up.
 4. The station asks to end the link. `DPlus` and `DCS` reflectors confirm that,
-   `DExtra` reflectors do not.
+   and some `DExtra` reflectors do.
 
 ## A transmission
 

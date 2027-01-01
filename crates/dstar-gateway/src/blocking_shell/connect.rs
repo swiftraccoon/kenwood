@@ -9,7 +9,7 @@ use dstar_gateway_core::session::client::{
 };
 
 use super::{BUFFER_BYTES, receive};
-use crate::tokio_shell::ConnectError;
+use crate::tokio_shell::{ConnectError, finish};
 
 /// Sends the request of a session and waits until the reflector accepts it.
 ///
@@ -38,12 +38,8 @@ pub fn drive_connecting<P: Protocol>(
     let mut buffer = [0; BUFFER_BYTES];
     loop {
         session.handle_timeout(Instant::now());
-        match session.state_kind() {
-            ClientStateKind::Connected => {
-                return session.promote().map_err(|failed| failed.error.into());
-            }
-            ClientStateKind::Closed => return Err(ConnectError::Rejected),
-            _ => {}
+        if session.state_kind() != ClientStateKind::Connecting {
+            return finish(session);
         }
         let _left = remaining()?;
         while let Some(transmit) = session.poll_transmit() {
@@ -64,14 +60,16 @@ mod tests {
     use std::io;
     use std::thread;
 
-    use dstar_gateway_core::{DExtra, Module};
+    use dstar_gateway_core::{DExtra, Module, ProtocolKind};
 
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// What becomes of a link request that the reflector answers like this.
+    /// What becomes of a link request that is as old as `asked` and gets this
+    /// answer.
     fn connect(
+        asked: Instant,
         answer: Option<&'static [u8]>,
         limit: Duration,
     ) -> Result<Result<Session<DExtra, Connected>, ConnectError>, Box<dyn std::error::Error>> {
@@ -83,11 +81,11 @@ mod tests {
             .reflector_module(Module::C)
             .peer(reflector.local_addr()?)
             .build()
-            .connect(Instant::now())?;
+            .connect(asked)?;
         let answering = thread::spawn(move || -> io::Result<UdpSocket> {
-            let mut request = [0; 32];
-            let (_length, station) = reflector.recv_from(&mut request)?;
             if let Some(answer) = answer {
+                let mut request = [0; 32];
+                let (_length, station) = reflector.recv_from(&mut request)?;
                 let _sent = reflector.send_to(answer, station)?;
             }
             Ok(reflector)
@@ -100,15 +98,31 @@ mod tests {
 
     #[test]
     fn an_acknowledgement_links() -> TestResult {
-        let session = connect(Some(b"W1AW    BCACK\0"), Duration::from_secs(5))??;
+        let answer = b"W1AW    BCACK\0";
+        let session = connect(Instant::now(), Some(answer), Duration::from_secs(5))??;
         assert_eq!(session.state_kind(), ClientStateKind::Connected, "state");
         Ok(())
     }
 
     #[test]
     fn a_refusal_ends_the_handshake() -> TestResult {
-        let result = connect(Some(b"W1AW    BCNAK\0"), Duration::from_secs(5))?;
+        let answer = b"W1AW    BCNAK\0";
+        let result = connect(Instant::now(), Some(answer), Duration::from_secs(5))?;
         assert!(matches!(result, Err(ConnectError::Rejected)), "{result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_reflector_that_is_silent_for_too_long_has_not_refused() -> TestResult {
+        let silence = ProtocolKind::DExtra.inactivity_timeout();
+        let asked = Instant::now()
+            .checked_sub(silence)
+            .ok_or("the clock of this computer began too recently")?;
+        let result = connect(asked, None, 2 * silence)?;
+        assert!(
+            matches!(result, Err(ConnectError::TimedOut(waited)) if waited == silence),
+            "{result:?}"
+        );
         Ok(())
     }
 
@@ -116,7 +130,7 @@ mod tests {
     fn silence_ends_the_handshake_at_the_limit() -> TestResult {
         let limit = Duration::from_secs(1);
         let start = Instant::now();
-        let result = connect(None, limit)?;
+        let result = connect(start, None, limit)?;
         assert!(
             matches!(result, Err(ConnectError::TimedOut(reported)) if reported == limit),
             "{result:?}"

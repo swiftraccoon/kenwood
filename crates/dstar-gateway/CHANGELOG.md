@@ -4,6 +4,83 @@ What has changed for programs that use `dstar-gateway-core`, `dstar-gateway` or
 `dstar-gateway-server`, newest first. The crates are not published, so a program
 names a commit, and the headings here are days.
 
+## 2026-12-28
+
+### `dstar-gateway-core`
+
+- The header that opens a stream is sent five times, because nobody hears a
+  stream whose header got lost. `StreamEncoder::encode_start` returns the
+  copies.
+- The request to end a link goes out twice in `DPlus` and `DExtra`, and is sent
+  again after a second.
+- A `DExtra` link request asks the reflector to confirm the end of the link, and
+  `Packet::Unlinked` is that answer. A `ServerSessionCore` gives it.
+- An unlink of the reflector ends the link at once, with the reason
+  `DisconnectReason::EndedByReflector`. `Packet::Unlink` also stands for the
+  forms of `xlxd`, one of which names nobody.
+- `disconnect_reason` of a session tells why it has ended, also before that
+  event is read.
+- `ServerEvent` has the module of a stream, the callsign of a station that
+  unlinks, and the reason for each end: `UnlinkReason` or `VoiceEndReason`.
+  `ClientUnlinked` also stands for a removed station; `ClientEvicted` is gone.
+  `ClientStreamUnheard` reports a station that talks while another one has the
+  module.
+- A linked station that asks for another module, or with another callsign, gets
+  that link, and the first one ends with `UnlinkReason::Replaced`. Until now
+  `DExtra` and `DCS` stations got no answer, and `DPlus` stations a refusal.
+- `ServerSessionCore::reflector_module` returns an `Option`. `stream_id` names
+  the stream that the station sends.
+- `UnlinkReason` and `RejectReason` print in words.
+- `is_datagram_error` also knows the error of a closed port, which other systems
+  than Windows report to a connected socket.
+- The debug forms of callsigns, suffixes, modules and text messages are short,
+  such as `Callsign("W1AW")` and `Module('C')`. A field that is no text shows
+  all its bytes.
+- `echo` and `DstarHeader::encode_for_dsvt` are gone.
+  `mmdvm::dstar::DstarModemConfig::with_echo` switches on the echo of a modem.
+
+### `dstar-gateway`
+
+- `AsyncSession::join` always finds the reason for the end of the link. Until
+  now, `disconnect_reason` sometimes returned `None` after it.
+- If the link had ended before, `disconnect` returns
+  `ShellError::DisconnectedBeforeUnlink` with the reason, whether or not the
+  program has read that event. Both shells do the same.
+- `ConnectError::Rejected` means that the reflector refused. For one that is
+  only silent the error is `ConnectError::TimedOut`, whatever the limit.
+- A handshake or a session goes on if a connected socket reports that the port
+  of the reflector is closed.
+- The limits of the login and of the request for the XLX registry run on
+  tokio's clock, which a test can pause.
+
+### `dstar-gateway-server`
+
+- `polaris` is a package of its own: `cargo run -p polaris`. A program that uses
+  the library does not build a command line and signals with it.
+- `polaris` has the options `--bind`, `--callsign` and `--modules` in place of
+  its environment variables. Without `--bind` it takes links from this computer
+  only. SIGTERM ends it like Ctrl-C. After a wrong command line its exit code is
+  2.
+- `Reflector::events` tells a program who links and who talks, for all
+  protocols. The log has the same at the level `info`, with the reason for each
+  end, and the address at which the reflector takes links.
+- A station can change its module or its callsign without an unlink.
+- Every transmission has an end, also if its station falls silent, unlinks or is
+  removed: the other stations get one, and it is reported.
+- A station that begins while another one has the module is heard as soon as the
+  module is free and its header comes again. In `DCS`, that is the next packet.
+- The members of a module get the header that opens a stream five times. A
+  `DExtra` station that links during the stream gets it at once.
+- A link is reported once, however often the station repeats its request.
+- `EndpointOutcome` has `events`, `datagrams` and `voice`, and `handle_tick`
+  returns one, too. `VoiceRoute::packets` holds all that a member gets, and
+  `VoiceRoute::talker` names the station that gets nothing.
+- `ReflectorError::Receive` names the protocol.
+- A reflector runs on tokio's clock, which a test can pause.
+- A program can make a `LinkAttempt`, to test its own `ClientAuthorizer`.
+- `TokenBucket` and the constants with the default limit are private.
+  `ReflectorConfigBuilder::tx_rate_limit_frames_per_sec` sets the limit.
+
 ## 2026-12-27
 
 ### `dstar-gateway-core`

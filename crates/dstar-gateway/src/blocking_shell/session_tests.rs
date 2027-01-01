@@ -1,12 +1,27 @@
 //! The blocking session with reflectors on this computer.
 
 use super::*;
-use dstar_gateway_core::codec::{Packet, VoicePacket};
-use dstar_gateway_core::{Callsign, DExtra, HeaderFlags, Module, NullSink, ProtocolKind, Suffix};
+use dstar_gateway_core::codec::StreamEncoder;
+use dstar_gateway_core::{Callsign, DExtra, HeaderFlags, Module, ProtocolKind, Suffix};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const STREAM: StreamId = StreamId::new(0x1234).unwrap();
+
+const fn stream() -> StreamEncoder {
+    StreamEncoder {
+        protocol: ProtocolKind::DExtra,
+        stream_id: STREAM,
+        header: DstarHeader {
+            flags: HeaderFlags::NONE,
+            rpt2: Callsign::from_wire_bytes(*b"XRF030 G"),
+            rpt1: Callsign::from_wire_bytes(*b"XRF030 C"),
+            ur_call: Callsign::from_wire_bytes(*b"CQCQCQ  "),
+            my_call: Callsign::from_wire_bytes(*b"W1AW    "),
+            my_suffix: Suffix::EMPTY,
+        },
+    }
+}
 
 /// A client that linked at `now`, and the socket of its reflector.
 fn connected_at(
@@ -77,37 +92,56 @@ fn a_link_that_a_timer_ends_reports_the_end() -> TestResult {
 }
 
 #[test]
-fn transmission_and_extraction_preserve_header_frame_and_eot() -> TestResult {
-    let (mut client, peer) = connected_at(Instant::now())?;
-    let header = DstarHeader {
-        flags: HeaderFlags::NONE,
-        rpt2: Callsign::from_wire_bytes(*b"XRF030 G"),
-        rpt1: Callsign::from_wire_bytes(*b"XRF030 C"),
-        ur_call: Callsign::from_wire_bytes(*b"CQCQCQ  "),
-        my_call: Callsign::from_wire_bytes(*b"W1AW    "),
-        my_suffix: Suffix::EMPTY,
-    };
-    client.send_header(&header, STREAM)?;
-    client.send_voice(STREAM, FrameSequence::ZERO, &VoiceFrame::silence())?;
-    client.send_eot(STREAM, FrameSequence::ZERO.next())?;
-    let mut packets = Vec::new();
-    for _ in 0..3 {
-        let mut bytes = [0_u8; 100];
-        let (length, _) = peer.recv_from(&mut bytes)?;
-        packets.push(Packet::decode(
-            ProtocolKind::DExtra,
-            bytes.get(..length).ok_or("invalid datagram length")?,
-            &mut NullSink,
-        )?);
+fn disconnect_gives_the_reason_of_an_end_that_nobody_has_read() -> TestResult {
+    let long_ago = Instant::now()
+        .checked_sub(ProtocolKind::DExtra.inactivity_timeout())
+        .ok_or("the clock of this computer began too recently")?;
+    let (mut client, peer) = connected_at(long_ago)?;
+    for packet in stream().encode_start() {
+        client
+            .session
+            .handle_input(long_ago, peer.local_addr()?, &packet)?;
+    }
+    let mut last = None;
+    while !client.is_closed() {
+        last = client.run_until_event()?;
     }
     assert!(
-        matches!(packets.as_slice(), [
-        Packet::Voice(VoicePacket::Header { header: received, .. }),
-        Packet::Voice(VoicePacket::Frame { seq: 0, .. }),
-        Packet::Voice(VoicePacket::End { seq: 0x41, .. }),
-    ] if received == &header),
-        "{packets:?}"
+        matches!(last, Some(Event::VoiceEnd { .. })),
+        "the end of the link comes after that of the stream: {last:?}"
     );
+    for call in ["first", "second"] {
+        let result = client.disconnect();
+        assert!(
+            matches!(
+                result,
+                Err(ShellError::DisconnectedBeforeUnlink {
+                    reason: DisconnectReason::KeepaliveInactivity
+                })
+            ),
+            "{call} call: {result:?}"
+        );
+    }
+    assert_eq!(client.run_until_event()?, None, "the events are dropped");
+    Ok(())
+}
+
+#[test]
+fn transmission_and_extraction_preserve_header_frame_and_eot() -> TestResult {
+    let (mut client, peer) = connected_at(Instant::now())?;
+    let stream = stream();
+    let (first, voice) = (FrameSequence::ZERO, VoiceFrame::silence());
+    client.send_header(&stream.header, STREAM)?;
+    client.send_voice(STREAM, first, &voice)?;
+    client.send_eot(STREAM, first.next())?;
+    let mut expected = stream.encode_start();
+    expected.push(stream.encode_frame(first, &voice));
+    expected.push(stream.encode_end(first.next()));
+    for packet in expected {
+        let mut bytes = [0_u8; 100];
+        let (length, _) = peer.recv_from(&mut bytes)?;
+        assert_eq!(bytes.get(..length), Some(packet.as_slice()), "packet");
+    }
     let (session, socket) = client.into_parts();
     assert_eq!(session.state_kind(), ClientStateKind::Connected);
     assert_eq!(socket.local_addr()?.ip(), peer.local_addr()?.ip());
@@ -121,7 +155,7 @@ fn disconnect_observes_the_correlated_terminal_reply() -> TestResult {
         let mut request = [0_u8; 32];
         let (length, source) = peer.recv_from(&mut request)?;
         assert_eq!(request.get(..length), Some(b"W1AW    B \0".as_slice()));
-        let _sent = peer.send_to(b"W1AW    B NAK\0", source)?;
+        let _sent = peer.send_to(b"DISCONNECTED", source)?;
         Ok(())
     });
     assert_eq!(client.disconnect_reason(), None, "the link stands");

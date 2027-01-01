@@ -89,8 +89,10 @@ fn answer(protocol: ProtocolKind, login: [u8; 4], datagram: &[u8]) -> Option<Vec
     // DExtra and DCS repeat the station and the modules of a request.
     let reply = |word: &[u8; 4]| Some([datagram.get(..10)?, word].concat());
     match (protocol, datagram.len()) {
-        // A DExtra unlink names no module, and nobody confirms it.
-        (ProtocolKind::DExtra, 11) if datagram.get(9) == Some(&b' ') => None,
+        // A DExtra unlink names no module.
+        (ProtocolKind::DExtra, 11) if datagram.get(9) == Some(&b' ') => {
+            Some(b"DISCONNECTED".to_vec())
+        }
         (ProtocolKind::DExtra, 11) | (ProtocolKind::Dcs, 519) => reply(b"ACK\0"),
         (ProtocolKind::Dcs, 19) => reply(b"NAK\0"),
         (ProtocolKind::DPlus, 28) => Some([*b"\x08\xC0\x04\0", login].concat()),

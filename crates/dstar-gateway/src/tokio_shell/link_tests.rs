@@ -48,7 +48,8 @@ async fn the_next_address_is_tried_when_one_does_not_answer() -> TestResult {
     let expected = reflector.local_addr()?;
     let accepted = tokio::spawn(accept_one(reflector));
 
-    let connector = Connector::new().with_handshake_timeout(Duration::from_millis(50));
+    // The second address has to answer within this time.
+    let connector = Connector::new().with_handshake_timeout(Duration::from_millis(500));
     let cutoff = Instant::now() + Duration::from_secs(5);
     let (_session, peer) = connector
         .link_first(
@@ -89,7 +90,7 @@ async fn a_lost_request_is_sent_again() -> TestResult {
             started + Duration::from_secs(35),
         )
         .await?;
-    assert_eq!(answered.await??, b"W1AW    BC\0", "the request got lost");
+    assert_eq!(answered.await??, b"W1AW    BC\x0B", "the request got lost");
     assert!(
         started.elapsed() >= Duration::from_secs(1),
         "the second request waits a second"

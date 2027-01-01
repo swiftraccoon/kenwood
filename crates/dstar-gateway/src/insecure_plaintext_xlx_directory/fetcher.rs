@@ -1,9 +1,10 @@
 //! The client of the XLX registry.
 
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dstar_gateway_core::hosts::{HostEntry, HostFileError, parse_xlx_directory};
+use tokio::time::{Instant, timeout_at};
 
 const DIRECTORY_URL: &str = "http://xlxapi.rlx.lu/api.php?do=GetReflectorHostname";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -127,7 +128,7 @@ impl InsecurePlaintextXlxDirectoryFetcher {
         let cutoff = Instant::now().checked_add(self.timeout).ok_or(
             InsecurePlaintextXlxDirectoryFetchError::DeadlineOverflow(self.timeout),
         )?;
-        tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff), async {
+        timeout_at(cutoff, async {
             let mut response = self.client.get(url).send().await?;
             if !response.status().is_success() {
                 return Err(InsecurePlaintextXlxDirectoryFetchError::Status(
@@ -181,15 +182,36 @@ mod tests {
         Ok((url, task))
     }
 
+    /// A fetcher for at most 64 bytes in two seconds.
+    fn fetcher() -> Result<InsecurePlaintextXlxDirectoryFetcher, reqwest::Error> {
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let limit = const { NonZeroUsize::new(64).unwrap() };
+        Ok(InsecurePlaintextXlxDirectoryFetcher::with_client(client)
+            .with_limits(Duration::from_secs(2), limit))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_limit_runs_on_the_clock_of_tokio() -> TestResult {
+        let silent = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", silent.local_addr()?);
+        // Tokio's clock is now a minute ahead of that of the computer.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let start = Instant::now();
+        let result = fetcher()?.fetch_url(&url).await;
+        assert!(
+            matches!(
+                result,
+                Err(InsecurePlaintextXlxDirectoryFetchError::Timeout(_))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(2), "the wait");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn limits_and_invalid_rows_reject_the_whole_response() -> TestResult {
-        let fetcher = InsecurePlaintextXlxDirectoryFetcher::with_client(
-            reqwest::Client::builder().no_proxy().build()?,
-        )
-        .with_limits(
-            Duration::from_secs(2),
-            NonZeroUsize::new(64).ok_or("zero limit")?,
-        );
+        let fetcher = fetcher()?;
         let (url, task) = serve(vec![b'x'; 65]).await?;
         let result = fetcher.fetch_url(&url).await;
         assert!(

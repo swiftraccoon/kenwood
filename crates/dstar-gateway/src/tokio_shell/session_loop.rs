@@ -251,11 +251,11 @@ mod tests {
     use super::fake_reflector::FakeReflector;
     use super::*;
     use crate::tokio_shell::drive_connecting;
-    use dstar_gateway_core::codec::{Packet, VoicePacket};
+    use dstar_gateway_core::codec::StreamEncoder;
     use dstar_gateway_core::session::client::DExtra;
     use dstar_gateway_core::{
-        Callsign, DstarHeader, FrameSequence, HeaderFlags, Module, NullSink, ProtocolKind,
-        StreamId, Suffix, VoiceFrame,
+        Callsign, DstarHeader, FrameSequence, HeaderFlags, Module, ProtocolKind, StreamId, Suffix,
+        VoiceFrame,
     };
     use std::time::Duration;
     use tokio::sync::oneshot;
@@ -310,29 +310,26 @@ mod tests {
         Ok(())
     }
 
+    /// Waits for `count` voice packets of the station.
     async fn voice_packets(
         fake: &FakeReflector,
-    ) -> Result<Vec<Packet>, Box<dyn std::error::Error>> {
-        let packets = tokio::time::timeout(TEST_TIMEOUT, async {
+        count: usize,
+    ) -> Result<Vec<Vec<u8>>, &'static str> {
+        tokio::time::timeout(TEST_TIMEOUT, async {
             loop {
                 let voice = fake
                     .received()
                     .into_iter()
                     .filter(|packet| packet.starts_with(b"DSVT"))
                     .collect::<Vec<_>>();
-                if voice.len() == 3 {
+                if voice.len() == count {
                     return voice;
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .map_err(|_| "commands were acknowledged but UDP output remained blocked")?;
-        packets
-            .iter()
-            .map(|packet| Packet::decode(ProtocolKind::DExtra, packet, &mut NullSink))
-            .collect::<Result<_, _>>()
-            .map_err(Into::into)
+        .map_err(|_| "commands were acknowledged but UDP output remained blocked")
     }
 
     #[tokio::test]
@@ -412,21 +409,18 @@ mod tests {
                 .await
                 .map_err(|_| "outbound command blocked behind a full event queue")???;
         }
+        let stream = StreamEncoder {
+            protocol: ProtocolKind::DExtra,
+            stream_id,
+            header,
+        };
+        let mut expected = stream.encode_start();
+        expected.push(stream.encode_frame(FIRST, &frame));
+        expected.push(stream.encode_end(FIRST.next()));
         assert_eq!(
-            voice_packets(&fake).await?,
-            [
-                Packet::Voice(VoicePacket::Header { stream_id, header }),
-                Packet::Voice(VoicePacket::Frame {
-                    stream_id,
-                    header: None,
-                    seq: 1,
-                    frame,
-                }),
-                Packet::Voice(VoicePacket::End {
-                    stream_id,
-                    seq: 2 | 0x40,
-                }),
-            ]
+            voice_packets(&fake, expected.len()).await?,
+            expected,
+            "the packets of the stream"
         );
         let first_event = events.recv().await;
         assert!(

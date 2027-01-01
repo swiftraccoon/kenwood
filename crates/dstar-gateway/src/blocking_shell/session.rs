@@ -53,7 +53,6 @@ const DISCONNECT_WAIT: Duration = Duration::from_secs(5);
 pub struct BlockingSession<P> {
     session: Session<P, Connected>,
     socket: UdpSocket,
-    disconnect_reason: Option<DisconnectReason>,
 }
 
 impl<P: Protocol> BlockingSession<P> {
@@ -70,11 +69,7 @@ impl<P: Protocol> BlockingSession<P> {
         socket
             .set_write_timeout(Some(SEND_WAIT))
             .map_err(ShellError::Send)?;
-        Ok(Self {
-            session,
-            socket,
-            disconnect_reason: None,
-        })
+        Ok(Self { session, socket })
     }
 
     /// Whether the link is over.
@@ -83,11 +78,10 @@ impl<P: Protocol> BlockingSession<P> {
         self.session.state_kind() == ClientStateKind::Closed
     }
 
-    /// Why the link ended. `None` until [`Self::run_until_event`] or
-    /// [`Self::disconnect`] has seen its end.
+    /// Why the link ended. `None` until it has.
     #[must_use]
     pub const fn disconnect_reason(&self) -> Option<DisconnectReason> {
-        self.disconnect_reason
+        self.session.disconnect_reason()
     }
 
     /// Returns the session and the socket.
@@ -104,7 +98,7 @@ impl<P: Protocol> BlockingSession<P> {
     /// The number tells the stream from the one before;
     /// [`fresh_stream_id`](crate::tokio_shell::fresh_stream_id) makes one. A
     /// stream that was running is over. `Ok` means that the UDP socket took the
-    /// packet: reflectors do not confirm voice.
+    /// packets: reflectors do not confirm voice.
     ///
     /// # Errors
     ///
@@ -167,13 +161,13 @@ impl<P: Protocol> BlockingSession<P> {
             .ok_or(ShellError::DisconnectStalled)?;
         let mut buffer = [0; BUFFER_BYTES];
         loop {
-            if let Some(event) = self.next_event() {
+            if let Some(event) = self.session.poll_event() {
                 return Ok(Some(event));
             }
             let now = Instant::now();
             self.session.handle_timeout(now);
             self.flush_transmit()?;
-            if let Some(event) = self.next_event() {
+            if let Some(event) = self.session.poll_event() {
                 return Ok(Some(event));
             }
             if self.is_closed() || now >= cutoff {
@@ -191,19 +185,10 @@ impl<P: Protocol> BlockingSession<P> {
         }
     }
 
-    /// The next event. Keeps the reason when it is the end of the link.
-    fn next_event(&mut self) -> Option<Event> {
-        let event = self.session.poll_event()?;
-        if let Event::Disconnected { reason } = event {
-            self.disconnect_reason = Some(reason);
-        }
-        Some(event)
-    }
-
     /// Ends the link.
     ///
     /// Asks the reflector to end it, drops the queued events and waits until
-    /// the session is over: the reflector has two seconds to confirm. Many
+    /// the session is over: the reflector has two seconds to confirm. Some
     /// `DExtra` reflectors never do, so a missing answer is no error;
     /// [`Self::disconnect_reason`] tells the two cases apart.
     ///
@@ -211,29 +196,25 @@ impl<P: Protocol> BlockingSession<P> {
     ///
     /// - [`ShellError::DisconnectedBeforeUnlink`] if the link had ended for
     ///   another reason.
-    /// - [`ShellError::State`] if the link ended and nobody has read that event
-    ///   yet. [`Self::run_until_event`] has the reason.
     /// - [`ShellError::DisconnectStalled`] if the session is not over after
     ///   five seconds.
     /// - [`ShellError::Receive`] and [`ShellError::Send`] if the socket fails.
     pub fn disconnect(&mut self) -> Result<(), ShellError> {
-        if let Some(reason) = self.disconnect_reason {
-            return disconnect_result(reason);
-        }
-        if self.session.state_kind() != ClientStateKind::Disconnecting {
+        if self.session.state_kind() == ClientStateKind::Connected {
             self.session.disconnect_in_place(Instant::now())?;
         }
         let cutoff = Instant::now()
             .checked_add(DISCONNECT_WAIT)
             .ok_or(ShellError::DisconnectStalled)?;
         loop {
+            while self.session.poll_event().is_some() {}
+            if let Some(reason) = self.disconnect_reason() {
+                return disconnect_result(reason);
+            }
             if Instant::now() >= cutoff {
                 return Err(ShellError::DisconnectStalled);
             }
             let _event = self.run_until_event()?;
-            if let Some(reason) = self.disconnect_reason {
-                return disconnect_result(reason);
-            }
         }
     }
 

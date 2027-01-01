@@ -17,7 +17,7 @@ Start the reflector for tests that belongs to this workspace. It needs neither
 the internet nor a registered callsign:
 
 ```bash
-cargo run -p dstar-gateway-server --bin polaris
+cargo run -p polaris
 ```
 
 Link to its module A in a second terminal. The example prints for one minute
@@ -64,11 +64,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut link = Connector::new().connect(&target).await?;
     while let Some(event) = link.session.next_event().await {
-        if let Event::VoiceStart { header, .. } = event {
-            println!("{} calls {}", header.my_call, header.ur_call);
+        match event {
+            Event::VoiceStart { header, .. } => {
+                println!("{} calls {}", header.my_call, header.ur_call);
+            }
+            Event::Disconnected { reason } => println!("The link ended: {reason}."),
+            _ => {}
         }
     }
-    Ok(link.session.join().await?) // why the session ended
+    Ok(link.session.join().await?) // the error, if the socket failed
 }
 ```
 

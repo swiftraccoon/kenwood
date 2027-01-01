@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dstar_gateway_core::header::DstarHeader;
-use dstar_gateway_core::session::client::{Connected, DisconnectReason, Event, Protocol, Session};
+use dstar_gateway_core::session::client::{
+    Connected, DisconnectReason, Event, Protocol, Session, StateError,
+};
 use dstar_gateway_core::types::{FrameSequence, StreamId};
 use dstar_gateway_core::voice::VoiceFrame;
 use tokio::net::UdpSocket;
@@ -67,9 +69,6 @@ pub struct AsyncSession {
     pub(crate) event_rx: mpsc::Receiver<Event>,
     /// When the last datagram arrived.
     pub(crate) activity_rx: watch::Receiver<Instant>,
-    /// The task has the request to disconnect. A second call after a cancelled
-    /// one only waits.
-    pub(crate) disconnect_requested: bool,
     /// Why the link ended, once the event was read.
     pub(crate) disconnect_reason: Option<DisconnectReason>,
     /// The task, until its result was read.
@@ -137,7 +136,6 @@ impl AsyncSession {
             command_tx,
             event_rx,
             activity_rx,
-            disconnect_requested: false,
             disconnect_reason: None,
             completion: Some(completion),
         }
@@ -160,10 +158,16 @@ impl AsyncSession {
     /// Dropping the future loses no event, so it can stand in a `select!`.
     pub async fn next_event(&mut self) -> Option<Event> {
         let event = self.event_rx.recv().await;
-        if let Some(Event::Disconnected { reason }) = event.as_ref() {
-            self.disconnect_reason = Some(*reason);
+        if let Some(event) = &event {
+            self.take_reason(event);
         }
         event
+    }
+
+    const fn take_reason(&mut self, event: &Event) {
+        if let Event::Disconnected { reason } = event {
+            self.disconnect_reason = Some(*reason);
+        }
     }
 
     /// Waits until the session ends by itself and returns its error.
@@ -182,27 +186,17 @@ impl AsyncSession {
     ///
     /// Dropping the future loses only events. The next call waits again.
     pub async fn join(&mut self) -> Result<(), ShellError> {
+        // The task closes the queue when it ends, behind its last event.
+        while self.next_event().await.is_some() {}
         let Some(task) = self.completion.as_mut() else {
             return Ok(());
         };
-        let mut events_open = true;
-        let result = loop {
-            tokio::select! {
-                result = &mut *task => break result.map_err(ShellError::Task),
-                event = self.event_rx.recv(), if events_open => {
-                    match event {
-                        Some(Event::Disconnected { reason }) => self.disconnect_reason = Some(reason),
-                        Some(_) => {}
-                        None => events_open = false,
-                    }
-                }
-            }
-        };
+        let result = task.await.map_err(ShellError::Task);
         self.completion = None;
         result?
     }
 
-    /// Why the link ended. `None` until [`Self::next_event`] or
+    /// Why the link ended. `None` until [`Self::next_event`], [`Self::join`] or
     /// [`Self::disconnect`] has seen its end.
     #[must_use]
     pub const fn disconnect_reason(&self) -> Option<DisconnectReason> {
@@ -213,7 +207,7 @@ impl AsyncSession {
     ///
     /// The number tells the stream from the one before;
     /// [`fresh_stream_id`](super::fresh_stream_id) makes one. A stream that was
-    /// running is over. `Ok` means that the UDP socket took the packet:
+    /// running is over. `Ok` means that the UDP socket took the packets:
     /// reflectors do not confirm voice.
     ///
     /// # Errors
@@ -301,7 +295,7 @@ impl AsyncSession {
     /// Ends the link.
     ///
     /// Asks the reflector to end it, drops the queued events and waits until
-    /// the session is over: the reflector has two seconds to confirm. Many
+    /// the session is over: the reflector has two seconds to confirm. Some
     /// `DExtra` reflectors never do, so a missing answer is no error;
     /// [`Self::disconnect_reason`] tells the two cases apart. After five
     /// seconds the call gives up in any case.
@@ -310,8 +304,6 @@ impl AsyncSession {
     ///
     /// - [`ShellError::DisconnectedBeforeUnlink`] if the link had ended for
     ///   another reason.
-    /// - [`ShellError::State`] if the link ended in the same moment.
-    ///   [`Self::next_event`] has the reason.
     /// - [`ShellError::SessionClosed`] if the task has ended.
     /// - [`ShellError::DisconnectStalled`] if the session is not over after
     ///   five seconds.
@@ -321,111 +313,67 @@ impl AsyncSession {
     ///
     /// The next call goes on waiting. It does not ask the reflector again.
     pub async fn disconnect(&mut self) -> Result<(), ShellError> {
-        let deadline = tokio::time::Instant::now() + DISCONNECT_COMPLETION_TIMEOUT;
-        if let Some(reason) = self.disconnect_reason {
-            self.join_before(deadline).await?;
-            return disconnect_result(reason);
-        }
+        tokio::time::timeout(DISCONNECT_COMPLETION_TIMEOUT, self.unlink_and_join())
+            .await
+            .map_err(|_| ShellError::DisconnectStalled)?
+    }
 
+    /// [`Self::disconnect`] without its limit.
+    async fn unlink_and_join(&mut self) -> Result<(), ShellError> {
         // Make room for new events, but only once: a busy module must not put
         // off the request.
         for _ in 0..EVENT_CHANNEL_CAPACITY {
             let Ok(event) = self.event_rx.try_recv() else {
                 break;
             };
-            if let Event::Disconnected { reason } = event {
-                self.disconnect_reason = Some(reason);
-                self.join_before(deadline).await?;
-                return disconnect_result(reason);
-            }
+            self.take_reason(&event);
         }
-
-        let mut command_reply = if self.disconnect_requested {
-            None
-        } else {
-            let (reply, receiver) = oneshot::channel();
-            let sent = tokio::time::timeout_at(
-                deadline,
-                self.command_tx.send(Command::Disconnect { reply }),
-            )
-            .await
-            .map_err(|_| ShellError::DisconnectStalled)?;
-            if sent.is_err() {
-                self.join_before(deadline).await?;
-                return Err(ShellError::SessionClosed);
-            }
-            self.disconnect_requested = true;
-            Some(receiver)
-        };
-
-        let completion = async {
-            loop {
-                if let Some(receiver) = command_reply.as_mut() {
-                    tokio::select! {
-                        biased;
-
-                        event = self.event_rx.recv() => {
-                            let Some(event) = event else {
-                                return Err(ShellError::SessionClosed);
-                            };
-                            if let Event::Disconnected { reason } = event {
-                                self.disconnect_reason = Some(reason);
-                                return Ok(reason);
-                            }
-                        }
-
-                        reply = receiver => {
-                            match reply.map_err(|_| ShellError::SessionClosed)? {
-                                Ok(()) => command_reply = None,
-                                Err(error) => {
-                                    // The next call may ask again.
-                                    self.disconnect_requested = false;
-                                    return Err(error);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let Some(event) = self.event_rx.recv().await else {
-                        return Err(ShellError::SessionClosed);
-                    };
-                    if let Event::Disconnected { reason } = event {
-                        self.disconnect_reason = Some(reason);
-                        return Ok(reason);
-                    }
-                }
-            }
-        };
-
-        let outcome = tokio::time::timeout_at(deadline, completion)
-            .await
-            .map_err(|_| ShellError::DisconnectStalled)?;
-        let reason = match outcome {
-            Ok(reason) => reason,
-            Err(error) => {
-                if matches!(
-                    &error,
-                    ShellError::SessionClosed | ShellError::SessionFailed(_)
-                ) {
-                    self.join_before(deadline).await?;
-                }
-                return Err(error);
-            }
-        };
-        self.join_before(deadline).await?;
-        disconnect_result(reason)
+        if self.disconnect_reason.is_none() {
+            self.request_unlink().await?;
+        }
+        self.join().await?;
+        self.disconnect_reason
+            .map_or(Err(ShellError::SessionClosed), disconnect_result)
     }
 
-    async fn join_before(&mut self, deadline: tokio::time::Instant) -> Result<(), ShellError> {
-        tokio::time::timeout_at(deadline, self.join())
+    /// Asks the task to end the link, and reads events until it answers.
+    ///
+    /// Succeeds also if the link or the task is ending already: then
+    /// [`Self::join`] finds out why.
+    async fn request_unlink(&mut self) -> Result<(), ShellError> {
+        let (reply, mut answer) = oneshot::channel();
+        if self
+            .command_tx
+            .send(Command::Disconnect { reply })
             .await
-            .map_err(|_| ShellError::DisconnectStalled)?
+            .is_err()
+        {
+            return Ok(());
+        }
+        loop {
+            tokio::select! {
+                biased;
+
+                answer = &mut answer => return match answer {
+                    Ok(Err(
+                        ShellError::State(StateError::WrongState { .. })
+                        | ShellError::SessionFailed(_),
+                    )) | Err(_) => Ok(()),
+                    Ok(result) => result,
+                },
+                event = self.next_event() => if event.is_none() {
+                    return Ok(());
+                },
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dstar_gateway_core::session::client::{ClientStateKind, StateOperation};
+    use dstar_gateway_core::types::ProtocolKind;
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -440,7 +388,6 @@ mod tests {
             command_tx,
             event_rx,
             activity_rx,
-            disconnect_requested: false,
             disconnect_reason: None,
             completion: None,
         }
@@ -480,15 +427,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn join_reads_the_last_event_of_a_task_that_has_ended() -> TestResult {
+        let (command_tx, _command_rx) = mpsc::channel(1);
+        let (event_tx, event_rx) = mpsc::channel(2);
+        let mut session = test_session(command_tx, event_rx);
+        for event in [keepalive(), disconnected()] {
+            event_tx.send(event).await?;
+        }
+        drop(event_tx);
+        let task = tokio::spawn(async { Ok(()) });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        session.completion = Some(task);
+
+        session.join().await?;
+        assert_eq!(
+            session.disconnect_reason(),
+            Some(DisconnectReason::UnlinkAcked),
+            "the event was still in the queue"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelled_join_retains_the_running_task_and_its_failure() -> TestResult {
         let (command_tx, _command_rx) = mpsc::channel(1);
-        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (event_tx, event_rx) = mpsc::channel(1);
         let mut session = test_session(command_tx, event_rx);
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         session.completion = Some(tokio::spawn(async move {
             let _sent = started_tx.send(());
             let _released = release_rx.await;
+            drop(event_tx);
             Err(ShellError::SendStalled)
         }));
         let mut first = Box::pin(session.join());
@@ -542,6 +514,7 @@ mod tests {
             event_tx.send(keepalive()).await?;
         }
         event_tx.send(disconnected()).await?;
+        drop(event_tx);
 
         let mut session = test_session(command_tx, event_rx);
         session.disconnect().await?;
@@ -593,7 +566,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_disconnect_resumes_without_a_second_command() -> TestResult {
+    async fn the_next_call_goes_on_with_a_cancelled_disconnect() -> TestResult {
         let (command_tx, mut command_rx) = mpsc::channel(1);
         let (event_tx, event_rx) = mpsc::channel(1);
         let (command_seen, command_observed) = oneshot::channel();
@@ -623,6 +596,40 @@ mod tests {
 
         let _send_result = release_event.send(());
         session.disconnect().await?;
+        loop_task.await??;
+        Ok(())
+    }
+
+    /// The clock stands still until both sides wait, so the refusal is read
+    /// before the event comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_ends_during_the_request_gives_its_reason() -> TestResult {
+        let (command_tx, mut command_rx) = mpsc::channel(1);
+        let (event_tx, event_rx) = mpsc::channel(1);
+        let reason = DisconnectReason::KeepaliveInactivity;
+        let loop_task = tokio::spawn(async move {
+            let Some(Command::Disconnect { reply }) = command_rx.recv().await else {
+                return Err("disconnect command channel closed".into());
+            };
+            let closed = StateError::WrongState {
+                operation: StateOperation::Disconnect,
+                state: ClientStateKind::Closed,
+                protocol: ProtocolKind::DExtra,
+            };
+            drop(reply.send(Err(closed.into())));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            event_tx.send(Event::Disconnected { reason }).await?;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        });
+        let mut session = test_session(command_tx, event_rx);
+        let result = session.disconnect().await;
+        assert!(
+            matches!(
+                result,
+                Err(ShellError::DisconnectedBeforeUnlink { reason: ended }) if ended == reason
+            ),
+            "{result:?}"
+        );
         loop_task.await??;
         Ok(())
     }

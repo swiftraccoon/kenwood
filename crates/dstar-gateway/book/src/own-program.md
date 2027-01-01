@@ -45,10 +45,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            Event::Disconnected { reason } => println!("The link ended: {reason}."),
             _ => {}
         }
     }
-    link.session.join().await?; // says why the session ended
+    link.session.join().await?; // the error, if the socket failed
     Ok(())
 }
 ```

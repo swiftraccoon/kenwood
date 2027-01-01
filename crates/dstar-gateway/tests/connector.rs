@@ -55,7 +55,7 @@ async fn dextra_and_dcs_link_without_a_login() -> TestResult {
     assert!(link.login.is_none(), "DExtra has no login");
     assert_eq!(
         reflector.received(),
-        [b"W1AW    BC\0"],
+        [b"W1AW    BC\x0B"],
         "station, its module and the module of the reflector"
     );
 
@@ -126,7 +126,7 @@ async fn a_refusal_is_no_timeout_and_names_the_failed_login() -> TestResult {
     );
     let login = error.login.as_ref().ok_or("the failed login is missing")?;
     let text = error.to_string();
-    assert!(text.contains("rejected"), "refusal in {text:?}");
+    assert!(text.contains("refused the link"), "refusal in {text:?}");
     assert!(text.contains(&login.to_string()), "login in {text:?}");
     Ok(())
 }

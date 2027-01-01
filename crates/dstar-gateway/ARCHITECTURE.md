@@ -38,12 +38,16 @@ datagram --> ProtocolEndpoint --> ServerSessionCore of the station
                    |<------ events -------+
                    +--> stations on the module with the same protocol
                    +--> endpoints of the other protocols --> their stations
+                   +--> log, and the program: who links, who talks
 ```
 
 There is one endpoint for each protocol, with its own socket and task. It
 decides who may link, and which station a module carries. Stations with the same
 protocol get a voice datagram as it came. For the others, the endpoint of their
 protocol writes it anew.
+
+A session reports what its station sends. The endpoint adds what follows from
+the time and from its decisions, such as the end of a stream that stopped.
 
 ## Errors
 
