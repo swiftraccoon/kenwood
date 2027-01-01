@@ -30,6 +30,10 @@ impl<'a> Fields<'a> {
         Ok(Self { sentence, texts })
     }
 
+    pub(crate) const fn count(&self) -> usize {
+        self.texts.len()
+    }
+
     /// The text of a field. One that is missing at the end is empty.
     pub(crate) fn text(&self, index: usize) -> &'a str {
         self.texts.get(index).copied().unwrap_or_default()
@@ -55,6 +59,16 @@ impl<'a> Fields<'a> {
             return Ok(None);
         }
         read(text).map(Some).ok_or_else(|| self.error(index, field))
+    }
+
+    /// What `read` makes of a field that no receiver leaves empty.
+    pub(crate) fn required<T>(
+        &self,
+        index: usize,
+        field: SentenceField,
+        read: impl FnOnce(&str) -> Option<T>,
+    ) -> Result<T, NmeaError> {
+        read(self.text(index)).ok_or_else(|| self.error(index, field))
     }
 
     pub(crate) fn time(&self, index: usize) -> Result<Option<UtcTime>, NmeaError> {
@@ -139,6 +153,12 @@ pub(crate) fn integer<T: FromStr>(text: &str) -> Option<T> {
     }
 }
 
+/// Digits with or without a minus sign in front, −127 to 127.
+pub(crate) fn signed(text: &str) -> Option<i8> {
+    text.strip_prefix('-')
+        .map_or_else(|| integer(text), |text| integer(text).map(i8::neg))
+}
+
 /// Digits with or without a minus sign in front and a fraction behind.
 pub(crate) fn decimal(text: &str) -> Option<f64> {
     text.strip_prefix('-')
@@ -161,4 +181,10 @@ pub(crate) fn unsigned(text: &str) -> Option<f64> {
 pub(crate) fn character(text: &str) -> Option<char> {
     let mut characters = text.chars();
     characters.next().filter(|_| characters.next().is_none())
+}
+
+/// One hexadecimal digit alone.
+pub(crate) fn hexadecimal_digit(text: &str) -> Option<u8> {
+    let digit = character(text)?.to_digit(16)?;
+    u8::try_from(digit).ok()
 }

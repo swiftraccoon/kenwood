@@ -42,6 +42,7 @@ for fix in nmea_codec::read_track(&file) {
 | a log file as a list of positions | `read_track` |
 | the present position from the sentences of a receiver | `FixReader` |
 | how far away and in which direction another position is | `Position::distance_km`, `Position::bearing_degrees` |
+| the grid square of a position | `Position::grid_locator` |
 
 `RawSentence::new` makes a sentence and its checksum.
 
@@ -50,6 +51,8 @@ for fix in nmea_codec::read_track(&file) {
 | Sentence | Type | Holds |
 |---|---|---|
 | `GGA` | `Gga` | time, position, altitude, satellites, kind of fix |
+| `GSA` | `Gsa` | the satellites in use, and how well they stand |
+| `GSV` | `Gsv` | up to four satellites in view: direction, height, signal |
 | `RMC` | `Rmc` | time, date, position, speed, course |
 | `$GPWPL`, `$PMGNWPL`, `$PKWDWPL` | `Waypoint` | name and position of a station; altitude, speed, course and symbol in some |
 | any other | `RawSentence` | its fields as text |

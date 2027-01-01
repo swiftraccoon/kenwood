@@ -338,13 +338,14 @@ fn a_field_that_cannot_be_read_is_an_error() -> TestResult {
 
 #[test]
 fn another_sentence_keeps_its_fields() -> TestResult {
-    let Sentence::Other(raw) = Sentence::parse("$GPGSV,1,1,01,05,45,180,32*44")? else {
-        return Err("GSV is decoded".into());
+    let line = "$GPGLL,4807.038,N,01131.000,E,,A*28";
+    let Sentence::Other(raw) = Sentence::parse(line)? else {
+        return Err("GLL is decoded".into());
     };
-    assert_eq!((raw.talker(), raw.formatter()), (Some("GP"), "GSV"));
-    assert_eq!(raw.body(), "GPGSV,1,1,01,05,45,180,32");
+    assert_eq!((raw.talker(), raw.formatter()), (Some("GP"), "GLL"));
+    assert_eq!(raw.body(), "GPGLL,4807.038,N,01131.000,E,,A");
     let fields: Vec<&str> = raw.fields().collect();
-    assert_eq!(fields, ["1", "1", "01", "05", "45", "180", "32"]);
+    assert_eq!(fields, ["4807.038", "N", "01131.000", "E", "", "A"]);
     assert_eq!(RawSentence::parse("$GPVTG,,T,,M*4B")?.fields().count(), 4);
     assert_eq!(RawSentence::new("GPTXT")?.fields().count(), 0);
     Ok(())

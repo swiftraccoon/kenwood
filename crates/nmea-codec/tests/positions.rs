@@ -1,6 +1,6 @@
 //! Latitudes, longitudes and positions.
 
-use nmea_codec::{CoordinateError, Latitude, Longitude, Position};
+use nmea_codec::{CoordinateError, GridLocator, Latitude, Longitude, Position};
 use proptest::prelude::*;
 use thiserror as _;
 
@@ -117,6 +117,101 @@ fn a_direction_just_west_of_north_is_no_full_turn() -> TestResult {
     let there = Position::new(1.0, -1e-16)?;
     assert_eq!(here.bearing_degrees(there), Some(0.0));
     Ok(())
+}
+
+#[test]
+fn a_position_has_a_grid_square() -> TestResult {
+    for (latitude, longitude, locator) in [
+        // https://en.wikipedia.org/wiki/Maidenhead_Locator_System
+        (41.714_63, -72.727_13, "FN31PR"),
+        // One in each other quarter of the earth.
+        (48.146_66, 11.608_33, "JN58TD"),
+        (-34.91, -56.211_66, "GF15VC"),
+        (-41.283_33, 174.745, "RE78IR"),
+    ] {
+        let found = Position::new(latitude, longitude)?.grid_locator();
+        assert_eq!(found.as_str(), locator, "{latitude}, {longitude}");
+        assert_eq!(found.to_string(), locator, "{latitude}, {longitude}");
+        assert_eq!(Some(found.square()), locator.get(..4), "{locator}");
+        assert_eq!(format!("{found:<8}|"), format!("{locator}  |"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_border_belongs_to_the_square_north_or_east_of_it() -> TestResult {
+    for (latitude, longitude, locator) in [
+        (0.0, 0.0, "JJ00AA"),
+        (-0.000_001, -0.000_001, "II99XX"),
+        (50.0, 20.0, "KO00AA"),
+        (49.999_999, 19.999_999, "JN99XX"),
+        (41.0, -73.0, "FN31MA"),
+        (40.999_999, -73.000_001, "FN30LX"),
+        (-90.0, -180.0, "AA00AA"),
+        // There is nothing north of the pole.
+        (90.0, 0.0, "JR09AX"),
+        (89.999_999, 0.0, "JR09AX"),
+        // Both of these are the 180th meridian.
+        (0.0, 180.0, "AJ00AA"),
+        (0.0, -180.0, "AJ00AA"),
+        (0.0, 179.999_999, "RJ90XA"),
+    ] {
+        let found = Position::new(latitude, longitude)?.grid_locator();
+        assert_eq!(found.as_str(), locator, "{latitude}, {longitude}");
+    }
+    Ok(())
+}
+
+/// How many of its smallest parts a locator is away from the 180th meridian, 5
+/// minutes each, and from the south pole, 2.5 minutes each.
+fn parts(locator: GridLocator) -> Result<(u16, u16), String> {
+    let &[
+        field_east @ b'A'..=b'R',
+        field_north @ b'A'..=b'R',
+        square_east @ b'0'..=b'9',
+        square_north @ b'0'..=b'9',
+        east @ b'A'..=b'X',
+        north @ b'A'..=b'X',
+    ] = locator.as_str().as_bytes()
+    else {
+        return Err(format!("{locator} is no locator"));
+    };
+    let count = |field: u8, square: u8, part: u8| {
+        240 * u16::from(field - b'A') + 24 * u16::from(square - b'0') + u16::from(part - b'A')
+    };
+    Ok((
+        count(field_east, square_east, east),
+        count(field_north, square_north, north),
+    ))
+}
+
+#[test]
+fn rounding_moves_no_position_over_a_border() -> TestResult {
+    for part in 0..18 * 10 * 24 {
+        let latitude = f64::from(part) / 24.0 - 90.0;
+        let longitude = f64::from(part) / 12.0 - 180.0;
+        let on_the_border = Position::new(latitude, longitude)?.grid_locator();
+        assert_eq!(parts(on_the_border)?, (part, part), "{on_the_border}");
+        let inside = Position::new(latitude + 0.041_666, longitude + 0.083_333)?;
+        assert_eq!(inside.grid_locator(), on_the_border, "{inside}");
+    }
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn a_position_lies_in_its_grid_square(
+        latitude in -90.0..=90.0_f64,
+        longitude in -180.0..180.0_f64,
+    ) {
+        let position = Position::new(latitude, longitude)
+            .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        let (east, north) = parts(position.grid_locator()).map_err(TestCaseError::fail)?;
+        let north = latitude - (f64::from(north) / 24.0 - 90.0);
+        let east = longitude - (f64::from(east) / 12.0 - 180.0);
+        prop_assert!((-1e-9..1.0 / 24.0 + 1e-9).contains(&north), "{}", north);
+        prop_assert!((-1e-9..1.0 / 12.0 + 1e-9).contains(&east), "{}", east);
+    }
 }
 
 proptest! {

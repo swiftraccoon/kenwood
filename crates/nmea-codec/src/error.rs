@@ -68,6 +68,10 @@ pub enum NmeaError {
 pub enum SentenceKind {
     /// A [`Gga`](crate::Gga).
     Gga,
+    /// A [`Gsa`](crate::Gsa).
+    Gsa,
+    /// A [`Gsv`](crate::Gsv).
+    Gsv,
     /// An [`Rmc`](crate::Rmc).
     Rmc,
     /// A [`Waypoint`](crate::Waypoint).
@@ -78,6 +82,8 @@ impl fmt::Display for SentenceKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Gga => "a GGA sentence",
+            Self::Gsa => "a GSA sentence",
+            Self::Gsv => "a GSV sentence",
             Self::Rmc => "an RMC sentence",
             Self::Waypoint => "a waypoint",
         })
@@ -102,10 +108,34 @@ pub enum SentenceField {
     LongitudeHemisphere,
     /// The kind of fix, a number in GGA and a letter in RMC.
     FixKind,
-    /// How many satellites the receiver uses.
+    /// Who chooses how many dimensions the fix has.
+    DimensionChoice,
+    /// How many dimensions the fix has.
+    FixDimensions,
+    /// How many satellites the receiver uses, or has in view in GSV.
     Satellites,
+    /// The number of a satellite.
+    SatelliteNumber,
+    /// How high a satellite stands.
+    Elevation,
+    /// The direction of a satellite.
+    Azimuth,
+    /// How strong the signal of a satellite is.
+    Snr,
+    /// The system that the satellites belong to.
+    SystemId,
+    /// Which signal of the satellites the sentence is about.
+    SignalId,
+    /// How many sentences the group has.
+    SentenceCount,
+    /// Which sentence of the group this is.
+    SentenceNumber,
+    /// The dilution of precision in all three dimensions.
+    Pdop,
     /// The horizontal dilution of precision.
     Hdop,
+    /// The vertical dilution of precision.
+    Vdop,
     /// The altitude.
     Altitude,
     /// The unit of the altitude.
@@ -144,8 +174,20 @@ impl fmt::Display for SentenceField {
             Self::Longitude => "longitude",
             Self::LongitudeHemisphere => "longitude hemisphere",
             Self::FixKind => "kind of fix",
+            Self::DimensionChoice => "choice of dimensions",
+            Self::FixDimensions => "dimensions of the fix",
             Self::Satellites => "satellite count",
+            Self::SatelliteNumber => "satellite number",
+            Self::Elevation => "elevation",
+            Self::Azimuth => "azimuth",
+            Self::Snr => "signal strength",
+            Self::SystemId => "system ID",
+            Self::SignalId => "signal ID",
+            Self::SentenceCount => "sentence count",
+            Self::SentenceNumber => "sentence number",
+            Self::Pdop => "PDOP",
             Self::Hdop => "HDOP",
+            Self::Vdop => "VDOP",
             Self::Altitude => "altitude",
             Self::AltitudeUnit => "altitude unit",
             Self::GeoidSeparation => "geoid separation",

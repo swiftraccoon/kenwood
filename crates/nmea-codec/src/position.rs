@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::grid::GridLocator;
+
 /// A latitude in decimal degrees, south negative.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Latitude(f64);
@@ -149,6 +151,21 @@ impl Position {
             // A direction just west of north is rounded to a full turn.
             if degrees < 360.0 { degrees } else { 0.0 }
         })
+    }
+
+    /// The grid square that the position is in, by the Maidenhead locator system.
+    ///
+    /// ```
+    /// use nmea_codec::Position;
+    ///
+    /// let munich = Position::new(48.146_66, 11.608_33)?;
+    /// assert_eq!(munich.grid_locator().as_str(), "JN58TD");
+    /// assert_eq!(munich.grid_locator().square(), "JN58");
+    /// # Ok::<(), nmea_codec::CoordinateError>(())
+    /// ```
+    #[must_use]
+    pub fn grid_locator(self) -> GridLocator {
+        GridLocator::of(self)
     }
 
     /// Where `other` is on a sphere with the radius 1, seen from its center

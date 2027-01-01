@@ -155,8 +155,8 @@ pub enum RmcStatus {
 /// Whether a position is safe for navigation.
 ///
 /// Many receivers do not tell. Those of u-blox send `V` with every position, by
-/// their [interface description, section
-/// 2.7.17](https://content.u-blox.com/sites/default/files/documents/u-blox-F10-SPG-6.00_InterfaceDescription_UBX-23002975.pdf).
+/// their
+/// [interface description, section 2.7.17](https://content.u-blox.com/sites/default/files/documents/u-blox-F10-SPG-6.00_InterfaceDescription_UBX-23002975.pdf).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum NavigationStatus {

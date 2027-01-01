@@ -6,9 +6,9 @@ is in the root `AGENTS.md` section `Workspace boundaries`.
 ## Rules
 
 - This crate alone frames sentences, computes their checksum and holds
-  `Latitude`, `Longitude` and `Position`, with the distance and the bearing
-  between two of them. Another crate that needs a sentence, in a test too, makes
-  it with `RawSentence::new`.
+  `Latitude`, `Longitude` and `Position`, with the grid square of one and the
+  distance and the bearing between two of them. Another crate that needs a
+  sentence, in a test too, makes it with `RawSentence::new`.
 - A decoded sentence says what the line says. What a receiver's sentences mean
   together belongs to `FixReader`; how old a fix is belongs to the caller, who
   has the clock.
