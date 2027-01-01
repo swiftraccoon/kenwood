@@ -109,6 +109,26 @@ const fn frame(stream_id: StreamId, seq: u8) -> Event {
     }
 }
 
+/// The unlinks of a reflector that ends the link by itself.
+const fn unlinks_of_the_reflector(protocol: ProtocolKind) -> &'static [&'static [u8]] {
+    match protocol {
+        ProtocolKind::DPlus => &[b"\x05\0\x18\0\0"],
+        // They name the reflector with its module, the station, or nobody. The
+        // own gateway of a station can have the same callsign.
+        ProtocolKind::DExtra => &[
+            b"XRF030  C \0",
+            b"W1AW    C \0",
+            b"W1AW    B \0",
+            b"          \0",
+        ],
+        ProtocolKind::Dcs => &[
+            b"DCS030  C \0W1AW    ",
+            b"W1AW    C \0W1AW    ",
+            b"W1AW    B\0DCS030  \0",
+        ],
+    }
+}
+
 /// The last time before `limit`, in milliseconds.
 const fn just_before(limit: Duration) -> Duration {
     limit.saturating_sub(ms(1))
@@ -400,10 +420,15 @@ fn a_datagram_without_meaning_changes_nothing() -> TestResult {
         let mut core = linked(link, now)?;
         let deadline = core.next_deadline();
         let answers = link.steps.iter().map(|(_, answer)| *answer);
+        // The last ones are answers for a link that this station had before.
+        let earlier: &[&[u8]] = match protocol {
+            ProtocolKind::DPlus => &[link.refusal],
+            ProtocolKind::DExtra | ProtocolKind::Dcs => &[link.refusal, link.unlinked],
+        };
         for datagram in [&[][..], &[0; 10], &[0xFF; 4], &[0x42; 37], &[0; 600]]
             .into_iter()
             .chain(answers)
-            .chain([link.refusal, link.unlinked])
+            .chain(earlier.iter().copied())
         {
             core.handle_input(now + ms(20), PEER, datagram)?;
             let text = datagram.escape_ascii();
@@ -464,9 +489,13 @@ fn a_station_that_unlinks_waits_for_the_confirmation() -> TestResult {
         drop(events(&mut talking));
         for mut core in [asked(link, start)?, talking] {
             let now = start + ms(500);
-            let end = now + ms(2000);
+            let repeat = now + ms(1000);
             core.enqueue_disconnect(now)?;
-            assert_eq!(sent(&mut core), [link.unlink], "{protocol}: request");
+            assert_eq!(
+                sent(&mut core),
+                vec![link.unlink; link.unlink_copies],
+                "{protocol}: request"
+            );
 
             // Answers to the request for the link can come late.
             let answers = link.steps.iter().map(|(_, answer)| *answer);
@@ -475,7 +504,7 @@ fn a_station_that_unlinks_waits_for_the_confirmation() -> TestResult {
                 core.handle_input(now, PEER, answer)?;
                 assert_eq!(
                     (core.state_kind(), core.next_deadline()),
-                    (ClientStateKind::Disconnecting, Some(end)),
+                    (ClientStateKind::Disconnecting, Some(repeat)),
                     "{protocol}: {}",
                     answer.escape_ascii()
                 );
@@ -499,11 +528,129 @@ fn a_station_that_unlinks_waits_for_the_confirmation() -> TestResult {
 }
 
 #[test]
+fn a_reflector_that_unlinks_ends_the_link_at_once() -> TestResult {
+    let now = Instant::now();
+    for link in &LINKS {
+        let protocol = link.protocol;
+        for unlink in unlinks_of_the_reflector(protocol) {
+            let mut talking = linked(link, now)?;
+            talking.handle_input(now, PEER, &opening(stream(protocol, FIRST)))?;
+            drop(events(&mut talking));
+            for mut core in [linked(link, now)?, talking] {
+                core.handle_input(now, PEER, unlink)?;
+                let text = unlink.escape_ascii();
+                let reason = DisconnectReason::EndedByReflector;
+                assert_eq!(
+                    (core.state_kind(), core.next_deadline()),
+                    (ClientStateKind::Closed, None),
+                    "{protocol}: {text}"
+                );
+                assert_eq!(core.disconnect_reason(), Some(reason), "{protocol}: {text}");
+                assert_eq!(
+                    events(&mut core),
+                    [Event::Disconnected { reason }],
+                    "{protocol}: the only event after {text}"
+                );
+                assert_eq!(sent(&mut core).len(), 0, "{protocol}: answer to {text}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unlink_of_another_link_changes_nothing() -> TestResult {
+    let now = Instant::now();
+    let [_, dextra, dcs] = &LINKS;
+    for (link, unlink) in [
+        // Two other modules of the reflector, and one that is neither that of
+        // the station nor that of its own gateway.
+        (dextra, b"XRF030  D \0".as_slice()),
+        (dextra, b"XRF030  B \0"),
+        (dextra, b"W1AW    D \0"),
+        (dcs, b"DCS030  D \0W1AW    "),
+        (dcs, b"DCS030  B \0W1AW    "),
+        (dcs, b"W1AW    D \0W1AW    "),
+        (dcs, b"W1AW    D\0DCS030  \0"),
+    ] {
+        for mut core in [linked(link, now)?, unlinking(link, now)?] {
+            let before = (core.state_kind(), core.next_deadline());
+            core.handle_input(now, PEER, unlink)?;
+            let after = (core.state_kind(), core.next_deadline());
+            let text = unlink.escape_ascii();
+            assert_eq!(after, before, "{}: {text}", link.protocol);
+            assert_eq!(events(&mut core), [], "{}: {text}", link.protocol);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unlink_of_the_reflector_before_the_link_stands_is_ignored() -> TestResult {
+    let now = Instant::now();
+    for link in &LINKS {
+        let protocol = link.protocol;
+        for unlink in unlinks_of_the_reflector(protocol) {
+            let mut core = asked(link, now)?;
+            core.handle_input(now, PEER, unlink)?;
+            let text = unlink.escape_ascii();
+            assert_eq!(
+                (core.state_kind(), events(&mut core)),
+                (ClientStateKind::Connecting, Vec::new()),
+                "{protocol}: {text}"
+            );
+            let (_, answer) = link.steps.last().ok_or("a link has a step")?;
+            core.handle_input(now, PEER, answer)?;
+            assert_eq!(
+                core.state_kind(),
+                ClientStateKind::Connected,
+                "{protocol}: the answer behind {text}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unlink_of_the_reflector_confirms_the_one_of_the_station() -> TestResult {
+    let now = Instant::now();
+    for link in &LINKS {
+        let protocol = link.protocol;
+        for unlink in unlinks_of_the_reflector(protocol) {
+            let mut core = unlinking(link, now)?;
+            core.handle_input(now, PEER, unlink)?;
+            assert_eq!(
+                events(&mut core),
+                [Event::Disconnected {
+                    reason: DisconnectReason::UnlinkAcked
+                }],
+                "{protocol}: {}",
+                unlink.escape_ascii()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_reflector_that_confirms_nothing_is_left_after_two_seconds() -> TestResult {
     let start = Instant::now();
     for link in &LINKS {
         let protocol = link.protocol;
         let mut core = unlinking(link, start)?;
+        core.handle_timeout(start + ms(999));
+        assert_eq!(sent(&mut core).len(), 0, "{protocol}: too early");
+        core.handle_timeout(start + ms(1000));
+        assert_eq!(
+            sent(&mut core),
+            vec![link.unlink; link.unlink_copies],
+            "{protocol}: the request again"
+        );
+        assert_eq!(
+            core.next_deadline(),
+            Some(start + ms(2000)),
+            "{protocol}: the end of the wait"
+        );
         core.handle_timeout(start + ms(1999));
         assert_eq!(
             core.state_kind(),
@@ -512,12 +659,34 @@ fn a_reflector_that_confirms_nothing_is_left_after_two_seconds() -> TestResult {
         );
         core.handle_timeout(start + ms(2000));
         assert_eq!(core.state_kind(), ClientStateKind::Closed, "{protocol}");
+        assert_eq!(sent(&mut core).len(), 0, "{protocol}: no third request");
         assert_eq!(
             events(&mut core),
             [Event::Disconnected {
                 reason: DisconnectReason::DisconnectTimeout
             }],
             "{protocol}: reason of the end"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_session_knows_why_it_has_ended_before_the_event_is_read() -> TestResult {
+    let start = Instant::now();
+    for link in &LINKS {
+        let protocol = link.protocol;
+        let mut core = linked(link, start)?;
+        assert_eq!(
+            core.disconnect_reason(),
+            None,
+            "{protocol}: the link stands"
+        );
+        core.handle_timeout(start + protocol.inactivity_timeout());
+        assert_eq!(
+            core.disconnect_reason(),
+            Some(DisconnectReason::KeepaliveInactivity),
+            "{protocol}: the reflector was silent"
         );
     }
     Ok(())
@@ -644,7 +813,9 @@ fn a_stream_is_sent_in_the_packets_of_its_protocol() -> TestResult {
         core.enqueue_send_voice(FIRST, FrameSequence::ZERO, &FRAME)?;
         core.enqueue_send_voice(FIRST, FIVE, &FRAME)?;
         core.enqueue_send_eot(FIRST, FIVE.next())?;
-        let mut expected = Vec::from_iter(stream.encode_header());
+        // DCS has no packet for the header.
+        let headers = std::iter::repeat_n(stream.encode_header(), 5);
+        let mut expected: Vec<Vec<u8>> = headers.flatten().collect();
         expected.extend([
             stream.encode_frame(FrameSequence::ZERO, &FRAME),
             stream.encode_frame(FIVE, &FRAME),
@@ -694,8 +865,8 @@ fn voice_needs_the_header_of_its_stream() -> TestResult {
     Ok(())
 }
 
-/// Reflectors repeat the header with every superframe, and `DCS` has it in
-/// every packet.
+/// Reflectors send the header five times and may repeat it in the stream, and
+/// `DCS` has it in every packet.
 #[test]
 fn a_stream_is_reported_once_however_often_its_header_comes() -> TestResult {
     let now = Instant::now();
@@ -704,7 +875,7 @@ fn a_stream_is_reported_once_however_often_its_header_comes() -> TestResult {
         let stream = stream(link.protocol, FIRST);
         let mut expected = vec![started(FIRST)];
         for _ in 0..3 {
-            if let Some(header) = stream.encode_header() {
+            for header in stream.encode_start() {
                 core.handle_input(now, PEER, &header)?;
             }
             for number in superframe() {
@@ -990,7 +1161,11 @@ fn the_type_follows_the_link() -> TestResult {
     let lengths: Vec<usize> = std::iter::from_fn(|| session.poll_transmit())
         .map(|transmit| transmit.payload.len())
         .collect();
-    assert_eq!(lengths, [11, 56, 27, 27], "request, header, frame and end");
+    assert_eq!(
+        lengths,
+        [11, 56, 56, 56, 56, 56, 27, 27],
+        "request, copies of the header, frame and end"
+    );
     assert_eq!(
         session.poll_timeout(),
         Some(now + ProtocolKind::DExtra.poll_interval()),
@@ -1005,7 +1180,7 @@ fn the_type_follows_the_link() -> TestResult {
         "the reflector has not confirmed"
     );
     let mut leaving = failed.session;
-    leaving.handle_input(now, PEER, b"W1AW    B NAK\0")?;
+    leaving.handle_input(now, PEER, b"DISCONNECTED")?;
     let session = leaving.promote()?;
     assert_eq!(session.state_kind(), ClientStateKind::Closed, "the end");
     Ok(())

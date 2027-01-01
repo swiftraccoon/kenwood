@@ -9,7 +9,10 @@
 //! [`SlowDataCollector`] reads a received stream and returns [`SlowData`]: text
 //! messages, lines of GPS data, repeated headers.
 //! [`SlowDataTextMessage::blocks`] and [`GpsLine::blocks`] give the blocks for
-//! a transmission.
+//! a transmission. Put the four blocks of a message into one superframe, and
+//! begin GPS data in another one. A TM-D750 with firmware 1.03 ignores a
+//! message that goes on in the next superframe, and GPS data behind a message
+//! in the same one.
 //!
 //! References: `ircDDBGateway/Common/DStarDefines.h:85-92, 111-113`,
 //! `ircDDBGateway/Common/SlowDataEncoder.cpp`,

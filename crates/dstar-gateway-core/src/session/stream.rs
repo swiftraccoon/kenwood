@@ -46,10 +46,13 @@ pub(crate) enum Opening {
 }
 
 impl ReceivedStream {
-    /// Whether a stream runs. One that fell silent does until
-    /// [`Self::expire`] or [`Self::open`] ends it.
-    pub(crate) const fn is_running(&self) -> bool {
-        self.running.is_some()
+    /// The stream that runs. One that fell silent does until [`Self::expire`] or
+    /// [`Self::open`] ends it.
+    pub(crate) const fn id(&self) -> Option<StreamId> {
+        match self.running {
+            Some(Running { id, .. }) => Some(id),
+            None => None,
+        }
     }
 
     /// Takes the header of the stream `id`.
@@ -129,18 +132,18 @@ mod tests {
         let now = Instant::now();
         let mut stream = ReceivedStream::default();
         let new = Opening::New { silent: None };
-        assert!(!stream.is_running(), "no stream at first");
+        assert_eq!(stream.id(), None, "no stream at first");
         assert!(!stream.frame(now, FIRST), "a frame opens no stream");
         assert_eq!(stream.open(now, FIRST), new, "the first header does");
 
         assert_eq!(stream.open(now, SECOND), Opening::Concurrent, "header");
         assert!(!stream.frame(now, SECOND), "frame of the second stream");
         assert!(!stream.end(SECOND), "end of the second stream");
-        assert!(stream.is_running(), "the first stream goes on");
+        assert_eq!(stream.id(), Some(FIRST), "the first stream goes on");
 
         assert!(stream.frame(now, FIRST), "frame of the first stream");
         assert!(stream.end(FIRST), "end of the first stream");
-        assert!(!stream.is_running(), "no stream after the end");
+        assert_eq!(stream.id(), None, "no stream after the end");
         assert_eq!(stream.open(now, SECOND), new, "now the second one counts");
     }
 

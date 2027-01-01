@@ -135,9 +135,10 @@ fn dextra_control() -> Result<Vec<Case>, Box<dyn std::error::Error>> {
             packet: Packet::Link {
                 station,
                 reflector_module: Module::C,
+                wants_unlinked: true,
             },
             encoded: dextra::encode_link(station, Module::C).to_vec(),
-            bytes: b"W1AW    BC\0".to_vec(),
+            bytes: b"W1AW    BC\x0B".to_vec(),
         },
         Case {
             name: "end of the link",
@@ -147,6 +148,13 @@ fn dextra_control() -> Result<Vec<Case>, Box<dyn std::error::Error>> {
             },
             encoded: dextra::encode_unlink(station).to_vec(),
             bytes: b"W1AW    B \0".to_vec(),
+        },
+        Case {
+            name: "confirmed end of the link",
+            protocol,
+            packet: Packet::Unlinked,
+            encoded: dextra::UNLINKED.to_vec(),
+            bytes: b"DISCONNECTED".to_vec(),
         },
         Case {
             name: "poll",
@@ -213,6 +221,7 @@ fn dcs_control() -> Result<Vec<Case>, Box<dyn std::error::Error>> {
             packet: Packet::Link {
                 station,
                 reflector_module: Module::C,
+                wants_unlinked: false,
             },
             encoded: dcs::encode_link(station, Module::C, target, gateway).to_vec(),
             bytes: filled(519, start.as_bytes()),
@@ -397,12 +406,50 @@ fn every_packet_is_written_and_read_as_laid_out() -> TestResult {
 }
 
 #[test]
-fn dcs_has_no_packet_for_a_header() {
+fn a_stream_opens_with_five_copies_of_its_header() {
+    let [dplus, dextra, dcs] = ProtocolKind::ALL.map(stream);
+    let header = dsvt_header();
+    assert_eq!(dextra.encode_start(), vec![header.clone(); 5], "DExtra");
+    let header = [b"\x3A\x80", header.as_slice()].concat();
+    assert_eq!(dplus.encode_start(), vec![header; 5], "DPlus");
     assert_eq!(
-        stream(ProtocolKind::Dcs).encode_header(),
-        None,
+        (dcs.encode_header(), dcs.encode_start()),
+        (None, Vec::new()),
         "each DCS frame contains the header"
     );
+}
+
+#[test]
+fn only_dcs_sends_the_flags_of_a_header() {
+    let flags = [0x40, 0x01, 0x02];
+    let [dplus, dextra, dcs] = ProtocolKind::ALL.map(|protocol| StreamEncoder {
+        header: HEADER.with_flags(HeaderFlags::from_bytes(flags)),
+        ..stream(protocol)
+    });
+    let header = dsvt_header();
+    assert_eq!(dextra.encode_header(), Some(header.clone()), "DExtra");
+    let header = [b"\x3A\x80", header.as_slice()].concat();
+    assert_eq!(dplus.encode_header(), Some(header), "DPlus");
+    let frame = dcs.encode_frame(FIVE, &VOICE);
+    assert_eq!(frame.get(4..7), Some(flags.as_slice()), "DCS");
+}
+
+/// `ircDDBGateway` writes a zero where this crate asks for the confirmation.
+#[test]
+fn the_last_byte_of_a_dextra_link_request_asks_for_a_confirmation() -> TestResult {
+    for (last, wants) in [(0, false), (10, false), (11, true), (12, false)] {
+        let datagram = with(b"W1AW    BC\0", 10, last)?;
+        assert_eq!(
+            Packet::decode(ProtocolKind::DExtra, &datagram, &mut NullSink)?,
+            Packet::Link {
+                station: station()?,
+                reflector_module: Module::C,
+                wants_unlinked: wants,
+            },
+            "last byte {last}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -498,6 +545,7 @@ fn a_link_packet_needs_a_callsign_and_modules() -> TestResult {
     let dcs_link = filled(519, link);
     let unlink = b"W1AW    B \0DCS030  ";
     let answer = b"W1AW    BCACK\0";
+    let unlinked = b"DISCONNECTED";
     let no_module = |offset, byte| DecodeError::InvalidModule { offset, byte };
     let no_callsign = |bytes| DecodeError::InvalidCallsign {
         callsign: Callsign::from_wire_bytes(bytes),
@@ -512,6 +560,7 @@ fn a_link_packet_needs_a_callsign_and_modules() -> TestResult {
         (dextra, with(link, 9, b'c')?, no_module(9, b'c')),
         (dcs, with(&dcs_link, 9, b' ')?, no_module(9, b' ')),
         (dcs, with(unlink, 9, b'C')?, no_module(9, b'C')),
+        (dextra, b"W1AW      \0".to_vec(), no_module(8, b' ')),
         (dcs, with(answer, 9, b' ')?, no_module(9, b' ')),
         (dextra, with(link, 7, b'X')?, no_callsign(*b"W1AW   X")),
         (dcs, with(answer, 1, 0x80)?, no_callsign(*b"W\x80AW    ")),
@@ -521,8 +570,37 @@ fn a_link_packet_needs_a_callsign_and_modules() -> TestResult {
             with(answer, 10, b'X')?,
             DecodeError::UnknownLinkReply { word: *b"XCK" },
         ),
+        (
+            dextra,
+            with(unlinked, 11, b'X')?,
+            DecodeError::UnknownPacket { length: 12 },
+        ),
+        (
+            dcs,
+            unlinked.to_vec(),
+            DecodeError::UnknownPacket { length: 12 },
+        ),
     ] {
         assert_refused(protocol, &datagram, error);
+    }
+    Ok(())
+}
+
+#[test]
+fn xlxd_ends_a_link_in_its_own_forms() -> TestResult {
+    let station = Some(station()?);
+    for (protocol, datagram, station) in [
+        // `xlxd/src/cdextraprotocol.cpp:538-542`
+        (ProtocolKind::DExtra, b"          \0".as_slice(), None),
+        // `xlxd/src/cdcsprotocol.cpp:524-533`
+        (ProtocolKind::Dcs, b"W1AW    B\0DCS030  \0", station),
+    ] {
+        assert_eq!(
+            Packet::decode(protocol, datagram, &mut NullSink)?,
+            Packet::Unlink { station },
+            "{protocol}: {}",
+            datagram.escape_ascii()
+        );
     }
     Ok(())
 }

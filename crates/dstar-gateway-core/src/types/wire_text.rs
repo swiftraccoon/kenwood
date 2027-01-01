@@ -76,6 +76,22 @@ pub(crate) fn write_field(bytes: &[u8], formatter: &mut fmt::Formatter<'_>) -> f
     formatter.write_str(">")
 }
 
+/// Debug form of a field in the type `name`: its text, or all its bytes if they
+/// are no text.
+pub(crate) fn debug_field(
+    name: &str,
+    bytes: &[u8],
+    formatter: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    let mut form = formatter.debug_tuple(name);
+    if let Ok(text) = trimmed_printable_ascii(bytes) {
+        form.field(&text).finish()
+    } else {
+        let bytes = bytes.escape_ascii();
+        form.field(&format_args!("b\"{bytes}\"")).finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +183,17 @@ mod tests {
             "<invalid wire bytes: 41 80 20>",
             "no text"
         );
+    }
+
+    #[test]
+    fn the_debug_form_has_the_text_or_else_every_byte() {
+        for (bytes, form) in [
+            (b"A B ", r#"Name("A B")"#),
+            (b"    ", r#"Name("")"#),
+            (b"A\x80\" ", r#"Name(b"A\x80\" ")"#),
+        ] {
+            let debug = fmt::from_fn(|formatter| debug_field("Name", bytes, formatter));
+            assert_eq!(format!("{debug}"), form, "{bytes:?}");
+        }
     }
 }

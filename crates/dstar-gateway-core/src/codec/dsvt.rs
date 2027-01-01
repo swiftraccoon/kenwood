@@ -14,7 +14,7 @@
 //! `ircDDBGateway/Common/AMBEData.cpp:317-345`.
 
 use crate::bytes::joined;
-use crate::header::{DstarHeader, ENCODED_LEN};
+use crate::header::{DstarHeader, ENCODED_LEN, HeaderFlags};
 use crate::types::{ProtocolKind, StreamId};
 use crate::voice::VoiceFrame;
 
@@ -42,8 +42,10 @@ const fn start(kind: u8, stream_id: StreamId, number: u8) -> [u8; 15] {
     ])
 }
 
+/// The packet with a header. It has zeros in place of the flags.
 pub(super) fn header(stream_id: StreamId, header: &DstarHeader) -> [u8; 56] {
-    joined(&[&start(HEADER, stream_id, 0x80), &header.encode_for_dsvt()])
+    let header = header.with_flags(HeaderFlags::NONE).encode();
+    joined(&[&start(HEADER, stream_id, 0x80), &header])
 }
 
 pub(super) const fn frame(stream_id: StreamId, number: u8, frame: &VoiceFrame) -> [u8; 27] {

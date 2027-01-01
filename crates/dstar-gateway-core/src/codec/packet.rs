@@ -39,6 +39,10 @@ pub enum Packet {
         station: RepeaterIdentity,
         /// The module of the reflector to link to.
         reflector_module: Module,
+        /// Whether the station asks for [`Self::Unlinked`] when the link ends.
+        /// `DCS` stations never do: their reflectors answer with
+        /// [`Self::LinkNak`].
+        wants_unlinked: bool,
     },
 
     /// A `DExtra` or `DCS` reflector accepts a link request.
@@ -58,11 +62,16 @@ pub enum Packet {
         reflector_module: Option<Module>,
     },
 
-    /// Request to end a link. In `DPlus`, also its confirmation.
+    /// The sender ends a link. In `DPlus`, also the confirmation.
     Unlink {
-        /// The station, which `DPlus` does not name.
+        /// Who is named: a station names itself. A reflector names the station,
+        /// itself with the module of the link, or nobody. `DPlus` packets have
+        /// no name.
         station: Option<RepeaterIdentity>,
     },
+
+    /// A `DExtra` reflector confirms the end of a link. It names nobody.
+    Unlinked,
 
     /// Keepalive.
     Poll(Poll),

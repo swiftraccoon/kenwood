@@ -6,7 +6,7 @@
 //! | 7 | space | space |
 //! | 8 | module of the station | the same |
 //! | 9 | module of the reflector, or a space to unlink | the same |
-//! | 10.. | zero | `ACK` or `NAK`, zero |
+//! | 10.. | zero, or 11 in some requests of `DExtra` | `ACK` or `NAK`, zero |
 //!
 //! `ircDDBGateway/Common/ConnectData.cpp:278-316` (`DExtra`) and `:323-393`
 //! (`DCS`).
@@ -69,18 +69,22 @@ pub const fn encode_link_nak(
     reply(station, reflector_module, NAK)
 }
 
-/// Reads the ten bytes that name the station and the module of the reflector.
-fn names(fields: &mut Reader<'_>) -> Result<(RepeaterIdentity, Option<Module>), DecodeError> {
+/// Reads the nine bytes that name the station.
+fn take_station(fields: &mut Reader<'_>) -> Result<RepeaterIdentity, DecodeError> {
     let callsign = Callsign::from_wire_bytes(fields.take()?);
-    let [module, target] = fields.take()?;
+    let [module] = fields.take()?;
     let module = module_at(STATION_MODULE, module)?;
-    let target = match target {
-        NO_MODULE => None,
-        letter => Some(module_at(REFLECTOR_MODULE, letter)?),
-    };
     let callsign = RoutingCallsign::try_from(callsign)
         .map_err(|_error| DecodeError::InvalidCallsign { callsign })?;
-    Ok((RepeaterIdentity { callsign, module }, target))
+    Ok(RepeaterIdentity { callsign, module })
+}
+
+/// Reads the byte with the module of the reflector.
+fn take_reflector_module(fields: &mut Reader<'_>) -> Result<Option<Module>, DecodeError> {
+    match fields.take()? {
+        [NO_MODULE] => Ok(None),
+        [letter] => module_at(REFLECTOR_MODULE, letter).map(Some),
+    }
 }
 
 fn module_at(offset: usize, byte: u8) -> Result<Module, DecodeError> {
@@ -93,30 +97,36 @@ const NO_REFLECTOR_MODULE: DecodeError = DecodeError::InvalidModule {
 };
 
 /// Reads a link request.
-pub(super) fn decode_link(mut fields: Reader<'_>) -> Result<Packet, DecodeError> {
-    let (station, module) = names(&mut fields)?;
+pub(super) fn decode_link(
+    mut fields: Reader<'_>,
+    wants_unlinked: bool,
+) -> Result<Packet, DecodeError> {
     Ok(Packet::Link {
-        station,
-        reflector_module: module.ok_or(NO_REFLECTOR_MODULE)?,
+        station: take_station(&mut fields)?,
+        reflector_module: take_reflector_module(&mut fields)?.ok_or(NO_REFLECTOR_MODULE)?,
+        wants_unlinked,
     })
 }
 
-/// Reads the request to end a link.
+/// Reads the end of a link.
+///
+/// `xlxd` writes a zero in place of the module when it ends a `DCS` link
+/// (`xlxd/src/cdcsprotocol.cpp:524-533`).
 pub(super) fn decode_unlink(mut fields: Reader<'_>) -> Result<Packet, DecodeError> {
-    match names(&mut fields)? {
-        (station, None) => Ok(Packet::Unlink {
-            station: Some(station),
-        }),
-        (_, Some(module)) => Err(DecodeError::InvalidModule {
+    let station = Some(take_station(&mut fields)?);
+    match fields.take()? {
+        [NO_MODULE | 0] => Ok(Packet::Unlink { station }),
+        [byte] => Err(DecodeError::InvalidModule {
             offset: REFLECTOR_MODULE,
-            byte: module.as_byte(),
+            byte,
         }),
     }
 }
 
 /// Reads the answer to a request.
 pub(super) fn decode_reply(mut fields: Reader<'_>) -> Result<Packet, DecodeError> {
-    let (station, reflector_module) = names(&mut fields)?;
+    let station = take_station(&mut fields)?;
+    let reflector_module = take_reflector_module(&mut fields)?;
     match fields.take()? {
         ACK => Ok(Packet::LinkAck {
             station,

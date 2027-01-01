@@ -23,7 +23,10 @@ pub(super) struct Link {
     pub(super) refusal: &'static [u8],
     /// A poll, which is its own answer.
     pub(super) poll: &'static [u8],
+    /// The request of the station for the end of the link.
     pub(super) unlink: &'static [u8],
+    /// How often the station sends it at a time.
+    pub(super) unlink_copies: usize,
     /// The answer to `unlink`.
     pub(super) unlinked: &'static [u8],
 }
@@ -45,15 +48,17 @@ pub(super) const LINKS: [Link; 3] = [
         refusal: b"\x08\xC0\x04\0BUSY",
         poll: b"\x03\x60\0",
         unlink: b"\x05\0\x18\0\0",
+        unlink_copies: 2,
         unlinked: b"\x05\0\x18\0\0",
     },
     Link {
         protocol: ProtocolKind::DExtra,
-        steps: &[(b"W1AW    BC\0", b"W1AW    BCACK\0")],
+        steps: &[(b"W1AW    BC\x0B", b"W1AW    BCACK\0")],
         refusal: b"W1AW    BCNAK\0",
         poll: b"W1AW    \0",
         unlink: b"W1AW    B \0",
-        unlinked: b"W1AW    B NAK\0",
+        unlink_copies: 2,
+        unlinked: b"DISCONNECTED",
     },
     Link {
         protocol: ProtocolKind::Dcs,
@@ -61,6 +66,7 @@ pub(super) const LINKS: [Link; 3] = [
         refusal: b"W1AW    BCNAK\0",
         poll: b"W1AW    \0DCS030  ",
         unlink: b"W1AW    B \0DCS030  ",
+        unlink_copies: 1,
         unlinked: b"W1AW    B NAK\0",
     },
 ];

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::types::wire_text::{padded, trimmed_printable_ascii, write_field};
+use crate::types::wire_text::{debug_field, padded, trimmed_printable_ascii, write_field};
 use crate::types::{TextFieldError, WireTextError};
 
 use super::block::SlowDataBlock;
@@ -136,11 +136,7 @@ impl fmt::Display for SlowDataTextMessage {
 
 impl fmt::Debug for SlowDataTextMessage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SlowDataTextMessage")
-            .field("bytes", &self.0)
-            .field("text", &self.text())
-            .finish()
+        debug_field("SlowDataTextMessage", &self.0, formatter)
     }
 }
 
@@ -160,6 +156,8 @@ mod tests {
             let message: SlowDataTextMessage = text.parse()?;
             assert_eq!(message.as_bytes(), bytes, "{text:?}");
             assert_eq!(message.text(), Ok(text), "{text:?}");
+            let debug = format!("SlowDataTextMessage({text:?})");
+            assert_eq!(format!("{message:?}"), debug, "debug form");
         }
         Ok(())
     }

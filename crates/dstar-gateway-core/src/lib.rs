@@ -11,7 +11,7 @@ pub use session::client::{
     NoAuthRequired, Protocol, Session, SessionBuilder, SessionConfig, SessionCore, StateError,
     StateOperation, VoiceEndReason,
 };
-pub use session::server::{RejectReason, ServerEvent, ServerSessionCore};
+pub use session::server::{RejectReason, ServerEvent, ServerSessionCore, UnlinkReason};
 pub use session::{Driver, Transmit, is_datagram_error};
 pub use slowdata::{
     GpsLine, GpsLineError, SlowData, SlowDataBlock, SlowDataBlockKind, SlowDataCollector,
@@ -32,7 +32,6 @@ use proptest as _;
 use trybuild as _;
 
 pub mod codec;
-pub mod echo;
 pub mod header;
 pub mod hosts;
 pub mod session;

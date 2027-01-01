@@ -23,7 +23,7 @@ const HEADER: DstarHeader = DstarHeader {
 
 /// Writes `packet` in the form that a station or a reflector sends.
 ///
-/// `None` for a packet that was read although nobody should send it.
+/// `None` for a packet that was read although this crate never sends it.
 fn encode(protocol: ProtocolKind, packet: Packet) -> Option<Vec<u8>> {
     let reflector: DcsReflector = "DCS030".parse().ok()?;
     let is_dcs = protocol == ProtocolKind::Dcs;
@@ -36,12 +36,16 @@ fn encode(protocol: ProtocolKind, packet: Packet) -> Option<Vec<u8>> {
         Packet::Link2Reply { result } => Some(dplus::encode_link2_reply(result).to_vec()),
         Packet::Link {
             station,
+            reflector_module,
+            wants_unlinked: true,
+        } => Some(dextra::encode_link(station, reflector_module).to_vec()),
+        Packet::Link {
+            station,
             reflector_module: module,
-        } => Some(if is_dcs {
-            dcs::encode_link(station, module, reflector, GatewayType::Dongle).to_vec()
-        } else {
-            dextra::encode_link(station, module).to_vec()
-        }),
+            wants_unlinked: false,
+        } if is_dcs => {
+            Some(dcs::encode_link(station, module, reflector, GatewayType::Dongle).to_vec())
+        }
         Packet::LinkAck {
             station,
             reflector_module,
@@ -50,7 +54,9 @@ fn encode(protocol: ProtocolKind, packet: Packet) -> Option<Vec<u8>> {
             station,
             reflector_module,
         } => Some(encode_link_nak(station, reflector_module).to_vec()),
-        Packet::Unlink { station: None } => Some(dplus::UNLINK.to_vec()),
+        Packet::Unlink { station: None } if protocol == ProtocolKind::DPlus => {
+            Some(dplus::UNLINK.to_vec())
+        }
         Packet::Unlink {
             station: Some(station),
         } => Some(if is_dcs {
@@ -58,6 +64,7 @@ fn encode(protocol: ProtocolKind, packet: Packet) -> Option<Vec<u8>> {
         } else {
             dextra::encode_unlink(station).to_vec()
         }),
+        Packet::Unlinked => Some(dextra::UNLINKED.to_vec()),
         Packet::Poll(poll) => Some(poll.encode()),
         Packet::Voice(voice) => encode_voice(protocol, voice),
         _ => None,

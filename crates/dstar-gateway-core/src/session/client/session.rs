@@ -12,7 +12,7 @@ use crate::voice::VoiceFrame;
 
 use super::core::SessionCore;
 use super::error::{StateError, StateOperation};
-use super::event::Event;
+use super::event::{DisconnectReason, Event};
 use super::failed::Failed;
 use super::protocol::{DPlus, NoAuthRequired, Protocol};
 use super::state::{
@@ -72,6 +72,12 @@ impl<P: Protocol, S: ClientState> Session<P, S> {
     #[must_use]
     pub const fn state_kind(&self) -> ClientStateKind {
         self.inner.state_kind()
+    }
+
+    /// Why the session has ended. `None` until it has.
+    #[must_use]
+    pub const fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        self.inner.disconnect_reason()
     }
 
     /// Address of the reflector.
@@ -244,8 +250,9 @@ impl<P: Protocol> Session<P, Connected> {
 
     /// Starts a voice stream.
     ///
-    /// `DCS` sends the header with every frame and has no packet for it alone,
-    /// so nothing is sent before the first frame. A stream that was running is
+    /// `DPlus` and `DExtra` send the header five times, in case datagrams get
+    /// lost. `DCS` sends it with every frame and has no packet for it alone, so
+    /// nothing is sent before the first frame. A stream that was running is
     /// over, without an end for the reflector.
     ///
     /// # Errors

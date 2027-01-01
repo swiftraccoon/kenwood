@@ -5,21 +5,23 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use crate::codec::{
-    Link2Result, Packet, Poll, VoicePacket, dplus, encode_link_ack, encode_link_nak,
+    Link2Result, Packet, Poll, VoicePacket, dextra, dplus, encode_link_ack, encode_link_nak,
 };
+use crate::session::client::VoiceEndReason;
 use crate::session::driver::Transmit;
 use crate::session::stream::{Opening, ReceivedStream};
-use crate::types::{Callsign, Module, ProtocolKind, RepeaterIdentity};
+use crate::types::{Callsign, Module, ProtocolKind, RepeaterIdentity, StreamId};
 
-use super::event::ServerEvent;
+use super::event::{ServerEvent, UnlinkReason};
 use super::state::ServerStateKind;
 
 /// Session of a reflector with one station.
 ///
 /// The endpoint makes a session for each station, and passes it the packets of
 /// that station. It decides who may link; the session accepts everyone. A
-/// station keeps its callsign and module until its link ends, and a session
-/// whose link has ended ignores everything.
+/// station has one link at a time: a request for another module, or with
+/// another callsign, replaces the one that it has. A session whose link the
+/// station has ended ignores everything.
 ///
 /// A station sends one voice stream at a time. Frames and ends of any other
 /// stream are ignored, and so is its header, unless the running stream has been
@@ -45,7 +47,7 @@ use super::state::ServerStateKind;
 pub struct ServerSessionCore {
     protocol: ProtocolKind,
     peer: SocketAddr,
-    reflector_module: Module,
+    default_module: Module,
     state: LinkState,
     outbox: VecDeque<Transmit>,
     events: VecDeque<ServerEvent>,
@@ -57,28 +59,47 @@ enum LinkState {
     Unknown,
     /// `DPlus` only: LINK1 is answered, and LINK2 has not come yet.
     Link1Received,
-    Linked {
-        callsign: Callsign,
-        /// Module of the station. `DPlus` does not name one; the module of the
-        /// reflector stands for it.
-        module: Module,
-        /// The voice stream of the station.
-        stream: ReceivedStream,
-    },
+    Linked(Link),
     Closed,
+}
+
+/// The link of a station, and the voice that comes over it.
+#[derive(Debug)]
+struct Link {
+    callsign: Callsign,
+    /// Module of the station. `DPlus` does not name one; the module of the
+    /// reflector stands for it.
+    module: Module,
+    reflector_module: Module,
+    /// Whether the station asked for [`Packet::Unlinked`].
+    wants_unlinked: bool,
+    /// The voice stream of the station.
+    stream: ReceivedStream,
+}
+
+impl Link {
+    fn is_of(&self, station: RepeaterIdentity) -> bool {
+        self.callsign == station.callsign.into() && self.module == station.module
+    }
+
+    /// Whether both join the same modules of the same station and reflector.
+    fn is_same(&self, other: &Self) -> bool {
+        (self.callsign, self.module, self.reflector_module)
+            == (other.callsign, other.module, other.reflector_module)
+    }
 }
 
 impl ServerSessionCore {
     /// Session for a station that has not linked yet.
     ///
-    /// The station can link to `reflector_module` only. `DExtra` and `DCS`
-    /// requests for another module are ignored; `DPlus` requests name none.
+    /// `default_module` is the module of a `DPlus` station, whose requests name
+    /// none. All others choose theirs.
     #[must_use]
-    pub const fn new(protocol: ProtocolKind, peer: SocketAddr, reflector_module: Module) -> Self {
+    pub const fn new(protocol: ProtocolKind, peer: SocketAddr, default_module: Module) -> Self {
         Self {
             protocol,
             peer,
-            reflector_module,
+            default_module,
             state: LinkState::Unknown,
             outbox: VecDeque::new(),
             events: VecDeque::new(),
@@ -90,8 +111,8 @@ impl ServerSessionCore {
     pub const fn state_kind(&self) -> ServerStateKind {
         match &self.state {
             LinkState::Unknown | LinkState::Link1Received => ServerStateKind::Unknown,
-            LinkState::Linked { stream, .. } if stream.is_running() => ServerStateKind::Streaming,
-            LinkState::Linked { .. } => ServerStateKind::Linked,
+            LinkState::Linked(link) if link.stream.id().is_some() => ServerStateKind::Streaming,
+            LinkState::Linked(_) => ServerStateKind::Linked,
             LinkState::Closed => ServerStateKind::Closed,
         }
     }
@@ -108,29 +129,37 @@ impl ServerSessionCore {
         self.protocol
     }
 
-    /// Module of the reflector.
+    const fn link(&self) -> Option<&Link> {
+        match &self.state {
+            LinkState::Linked(link) => Some(link),
+            _ => None,
+        }
+    }
+
+    /// Module of the reflector that the station is linked to.
     #[must_use]
-    pub const fn reflector_module(&self) -> Module {
-        self.reflector_module
+    pub fn reflector_module(&self) -> Option<Module> {
+        self.link().map(|link| link.reflector_module)
     }
 
     /// Callsign of the linked station.
     #[must_use]
-    pub const fn client_callsign(&self) -> Option<Callsign> {
-        match &self.state {
-            LinkState::Linked { callsign, .. } => Some(*callsign),
-            _ => None,
-        }
+    pub fn client_callsign(&self) -> Option<Callsign> {
+        self.link().map(|link| link.callsign)
     }
 
     /// Module of the linked station. For `DPlus`, whose requests name none, this
     /// is the module of the reflector.
     #[must_use]
-    pub const fn client_module(&self) -> Option<Module> {
-        match &self.state {
-            LinkState::Linked { module, .. } => Some(*module),
-            _ => None,
-        }
+    pub fn client_module(&self) -> Option<Module> {
+        self.link().map(|link| link.module)
+    }
+
+    /// Voice stream that the station sends, until its end arrives or another one
+    /// replaces it.
+    #[must_use]
+    pub fn stream_id(&self) -> Option<StreamId> {
+        self.link()?.stream.id()
     }
 
     /// Takes a packet of the station, which was read with the protocol of the
@@ -148,11 +177,15 @@ impl ServerSessionCore {
             Packet::Link {
                 station,
                 reflector_module,
-            } => self.on_link(station, reflector_module),
+                wants_unlinked,
+            } => self.on_link(station, reflector_module, wants_unlinked),
             Packet::Unlink { station } => self.on_unlink(station),
             Packet::Poll(poll) => self.on_poll(poll),
             Packet::Voice(voice) => self.on_voice(now, voice),
-            Packet::Link2Reply { .. } | Packet::LinkAck { .. } | Packet::LinkNak { .. } => {}
+            Packet::Link2Reply { .. }
+            | Packet::LinkAck { .. }
+            | Packet::LinkNak { .. }
+            | Packet::Unlinked => {}
         }
     }
 
@@ -166,119 +199,158 @@ impl ServerSessionCore {
     }
 
     fn on_link2(&mut self, callsign: Callsign) {
-        let result = match &self.state {
-            LinkState::Link1Received => {
-                self.link(callsign, self.reflector_module);
-                Link2Result::Accept
-            }
-            LinkState::Linked { callsign: ours, .. } if *ours == callsign => Link2Result::Accept,
-            LinkState::Linked { .. } => Link2Result::Busy,
-            // Without LINK1 there is no answer. The station repeats LINK1 by
-            // its own timer.
-            LinkState::Unknown | LinkState::Closed => return,
-        };
-        self.send(dplus::encode_link2_reply(result).to_vec());
-        if result == Link2Result::Accept {
-            self.report_link(callsign);
+        // Without LINK1 there is no answer. The station repeats LINK1 by its own
+        // timer.
+        if matches!(self.state, LinkState::Unknown) {
+            return;
         }
+        self.start_or_keep(Link {
+            callsign,
+            module: self.default_module,
+            reflector_module: self.default_module,
+            wants_unlinked: false,
+            stream: ReceivedStream::default(),
+        });
+        self.send(dplus::encode_link2_reply(Link2Result::Accept).to_vec());
+        self.report_link();
     }
 
-    /// The linked station may repeat its request, because the answer can get
-    /// lost. A stream of it goes on.
-    fn on_link(&mut self, station: RepeaterIdentity, reflector_module: Module) {
-        if reflector_module != self.reflector_module {
-            return;
-        }
-        let callsign = station.callsign.into();
-        if !matches!(self.state, LinkState::Linked { .. }) {
-            self.link(callsign, station.module);
-        } else if !self.is_linked(station) {
-            return;
-        }
+    fn on_link(
+        &mut self,
+        station: RepeaterIdentity,
+        reflector_module: Module,
+        wants_unlinked: bool,
+    ) {
+        self.start_or_keep(Link {
+            callsign: station.callsign.into(),
+            module: station.module,
+            reflector_module,
+            wants_unlinked,
+            stream: ReceivedStream::default(),
+        });
         self.send(encode_link_ack(station, reflector_module).to_vec());
-        self.report_link(callsign);
+        self.report_link();
+    }
+
+    /// Takes the link that a station asked for.
+    ///
+    /// It may repeat its request, because the answer can get lost: its link and
+    /// its stream go on then. Any other request comes from a station whose
+    /// unlink got lost, or that has begun anew.
+    fn start_or_keep(&mut self, wanted: Link) {
+        if let LinkState::Linked(link) = &mut self.state
+            && link.is_same(&wanted)
+        {
+            link.wants_unlinked = wanted.wants_unlinked;
+            return;
+        }
+        let replaced = self.ended(UnlinkReason::Replaced);
+        self.events.extend(replaced);
+        self.state = LinkState::Linked(wanted);
     }
 
     /// `DPlus` reflectors return the request, and `DCS` reflectors answer it with
-    /// a NAK that names no module. `DExtra` has no answer for the stations that
-    /// this crate serves.
+    /// a NAK that names no module.
+    ///
+    /// The answer of a `DExtra` reflector depends on the station: one that asked
+    /// for [`Packet::Unlinked`] gets it, another `XRF` reflector gets its request
+    /// back, and all others get nothing (`xlxd/src/cdextraprotocol.cpp:169-187`
+    /// and `:399-410`).
+    ///
+    /// In `DExtra` and `DCS`, a request that does not name the linked station is
+    /// ignored.
     fn on_unlink(&mut self, station: Option<RepeaterIdentity>) {
+        let ended = self.ended(UnlinkReason::Requested);
         match station {
+            None if self.protocol != ProtocolKind::DPlus => return,
             None if matches!(self.state, LinkState::Unknown) => return,
             None => self.send(dplus::UNLINK.to_vec()),
             Some(station) if !self.is_linked(station) => return,
             Some(station) if self.protocol == ProtocolKind::Dcs => {
                 self.send(encode_link_nak(station, None).to_vec());
             }
+            Some(_) if self.wants_unlinked() => self.send(dextra::UNLINKED.to_vec()),
+            Some(station) if station.callsign.as_bytes().starts_with(b"XRF") => {
+                self.send(dextra::encode_unlink(station).to_vec());
+            }
             Some(_) => {}
         }
         self.state = LinkState::Closed;
-        self.events
-            .push_back(ServerEvent::ClientUnlinked { peer: self.peer });
+        self.events.extend(ended);
     }
 
     fn on_poll(&mut self, poll: Poll) {
-        if let LinkState::Linked { callsign, .. } = &self.state
-            && poll.callsign().is_none_or(|named| named == *callsign)
+        if let Some(link) = self.link()
+            && poll.callsign().is_none_or(|named| named == link.callsign)
         {
             self.send(poll.encode());
         }
     }
 
     fn on_voice(&mut self, now: Instant, voice: VoicePacket) {
-        let LinkState::Linked { stream, .. } = &mut self.state else {
+        let LinkState::Linked(link) = &mut self.state else {
             return;
         };
-        let peer = self.peer;
+        let (peer, module) = (self.peer, link.reflector_module);
         let stream_id = voice.stream_id();
         if let Some(header) = voice.header()
-            && let Opening::New { .. } = stream.open(now, stream_id)
+            && let Opening::New { .. } = link.stream.open(now, stream_id)
         {
             self.events.push_back(ServerEvent::ClientStreamStarted {
                 peer,
+                module,
                 stream_id,
                 header,
             });
         }
         match voice {
-            VoicePacket::Frame { seq, frame, .. } if stream.frame(now, stream_id) => {
+            VoicePacket::Frame { seq, frame, .. } if link.stream.frame(now, stream_id) => {
                 self.events.push_back(ServerEvent::ClientStreamFrame {
                     peer,
+                    module,
                     stream_id,
                     seq,
                     frame,
                 });
             }
-            VoicePacket::End { seq, .. } if stream.end(stream_id) => {
+            VoicePacket::End { .. } if link.stream.end(stream_id) => {
                 self.events.push_back(ServerEvent::ClientStreamEnded {
                     peer,
+                    module,
                     stream_id,
-                    seq,
+                    reason: VoiceEndReason::Eot,
                 });
             }
             _ => {}
         }
     }
 
-    fn link(&mut self, callsign: Callsign, module: Module) {
-        self.state = LinkState::Linked {
-            callsign,
-            module,
-            stream: ReceivedStream::default(),
-        };
+    /// The report that the link ends. A `DPlus` station has none between its two
+    /// link requests.
+    fn ended(&self, reason: UnlinkReason) -> Option<ServerEvent> {
+        self.link().map(|link| ServerEvent::ClientUnlinked {
+            peer: self.peer,
+            callsign: link.callsign,
+            module: link.reflector_module,
+            reason,
+        })
+    }
+
+    fn wants_unlinked(&self) -> bool {
+        self.link().is_some_and(|link| link.wants_unlinked)
     }
 
     fn is_linked(&self, station: RepeaterIdentity) -> bool {
-        (self.client_callsign(), self.client_module())
-            == (Some(station.callsign.into()), Some(station.module))
+        self.link().is_some_and(|link| link.is_of(station))
     }
 
-    fn report_link(&mut self, callsign: Callsign) {
-        self.events.push_back(ServerEvent::ClientLinked {
+    fn report_link(&mut self) {
+        let linked = self.link().map(|link| ServerEvent::ClientLinked {
             peer: self.peer,
-            callsign,
-            module: self.reflector_module,
+            callsign: link.callsign,
+            module: link.reflector_module,
         });
+        self.events.extend(linked);
     }
 
     fn send(&mut self, payload: Vec<u8>) {

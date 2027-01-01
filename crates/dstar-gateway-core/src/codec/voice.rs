@@ -22,11 +22,19 @@ pub(super) const END_FRAME: VoiceFrame = VoiceFrame {
     slow_data: END_MARK,
 };
 
+/// How often the header that opens a stream is sent. Nobody hears a stream
+/// whose header got lost, and a receiver takes the copies for one header.
+///
+/// `ircDDBGateway/Common/DExtraProtocolHandler.cpp:64` and
+/// `ircDDBGateway/Common/DPlusProtocolHandler.cpp:64`; for `DExtra` also
+/// `xlxd/src/cdextraprotocol.cpp:264`.
+pub const HEADER_COPIES: usize = 5;
+
 /// Packet of a voice stream, as it arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VoicePacket {
-    /// Header of the stream. It opens the stream, and senders repeat it for
-    /// listeners who join later.
+    /// Header of the stream. It opens the stream and comes more than once, in
+    /// case a datagram gets lost and for listeners who join later.
     Header {
         /// Number of the stream.
         stream_id: StreamId,
@@ -121,11 +129,11 @@ impl VoicePacket {
 ///         my_suffix: Suffix::EMPTY,
 ///     },
 /// };
-/// let mut packets = Vec::new();
-/// packets.extend(stream.encode_header());
+/// let mut packets = stream.encode_start();
 /// packets.push(stream.encode_frame(FrameSequence::ZERO, &VoiceFrame::silence()));
 /// packets.push(stream.encode_end(FrameSequence::ZERO.next()));
-/// assert_eq!(packets.iter().map(Vec::len).collect::<Vec<_>>(), [56, 27, 27]);
+/// let lengths: Vec<usize> = packets.iter().map(Vec::len).collect();
+/// assert_eq!(lengths, [56, 56, 56, 56, 56, 27, 27]);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -139,7 +147,16 @@ pub struct StreamEncoder {
 }
 
 impl StreamEncoder {
-    /// Packet that opens the stream. It may be sent again while the stream runs.
+    /// Packets that open the stream: [`HEADER_COPIES`] of the header.
+    ///
+    /// Empty for `DCS`, whose frames contain the header.
+    #[must_use]
+    pub fn encode_start(&self) -> Vec<Vec<u8>> {
+        self.encode_header()
+            .map_or_else(Vec::new, |header| vec![header; HEADER_COPIES])
+    }
+
+    /// The header alone, for listeners who join while the stream runs.
     ///
     /// `None` for `DCS`, whose frames contain the header. `DPlus` and `DExtra`
     /// send zeros in place of the flags.

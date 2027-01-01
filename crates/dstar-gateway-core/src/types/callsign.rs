@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::type_error::{TextFieldError, TypeError};
-use super::wire_text::{WireTextError, padded, trimmed_printable_ascii, write_field};
+use super::wire_text::{WireTextError, debug_field, padded, trimmed_printable_ascii, write_field};
 
 /// A callsign field of a D-STAR header: eight bytes, filled up with spaces.
 ///
@@ -84,11 +84,7 @@ impl fmt::Display for Callsign {
 
 impl fmt::Debug for Callsign {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Callsign")
-            .field("bytes", &self.0)
-            .field("text", &self.text())
-            .finish()
+        debug_field("Callsign", &self.0, formatter)
     }
 }
 
@@ -168,11 +164,8 @@ mod tests {
     }
 
     #[test]
-    fn the_debug_form_has_the_bytes_and_the_text() {
+    fn the_debug_form_is_readable() {
         let callsign = Callsign::from_wire_bytes(*b"W1AW    ");
-        assert_eq!(
-            format!("{callsign:?}"),
-            r#"Callsign { bytes: [87, 49, 65, 87, 32, 32, 32, 32], text: Ok("W1AW") }"#
-        );
+        assert_eq!(format!("{callsign:?}"), r#"Callsign("W1AW")"#, "text");
     }
 }

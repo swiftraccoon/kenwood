@@ -12,8 +12,6 @@ D-STAR crates share the work, and why, is in
   `SlowDataTextMessage` and `GpsLine`. None pairs or scrambles fragments itself.
 - A line of GPS data leaves this crate as text. What it says belongs to
   `aprs::dprs` (D-PRS) and `nmea-codec`; no coordinate type belongs here.
-- `mmdvm::dstar` records the echo of a modem itself, with its own limit. `echo`
-  here records and returns a stream and nothing more.
 - `ircDDBGateway` and `xlxd` are the reference for the protocols of
   **reflectors**, never for CAT or MCP of a radio.
   `crates/dstar-gateway/REFERENCES.md` has the revisions. Cite them as

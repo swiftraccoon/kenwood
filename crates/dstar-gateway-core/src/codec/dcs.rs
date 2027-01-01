@@ -164,7 +164,7 @@ pub(super) fn decode(datagram: &[u8]) -> Result<Packet, DecodeError> {
             }))
         }
         100 => decode_voice(fields).map(Packet::Voice),
-        519 => link::decode_link(fields),
+        519 => link::decode_link(fields, false),
         _ => Err(fields.unknown()),
     }
 }

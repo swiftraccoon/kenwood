@@ -86,15 +86,6 @@ impl DstarHeader {
         joined(&[&fields, &crc_ccitt(&fields).to_le_bytes()])
     }
 
-    /// The same with zeros in place of the flags, as `DExtra` and `DPlus` send
-    /// it.
-    ///
-    /// `ircDDBGateway/Common/HeaderData.cpp` (`getDPlusData`).
-    #[must_use]
-    pub fn encode_for_dsvt(&self) -> [u8; ENCODED_LEN] {
-        self.with_flags(HeaderFlags::NONE).encode()
-    }
-
     /// The header for a call to everybody on a module of a reflector.
     ///
     /// RPT1 is the station with its module, RPT2 the reflector with its module,
@@ -259,25 +250,22 @@ mod tests {
         assert!(flags.contains(HeaderFlag::Repeater));
         assert!(!flags.contains(HeaderFlag::Interrupted));
         assert_eq!(DstarHeader::decode(&header.encode()).flags, header.flags);
-        let radio = DstarHeader::for_radio_relay("W1AW".parse()?, Module::G, &header);
-        assert_eq!(radio.flags.as_bytes(), &[0xE5, 0xBB, 0xCC]);
-        assert_eq!(radio.rpt1.as_bytes(), b"W1AW   G");
-        assert_eq!(radio.rpt2, radio.rpt1);
-        assert_eq!(radio.my_call, header.my_call);
-        assert_eq!(radio.my_suffix, header.my_suffix);
         Ok(())
     }
 
     #[test]
-    fn dsvt_zeroes_flags_before_computing_its_crc() -> TestResult {
-        let header = relay()?.with_flags(HeaderFlags::from_bytes([0xAA, 0xBB, 0xCC]));
-        let encoded = header.encode_for_dsvt();
-        let expected = header.with_flags(HeaderFlags::NONE).encode();
-        assert_eq!(
-            encoded, expected,
-            "flags and their covered checksum must both change"
-        );
-        assert_ne!(encoded.get(39..), header.encode().get(39..));
+    fn the_header_for_a_radio_names_the_hotspot_twice_and_keeps_the_speaker() -> TestResult {
+        let incoming = relay()?.with_flags(HeaderFlags::from_bytes([0xA5, 0xBB, 0xCC]));
+        let radio = DstarHeader::for_radio_relay("W1AW".parse()?, Module::G, &incoming);
+        let expected = DstarHeader {
+            flags: HeaderFlags::from_bytes([0xE5, 0xBB, 0xCC]),
+            rpt2: Callsign::from_wire_bytes(*b"W1AW   G"),
+            rpt1: Callsign::from_wire_bytes(*b"W1AW   G"),
+            ur_call: Callsign::from_wire_bytes(*b"CQCQCQ  "),
+            my_call: incoming.my_call,
+            my_suffix: incoming.my_suffix,
+        };
+        assert_eq!(radio, expected);
         Ok(())
     }
 

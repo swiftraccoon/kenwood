@@ -16,7 +16,8 @@
 //! | [`Packet::Link2Reply`] | reflector | 8 | | |
 //! | [`Packet::Link`] | station | | 11 | 519 |
 //! | [`Packet::LinkAck`], [`Packet::LinkNak`] | reflector | | 14 | 14 |
-//! | [`Packet::Unlink`] | station, `DPlus` both | 5 | 11 | 19 |
+//! | [`Packet::Unlink`] | both | 5 | 11 | 19 |
+//! | [`Packet::Unlinked`] | reflector | | 12 | |
 //! | [`Packet::Poll`] | both | 3 | 9 | 17 |
 //! | [`Packet::Poll`] | reflector | | | 22 |
 //! | [`VoicePacket::Header`] | both | 58 | 56 | |
@@ -26,7 +27,7 @@
 pub use error::DecodeError;
 pub use link::{encode_link_ack, encode_link_nak};
 pub use packet::{Link2Result, Packet, Poll};
-pub use voice::{StreamEncoder, VoicePacket};
+pub use voice::{HEADER_COPIES, StreamEncoder, VoicePacket};
 
 pub mod dcs;
 pub mod dextra;

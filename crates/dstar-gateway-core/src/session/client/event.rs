@@ -83,14 +83,17 @@ pub enum DisconnectReason {
     ClockRange,
     /// The reflector refused the link.
     Rejected,
-    /// The reflector confirmed the end of the link.
+    /// The station ended the link, and the reflector confirmed it.
     UnlinkAcked,
+    /// The reflector ended the link. `ircDDBGateway` does so when it stops, and
+    /// `xlxd` when it has not heard the station for too long.
+    EndedByReflector,
     /// Nothing came from the reflector for
     /// [`ProtocolKind::inactivity_timeout`](crate::ProtocolKind::inactivity_timeout),
     /// or it did not accept the link within that time.
     KeepaliveInactivity,
     /// The station ended the link, and the reflector did not confirm it within
-    /// two seconds. `DExtra` reflectors do not answer the request at all.
+    /// two seconds. Some `DExtra` reflectors never do.
     DisconnectTimeout,
 }
 
@@ -100,6 +103,7 @@ impl fmt::Display for DisconnectReason {
             Self::ClockRange => "the next deadline is out of the clock's range",
             Self::Rejected => "the reflector refused it",
             Self::UnlinkAcked => "the reflector confirmed the end",
+            Self::EndedByReflector => "the reflector ended it",
             Self::KeepaliveInactivity => "nothing came from the reflector for too long",
             Self::DisconnectTimeout => "the reflector did not confirm the end",
         })
@@ -121,8 +125,11 @@ impl fmt::Display for DisconnectReason {
 pub enum VoiceEndReason {
     /// The packet that ends a stream arrived.
     Eot,
-    /// No frame came for two seconds.
+    /// No frame came for two seconds. A reflector can have another limit.
     Inactivity,
+    /// The link of the station ended. Only a reflector reports this; a client
+    /// session has [`Event::Disconnected`] for it.
+    LinkEnded,
 }
 
 impl fmt::Display for VoiceEndReason {
@@ -130,6 +137,7 @@ impl fmt::Display for VoiceEndReason {
         f.pad(match self {
             Self::Eot => "the sender ended it",
             Self::Inactivity => "its frames stopped coming",
+            Self::LinkEnded => "the link ended",
         })
     }
 }

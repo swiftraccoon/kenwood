@@ -23,10 +23,11 @@ use super::state::ClientStateKind;
 /// This is a choice of this crate.
 const UNLINK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Time after which a request for a link is sent again. Every further wait is
-/// twice as long as the one before.
+/// Time after which a request without an answer is sent again. Every further
+/// wait is twice as long as the one before.
 ///
-/// `ircDDBGateway/Common/DPlusHandler.cpp:812` (`m_tryTimer`, `calcBackoff`).
+/// `ircDDBGateway/Common/DPlusHandler.cpp:812-833` (`m_tryTimer`,
+/// `calcBackoff`), and `DCSHandler.cpp:775-783` for the end of a link.
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 
 /// Client session that checks its state at run time.
@@ -58,7 +59,7 @@ const FIRST_WAIT: Duration = Duration::from_secs(1);
 /// });
 /// session.enqueue_connect(Instant::now())?;
 /// let request = session.pop_transmit().ok_or("no request")?;
-/// assert_eq!(request.payload, b"N0CALL  BA\0");
+/// assert_eq!(request.payload, b"N0CALL  BA\x0B");
 ///
 /// session.handle_input(Instant::now(), reflector, b"N0CALL  BAACK\0")?;
 /// assert_eq!(session.state_kind(), ClientStateKind::Connected);
@@ -79,20 +80,23 @@ pub struct SessionCore {
 enum Phase {
     Configured,
     Authenticated,
-    /// The station asked for the link, and gives up at `deadline`.
-    Connecting {
-        deadline: Instant,
-        /// Time at which it asks again.
-        repeat: Instant,
-        /// The wait that ends with `repeat`.
-        wait: Duration,
-    },
+    /// The station asked for the link.
+    Connecting(Request),
     Connected(Link),
-    /// The station ended the link, and waits for the answer until `deadline`.
-    Disconnecting {
-        deadline: Instant,
-    },
-    Closed,
+    /// The station asked for the end of the link.
+    Disconnecting(Request),
+    Closed(DisconnectReason),
+}
+
+/// A request that waits for its answer.
+#[derive(Debug)]
+struct Request {
+    /// Time at which the station gives up.
+    deadline: Instant,
+    /// Time at which it asks again.
+    repeat: Instant,
+    /// The wait that ends with `repeat`.
+    wait: Duration,
 }
 
 /// A link that stands.
@@ -127,10 +131,19 @@ impl SessionCore {
         match self.phase {
             Phase::Configured => ClientStateKind::Configured,
             Phase::Authenticated => ClientStateKind::Authenticated,
-            Phase::Connecting { .. } => ClientStateKind::Connecting,
+            Phase::Connecting(_) => ClientStateKind::Connecting,
             Phase::Connected(_) => ClientStateKind::Connected,
-            Phase::Disconnecting { .. } => ClientStateKind::Disconnecting,
-            Phase::Closed => ClientStateKind::Closed,
+            Phase::Disconnecting(_) => ClientStateKind::Disconnecting,
+            Phase::Closed(_) => ClientStateKind::Closed,
+        }
+    }
+
+    /// Why the session has ended. `None` until it has.
+    #[must_use]
+    pub const fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        match self.phase {
+            Phase::Closed(reason) => Some(reason),
+            _ => None,
         }
     }
 
@@ -221,18 +234,15 @@ impl SessionCore {
             return Err(self.wrong_state(StateOperation::Connect));
         }
         self.send(self.link_request());
-        self.phase = Phase::Connecting {
-            deadline,
-            repeat: now + FIRST_WAIT,
-            wait: FIRST_WAIT,
-        };
+        self.phase = Phase::Connecting(Request::new(now, deadline));
         Ok(())
     }
 
     /// Asks the reflector to end the link, or gives up the request for it.
     ///
     /// The session then waits two seconds for the answer, polls no more and
-    /// ignores voice. A late answer to the request for the link does not count.
+    /// ignores voice. After the first second, [`Self::handle_timeout`] sends the
+    /// request again. A late answer to the request for the link does not count.
     /// The session reports [`Event::Disconnected`] either way.
     ///
     /// # Errors
@@ -244,24 +254,19 @@ impl SessionCore {
         let deadline = now
             .checked_add(UNLINK_TIMEOUT)
             .ok_or(StateError::DeadlineOverflow)?;
-        if !matches!(self.phase, Phase::Connecting { .. } | Phase::Connected(_)) {
+        if !matches!(self.phase, Phase::Connecting(_) | Phase::Connected(_)) {
             return Err(self.wrong_state(StateOperation::Disconnect));
         }
-        self.send(match self.config.protocol {
-            ClientProtocol::DPlus => dplus::UNLINK.to_vec(),
-            ClientProtocol::DExtra => dextra::encode_unlink(self.station()).to_vec(),
-            ClientProtocol::Dcs(reflector) => {
-                dcs::encode_unlink(self.station(), reflector).to_vec()
-            }
-        });
-        self.phase = Phase::Disconnecting { deadline };
+        self.send_unlink();
+        self.phase = Phase::Disconnecting(Request::new(now, deadline));
         Ok(())
     }
 
     /// Starts a voice stream.
     ///
-    /// `DCS` sends the header with every frame and has no packet for it alone,
-    /// so nothing is sent before the first frame. A stream that was running is
+    /// `DPlus` and `DExtra` send the header five times, in case datagrams get
+    /// lost. `DCS` sends it with every frame and has no packet for it alone, so
+    /// nothing is sent before the first frame. A stream that was running is
     /// over, without an end for the reflector.
     ///
     /// # Errors
@@ -279,7 +284,7 @@ impl SessionCore {
             header: *header,
         };
         self.link(StateOperation::SendHeader)?.sent = Some(stream);
-        if let Some(packet) = stream.encode_header() {
+        for packet in stream.encode_start() {
             self.send(packet);
         }
         Ok(())
@@ -346,7 +351,7 @@ impl SessionCore {
         peer: SocketAddr,
         datagram: &[u8],
     ) -> Result<(), StateError> {
-        if matches!(self.phase, Phase::Closed) {
+        if matches!(self.phase, Phase::Closed(_)) {
             return Ok(());
         }
         if peer != self.config.peer {
@@ -381,7 +386,7 @@ impl SessionCore {
         diagnostics: Vec<Diagnostic>,
     ) {
         match &mut self.phase {
-            Phase::Connecting { .. } => self.on_link_answer(now, deadline, packet),
+            Phase::Connecting(_) => self.on_link_answer(now, deadline, packet),
             Phase::Connected(link) => match packet {
                 Packet::Poll(_) => {
                     link.deadline = deadline;
@@ -400,14 +405,17 @@ impl SessionCore {
                         link.on_voice(now, voice, diagnostics, &mut self.events);
                     }
                 }
+                Packet::Unlink { station } if self.is_this_link(station) => {
+                    self.close(DisconnectReason::EndedByReflector);
+                }
                 _ => {}
             },
-            Phase::Disconnecting { .. } => {
+            Phase::Disconnecting(_) => {
                 if self.confirms_unlink(packet) {
                     self.close(DisconnectReason::UnlinkAcked);
                 }
             }
-            Phase::Configured | Phase::Authenticated | Phase::Closed => {}
+            Phase::Configured | Phase::Authenticated | Phase::Closed(_) => {}
         }
     }
 
@@ -447,12 +455,32 @@ impl SessionCore {
         }
     }
 
+    /// Whether an unlink of the reflector that names `station` ends this link.
+    ///
+    /// - `DPlus` has no name in it
+    ///   (`ircDDBGateway/Common/DPlusHandler.cpp:703-710`).
+    /// - `ircDDBGateway` names itself with the module of the link
+    ///   (`ircDDBGateway/Common/DExtraHandler.cpp:778-791` and
+    ///   `ircDDBGateway/Common/DCSHandler.cpp:685-698`). Its callsign tells
+    ///   nothing: the own gateway of a station can have that of the station.
+    /// - `xlxd` names nobody in `DExtra` (`xlxd/src/cdextraprotocol.cpp:538-542`)
+    ///   and the station in `DCS` (`xlxd/src/cdcsprotocol.cpp:524-533`).
+    fn is_this_link(&self, station: Option<RepeaterIdentity>) -> bool {
+        station.is_none_or(|named| {
+            named == self.station() || named.module == self.config.reflector_module
+        })
+    }
+
     /// Whether the reflector confirms with `packet` that the link is over.
     ///
-    /// A late answer to the request for the link does not.
+    /// `DPlus` returns the request, `DExtra` has a packet of its own, and `DCS`
+    /// answers with a NAK that names no module. A reflector that ends the link at
+    /// the same time says as much. A late answer to the request for the link
+    /// does not.
     fn confirms_unlink(&self, packet: Packet) -> bool {
         match packet {
-            Packet::Unlink { station: None } => true,
+            Packet::Unlinked => true,
+            Packet::Unlink { station } => self.is_this_link(station),
             Packet::LinkNak {
                 station,
                 reflector_module: None,
@@ -468,7 +496,7 @@ impl SessionCore {
     /// - closes the session if the reflector has been silent for too long
     ///   ([`DisconnectReason::KeepaliveInactivity`]), or has not confirmed the
     ///   end of the link ([`DisconnectReason::DisconnectTimeout`]);
-    /// - repeats the request for the link;
+    /// - repeats a request that has no answer;
     /// - polls the reflector.
     ///
     /// If the clock cannot represent the next deadline, the session closes with
@@ -476,7 +504,7 @@ impl SessionCore {
     /// sent.
     pub fn handle_timeout(&mut self, now: Instant) {
         if self.silence_deadline(now).is_err() {
-            if !matches!(self.phase, Phase::Closed) {
+            if !matches!(self.phase, Phase::Closed(_)) {
                 self.outbox.clear();
                 self.close(DisconnectReason::ClockRange);
             }
@@ -497,18 +525,21 @@ impl SessionCore {
                     self.send(self.poll().encode());
                 }
             }
-            Phase::Connecting { deadline, .. } if now >= *deadline => {
-                self.close(DisconnectReason::KeepaliveInactivity);
+            Phase::Connecting(request) => {
+                if now >= request.deadline {
+                    self.close(DisconnectReason::KeepaliveInactivity);
+                } else if request.repeats(now) {
+                    self.send(self.link_request());
+                }
             }
-            Phase::Connecting { repeat, wait, .. } if now >= *repeat => {
-                *wait *= 2;
-                *repeat = now + *wait;
-                self.send(self.link_request());
+            Phase::Disconnecting(request) => {
+                if now >= request.deadline {
+                    self.close(DisconnectReason::DisconnectTimeout);
+                } else if request.repeats(now) {
+                    self.send_unlink();
+                }
             }
-            Phase::Disconnecting { deadline } if now >= *deadline => {
-                self.close(DisconnectReason::DisconnectTimeout);
-            }
-            _ => {}
+            Phase::Configured | Phase::Authenticated | Phase::Closed(_) => {}
         }
     }
 
@@ -530,11 +561,10 @@ impl SessionCore {
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
         match &self.phase {
-            Phase::Configured | Phase::Authenticated | Phase::Closed => None,
-            Phase::Connecting {
-                deadline, repeat, ..
-            } => Some(*repeat.min(deadline)),
-            Phase::Disconnecting { deadline } => Some(*deadline),
+            Phase::Configured | Phase::Authenticated | Phase::Closed(_) => None,
+            Phase::Connecting(request) | Phase::Disconnecting(request) => {
+                Some(request.repeat.min(request.deadline))
+            }
             Phase::Connected(link) => {
                 let link_deadline = link.next_poll.min(link.deadline);
                 let stream_deadline = link.received.deadline().unwrap_or(link_deadline);
@@ -573,6 +603,23 @@ impl SessionCore {
         }
     }
 
+    /// Sends the request to end the link: twice for `DPlus`
+    /// (`ircDDBGateway/Common/DPlusHandler.cpp:415-416`) and `DExtra`
+    /// (`ircDDBGateway/Common/DExtraProtocolHandler.cpp:106`), once for `DCS`
+    /// (`ircDDBGateway/Common/DCSHandler.cpp:367-368`).
+    fn send_unlink(&mut self) {
+        let (request, copies) = match self.config.protocol {
+            ClientProtocol::DPlus => (dplus::UNLINK.to_vec(), 2),
+            ClientProtocol::DExtra => (dextra::encode_unlink(self.station()).to_vec(), 2),
+            ClientProtocol::Dcs(reflector) => {
+                (dcs::encode_unlink(self.station(), reflector).to_vec(), 1)
+            }
+        };
+        for packet in vec![request; copies] {
+            self.send(packet);
+        }
+    }
+
     fn poll(&self) -> Poll {
         let callsign = self.callsign();
         match self.config.protocol {
@@ -600,7 +647,7 @@ impl SessionCore {
 
     /// The link is over, or did not come about.
     fn close(&mut self, reason: DisconnectReason) {
-        self.phase = Phase::Closed;
+        self.phase = Phase::Closed(reason);
         self.events.push_back(Event::Disconnected { reason });
     }
 
@@ -635,6 +682,28 @@ fn is_on_module(header: &DstarHeader, module: Module) -> bool {
         let name = str::from_utf8(name).ok();
         name.and_then(ProtocolKind::from_reflector_prefix).is_some() && *letter == module.as_byte()
     })
+}
+
+impl Request {
+    /// A request that is sent at `now`.
+    fn new(now: Instant, deadline: Instant) -> Self {
+        Self {
+            deadline,
+            repeat: now + FIRST_WAIT,
+            wait: FIRST_WAIT,
+        }
+    }
+
+    /// Whether the request has to be sent again at `now`. If so, the next wait
+    /// begins.
+    fn repeats(&mut self, now: Instant) -> bool {
+        let due = now >= self.repeat;
+        if due {
+            self.wait *= 2;
+            self.repeat = now + self.wait;
+        }
+        due
+    }
 }
 
 impl Link {

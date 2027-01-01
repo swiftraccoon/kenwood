@@ -51,7 +51,6 @@ assert_eq!(header.my_call.to_string(), "N0CALL");
 | find lost and late frames | `FrameOrder` |
 | know what a station asks its gateway for: link, unlink, echo | `UrCallAction` |
 | read and merge lists of reflectors | `hosts` |
-| record a transmission and send it back | `echo::EchoUnit` |
 
 Each has an example in its documentation.
 
@@ -73,7 +72,7 @@ let mut connecting = Session::<DExtra, Configured>::builder()
     .build()
     .connect(now)?;
 let request = connecting.poll_transmit().ok_or("no request")?;
-assert_eq!(request.payload, b"N0CALL  BA\0");
+assert_eq!(request.payload, b"N0CALL  BA\x0B");
 
 connecting.handle_input(now, reflector, b"N0CALL  BAACK\0")?;
 assert!(matches!(connecting.poll_event(), Some(Event::Connected { .. })));

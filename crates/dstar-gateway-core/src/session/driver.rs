@@ -110,19 +110,20 @@ pub trait Driver {
 /// still works.
 ///
 /// With such an error a shell goes on as if nothing had come. A session finds
-/// out by itself when nobody answers. Windows has three of them for a program
-/// that receives:
+/// out by itself when nobody answers. A program that receives can get these:
 ///
-/// | Number | What happened |
+/// | Error | What happened |
 /// |---|---|
-/// | 10040 | a datagram was longer than the buffer |
-/// | 10052 | the time to live of a sent datagram ran out |
-/// | 10054 | a sent datagram found no program at its port |
+/// | [`ConnectionRefused`](io::ErrorKind::ConnectionRefused) | a sent datagram found no program at its port, on a socket that is connected to it |
+/// | 10040 on Windows | a datagram was longer than the buffer |
+/// | 10052 on Windows | the time to live of a sent datagram ran out |
+/// | 10054 on Windows | a sent datagram found no program at its port |
 ///
 /// Other systems have no errors with these numbers.
 #[must_use]
 pub fn is_datagram_error(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(10_040 | 10_052 | 10_054))
+    error.kind() == io::ErrorKind::ConnectionRefused
+        || matches!(error.raw_os_error(), Some(10_040 | 10_052 | 10_054))
 }
 
 #[cfg(test)]
@@ -130,9 +131,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_error_about_a_datagram_is_known_by_its_number() {
-        for number in [10_040, 10_052, 10_054] {
-            let error = io::Error::from_raw_os_error(number);
+    fn an_error_about_a_datagram_is_told_from_one_of_the_socket() {
+        for error in [
+            io::Error::from_raw_os_error(10_040),
+            io::Error::from_raw_os_error(10_052),
+            io::Error::from_raw_os_error(10_054),
+            io::ErrorKind::ConnectionRefused.into(),
+        ] {
             assert!(is_datagram_error(&error), "{error:?}");
         }
         // WSAENETDOWN, WSAECONNABORTED and one without a number.

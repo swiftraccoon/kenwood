@@ -1,5 +1,6 @@
 //! The module letters of reflectors, repeaters and stations.
 
+use std::fmt;
 use std::str::FromStr;
 
 use checked_newtype::forward_formats;
@@ -19,7 +20,7 @@ use super::type_error::TypeError;
 /// assert_eq!(Module::C.to_string(), "C");
 /// # Ok::<(), dstar_gateway_core::TypeError>(())
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[doc(alias = "channel-module")]
 #[doc(alias = "module-letter")]
 pub struct Module(u8);
@@ -93,6 +94,15 @@ impl Module {
 
 forward_formats!(Module, as_char: Display);
 
+impl fmt::Debug for Module {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("Module")
+            .field(&self.as_char())
+            .finish()
+    }
+}
+
 /// Takes a capital letter.
 ///
 /// # Errors
@@ -152,6 +162,8 @@ mod tests {
             let module = Module::try_from(letter)?;
             assert_eq!(module.as_char(), letter, "the character");
             assert_eq!(Module::try_from(module.as_byte())?, module, "the byte");
+            let debug = format!("Module({letter:?})");
+            assert_eq!(format!("{module:?}"), debug, "the debug form");
         }
         for got in ['a', '1', '@', '[', '\u{c4}', '\u{141}'] {
             assert_eq!(

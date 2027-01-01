@@ -80,7 +80,6 @@ proptest! {
         reflector_module in any_module(),
         reflector in any_reflector(),
     ) {
-        let link = Packet::Link { station, reflector_module };
         let unlink = Packet::Unlink { station: Some(station) };
         let dcs_link =
             dcs::encode_link(station, reflector_module, reflector, dcs::GatewayType::Dongle);
@@ -96,7 +95,12 @@ proptest! {
                 dcs::encode_unlink(station, reflector).to_vec(),
             ),
         ] {
-            prop_assert_eq!(decode(protocol, &request)?, link, "request of {}", protocol);
+            let wants_unlinked = protocol == ProtocolKind::DExtra;
+            prop_assert_eq!(
+                decode(protocol, &request)?,
+                Packet::Link { station, reflector_module, wants_unlinked },
+                "request of {}", protocol
+            );
             prop_assert_eq!(decode(protocol, &end)?, unlink, "end in {}", protocol);
             prop_assert_eq!(
                 decode(protocol, &encode_link_ack(station, reflector_module))?,
@@ -186,7 +190,7 @@ proptest! {
         datagram in prop_oneof![
             prop::collection::vec(any::<u8>(), 0..600),
             // A length that some protocol knows.
-            prop::sample::select(vec![3, 5, 8, 9, 11, 14, 17, 19, 22, 27, 28, 29, 32, 56, 58, 100, 519])
+            prop::sample::select(vec![3, 5, 8, 9, 11, 12, 14, 17, 19, 22, 27, 28, 29, 32, 56, 58, 100, 519])
                 .prop_flat_map(|length| prop::collection::vec(any::<u8>(), length)),
         ],
     ) {

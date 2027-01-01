@@ -224,7 +224,7 @@ mod tests {
             .connect(now)?;
         assert_eq!(
             request(dextra.poll_transmit())?,
-            b"W1AW    BC\0",
+            b"W1AW    BC\x0B",
             "the DExtra request names the station and both modules"
         );
 

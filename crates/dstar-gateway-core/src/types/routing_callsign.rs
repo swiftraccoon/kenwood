@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use super::wire_text::padded;
+use super::wire_text::{debug_field, padded};
 use super::{Callsign, TypeError};
 use crate::bytes::joined;
 
@@ -23,7 +23,7 @@ use crate::bytes::joined;
 /// assert!("N0CALL C".parse::<RoutingCallsign>().is_err());
 /// # Ok::<(), dstar_gateway_core::TypeError>(())
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RoutingCallsign([u8; 7]);
 
 impl RoutingCallsign {
@@ -98,7 +98,13 @@ impl From<RoutingCallsign> for Callsign {
 
 impl fmt::Display for RoutingCallsign {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Callsign::from(*self).fmt(formatter)
+        fmt::Display::fmt(&Callsign::from(*self), formatter)
+    }
+}
+
+impl fmt::Debug for RoutingCallsign {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_field("RoutingCallsign", &self.0, formatter)
     }
 }
 
@@ -117,6 +123,17 @@ mod tests {
             assert_eq!(RoutingCallsign::try_from(whole)?, callsign, "{text:?}");
             assert_eq!(callsign.to_string(), text.trim_end(), "{text:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_debug_form_is_readable() -> TestResult {
+        let callsign: RoutingCallsign = "W1AW".parse()?;
+        assert_eq!(
+            format!("{callsign:?}"),
+            r#"RoutingCallsign("W1AW")"#,
+            "text"
+        );
         Ok(())
     }
 

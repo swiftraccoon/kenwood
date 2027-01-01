@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::type_error::TypeError;
-use super::wire_text::{WireTextError, padded, trimmed_printable_ascii, write_field};
+use super::wire_text::{WireTextError, debug_field, padded, trimmed_printable_ascii, write_field};
 
 /// The suffix behind the callsign of a station in a D-STAR header: four bytes,
 /// filled up with spaces.
@@ -80,11 +80,7 @@ impl fmt::Display for Suffix {
 
 impl fmt::Debug for Suffix {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Suffix")
-            .field("bytes", &self.0)
-            .field("text", &self.text())
-            .finish()
+        debug_field("Suffix", &self.0, formatter)
     }
 }
 
@@ -159,11 +155,8 @@ mod tests {
     }
 
     #[test]
-    fn the_debug_form_has_the_bytes_and_the_text() {
-        assert_eq!(
-            format!("{:?}", Suffix::from_wire_bytes(*b"P   ")),
-            r#"Suffix { bytes: [80, 32, 32, 32], text: Ok("P") }"#,
-            "debug form"
-        );
+    fn the_debug_form_is_readable() {
+        let suffix = Suffix::from_wire_bytes(*b"P   ");
+        assert_eq!(format!("{suffix:?}"), r#"Suffix("P")"#, "text");
     }
 }
