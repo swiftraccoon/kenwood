@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Reads and saves the files of the settings and of the heard stations.
+//! The directory of the files, and how the settings and the heard stations are
+//! read and saved.
 
 use std::fs::File;
 use std::io::{self, Read as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use durable_file::Access;
 
@@ -48,6 +49,12 @@ impl std::error::Error for FileError {
             Self::Save(error) => Some(error),
         }
     }
+}
+
+/// The directory of the settings, the heard stations and the recordings, or
+/// `None` if the platform names no configuration directory for this account.
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    dirs_next::config_dir().map(|directory| directory.join("sextant"))
 }
 
 /// Reads the text of a file. It reads no more than one byte past the limit.

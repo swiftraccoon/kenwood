@@ -19,7 +19,7 @@ path = "src/main.rs"
 [dependencies]
 aprs = { path = "../aprs" }
 clap = { version = "4.6.7", features = ["derive"] }
-cli-console = { path = "../cli-console", features = ["clap", "logging"] }
+cli-console = { path = "../cli-console", features = ["clap", "logging", "runtime", "signals"] }
 cpal = "0.18.2"
 dirs-next = "2.0.0"
 dstar-gateway = { path = "../dstar-gateway" }
@@ -48,6 +48,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 tracing = "0.1.44"
 
 [dev-dependencies]
+cpal = { version = "0.18.2", features = ["custom"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["net", "test-util"] }
 

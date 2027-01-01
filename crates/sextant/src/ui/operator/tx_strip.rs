@@ -34,8 +34,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     beacon_popup(app, ui);
 }
 
-/// The button that begins and ends a transmission. It is red while audio is
-/// sent, and needs a link.
+/// The button that begins a transmission, and ends one that the space bar does
+/// not hold. It is red while audio is sent, and needs a link.
 fn transmit_button(app: &mut App, ui: &mut egui::Ui) {
     let connected = matches!(app.status, ConnStatus::Connected { .. });
     let (label, fill) = if app.active_tx {
@@ -51,7 +51,7 @@ fn transmit_button(app: &mut App, ui: &mut egui::Ui) {
     .fill(fill)
     .min_size(egui::vec2(150.0, 36.0));
     if ui.add_enabled(connected, btn).clicked() {
-        app.toggle_ptt();
+        app.click_transmit();
     }
 }
 

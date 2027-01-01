@@ -46,7 +46,7 @@ fn tx_tools_section(app: &mut App, ui: &mut egui::Ui) {
         )
         .clicked()
     {
-        app.tx_silence_test();
+        app.transmit_silence();
     }
     ui.label(theme::section_label("wav file"));
     let _resp = ui.text_edit_singleline(&mut app.wav_path);
@@ -61,24 +61,24 @@ fn tx_tools_section(app: &mut App, ui: &mut egui::Ui) {
             app.transmit_wav();
         }
         if app.active_tx && ui.button("Stop transmission").clicked() {
-            app.toggle_ptt();
+            app.stop_transmission();
         }
     });
     if let Some(progress) = app.audio_state.playback {
         ui.label(format!(
             "Local playback: {}s remaining of {}s",
-            progress.remaining().as_secs(),
-            progress.total().as_secs()
+            progress.remaining.as_secs(),
+            progress.total.as_secs()
         ));
         if ui.button("Stop playback").clicked() {
             app.stop_playback();
         }
     }
-    if let Some(progress) = app.audio_state.file_tx {
+    if let Some(progress) = app.audio_state.tx_progress {
         ui.label(format!(
-            "File transmission: {}s remaining of {}s",
-            progress.remaining().as_secs(),
-            progress.total().as_secs()
+            "Transmission: {}s remaining of {}s",
+            progress.remaining.as_secs(),
+            progress.total.as_secs()
         ));
     }
 }

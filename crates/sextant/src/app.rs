@@ -7,15 +7,17 @@
 //! thread reported. The modules of [`crate::ui`] draw it and change it. 20
 //! times a second it takes the new reports, also while the window is hidden.
 
+use std::path::PathBuf;
+
 use aprs::PositionReport;
 use dstar_gateway_core::header::RelayRouting;
 use dstar_gateway_core::hosts::{HostEndpoint, HostEntry};
 use dstar_gateway_core::slowdata::SlowDataTextMessage;
-use dstar_gateway_core::types::{Module, ProtocolKind, RoutingCallsign};
+use dstar_gateway_core::types::{Module, ProtocolKind, RoutingCallsign, TypeError};
 use eframe::egui;
 use nmea_codec::Position;
 
-use crate::audio::{AudioCommand, AudioHandle, AudioMailbox, AudioStatus, FileProgress};
+use crate::audio::{AudioCommand, AudioHandle, AudioMailbox, AudioStatus, Progress};
 use crate::geo;
 use crate::heard::HeardList;
 use crate::hosts::{DirectoryUpdate, ReflectorDirectory};
@@ -85,6 +87,7 @@ pub(crate) struct App {
     // What the audio thread reports.
     /// Audio is sent.
     pub(crate) active_tx: bool,
+    pub(crate) tx_control: TxControl,
     /// Since when it is sent.
     pub(crate) tx_active_since: Option<std::time::Instant>,
     pub(crate) audio_state: AudioState,
@@ -97,6 +100,8 @@ pub(crate) struct App {
     /// read once, at the start.
     pub(crate) local_offset: Option<time::UtcOffset>,
 
+    /// The directory of the files, or `None` if nothing can be saved.
+    config_dir: Option<PathBuf>,
     cmd_tx: SessionHandle,
     /// The reflector of an attempt to link. It becomes a recent one when the
     /// link is up.
@@ -160,6 +165,17 @@ pub(crate) struct RxStreamStats {
     pub(crate) late: u32,
 }
 
+/// What the user ends a transmission with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxControl {
+    /// A click on the button. It ends what a click began: the microphone, a
+    /// file or the silence.
+    Button,
+    /// The space bar, which is down and goes up. Until then the button does
+    /// nothing.
+    SpaceBar,
+}
+
 /// What the audio thread reports.
 #[derive(Debug, Default)]
 pub(crate) struct AudioState {
@@ -174,9 +190,9 @@ pub(crate) struct AudioState {
     /// Received audio is recorded.
     pub(crate) recording: bool,
     /// The file that is played.
-    pub(crate) playback: Option<FileProgress>,
-    /// The file that is transmitted.
-    pub(crate) file_tx: Option<FileProgress>,
+    pub(crate) playback: Option<Progress>,
+    /// The file or the silence that is transmitted. `None` for the microphone.
+    pub(crate) tx_progress: Option<Progress>,
 }
 
 /// The form of the beacon, with the texts as they stand in its fields.
@@ -202,38 +218,22 @@ impl Default for TxGpsForm {
 }
 
 impl App {
-    /// Reads the files, selects the saved audio devices, and requests the list
-    /// of the login server if the saved callsign is valid.
+    /// Reads the files in `config_dir`, opens the audio devices, and requests
+    /// the list of the login server if the saved callsign is valid.
     pub(crate) fn new(
-        cc: &eframe::CreationContext<'_>,
+        ctx: &egui::Context,
+        config_dir: Option<PathBuf>,
         cmd_tx: SessionHandle,
         evt_rx: SessionEvents,
         audio: AudioHandle,
         audio_status_rx: AudioMailbox,
         local_offset: Option<time::UtcOffset>,
     ) -> Self {
-        crate::theme::apply(&cc.egui_ctx);
-        let (settings, unused) = match Settings::load() {
+        crate::theme::apply(ctx);
+        let (settings, unused) = match Settings::load(config_dir.as_deref()) {
             Ok(settings) => (settings, None),
             Err(unused) => (Settings::default(), Some(unused)),
         };
-        // The audio thread starts with the default devices and raw audio.
-        if !settings.input_device.is_empty() || !settings.output_device.is_empty() {
-            audio.send(AudioCommand::SelectDevices {
-                input: (!settings.input_device.is_empty()).then(|| settings.input_device.clone()),
-                output: (!settings.output_device.is_empty())
-                    .then(|| settings.output_device.clone()),
-            });
-        }
-        if settings.rx_audio.is_enhanced() {
-            audio.send(AudioCommand::SetRxEnhance(true));
-        }
-        let directory = ReflectorDirectory::bundled();
-        if let Ok(callsign) = settings.callsign.trim().to_ascii_uppercase().parse()
-            && let Err(error) = cmd_tx.try_send(SessionCommand::RefreshDirectory(callsign))
-        {
-            tracing::error!(%error, "startup directory request was rejected");
-        }
         let mut app = Self {
             callsign: settings.callsign,
             reflector_host: settings.reflector_host,
@@ -257,9 +257,10 @@ impl App {
             log: Vec::new(),
             last_error: None,
             active_tx: false,
+            tx_control: TxControl::Button,
             last_slow_data: None,
             heard: if settings.persist_heard_list {
-                HeardList::load()
+                HeardList::load(config_dir.as_deref())
             } else {
                 HeardList::default()
             },
@@ -279,16 +280,22 @@ impl App {
             input_device: settings.input_device,
             output_device: settings.output_device,
             wav_path: String::new(),
-            directory,
+            directory: ReflectorDirectory::bundled(),
             directory_query: String::new(),
             favorites: settings.favorites,
             recents: settings.recents,
+            config_dir,
             cmd_tx,
             pending_target: None,
             evt_rx,
             audio,
             audio_status_rx,
         };
+        app.open_audio_devices();
+        app.apply_rx_audio_mode();
+        if read_callsign(&app.callsign).is_ok() {
+            app.refresh_directory();
+        }
         if let Some(unused) = unused {
             app.report_error(unused.to_string());
         }
@@ -315,7 +322,14 @@ impl App {
                     self.tx_active_since = active.then(std::time::Instant::now);
                 }
                 AudioStatus::Playback(progress) => self.audio_state.playback = progress,
-                AudioStatus::FileTx(progress) => self.audio_state.file_tx = progress,
+                AudioStatus::TxProgress(progress) => {
+                    self.audio_state.tx_progress = progress;
+                    // The space bar did not begin this, but it may be down since
+                    // a start that was refused.
+                    if progress.is_some() {
+                        self.tx_control = TxControl::Button;
+                    }
+                }
                 AudioStatus::Error(error) => self.report_error(error.to_string()),
             }
         }
@@ -340,14 +354,28 @@ impl App {
         }
     }
 
+    /// The callsign of the operator, which `purpose` needs.
+    ///
+    /// # Errors
+    ///
+    /// The field is empty or has something else. The text says what to do.
+    fn own_callsign(&self, purpose: &str) -> Result<RoutingCallsign, String> {
+        if self.callsign.trim().is_empty() {
+            return Err(format!(
+                "{purpose} needs your callsign; click SET CALLSIGN and enter it"
+            ));
+        }
+        read_callsign(&self.callsign).map_err(|error| {
+            format!(
+                "{purpose} needs your callsign, and {:?} is none: {error}",
+                self.callsign
+            )
+        })
+    }
+
     /// Asks the login server for its list. That needs a callsign.
     pub(crate) fn refresh_directory(&mut self) {
-        let result = self
-            .callsign
-            .trim()
-            .to_ascii_uppercase()
-            .parse::<RoutingCallsign>();
-        match result {
+        match self.own_callsign("The list of the DPlus login server") {
             Ok(callsign) => match self
                 .cmd_tx
                 .try_send(SessionCommand::RefreshDirectory(callsign))
@@ -360,7 +388,10 @@ impl App {
                         Some(format!("The list was not requested ({error}); try again"));
                 }
             },
-            Err(error) => self.last_error = Some(format!("The list needs your callsign: {error}")),
+            Err(error) => {
+                self.directory.set_status(error.clone());
+                self.last_error = Some(error);
+            }
         }
     }
 
@@ -508,7 +539,7 @@ impl App {
     pub(crate) fn try_connect(&mut self) {
         if self.pending_target.is_some() || !matches!(self.status, ConnStatus::Disconnected) {
             self.last_error =
-                Some("Already linked, or an attempt is under way; Unlink ends the link".to_owned());
+                Some("Already linked, or an attempt is under way; end it first".to_owned());
             return;
         }
         let (cfg, target) = match self.checked_form() {
@@ -535,38 +566,29 @@ impl App {
         }
     }
 
-    /// Ends the link, and saves the files.
+    /// Ends the link or the attempts to make one, and saves the files.
     pub(crate) fn try_disconnect(&mut self) {
         self.cmd_tx.disconnect();
-        self.persist_settings();
-        if self.persist_heard_list {
-            self.persist_heard();
+        for failure in self.files().save() {
+            self.report_error(failure);
         }
     }
 
     /// Saves the settings.
     pub(crate) fn persist_settings(&mut self) {
-        let result = self.current_settings().save();
-        self.report_save("settings", result);
+        let result = self.current_settings().save(self.config_dir.as_deref());
+        if let Some(failure) = save_failure("settings", result) {
+            self.report_error(failure);
+        }
     }
 
-    /// Saves the stations that were heard.
-    fn persist_heard(&mut self) {
-        let result = self.heard.save();
-        self.report_save("heard stations", result);
-    }
-
-    /// Shows a file that was not saved.
-    fn report_save(&mut self, what: &str, result: Result<(), crate::persistence::FileError>) {
-        let message = match result {
-            Ok(()) => {
-                tracing::debug!("saved the {what}");
-                return;
-            }
-            Err(error) => format!("saving the {what}: {error}"),
-        };
-        tracing::error!(%message);
-        self.report_error(message);
+    /// What has to be in the files now.
+    pub(crate) fn files(&self) -> Files {
+        Files {
+            directory: self.config_dir.clone(),
+            settings: self.current_settings(),
+            heard: self.persist_heard_list.then(|| self.heard.clone()),
+        }
     }
 
     /// The settings as they stand in the window.
@@ -662,10 +684,14 @@ impl App {
         self.reflector_port = endpoint.port.to_string();
     }
 
-    /// Begins or ends a transmission of the microphone.
-    pub(crate) fn toggle_ptt(&mut self) {
+    /// Does what a click on the button of the microphone asks for: it begins a
+    /// transmission, or ends one that the space bar does not hold.
+    pub(crate) fn click_transmit(&mut self) {
+        if self.tx_control == TxControl::SpaceBar {
+            return;
+        }
         if self.active_tx {
-            self.audio.send(AudioCommand::StopTx);
+            self.stop_transmission();
         } else if matches!(self.status, ConnStatus::Connected { .. }) {
             self.audio.send(AudioCommand::StartTx);
         } else {
@@ -673,28 +699,67 @@ impl App {
         }
     }
 
-    /// Lets the space bar begin and end a transmission.
-    fn handle_ptt_keybinding(&self, ctx: &egui::Context) {
+    /// Ends the transmission, whatever began it.
+    pub(crate) fn stop_transmission(&self) {
+        self.audio.send(AudioCommand::StopTx);
+    }
+
+    /// Begins a transmission when the space bar goes down, unless a field has
+    /// the focus, and ends that transmission when the space bar is up. While a
+    /// file or the silence is transmitted, it says that the voice is not.
+    fn follow_space_bar(&mut self, ctx: &egui::Context) {
+        let typing = ctx.memory(|memory| memory.focused().is_some());
         let connected = matches!(self.status, ConnStatus::Connected { .. });
-        if let Some(command) = ptt_command(ctx, connected, self.active_tx) {
-            self.audio.send(command);
+        let (goes_down, is_down) = ctx.input(|input| {
+            let goes_down = input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Space,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            });
+            (goes_down, input.key_down(egui::Key::Space))
+        });
+        if !is_down {
+            self.release_space_bar();
+        } else if goes_down && !typing && connected {
+            if !self.active_tx {
+                self.tx_control = TxControl::SpaceBar;
+                self.audio.send(AudioCommand::StartTx);
+            } else if self.audio_state.tx_progress.is_some() {
+                self.last_error = Some(
+                    "Your voice is not sent while a file or the silence is; click TX ACTIVE to end \
+                     that first"
+                        .to_owned(),
+                );
+            }
         }
     }
 
-    /// Asks the session to transmit two seconds of silence.
-    pub(crate) fn tx_silence_test(&mut self) {
-        if let Err(error) = self.cmd_tx.try_send(SessionCommand::TxSilence) {
-            self.last_error = Some(format!("The test was not requested ({error}); try again"));
+    /// Ends the transmission that the space bar holds, if there is one.
+    fn release_space_bar(&mut self) {
+        if self.tx_control == TxControl::SpaceBar {
+            self.tx_control = TxControl::Button;
+            self.stop_transmission();
         }
     }
 
     /// Opens the audio devices that were chosen, and saves the settings.
     pub(crate) fn apply_audio_devices(&mut self) {
+        self.open_audio_devices();
+        self.persist_settings();
+    }
+
+    /// Opens the audio devices that were chosen, or else those of the system.
+    fn open_audio_devices(&self) {
         self.audio.send(AudioCommand::SelectDevices {
             input: (!self.input_device.is_empty()).then(|| self.input_device.clone()),
             output: (!self.output_device.is_empty()).then(|| self.output_device.clone()),
         });
-        self.persist_settings();
     }
 
     /// Asks for new lists of the audio devices.
@@ -708,9 +773,16 @@ impl App {
             .send(AudioCommand::SetRxEnhance(self.rx_audio.is_enhanced()));
     }
 
-    /// Begins to record received audio.
-    pub(crate) fn start_recording(&self) {
-        self.audio.send(AudioCommand::StartRecording);
+    /// Begins to record received audio, in the directory `recordings` beside
+    /// the settings.
+    pub(crate) fn start_recording(&mut self) {
+        if let Some(directory) = &self.config_dir {
+            self.audio.send(AudioCommand::StartRecording {
+                directory: directory.join("recordings"),
+            });
+        } else {
+            self.report_error("cannot record: there is no configuration directory".to_owned());
+        }
     }
 
     /// Ends the recording.
@@ -739,6 +811,11 @@ impl App {
             self.audio
                 .send(AudioCommand::TransmitFile { path: path.into() });
         }
+    }
+
+    /// Transmits two seconds of silence.
+    pub(crate) fn transmit_silence(&self) {
+        self.audio.send(AudioCommand::TransmitSilence);
     }
 
     /// Gives the text and the position to the audio thread, which sends them
@@ -776,6 +853,49 @@ impl App {
         geo::position_report(latitude, longitude, symbol, &self.tx_gps.comment)
     }
 
+    /// Takes what the session and the audio thread have reported, and asks to
+    /// be called again in 50 ms.
+    pub(crate) fn take_reports(&mut self, ctx: &egui::Context) {
+        self.drain_events();
+        self.drain_audio_status();
+        // A window that loses the keyboard does not learn that a key goes up.
+        if !ctx.input(|input| input.raw.focused) {
+            self.release_space_bar();
+        }
+
+        // Without this, egui would sleep until the user does something.
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+
+    /// Draws the window, and does what the user asks for with it.
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.follow_space_bar(&ctx);
+
+        let _unused = egui::Panel::top("header")
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::theme::BG_WINDOW)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ui, |ui| {
+                ui::header(self, ui);
+            });
+        if self.last_error.is_some() {
+            let _unused = egui::Panel::top("error_strip")
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    ui::error_strip(self, ui);
+                });
+        }
+        match self.page {
+            ui::Page::Operator => self.show_operator_page(ui),
+            ui::Page::Debug => self.show_debug_page(ui),
+        }
+        ui::operator::connect_sheet::show(self, &ctx);
+        ui::settings_popup::show(self, &ctx);
+    }
+
     /// Draws the page of the operator.
     fn show_operator_page(&mut self, ui: &mut egui::Ui) {
         let _unused = egui::Panel::bottom("tx_strip")
@@ -805,14 +925,10 @@ impl App {
     ///
     /// A field has something wrong in it. The text names the field.
     fn checked_form(&self) -> Result<(ConnectConfig, SavedHost), String> {
-        let callsign = |field: &str, text: &str| {
-            text.trim()
-                .to_ascii_uppercase()
-                .parse::<RoutingCallsign>()
-                .map_err(|error| format!("{field} {text:?}: {error}"))
-        };
-        let operator = callsign("callsign", &self.callsign)?;
-        let reflector = callsign("reflector callsign", &self.reflector_callsign)?;
+        let operator = self.own_callsign("A link")?;
+        let reflector = read_callsign(&self.reflector_callsign).map_err(|error| {
+            format!("reflector callsign {:?}: {error}", self.reflector_callsign)
+        })?;
         let endpoint =
             HostEndpoint::from_parts(self.reflector_host.trim(), self.reflector_port.trim())
                 .map_err(|error| format!("reflector address: {error}"))?;
@@ -839,6 +955,47 @@ impl App {
     }
 }
 
+/// Reads the callsign in a field. Spaces around it and small letters do not
+/// matter.
+fn read_callsign(text: &str) -> Result<RoutingCallsign, TypeError> {
+    text.trim().to_ascii_uppercase().parse()
+}
+
+/// The contents of the files at one moment. Another thread can save them while
+/// the window goes on or closes.
+pub(crate) struct Files {
+    /// The directory of the files, or `None` if nothing can be saved.
+    directory: Option<PathBuf>,
+    settings: Settings,
+    /// The stations that were heard, if the user wants to keep them.
+    heard: Option<HeardList>,
+}
+
+impl Files {
+    /// Saves them. Returns what was not saved, and why.
+    pub(crate) fn save(&self) -> Vec<String> {
+        let directory = self.directory.as_deref();
+        let settings = save_failure("settings", self.settings.save(directory));
+        let heard = self
+            .heard
+            .as_ref()
+            .and_then(|heard| save_failure("heard stations", heard.save(directory)));
+        settings.into_iter().chain(heard).collect()
+    }
+}
+
+/// What the user has to know if a file was not saved. The log file gets both
+/// cases.
+fn save_failure(what: &str, result: Result<(), crate::persistence::FileError>) -> Option<String> {
+    let Err(error) = result else {
+        tracing::debug!("saved the {what}");
+        return None;
+    };
+    let message = format!("saving the {what}: {error}");
+    tracing::error!(%message);
+    Some(message)
+}
+
 /// The command for the audio thread. A text that is not valid takes the last
 /// one away, and there is an error to show.
 fn build_slow_data_update(
@@ -861,124 +1018,14 @@ fn build_slow_data_update(
     (AudioCommand::SetSlowData { text, gps }, None)
 }
 
-impl eframe::App for App {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.persist_settings();
-        if self.persist_heard_list {
-            self.persist_heard();
-        }
-    }
-
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
-        self.drain_audio_status();
-
-        // Without this, egui would sleep until the user does something.
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.handle_ptt_keybinding(&ctx);
-
-        let _unused = egui::Panel::top("header")
-            .frame(
-                egui::Frame::NONE
-                    .fill(crate::theme::BG_WINDOW)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
-            )
-            .show(ui, |ui| {
-                ui::header(self, ui);
-            });
-        if self.last_error.is_some() {
-            let _unused = egui::Panel::top("error_strip")
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| {
-                    ui::error_strip(self, ui);
-                });
-        }
-        match self.page {
-            ui::Page::Operator => self.show_operator_page(ui),
-            ui::Page::Debug => self.show_debug_page(ui),
-        }
-        ui::operator::connect_sheet::show(self, &ctx);
-        ui::settings_popup::show(self, &ctx);
-    }
-}
-
-/// What the space bar does now. Pressing it begins a transmission, unless a
-/// field has the focus. Letting it go ends one in any case.
-fn ptt_command(ctx: &egui::Context, connected: bool, active: bool) -> Option<AudioCommand> {
-    let typing = ctx.memory(|memory| memory.focused().is_some());
-    ctx.input(|input| {
-        if input.key_released(egui::Key::Space) {
-            Some(AudioCommand::StopTx)
-        } else if input.key_pressed(egui::Key::Space) && !typing && connected && !active {
-            Some(AudioCommand::StartTx)
-        } else {
-            None
-        }
-    })
-}
+#[cfg(test)]
+mod window_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{LogFilter, LogLevel, build_slow_data_update, egui};
+    use super::{LogFilter, LogLevel, build_slow_data_update};
     use crate::audio::AudioCommand;
     use crate::geo;
-
-    #[test]
-    fn space_begins_outside_of_a_field_and_ends_everywhere() {
-        let context = egui::Context::default();
-        let key = |pressed| egui::Event::Key {
-            key: egui::Key::Space,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        context.begin_pass(egui::RawInput {
-            events: vec![key(true)],
-            ..Default::default()
-        });
-        assert!(
-            matches!(
-                super::ptt_command(&context, true, false),
-                Some(AudioCommand::StartTx)
-            ),
-            "pressed while no field has the focus"
-        );
-        context.end_pass().textures_delta.clear();
-
-        context.begin_pass(egui::RawInput {
-            events: vec![key(false)],
-            ..Default::default()
-        });
-        context.memory_mut(|memory| memory.request_focus(egui::Id::unique("callsign")));
-        assert!(
-            context.memory(|memory| memory.focused().is_some()),
-            "a field has the focus"
-        );
-        assert!(
-            matches!(
-                super::ptt_command(&context, true, true),
-                Some(AudioCommand::StopTx)
-            ),
-            "released in the field"
-        );
-        context.end_pass().textures_delta.clear();
-
-        context.begin_pass(egui::RawInput {
-            events: vec![key(true)],
-            ..Default::default()
-        });
-        context.memory_mut(|memory| memory.request_focus(egui::Id::unique("callsign")));
-        assert!(
-            super::ptt_command(&context, true, false).is_none(),
-            "a space in the field"
-        );
-        context.end_pass().textures_delta.clear();
-    }
 
     #[test]
     fn a_filter_shows_its_levels() {

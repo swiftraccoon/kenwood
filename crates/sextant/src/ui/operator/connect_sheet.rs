@@ -14,21 +14,23 @@ use crate::ui::{Overlay, module_picker};
 /// How many reflectors of the directory are shown. A search finds the others.
 const MAX_ROWS: usize = 200;
 
-/// Draws the sheet while it is open. Esc closes it.
+/// Draws the sheet while it is open. Esc and a click beside it close it.
 pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     let Overlay::ConnectSheet { focus_search } = app.overlay else {
         return;
     };
-    // A dark area that takes the clicks beside the sheet.
+    // A dark area that takes the clicks beside the sheet. The Tab key would
+    // reach it with `Sense::click()`.
     let screen = ctx.content_rect();
-    let _area = egui::Area::new(egui::Id::unique("sheet_backdrop"))
+    let beside = egui::Area::new(egui::Id::unique("sheet_backdrop"))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let _resp = ui.allocate_rect(screen, egui::Sense::click());
             ui.painter()
                 .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(0xA0));
-        });
+            ui.allocate_rect(screen, egui::Sense::CLICK)
+        })
+        .inner;
 
     let _window = egui::Window::new("connect_sheet")
         .title_bar(false)
@@ -41,7 +43,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             sheet_contents(app, ui, focus_search);
         });
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if beside.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.overlay = Overlay::None;
     }
 }

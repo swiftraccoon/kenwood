@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use dstar_gateway_core::types::RoutingCallsign;
 
@@ -32,7 +33,7 @@ struct MailboxState {
 
 impl AudioMailbox {
     /// Adds an error, or replaces the last report of the same kind.
-    pub(super) fn send(&self, status: AudioStatus) {
+    pub(crate) fn send(&self, status: AudioStatus) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let AudioStatus::Error(error) = status {
             if state.errors.len() == ERROR_CAPACITY {
@@ -95,54 +96,84 @@ impl AudioControl {
     }
 }
 
-/// The audio thread. Whoever has it must end it with [`Self::shutdown`].
+/// The audio thread. Whoever starts it also ends it: [`Self::stop`] asks for
+/// the end, and [`Self::join`] waits for it.
 #[derive(Debug)]
-pub(crate) struct AudioWorkerOwner {
+pub(crate) struct AudioThread {
     pub(super) control: Arc<AudioControl>,
     pub(super) worker: JoinHandle<()>,
 }
 
-impl AudioWorkerOwner {
-    /// Ends the thread and waits until its recording is saved and its devices
-    /// are closed. A device or a disk that hangs keeps it waiting without a
-    /// limit, so call it after the window has closed, and never from an
-    /// asynchronous task.
+impl AudioThread {
+    /// Asks the thread to end. It gives the end of a transmission to the
+    /// session, saves a recording with all that was received so far, and closes
+    /// the devices.
+    pub(crate) fn stop(&self) {
+        self.control.shutdown.store(true, Ordering::Release);
+    }
+
+    /// Waits until the thread has ended, but not beyond `deadline`: a device or
+    /// a disk can hang. Never call it from an asynchronous task.
     ///
     /// # Errors
     ///
-    /// The thread has panicked.
-    pub(crate) fn shutdown(self) -> std::thread::Result<()> {
-        self.control.shutdown.store(true, Ordering::Release);
-        self.worker.join()
+    /// [`AudioError::Unfinished`] at the deadline, and
+    /// [`AudioError::Panicked`]. A recording can lack its end then.
+    pub(crate) fn join(self, deadline: Instant) -> Result<(), AudioError> {
+        while !self.worker.is_finished() {
+            if Instant::now() >= deadline {
+                return Err(AudioError::Unfinished);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.worker.join().map_err(|_| AudioError::Panicked)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioMailbox, ERROR_CAPACITY};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::{AudioControl, AudioMailbox, AudioThread, ERROR_CAPACITY};
     use crate::audio::AudioStatus;
     use crate::audio::error::AudioError;
 
     #[test]
-    fn shutdown_waits_for_the_end_of_the_thread() -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let control = Arc::new(super::AudioControl::default());
+    fn the_end_of_the_thread_is_waited_for() -> Result<(), Box<dyn std::error::Error>> {
+        let control = Arc::new(AudioControl::default());
         let thread_control = Arc::clone(&control);
         let finished = Arc::new(AtomicBool::new(false));
         let thread_finished = Arc::clone(&finished);
         let worker = std::thread::spawn(move || {
             while !thread_control.shutdown.load(Ordering::Acquire) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(1));
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
             thread_finished.store(true, Ordering::Release);
         });
-        let owner = super::AudioWorkerOwner { control, worker };
-        owner.shutdown().map_err(|_| "audio test worker panicked")?;
+        let thread = AudioThread { control, worker };
+        thread.stop();
+        thread.join(Instant::now() + Duration::from_secs(20))?;
         assert!(finished.load(Ordering::Acquire), "the thread has ended");
         Ok(())
+    }
+
+    #[test]
+    fn a_thread_that_hangs_is_not_waited_for() {
+        let (release, hang) = mpsc::channel::<()>();
+        let thread = AudioThread {
+            control: Arc::default(),
+            worker: std::thread::spawn(move || {
+                let _released = hang.recv();
+            }),
+        };
+        thread.stop();
+        let result = thread.join(Instant::now() + Duration::from_millis(20));
+        assert!(matches!(result, Err(AudioError::Unfinished)), "{result:?}");
+        drop(release);
     }
 
     #[test]

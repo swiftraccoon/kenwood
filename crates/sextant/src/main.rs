@@ -18,8 +18,13 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use cli_console::logging::{Log, Logging, environment_filter};
+use cli_console::runtime::Runtime;
+use cli_console::signals::EndSignals;
 use cli_console::{Exit, Stream, aprintln};
+use dstar_gateway::auth::AuthClient;
 use time::UtcOffset;
+
+use crate::program::{Background, Program, close_after_signal};
 
 mod app;
 mod audio;
@@ -28,6 +33,7 @@ mod geo;
 mod heard;
 mod hosts;
 mod persistence;
+mod program;
 mod session;
 mod settings;
 mod theme;
@@ -38,9 +44,10 @@ const LONG_ABOUT: &str = "\
 Listens and talks on D-STAR reflectors, without a radio
 
 Without an option, Sextant opens its window. It uses the microphone and the
-speaker of this computer. A click on your callsign in the header opens the
-settings, and a click on the name of the reflector the list of reflectors. A
-click on one of them links to it.
+speaker of this computer. First enter your callsign: a click on SET CALLSIGN in
+the header opens the settings. Before that, Sextant sends nothing. A click on
+the name of the reflector opens the list of reflectors, and a click on one of
+them links to it.
 
 The settings, the list of the stations that were heard and the recordings are in
 the directory sextant below ~/Library/Application Support on macOS, below
@@ -50,8 +57,11 @@ Each run writes its events to a new log file and prints its path on stderr. A
 filter in the environment variable RUST_LOG, such as sextant=trace,warn, selects
 other events and prints them on stderr, too.
 
-The exit code is 0 after the window was closed, 1 after a failure and 2 for a
-wrong command line.";
+Sextant ends when you close its window. On macOS and Linux Ctrl-C and SIGTERM
+close it, too. A transmission, a recording and the link are ended properly, and
+the settings are saved. This takes two seconds if the reflector does not answer.
+
+The exit code is 0 after that, 1 after a failure and 2 for a wrong command line.";
 
 /// The arguments of the program.
 #[derive(Debug, Parser)]
@@ -80,33 +90,24 @@ fn main() -> Exit {
         Some(destination) => {
             bundle::create(&destination)?;
             aprintln!("Created {}", destination.display());
-            Ok(())
+            Ok(Exit::Success)
         }
         None => run(local_offset),
     })
 }
 
-/// Opens the window and runs until it is closed.
-///
-/// Afterwards it waits for the audio thread, which saves a recording, and for
-/// the session, which ends the link. What failed up to then, and was not shown
-/// in the window, is the error.
-fn run(local_offset: Option<UtcOffset>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let _log = start_log();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-
-    let (session_control, cmd_rx, terminal) = session::SessionHandle::channel();
-    let cmd_tx = session_control.clone();
-    let evt_rx = session::SessionEvents::default();
-    let evt_tx = evt_rx.clone();
-    let final_session_events = evt_rx.clone();
-
-    let (audio, audio_status_rx, audio_worker) = audio::AudioHandle::start(cmd_tx.audio_sender())?;
-    let final_audio_status = audio_status_rx.clone();
-    let audio_for_session = audio.clone();
-    let session_handle = runtime.spawn(session::run(cmd_rx, terminal, evt_tx, audio_for_session));
+/// Opens the window and runs until it is closed. [`Program`] says how it ends.
+fn run(local_offset: Option<UtcOffset>) -> Result<Exit, Box<dyn std::error::Error + Send + Sync>> {
+    let log = start_log();
+    let runtime = Runtime::new()?;
+    // From now on a signal waits for the window and closes it.
+    let signals = runtime.block_on(async { EndSignals::with_hangup() })?;
+    let mut background = Background::start(
+        runtime.handle(),
+        cpal::default_host,
+        AuthClient::new(),
+        Some(log),
+    )?;
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -115,48 +116,23 @@ fn run(local_offset: Option<UtcOffset>) -> Result<(), Box<dyn std::error::Error 
             .with_min_inner_size([880.0, 560.0]),
         ..Default::default()
     };
-
-    let gui_result = eframe::run_native(
+    let window = eframe::run_native(
         "sextant",
         native_options,
-        Box::new(move |cc| {
-            Ok(Box::new(app::App::new(
-                cc,
-                cmd_tx,
-                evt_rx,
-                audio,
-                audio_status_rx,
-                local_offset,
-            )))
+        Box::new(|creation| {
+            let window = &creation.egui_ctx;
+            let _task = runtime
+                .handle()
+                .spawn(close_after_signal(signals, window.clone()));
+            let files = persistence::config_dir();
+            let program = Program::new(window, files, &mut background, local_offset);
+            Ok(Box::new(program))
         }),
-    )
-    .map_err(|error| format!("window: {error}"));
-    session_control.shutdown();
-    let mut failures = Vec::new();
-    if let Err(error) = gui_result {
-        failures.push(error);
-    }
-    if audio_worker.shutdown().is_err() {
-        failures.push("the audio thread panicked".to_owned());
-    }
-    if let Err(error) = runtime.block_on(session_handle) {
-        failures.push(format!("the session failed: {error}"));
-    }
-    for status in final_audio_status.drain() {
-        if let audio::AudioStatus::Error(error) = status {
-            failures.push(format!("audio: {error}"));
-        }
-    }
-    while let Ok(event) = final_session_events.try_recv() {
-        if let session::SessionEvent::Error(error) = event {
-            failures.push(format!("link: {error}"));
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; ").into())
-    }
+    );
+    // This only does something if the window could not be opened.
+    let exit = background.end(Vec::new);
+    window.map_err(|error| format!("window: {error}"))?;
+    Ok(exit)
 }
 
 /// Creates the log file of this run and prints its path.

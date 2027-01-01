@@ -9,13 +9,16 @@
 use std::cmp::Reverse;
 use std::error::Error;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::Path;
 use std::str::FromStr;
 
 use nmea_codec::Position;
 use time::OffsetDateTime;
 
 use crate::persistence::{FileError, read_file, save_file};
+
+/// Name of the file.
+const FILE: &str = "heard.tsv";
 
 /// How many stations the list keeps.
 const MAX_STATIONS: usize = 100;
@@ -36,7 +39,7 @@ pub(crate) struct HeardStation {
 }
 
 /// The last 100 stations that were heard.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct HeardList {
     stations: Vec<HeardStation>,
 }
@@ -97,13 +100,6 @@ impl HeardList {
         }
     }
 
-    /// The file, if the account has a configuration directory.
-    fn path() -> Option<PathBuf> {
-        let mut dir = dirs_next::config_dir()?;
-        dir.push("sextant");
-        Some(dir.join("heard.tsv"))
-    }
-
     /// The text of the file, one line for each station: callsign, number of
     /// transmissions, last time in Unix seconds, latitude, longitude and text,
     /// with tabs between them. What is not known is empty. A tab or line end in
@@ -151,21 +147,18 @@ impl HeardList {
         list
     }
 
-    /// Reads the file. The list is empty if that fails.
-    pub(crate) fn load() -> Self {
-        let Some(path) = Self::path() else {
-            return Self::default();
-        };
-        let Ok(raw) = read_file(&path) else {
-            return Self::default();
-        };
-        Self::deserialize(&raw)
+    /// Reads the file in this directory. The list is empty if that fails.
+    pub(crate) fn load(directory: Option<&Path>) -> Self {
+        directory
+            .and_then(|directory| read_file(&directory.join(FILE)).ok())
+            .map(|raw| Self::deserialize(&raw))
+            .unwrap_or_default()
     }
 
-    /// Replaces the file.
-    pub(crate) fn save(&self) -> Result<(), FileError> {
-        let path = Self::path().ok_or(FileError::NoConfigurationDirectory)?;
-        save_file(&path, &self.serialize())
+    /// Replaces the file in this directory.
+    pub(crate) fn save(&self, directory: Option<&Path>) -> Result<(), FileError> {
+        let directory = directory.ok_or(FileError::NoConfigurationDirectory)?;
+        save_file(&directory.join(FILE), &self.serialize())
     }
 }
 

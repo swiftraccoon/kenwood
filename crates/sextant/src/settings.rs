@@ -32,6 +32,9 @@ use crate::persistence::{FileError, read_file, save_file};
 
 mod saved;
 
+/// Name of the file.
+const FILE: &str = "settings.toml";
+
 /// How many links the list of recent ones keeps.
 pub(crate) const RECENTS_CAP: usize = 8;
 /// How many favorites there can be.
@@ -126,7 +129,7 @@ pub(crate) fn push_recent(recents: &mut Vec<SavedHost>, entry: SavedHost) {
 /// it is not valid yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
-    /// Callsign of the user.
+    /// Callsign of the user. Without one nothing goes over the network.
     pub(crate) callsign: String,
     /// Host name or IP address of the reflector.
     pub(crate) reflector_host: String,
@@ -171,12 +174,12 @@ pub(crate) struct Settings {
 }
 
 impl Default for Settings {
-    /// The settings of the first start: the callsign W1TEST, and module C of
-    /// the POLARIS reflector on this computer.
+    /// The settings of the first start: no callsign, which the user has to
+    /// enter, and module C of the POLARIS reflector on this computer.
     fn default() -> Self {
         let polaris = crate::hosts::polaris();
         Self {
-            callsign: "W1TEST".into(),
+            callsign: String::new(),
             reflector_host: polaris.endpoint.address.to_string(),
             reflector_port: polaris.endpoint.port.to_string(),
             reflector_callsign: polaris.name.to_string(),
@@ -202,26 +205,23 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// The file, if the account has a configuration directory.
-    fn path() -> Option<PathBuf> {
-        let mut dir = dirs_next::config_dir()?;
-        dir.push("sextant");
-        Some(dir.join("settings.toml"))
-    }
-
-    /// Reads the file. Without one, the settings are the defaults.
+    /// Reads the file in this directory. Without one, the settings are the
+    /// defaults.
     ///
     /// # Errors
     ///
     /// There is a file, but it is not used.
-    pub(crate) fn load() -> Result<Self, UnusedSettings> {
-        Self::path().map_or_else(|| Ok(Self::default()), |path| load_from(&path))
+    pub(crate) fn load(directory: Option<&Path>) -> Result<Self, UnusedSettings> {
+        directory.map_or_else(
+            || Ok(Self::default()),
+            |directory| load_from(&directory.join(FILE)),
+        )
     }
 
-    /// Replaces the file.
-    pub(crate) fn save(&self) -> Result<(), FileError> {
-        let path = Self::path().ok_or(FileError::NoConfigurationDirectory)?;
-        save_file(&path, &serialize(self))
+    /// Replaces the file in this directory.
+    pub(crate) fn save(&self, directory: Option<&Path>) -> Result<(), FileError> {
+        let directory = directory.ok_or(FileError::NoConfigurationDirectory)?;
+        save_file(&directory.join(FILE), &serialize(self))
     }
 }
 
@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn the_first_start_uses_polaris_on_this_computer() {
         let s = Settings::default();
-        assert_eq!(s.callsign, "W1TEST");
+        assert_eq!(s.callsign, "", "nobody has entered a callsign");
         assert_eq!(s.reflector_host, "127.0.0.1");
         assert_eq!(s.reflector_port, "30001");
         assert_eq!(s.reflector_callsign, "POLARIS");

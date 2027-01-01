@@ -3,15 +3,16 @@
 
 //! The audio thread: microphone, speaker, WAV files and the voice codec.
 //!
-//! It opens an input and an output device, takes [`AudioCommand`]s and reports
-//! with [`AudioStatus`]. Then it repeats this every 5 ms:
+//! It opens an input and an output device, each of which works without the
+//! other, takes [`AudioCommand`]s and reports with [`AudioStatus`]. Then it
+//! repeats this every 5 ms:
 //!
 //! - Received frames are decoded, enhanced if the operator wants that
 //!   ([`RxTailRouter`]), faded at both ends of a transmission, and resampled
 //!   for the speaker. A recording takes them before the resampling.
 //! - During a transmission, 20 ms of the microphone or of a file are resampled
-//!   to 8 kHz, encoded, and sent to the session together with a part of the
-//!   slow data.
+//!   to 8 kHz and encoded, or a frame of silence is taken. It goes to the
+//!   session together with a part of the slow data.
 //! - A WAV file is played on this computer.
 //!
 //! The devices call back on threads of their own. A buffer of one second lies
@@ -51,13 +52,14 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{error, info};
 
 use crate::audio::control::AudioControl;
-pub(crate) use crate::audio::control::{AudioMailbox, AudioWorkerOwner};
+pub(crate) use crate::audio::control::{AudioMailbox, AudioThread};
 use crate::audio::error::{AudioError, DeviceError, Direction};
-pub(crate) use crate::audio::wav::FileProgress;
 use crate::audio::wav::WavStream;
 use crate::geo;
 use crate::session::SessionCommand;
 
+#[cfg(test)]
+pub(crate) mod computer;
 mod control;
 mod error;
 mod wav;
@@ -66,6 +68,12 @@ mod wav;
 const AMBE_SAMPLE_RATE: u32 = 8000;
 /// Samples of a codec frame: 20 ms.
 const AMBE_FRAME_SAMPLES: usize = mbelib_rs::PCM_FRAME_SAMPLES;
+
+/// The time of one codec frame.
+const FRAME_TIME: Duration = Duration::from_millis(20);
+
+/// Frames of an [`AudioCommand::TransmitSilence`]: two seconds.
+const SILENCE_FRAMES: u32 = 100;
 
 /// The audio of one codec frame.
 type Frame = [i16; AMBE_FRAME_SAMPLES];
@@ -78,6 +86,10 @@ const RX_PRIME_FRAMES: usize = 3;
 /// [`LiveWaveStream`] returns every frame three frames late, so the sound
 /// begins one frame later than without enhancement.
 const RX_PRIME_FRAMES_ENHANCED: usize = 1;
+
+/// Frames of a file that the speaker gets at once: 60 ms. This reserve is for
+/// devices that ask for more than a frame at a time.
+const FILE_PRIME_FRAMES: usize = 3;
 
 /// Samples of the blend between raw and enhanced audio: 10 ms.
 const CROSSFADE_SAMPLES: usize = 80;
@@ -140,7 +152,10 @@ pub(crate) enum AudioCommand {
         output: Option<String>,
     },
     /// Record received audio in a new WAV file.
-    StartRecording,
+    StartRecording {
+        /// The directory of the recordings, which is created if it is missing.
+        directory: std::path::PathBuf,
+    },
     /// End the recording.
     StopRecording,
     /// Play a WAV file on this computer.
@@ -156,6 +171,35 @@ pub(crate) enum AudioCommand {
         /// The file.
         path: std::path::PathBuf,
     },
+    /// Transmit two seconds of silence, which tests the link.
+    TransmitSilence,
+}
+
+impl AudioCommand {
+    /// Whether this begins a transmission.
+    const fn is_transmission(&self) -> bool {
+        matches!(
+            self,
+            Self::StartTx | Self::TransmitFile { .. } | Self::TransmitSilence
+        )
+    }
+
+    /// Whether this belongs to a transmission of another station.
+    const fn is_received(&self) -> bool {
+        matches!(
+            self,
+            Self::RxStart | Self::RxFrame(_) | Self::RxLost | Self::RxEnd
+        )
+    }
+}
+
+/// How far a file or the silence is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Progress {
+    /// Time to its end.
+    pub(crate) remaining: Duration,
+    /// Its length.
+    pub(crate) total: Duration,
 }
 
 /// What the audio thread tells the window.
@@ -177,12 +221,13 @@ pub(crate) enum AudioStatus {
     },
     /// Whether a recording is under way.
     Recording(bool),
-    /// Whether a transmission is under way, from the microphone or from a file.
+    /// Whether a transmission is under way.
     Transmitting(bool),
     /// How far the playback of a file is, or `None` after its end.
-    Playback(Option<FileProgress>),
-    /// How far the transmission of a file is, or `None` after its end.
-    FileTx(Option<FileProgress>),
+    Playback(Option<Progress>),
+    /// How far the transmission of a file or of the silence is, or `None` after
+    /// its end and while the microphone is transmitted.
+    TxProgress(Option<Progress>),
     /// Something failed.
     Error(AudioError),
 }
@@ -461,19 +506,43 @@ impl TxSlowData {
     }
 }
 
+/// What the audio thread would get, in the tests of the window and the session.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct AudioRequests {
+    commands: std_mpsc::Receiver<QueuedAudioCommand>,
+    control: Arc<AudioControl>,
+}
+
+#[cfg(test)]
+impl AudioRequests {
+    /// The commands since the last call.
+    pub(crate) fn commands(&self) -> Vec<AudioCommand> {
+        self.commands
+            .try_iter()
+            .map(|queued| queued.command)
+            .collect()
+    }
+
+    /// How often a transmission had to end.
+    pub(crate) fn stops(&self) -> u64 {
+        self.control.stop_generation.load(Ordering::Acquire)
+    }
+}
+
 impl AudioHandle {
+    /// A handle without an audio thread, its reports and what it is asked for.
     #[cfg(test)]
-    pub(crate) fn test_handle() -> (Self, AudioMailbox) {
-        let (cmd_tx, _receiver) = std_mpsc::sync_channel(1);
+    pub(crate) fn test_handle() -> (Self, AudioMailbox, AudioRequests) {
+        let (cmd_tx, commands) = std_mpsc::sync_channel(256);
         let status = AudioMailbox::default();
-        (
-            Self {
-                cmd_tx,
-                control: Arc::new(AudioControl::default()),
-                status: status.clone(),
-            },
-            status,
-        )
+        let control = Arc::new(AudioControl::default());
+        let handle = Self {
+            cmd_tx,
+            control: Arc::clone(&control),
+            status: status.clone(),
+        };
+        (handle, status, AudioRequests { commands, control })
     }
 
     /// The station that may transmit.
@@ -492,17 +561,20 @@ impl AudioHandle {
         }
     }
 
-    /// Start the audio thread. It sends what the operator says to the session
-    /// through `session_tx`. The caller has to end the thread with the returned
-    /// [`AudioWorkerOwner`].
+    /// Start the audio thread. It opens no device before the first
+    /// [`AudioCommand::SelectDevices`], and sends what the operator says to the
+    /// session through `session_tx`. The thread itself calls `host`, which
+    /// returns the computer with its devices. The caller has to end the thread
+    /// with the returned [`AudioThread`].
     ///
     /// # Errors
     ///
-    /// The system cannot start a thread. A missing audio device is reported
-    /// with an [`AudioStatus::Error`] instead.
+    /// The system cannot start a thread. What fails later is reported with an
+    /// [`AudioStatus::Error`].
     pub(crate) fn start(
+        host: impl FnOnce() -> cpal::Host + Send + 'static,
         session_tx: tokio_mpsc::Sender<SessionCommand>,
-    ) -> Result<(Self, AudioMailbox, AudioWorkerOwner), std::io::Error> {
+    ) -> Result<(Self, AudioMailbox, AudioThread), std::io::Error> {
         let (cmd_tx, cmd_rx) = std_mpsc::sync_channel(256);
         let status = AudioMailbox::default();
         let status_tx = status.clone();
@@ -510,7 +582,9 @@ impl AudioHandle {
         let worker_control = Arc::clone(&control);
         let worker = std::thread::Builder::new()
             .name("sextant-audio".into())
-            .spawn(move || run_audio_worker(cmd_rx, session_tx, status_tx, worker_control))?;
+            .spawn(move || {
+                run_audio_worker(host(), cmd_rx, session_tx, status_tx, worker_control);
+            })?;
         Ok((
             Self {
                 cmd_tx,
@@ -518,17 +592,16 @@ impl AudioHandle {
                 status: status.clone(),
             },
             status,
-            AudioWorkerOwner { control, worker },
+            AudioThread { control, worker },
         ))
     }
 
     /// Give a command to the thread. If 256 commands wait or the thread has
-    /// ended, the window gets an [`AudioStatus::Error`]. The commands that stop
-    /// something need no place among the 256.
+    /// panicked, the window gets an [`AudioStatus::Error`]. The commands that
+    /// stop something need no place among the 256. At the end of the program,
+    /// which stops everything, commands are ignored.
     pub(crate) fn send(&self, cmd: AudioCommand) {
         if self.control.shutdown.load(Ordering::Acquire) {
-            self.status
-                .send(AudioStatus::Error(AudioError::WorkerStopped));
             return;
         }
         if matches!(cmd, AudioCommand::StopTx) {
@@ -566,31 +639,13 @@ impl AudioHandle {
 }
 
 fn run_audio_worker(
+    host: cpal::Host,
     cmd_rx: std_mpsc::Receiver<QueuedAudioCommand>,
     session_tx: tokio_mpsc::Sender<SessionCommand>,
     status_tx: AudioMailbox,
     control: Arc<AudioControl>,
 ) {
-    // Without a device the thread goes on, so that the operator can select one.
-    let audio = match AudioIo::init(&status_tx) {
-        Ok(a) => {
-            info!(
-                in_rate = a.input_rate,
-                in_chs = a.input_channels,
-                out_rate = a.output_rate,
-                out_chs = a.output_channels,
-                "audio initialised"
-            );
-            Some(a)
-        }
-        Err(e) => {
-            error!(error = %e, "nothing can be heard or sent until a device is selected");
-            status_tx.send(AudioStatus::Error(AudioError::Device(e)));
-            None
-        }
-    };
-
-    let mut worker = AudioWorker::new(audio, cmd_rx, session_tx, status_tx, control);
+    let mut worker = AudioWorker::new(host, cmd_rx, session_tx, status_tx, control);
     worker.refresh_device_list();
     worker.run();
     info!("audio worker shutting down");
@@ -598,12 +653,14 @@ fn run_audio_worker(
 
 /// What the audio thread works with.
 struct AudioWorker {
-    /// The open devices, or `None` until one can be opened. Received audio is
-    /// dropped then, and the microphone cannot be sent.
-    audio: Option<AudioIo>,
+    /// The computer with its devices.
+    host: cpal::Host,
+    /// The open devices.
+    audio: AudioIo,
     encoder: AmbeEncoder,
     decoder: AmbeDecoder,
-    tx_active: bool,
+    /// The transmission that is under way. There is one at a time.
+    tx: Option<TxSource>,
     mic_scratch: Vec<f32>,
     resampled_in: Vec<f32>,
     resampled_out: Vec<f32>,
@@ -637,10 +694,6 @@ struct AudioWorker {
     level_tick: u8,
     /// The recording that is under way.
     recorder: Option<Recording>,
-    /// The file that is being transmitted, at 8 kHz.
-    tx_file: Option<WavStream>,
-    /// Frames of zeros that were sent after it, for the delay of the encoder.
-    tx_file_tail_frames: u8,
     /// The file that is being played, at the rate of the output device.
     playback_file: Option<WavStream>,
     /// Lets a frame to the session every 20 ms.
@@ -666,6 +719,36 @@ struct AudioWorker {
     rx_prime_target: usize,
     /// Whether the reserve was played. Frames then go straight to the speaker.
     rx_primed: bool,
+}
+
+/// What a transmission sends.
+enum TxSource {
+    /// The microphone, until the operator ends it.
+    Microphone,
+    /// A file, to its end.
+    File {
+        /// The file at 8 kHz.
+        samples: Box<WavStream>,
+        /// Frames of zeros that were sent after it, for the delay of the
+        /// encoder.
+        tail_frames: u8,
+    },
+    /// This many frames of silence.
+    Silence(u32),
+}
+
+impl TxSource {
+    /// How far it is. The microphone has no end that is known.
+    fn progress(&self) -> Option<Progress> {
+        match self {
+            Self::Microphone => None,
+            Self::File { samples, .. } => Some(samples.progress()),
+            Self::Silence(frames) => Some(Progress {
+                remaining: FRAME_TIME * *frames,
+                total: FRAME_TIME * SILENCE_FRAMES,
+            }),
+        }
+    }
 }
 
 /// How loud the microphone was during a transmission.
@@ -716,9 +799,14 @@ struct FirstFrameInfo {
     peak: f32,
 }
 
-/// Lets a frame pass every 20 ms. After a delay the lost time is not made up.
+/// Lets a frame pass every 20 ms.
+///
+/// The turns of the loop do not come at these times. A frame that goes out a
+/// little late does not delay the ones after it. A delay of 20 ms or more is
+/// not made up, so that no two frames go out at once.
 #[derive(Debug)]
 struct FramePacer {
+    /// When the next frame is due.
     next: Instant,
 }
 
@@ -731,24 +819,29 @@ impl FramePacer {
         if now < self.next {
             return false;
         }
-        self.next = now + Duration::from_millis(20);
+        self.next += FRAME_TIME;
+        if self.next <= now {
+            self.next = now + FRAME_TIME;
+        }
         true
     }
 }
 
 impl AudioWorker {
+    /// Opens no device: the default ones may be missing where others are chosen.
     fn new(
-        audio: Option<AudioIo>,
+        host: cpal::Host,
         cmd_rx: std_mpsc::Receiver<QueuedAudioCommand>,
         session_tx: tokio_mpsc::Sender<SessionCommand>,
         status_tx: AudioMailbox,
         control: Arc<AudioControl>,
     ) -> Self {
         Self {
-            audio,
+            host,
+            audio: AudioIo::default(),
             encoder: AmbeEncoder::new_with_lookahead(),
             decoder: AmbeDecoder::new(),
-            tx_active: false,
+            tx: None,
             mic_scratch: Vec::with_capacity(65_536),
             resampled_in: Vec::with_capacity(AMBE_FRAME_SAMPLES),
             resampled_out: Vec::with_capacity(65_536),
@@ -770,8 +863,6 @@ impl AudioWorker {
             rx_peak: 0.0,
             level_tick: 0,
             recorder: None,
-            tx_file: None,
-            tx_file_tail_frames: 0,
             playback_file: None,
             tx_pacer: FramePacer::new(Instant::now()),
             playback_pacer: FramePacer::new(Instant::now()),
@@ -811,13 +902,11 @@ impl AudioWorker {
             for _ in 0..256 {
                 match self.cmd_rx.try_recv() {
                     Ok(queued) => {
-                        let stale_start = matches!(
-                            queued.command,
-                            AudioCommand::StartTx | AudioCommand::TransmitFile { .. }
-                        ) && queued.generation
-                            != self.control.stop_generation.load(Ordering::Acquire);
+                        let stale_start = queued.command.is_transmission()
+                            && queued.generation
+                                != self.control.stop_generation.load(Ordering::Acquire);
                         let stale_recording =
-                            matches!(queued.command, AudioCommand::StartRecording)
+                            matches!(queued.command, AudioCommand::StartRecording { .. })
                                 && queued.recording_generation
                                     != self.control.recording_generation.load(Ordering::Acquire);
                         let stale_playback =
@@ -838,10 +927,11 @@ impl AudioWorker {
             if shutdown {
                 break;
             }
-            self.pump_tx(Instant::now());
-            self.pump_playback();
-            if let Some(audio) = self.audio.as_ref() {
-                let lost = audio.capture_lost.swap(0, Ordering::AcqRel);
+            let now = Instant::now();
+            self.pump_tx(now);
+            self.pump_playback(now);
+            if let Some(microphone) = self.audio.microphone.as_ref() {
+                let lost = microphone.lost.swap(0, Ordering::AcqRel);
                 if lost > 0 {
                     self.report_audio_error(AudioError::CaptureOverflow(lost));
                 }
@@ -862,19 +952,25 @@ impl AudioWorker {
         }
         self.end_transmission();
         self.stop_playback();
+        self.record_last_frames();
         self.finish_rx_stream();
         self.stop_recording();
         self.control.shutdown.store(true, Ordering::Release);
     }
 
-    fn handle_command(&mut self, cmd: AudioCommand) {
-        if matches!(
-            cmd,
-            AudioCommand::StartTx | AudioCommand::TransmitFile { .. }
-        ) && !self.prepare_tx_identity()
+    /// Puts the received frames that still wait at the end into the recording,
+    /// if one is under way. No other command that waits is carried out.
+    fn record_last_frames(&mut self) {
+        while self.recorder.is_some()
+            && let Ok(queued) = self.cmd_rx.try_recv()
         {
-            return;
+            if queued.command.is_received() {
+                self.handle_command(queued.command);
+            }
         }
+    }
+
+    fn handle_command(&mut self, cmd: AudioCommand) {
         match cmd {
             AudioCommand::StartTx => self.start_tx_capture(),
             AudioCommand::SetSlowData { text, gps } => {
@@ -892,11 +988,12 @@ impl AudioWorker {
             AudioCommand::SelectDevices { input, output } => {
                 self.select_devices(input.as_deref(), output.as_deref());
             }
-            AudioCommand::StartRecording => self.start_recording(),
+            AudioCommand::StartRecording { directory } => self.start_recording(&directory),
             AudioCommand::StopRecording => self.stop_recording(),
             AudioCommand::PlayFile { path } => self.play_file(&path),
             AudioCommand::StopPlayback => self.stop_playback(),
             AudioCommand::TransmitFile { path } => self.transmit_file(&path),
+            AudioCommand::TransmitSilence => self.transmit_silence(),
             AudioCommand::StopTx => self.end_transmission(),
             AudioCommand::RxStart => {
                 tracing::info!("RX stream starting; decoder + playback reset");
@@ -930,72 +1027,63 @@ impl AudioWorker {
         }
     }
 
-    /// Make the slow data for the callsign of the link, which the header has as
-    /// well. `false` without a link, or if there is a position to send that
-    /// cannot come from this callsign; both are reported.
-    fn prepare_tx_identity(&mut self) -> bool {
+    /// Make the slow data of the next transmission, for the callsign of the
+    /// link, which the header has as well. `false` without a link, while
+    /// another transmission is under way, which goes on as it was, and if there
+    /// is a position to send that cannot come from this callsign. All of them
+    /// are reported.
+    fn prepare_transmission(&mut self) -> bool {
         let identity = *self.control.identity();
-        let Some(identity) = identity else {
-            self.report_audio_error(AudioError::NotConnected);
-            return false;
+        let result = match identity {
+            None => Err(AudioError::NotConnected),
+            Some(_) if self.pending_end.is_some() => Err(AudioError::TxEnding),
+            Some(_) if self.tx.is_some() => Err(AudioError::AlreadyTransmitting),
+            Some(identity) => {
+                self.tx_my_call = identity.to_string();
+                self.tx_slow_data
+                    .set(self.tx_text, self.tx_gps.as_ref(), &self.tx_my_call)
+                    .map_err(AudioError::Gps)
+            }
         };
-        self.tx_my_call = identity.to_string();
-        if let Err(error) =
-            self.tx_slow_data
-                .set(self.tx_text, self.tx_gps.as_ref(), &self.tx_my_call)
-        {
-            self.report_audio_error(AudioError::Gps(error));
+        if let Err(error) = result {
+            self.report_audio_error(error);
             return false;
         }
         true
     }
 
-    /// Whether no transmission is under way. Reports the one that is.
-    fn is_ready_to_transmit(&self) -> bool {
-        let error = if self.pending_end.is_some() {
-            AudioError::TxEnding
-        } else if self.tx_active {
-            AudioError::AlreadyTransmitting
-        } else {
-            return true;
-        };
-        self.report_audio_error(error);
-        false
-    }
-
-    /// Opens a stream in the session and starts the encoder. `false` if the
-    /// queue of the session is full, which it reports.
-    fn begin_transmission(&mut self) -> bool {
+    /// Opens a stream in the session and begins to send `source` to it. If the
+    /// queue of the session is full, nothing begins, and that is reported.
+    fn begin_transmission(&mut self, source: TxSource) {
         if self.session_tx.try_send(SessionCommand::StartTx).is_err() {
             self.report_audio_error(AudioError::SessionBusy);
-            return false;
+            return;
         }
-        self.tx_active = true;
         self.tx_pacer = FramePacer::new(Instant::now());
         self.tx_superframe_idx = FrameSequence::ZERO;
         self.encoder = AmbeEncoder::new_with_lookahead();
+        // First what is transmitted: with `Transmitting` alone the window would
+        // take it for the voice.
+        self.status_tx
+            .send(AudioStatus::TxProgress(source.progress()));
         self.status_tx.send(AudioStatus::Transmitting(true));
-        true
+        self.tx = Some(source);
+        tracing::info!(callsign = %self.tx_my_call, "TX path enabled");
     }
 
-    /// Begin to transmit the microphone, if a device is open and no other
-    /// transmission is under way.
+    /// Begin to transmit the microphone, if one is open and
+    /// [`Self::prepare_transmission`] finds nothing against it.
     fn start_tx_capture(&mut self) {
-        if !self.is_ready_to_transmit() {
+        if !self.prepare_transmission() {
             return;
         }
-        if self.audio.is_none() {
-            self.report_audio_error(AudioError::NoDevice);
+        let Some(microphone) = self.audio.microphone.as_mut() else {
+            self.report_audio_error(AudioError::NoMicrophone);
             return;
-        }
-        if !self.begin_transmission() {
-            return;
-        }
-        if let Some(audio) = self.audio.as_mut() {
-            audio.drain_mic();
-        }
+        };
+        microphone.drain();
         self.tx_stats.reset();
-        tracing::info!(callsign = %self.tx_my_call, "TX capture active");
+        self.begin_transmission(TxSource::Microphone);
     }
 
     /// Switch the enhancer on or off, also during a transmission.
@@ -1076,22 +1164,19 @@ impl AudioWorker {
             .iter()
             .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
         self.rx_peak = self.rx_peak.max(rx_pk);
-        if let Some(audio) = self.audio.as_mut() {
-            match audio.rx_resampler.process(&self.resampled_in) {
-                Ok(samples) => self.resampled_out = samples,
-                Err(error) => {
-                    self.report_audio_error(AudioError::Resample(error));
-                    return;
-                }
-            }
-        } else {
+        let Some(speaker) = self.audio.speaker.as_mut() else {
             return;
+        };
+        match speaker.resampler.process(&self.resampled_in) {
+            Ok(samples) => self.resampled_out = samples,
+            Err(error) => {
+                self.report_audio_error(AudioError::Resample(error));
+                return;
+            }
         }
         if self.rx_primed {
-            if let Some(audio) = self.audio.as_mut() {
-                let lost = audio.push_speaker(&self.resampled_out);
-                self.report_speaker_loss(lost);
-            }
+            let lost = speaker.push(&self.resampled_out);
+            self.report_speaker_loss(lost);
         } else {
             self.rx_prime.extend_from_slice(&self.resampled_out);
             self.rx_prime_frames = self.rx_prime_frames.saturating_add(1);
@@ -1104,9 +1189,9 @@ impl AudioWorker {
     /// Play the reserve. The next frames go straight to the speaker.
     fn flush_rx_prime(&mut self) {
         if !self.rx_prime.is_empty()
-            && let Some(audio) = self.audio.as_mut()
+            && let Some(speaker) = self.audio.speaker.as_mut()
         {
-            let lost = audio.push_speaker(&self.rx_prime);
+            let lost = speaker.push(&self.rx_prime);
             self.report_speaker_loss(lost);
         }
         self.rx_prime.clear();
@@ -1114,7 +1199,7 @@ impl AudioWorker {
     }
 
     fn refresh_device_list(&self) {
-        match enumerate_devices() {
+        match enumerate_devices(&self.host) {
             Ok(DeviceNames { inputs, outputs }) => self
                 .status_tx
                 .send(AudioStatus::DeviceList { inputs, outputs }),
@@ -1122,27 +1207,22 @@ impl AudioWorker {
         }
     }
 
-    /// Close the devices and open others. After a failure none is open.
+    /// Close the devices and open others.
     fn select_devices(&mut self, input: Option<&str>, output: Option<&str>) {
         self.end_transmission();
         self.stop_playback();
         self.finish_rx_stream();
         // Some systems open a device only once.
-        self.audio = None;
-        match AudioIo::init_with(input, output, &self.status_tx) {
-            Ok(io) => self.audio = Some(io),
-            Err(e) => {
-                self.report_audio_error(AudioError::Device(e));
-            }
-        }
+        self.audio = AudioIo::default();
+        self.audio = AudioIo::open(&self.host, input, output, &self.status_tx);
     }
 
     /// Begin a recording, unless one is under way.
-    fn start_recording(&mut self) {
+    fn start_recording(&mut self, directory: &std::path::Path) {
         if self.recorder.is_some() {
             return;
         }
-        match open_recording_writer() {
+        match open_recording_writer(directory) {
             Ok(w) => {
                 self.recorder = Some(w);
                 self.status_tx.send(AudioStatus::Recording(true));
@@ -1166,21 +1246,19 @@ impl AudioWorker {
         }
     }
 
-    /// End the transmission of the microphone or of a file.
+    /// End the transmission, if one is under way.
     fn end_transmission(&mut self) {
-        if !self.tx_active {
+        let Some(source) = self.tx.take() else {
             return;
-        }
-        self.tx_active = false;
-        self.tx_file_tail_frames = 0;
-        if self.tx_file.take().is_none() {
+        };
+        if matches!(source, TxSource::Microphone) {
             self.log_microphone_level();
         }
         self.status_tx.send(AudioStatus::Transmitting(false));
-        self.status_tx.send(AudioStatus::FileTx(None));
+        self.status_tx.send(AudioStatus::TxProgress(None));
         self.pending_end = Some(SessionCommand::EndTx);
         self.flush_end();
-        tracing::info!("TX path disabled; mic capture stopped");
+        tracing::info!("TX path disabled");
     }
 
     /// Log how loud the microphone was, and what to check if it was not.
@@ -1219,26 +1297,27 @@ impl AudioWorker {
             return;
         };
         match self.session_tx.try_send(command) {
-            Ok(()) => {}
+            // A session that has ended has sent the end itself.
+            Ok(()) | Err(tokio_mpsc::error::TrySendError::Closed(_)) => {}
             Err(tokio_mpsc::error::TrySendError::Full(command)) => self.pending_end = Some(command),
-            Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
-                self.report_audio_error(AudioError::WorkerStopped);
-            }
         }
     }
 
     /// Play a WAV file on this computer. It takes the place of another one.
     fn play_file(&mut self, path: &std::path::Path) {
-        let Some(audio) = self.audio.as_ref() else {
-            self.report_audio_error(AudioError::NoDevice);
+        let Some(speaker) = self.audio.speaker.as_ref() else {
+            self.report_audio_error(AudioError::NoSpeaker);
             return;
         };
-        match WavStream::open(path, audio.output_rate) {
+        match WavStream::open(path, speaker.rate) {
             Ok(file) => {
                 self.status_tx
                     .send(AudioStatus::Playback(Some(file.progress())));
                 self.playback_file = Some(file);
                 self.playback_pacer = FramePacer::new(Instant::now());
+                for _ in 0..FILE_PRIME_FRAMES {
+                    self.play_file_frame();
+                }
             }
             Err(error) => self.report_audio_error(AudioError::Wav(error)),
         }
@@ -1249,14 +1328,22 @@ impl AudioWorker {
         self.status_tx.send(AudioStatus::Playback(None));
     }
 
-    /// Play the next 20 ms of a file, if it is time and the speaker buffer has
-    /// room.
-    fn pump_playback(&mut self) {
-        let (Some(audio), Some(file)) = (self.audio.as_mut(), self.playback_file.as_mut()) else {
+    /// Play the next 20 ms of a file, if it is time.
+    fn pump_playback(&mut self, now: Instant) {
+        if self.playback_pacer.take(now) {
+            self.play_file_frame();
+        }
+    }
+
+    /// Play the next 20 ms of a file, if the speaker buffer has room.
+    fn play_file_frame(&mut self) {
+        let (Some(speaker), Some(file)) =
+            (self.audio.speaker.as_mut(), self.playback_file.as_mut())
+        else {
             return;
         };
-        let count = hw_samples_per_frame(audio.output_rate);
-        if audio.speaker_tx.vacant_len() < count || !self.playback_pacer.take(Instant::now()) {
+        let count = hw_samples_per_frame(speaker.rate);
+        if speaker.samples.vacant_len() < count {
             return;
         }
         match file.next_samples(count) {
@@ -1264,7 +1351,7 @@ impl AudioWorker {
             Ok(samples) => {
                 self.status_tx
                     .send(AudioStatus::Playback(Some(file.progress())));
-                let lost = audio.push_speaker(&samples);
+                let lost = speaker.push(&samples);
                 self.report_speaker_loss(lost);
             }
             Err(error) => {
@@ -1286,60 +1373,79 @@ impl AudioWorker {
         }
     }
 
-    /// Begin to transmit a WAV file, if no other transmission is under way.
+    /// Begin to transmit a WAV file, if [`Self::prepare_transmission`] finds
+    /// nothing against it.
     fn transmit_file(&mut self, path: &std::path::Path) {
-        if !self.is_ready_to_transmit() {
+        if !self.prepare_transmission() {
             return;
         }
-        let file = match WavStream::open(path, AMBE_SAMPLE_RATE) {
-            Ok(file) => file,
-            Err(error) => {
-                self.report_audio_error(AudioError::Wav(error));
-                return;
+        match WavStream::open(path, AMBE_SAMPLE_RATE) {
+            Ok(file) => self.begin_transmission(TxSource::File {
+                samples: Box::new(file),
+                tail_frames: 0,
+            }),
+            Err(error) => self.report_audio_error(AudioError::Wav(error)),
+        }
+    }
+
+    /// Begin to transmit silence, if [`Self::prepare_transmission`] finds
+    /// nothing against it.
+    fn transmit_silence(&mut self) {
+        if self.prepare_transmission() {
+            self.begin_transmission(TxSource::Silence(SILENCE_FRAMES));
+        }
+    }
+
+    /// The next frame of the transmission, or `None` if the microphone has not
+    /// delivered it yet. At the end of a file or of the silence, and after a
+    /// failure, the transmission ends and the result is `None`, too.
+    fn next_tx_frame(&mut self) -> Option<[u8; 9]> {
+        let samples = match self.tx.as_mut()? {
+            TxSource::Microphone => self.next_mic_frame()?,
+            TxSource::File { .. } => self.next_file_frame()?,
+            TxSource::Silence(0) => {
+                self.end_transmission();
+                return None;
+            }
+            TxSource::Silence(frames) => {
+                *frames -= 1;
+                return Some(VoiceFrame::silence().ambe);
             }
         };
-        if !self.begin_transmission() {
-            return;
-        }
-        self.status_tx
-            .send(AudioStatus::FileTx(Some(file.progress())));
-        self.tx_file = Some(file);
-        self.tx_file_tail_frames = 0;
+        self.encode(samples)
     }
 
     /// The next frame of the file that is transmitted; the last one may be
     /// shorter. Two frames of zeros follow, because the encoder returns its
     /// audio 40 ms late. Then the transmission ends and the result is `None`.
     fn next_file_frame(&mut self) -> Option<Vec<f32>> {
-        let file = self.tx_file.as_mut()?;
-        let chunk = match file.next_samples(AMBE_FRAME_SAMPLES) {
-            Ok(samples) => samples,
-            Err(error) => {
-                self.report_audio_error(AudioError::Wav(error));
-                self.end_transmission();
-                return None;
-            }
+        let Some(TxSource::File {
+            samples,
+            tail_frames,
+        }) = self.tx.as_mut()
+        else {
+            return None;
         };
-        self.status_tx
-            .send(AudioStatus::FileTx(Some(file.progress())));
-        if chunk.is_empty() {
-            if self.tx_file_tail_frames < 2 {
-                self.tx_file_tail_frames += 1;
+        match samples.next_samples(AMBE_FRAME_SAMPLES) {
+            Ok(chunk) if !chunk.is_empty() => return Some(chunk),
+            Ok(_) if *tail_frames < 2 => {
+                *tail_frames += 1;
                 return Some(vec![0.0; AMBE_FRAME_SAMPLES]);
             }
-            self.end_transmission();
-            return None;
+            Ok(_) => {}
+            Err(error) => self.report_audio_error(AudioError::Wav(error)),
         }
-        Some(chunk)
+        self.end_transmission();
+        None
     }
 
     /// The next 20 ms of the microphone at 8 kHz, or `None` if it has not
     /// delivered them yet.
     fn next_mic_frame(&mut self) -> Option<Vec<f32>> {
-        let audio = self.audio.as_mut()?;
-        let hw_per_frame = hw_samples_per_frame(audio.input_rate);
+        let microphone = self.audio.microphone.as_mut()?;
+        let count = hw_samples_per_frame(microphone.rate);
         self.mic_scratch.clear();
-        if !audio.pop_mic(hw_per_frame, &mut self.mic_scratch) {
+        if !microphone.pop(count, &mut self.mic_scratch) {
             return None;
         }
         let mic_peak = self
@@ -1353,7 +1459,7 @@ impl AudioWorker {
                 "TX: first mic-chunk peak captured"
             );
         }
-        match audio.tx_resampler.process(&self.mic_scratch) {
+        match microphone.resampler.process(&self.mic_scratch) {
             Ok(samples) => Some(samples),
             Err(error) => {
                 self.report_audio_error(AudioError::Resample(error));
@@ -1363,80 +1469,84 @@ impl AudioWorker {
         }
     }
 
-    /// Send the next frame of the microphone or the file, if it is time.
+    /// Encodes the samples of a frame. If that fails, the transmission ends.
+    fn encode(&mut self, mut samples: Vec<f32>) -> Option<[u8; 9]> {
+        // The last frame of a file is shorter, and the number of samples that a
+        // resampler returns varies a little.
+        samples.resize(AMBE_FRAME_SAMPLES, 0.0);
+        let peak = samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        self.tx_peak = self.tx_peak.max(peak);
+        match captured_pcm_frame(&samples) {
+            Ok(frame) => Some(self.encoder.encode_frame(&frame)),
+            Err(error) => {
+                self.report_audio_error(AudioError::Pcm(error));
+                self.end_transmission();
+                None
+            }
+        }
+    }
+
+    /// Send the next frame of the transmission, if it is time.
     fn pump_tx(&mut self, now: Instant) {
-        if !self.tx_active {
+        if self.tx.is_none() {
             // A transmission begins with what is said after its start.
-            if let Some(audio) = self.audio.as_mut() {
-                audio.drain_mic();
+            if let Some(microphone) = self.audio.microphone.as_mut() {
+                microphone.drain();
             }
             return;
         }
         if !self.tx_pacer.take(now) {
             return;
         }
+        let Some(ambe) = self.next_tx_frame() else {
+            return;
+        };
+        let progress = self.tx.as_ref().and_then(TxSource::progress);
+        self.status_tx.send(AudioStatus::TxProgress(progress));
+        let slow_data = self.tx_slow_data.fragment(self.tx_superframe_idx);
+        self.tx_superframe_idx = self.tx_superframe_idx.next();
+        let frame = VoiceFrame { ambe, slow_data };
+        if self
+            .session_tx
+            .try_send(SessionCommand::TxFrame(frame))
+            .is_err()
         {
-            let from_file = self.tx_file.is_some();
-            let Some(mut codec_frame) = (if from_file {
-                self.next_file_frame()
-            } else {
-                self.next_mic_frame()
-            }) else {
-                return;
-            };
-
-            // The last frame of a file is shorter, and the number of samples
-            // that a resampler returns varies a little.
-            if codec_frame.len() < AMBE_FRAME_SAMPLES {
-                codec_frame.resize(AMBE_FRAME_SAMPLES, 0.0);
-            } else if codec_frame.len() > AMBE_FRAME_SAMPLES {
-                codec_frame.truncate(AMBE_FRAME_SAMPLES);
-            }
-            let frame_peak = codec_frame.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
-            self.tx_peak = self.tx_peak.max(frame_peak);
-
-            let checked = match captured_pcm_frame(&codec_frame) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    self.report_audio_error(AudioError::Pcm(error));
-                    self.end_transmission();
-                    return;
-                }
-            };
-            let ambe = self.encoder.encode_frame(&checked);
-            let slow_data = self.tx_slow_data.fragment(self.tx_superframe_idx);
-            self.tx_superframe_idx = self.tx_superframe_idx.next();
-            let frame = VoiceFrame { ambe, slow_data };
-            if self
-                .session_tx
-                .try_send(SessionCommand::TxFrame(frame))
-                .is_err()
-            {
-                self.report_audio_error(AudioError::SessionBusy);
-                self.end_transmission();
-            }
+            self.report_audio_error(AudioError::SessionBusy);
+            self.end_transmission();
         }
     }
 }
 
-/// The open devices, each with a buffer of one second. The buffers have one
-/// channel: the callbacks of the devices mix the microphone to it, and play it
-/// on all channels.
+/// The open devices. Each works without the other: without a speaker received
+/// audio is dropped, and without a microphone only files can be sent.
+#[derive(Default)]
 struct AudioIo {
-    _input_stream: cpal::Stream,
-    _output_stream: cpal::Stream,
-    mic_rx: ringbuf::HeapCons<f32>,
-    speaker_tx: ringbuf::HeapProd<f32>,
-    input_rate: u32,
-    input_channels: u16,
-    output_rate: u32,
-    output_channels: u16,
-    /// From the rate of the microphone to 8 kHz.
-    tx_resampler: Resampler,
-    /// From 8 kHz to the rate of the speaker.
-    rx_resampler: Resampler,
-    /// Samples of the microphone that found its buffer full.
-    capture_lost: Arc<std::sync::atomic::AtomicU64>,
+    microphone: Option<Microphone>,
+    speaker: Option<Speaker>,
+    /// The devices stay open as long as these are there.
+    _streams: Vec<cpal::Stream>,
+}
+
+/// What an input device has recorded.
+struct Microphone {
+    /// A buffer of one second with one channel, to which the callback of the
+    /// device mixes its channels.
+    samples: ringbuf::HeapCons<f32>,
+    rate: u32,
+    /// From `rate` to 8 kHz.
+    resampler: Resampler,
+    /// Samples that found the buffer full.
+    lost: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// What an output device has to play.
+struct Speaker {
+    /// A buffer of one second with one channel, which the callback of the
+    /// device plays on all of its channels.
+    samples: ringbuf::HeapProd<f32>,
+    rate: u32,
+    /// From 8 kHz to `rate`.
+    resampler: Resampler,
 }
 
 /// Makes a frame for the encoder. The resampler can go a little beyond the
@@ -1466,21 +1576,18 @@ struct Recording {
     file: std::fs::File,
 }
 
-/// Creates the file of a recording in the directory `recordings` beside the
-/// settings: one channel, 8000 samples per second, 16 bits. Its name has the
-/// time in Unix seconds, the process ID and a number.
-fn open_recording_writer() -> Result<Recording, AudioError> {
+/// Creates the file of a recording in this directory: one channel, 8000 samples
+/// per second, 16 bits. Its name has the time in Unix seconds, the process ID
+/// and a number.
+fn open_recording_writer(directory: &std::path::Path) -> Result<Recording, AudioError> {
     static NEXT_RECORDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut dir = dirs_next::config_dir().ok_or(AudioError::NoConfigurationDirectory)?;
-    dir.push("sextant");
-    dir.push("recordings");
-    durable_file::create_directories(&dir, Access::Standard)
+    durable_file::create_directories(directory, Access::Standard)
         .map_err(|error| AudioError::Io(error.into()))?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let ticket = NEXT_RECORDING.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("rx-{stamp}-{}-{ticket}.wav", std::process::id()));
+    let path = directory.join(format!("rx-{stamp}-{}-{ticket}.wav", std::process::id()));
     let file = durable_file::create_empty(path, Access::Standard)
         .map_err(|error| AudioError::Io(error.into()))?;
     let sync_file = file.try_clone().map_err(AudioError::Io)?;
@@ -1505,10 +1612,9 @@ struct DeviceNames {
 }
 
 /// Lists the devices of the system.
-fn enumerate_devices() -> Result<DeviceNames, DeviceError> {
-    let host = cpal::default_host();
+fn enumerate_devices(host: &cpal::Host) -> Result<DeviceNames, DeviceError> {
     let names = |direction| -> Result<Vec<String>, DeviceError> {
-        named_devices(&host, direction)?
+        named_devices(host, direction)?
             .map(|device| device.map(|(name, _device)| name))
             .collect()
     };
@@ -1562,7 +1668,8 @@ fn pick_device(
 
 /// The format to open a device with. It is the default one if its samples have
 /// the type `f32`, `i16` or `u16`, or else the closest one that has such
-/// samples in 1 to 8 channels at 8000 to 192000 Hz.
+/// samples. A format with other than 1 to 8 channels or 8000 to 192000 Hz is an
+/// error.
 fn stream_configuration(
     device: &cpal::Device,
     direction: Direction,
@@ -1572,25 +1679,31 @@ fn stream_configuration(
         Direction::Output => device.default_output_config(),
     }
     .map_err(DeviceError::Configuration)?;
-    if audio_format_priority(default.sample_format()) != 0 {
-        return Ok(default);
-    }
-
-    let selected = match direction {
-        Direction::Input => select_supported_configuration(
-            &default,
-            device
-                .supported_input_configs()
-                .map_err(DeviceError::Configuration)?,
-        ),
-        Direction::Output => select_supported_configuration(
-            &default,
-            device
-                .supported_output_configs()
-                .map_err(DeviceError::Configuration)?,
-        ),
+    let selected = if audio_format_priority(default.sample_format()) == 0 {
+        match direction {
+            Direction::Input => select_supported_configuration(
+                &default,
+                device
+                    .supported_input_configs()
+                    .map_err(DeviceError::Configuration)?,
+            ),
+            Direction::Output => select_supported_configuration(
+                &default,
+                device
+                    .supported_output_configs()
+                    .map_err(DeviceError::Configuration)?,
+            ),
+        }
+        .ok_or_else(|| DeviceError::Format(direction, default.sample_format()))?
+    } else {
+        default
     };
-    selected.ok_or_else(|| DeviceError::Format(direction, default.sample_format()))
+    let (channels, rate) = (selected.channels(), selected.sample_rate());
+    if (1..=8).contains(&channels) && (8000..=192_000).contains(&rate) {
+        Ok(selected)
+    } else {
+        Err(DeviceError::Geometry { channels, rate })
+    }
 }
 
 /// The best of the formats that a device offers in place of `default`: `f32`
@@ -1634,105 +1747,129 @@ const fn audio_format_priority(format: SampleFormat) -> u8 {
 }
 
 impl AudioIo {
-    fn init(status: &AudioMailbox) -> Result<Self, DeviceError> {
-        Self::init_with(None, None, status)
-    }
-
-    /// Open the devices with these names, or the default ones of the system,
-    /// and start them.
-    fn init_with(
-        input_name: Option<&str>,
-        output_name: Option<&str>,
+    /// Opens the devices with these names, or the default ones of the system.
+    /// One that fails is `None`, and the other one works all the same.
+    ///
+    /// The window shows a failure, except that of the default microphone:
+    /// listening needs none, and a transmission says that it is missing.
+    fn open(
+        host: &cpal::Host,
+        input: Option<&str>,
+        output: Option<&str>,
         status: &AudioMailbox,
-    ) -> Result<Self, DeviceError> {
-        let host = cpal::default_host();
-        let input_device = pick_device(&host, input_name, Direction::Input)?;
-        let output_device = pick_device(&host, output_name, Direction::Output)?;
-
-        let input_cfg = stream_configuration(&input_device, Direction::Input)?;
-        let output_cfg = stream_configuration(&output_device, Direction::Output)?;
-
-        let input_channels = input_cfg.channels();
-        let output_channels = output_cfg.channels();
-        let input_rate = input_cfg.sample_rate();
-        let output_rate = output_cfg.sample_rate();
-        for (channels, rate) in [(input_channels, input_rate), (output_channels, output_rate)] {
-            if !(1..=8).contains(&channels) || !(8000..=192_000).contains(&rate) {
-                return Err(DeviceError::Geometry { channels, rate });
+    ) -> Self {
+        let report = |error: DeviceError| {
+            error!(%error, "an audio device is not open");
+            status.send(AudioStatus::Error(AudioError::Device(error)));
+        };
+        // The speaker first: a headset can change its format when its
+        // microphone starts.
+        let speaker = open_speaker(host, output, status).map_err(report);
+        let microphone = open_microphone(host, input, status).map_err(|error| {
+            if input.is_some() {
+                report(error);
+            } else {
+                tracing::warn!(%error, "the default microphone is not open; listening works");
             }
+        });
+        let (speaker, playing) = speaker.ok().unzip();
+        let (microphone, recording) = microphone.ok().unzip();
+        Self {
+            microphone,
+            speaker,
+            _streams: playing.into_iter().chain(recording).collect(),
         }
+    }
+}
 
-        // One second for each.
-        let mic_cap = input_rate as usize;
-        let speaker_cap = output_rate as usize;
-        let (mic_prod, mic_rx) = HeapRb::<f32>::new(mic_cap).split();
-        let (speaker_tx, speaker_cons) = HeapRb::<f32>::new(speaker_cap).split();
+/// Opens the input device with this name, or the default one, and starts it.
+fn open_microphone(
+    host: &cpal::Host,
+    name: Option<&str>,
+    status: &AudioMailbox,
+) -> Result<(Microphone, cpal::Stream), DeviceError> {
+    let device = pick_device(host, name, Direction::Input)?;
+    let configuration = stream_configuration(&device, Direction::Input)?;
+    let (rate, channels) = (configuration.sample_rate(), configuration.channels());
+    let (microphone, samples) = Microphone::new(rate)?;
+    let lost = Arc::clone(&microphone.lost);
+    let stream = build_input_stream(
+        &device,
+        &configuration,
+        channels,
+        samples,
+        status.clone(),
+        lost,
+    )?;
+    stream.play().map_err(DeviceError::Play)?;
+    info!(rate, channels, "the microphone is open");
+    Ok((microphone, stream))
+}
 
-        let capture_lost = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let input_stream = build_input_stream(
-            &input_device,
-            &input_cfg,
-            input_channels,
-            mic_prod,
-            status.clone(),
-            Arc::clone(&capture_lost),
-        )?;
-        let output_stream = build_output_stream(
-            &output_device,
-            &output_cfg,
-            output_channels,
-            speaker_cons,
-            status.clone(),
-        )?;
+/// Opens the output device with this name, or the default one, and starts it.
+fn open_speaker(
+    host: &cpal::Host,
+    name: Option<&str>,
+    status: &AudioMailbox,
+) -> Result<(Speaker, cpal::Stream), DeviceError> {
+    let device = pick_device(host, name, Direction::Output)?;
+    let configuration = stream_configuration(&device, Direction::Output)?;
+    let (rate, channels) = (configuration.sample_rate(), configuration.channels());
+    let (speaker, samples) = Speaker::new(rate)?;
+    let stream = build_output_stream(&device, &configuration, channels, samples, status.clone())?;
+    stream.play().map_err(DeviceError::Play)?;
+    info!(rate, channels, "the speaker is open");
+    Ok((speaker, stream))
+}
 
-        input_stream.play().map_err(DeviceError::Play)?;
-        output_stream.play().map_err(DeviceError::Play)?;
-
-        let tx_resampler = Resampler::new(
-            input_rate,
-            AMBE_SAMPLE_RATE,
-            hw_samples_per_frame(input_rate),
-        )
-        .map_err(DeviceError::Resampler)?;
-        let rx_resampler = Resampler::new(AMBE_SAMPLE_RATE, output_rate, AMBE_FRAME_SAMPLES)
+impl Microphone {
+    /// A microphone with this rate, and the end of its buffer for the device.
+    fn new(rate: u32) -> Result<(Self, ringbuf::HeapProd<f32>), DeviceError> {
+        let (device, samples) = HeapRb::new(rate as usize).split();
+        let resampler = Resampler::new(rate, AMBE_SAMPLE_RATE, hw_samples_per_frame(rate))
             .map_err(DeviceError::Resampler)?;
-
-        Ok(Self {
-            _input_stream: input_stream,
-            _output_stream: output_stream,
-            mic_rx,
-            speaker_tx,
-            input_rate,
-            input_channels,
-            output_rate,
-            output_channels,
-            tx_resampler,
-            rx_resampler,
-            capture_lost,
-        })
+        let microphone = Self {
+            samples,
+            rate,
+            resampler,
+            lost: Arc::default(),
+        };
+        Ok((microphone, device))
     }
 
-    fn pop_mic(&mut self, n: usize, out: &mut Vec<f32>) -> bool {
-        if self.mic_rx.occupied_len() < n {
+    /// Adds the next `count` samples to `out`. `false` if they are not there
+    /// yet; `out` stays as it is then.
+    fn pop(&mut self, count: usize, out: &mut Vec<f32>) -> bool {
+        if self.samples.occupied_len() < count {
             return false;
         }
-        out.reserve(n);
-        for _ in 0..n {
-            match self.mic_rx.try_pop() {
-                Some(s) => out.push(s),
-                None => return false,
-            }
-        }
+        out.extend(self.samples.pop_iter().take(count));
         true
     }
 
-    fn drain_mic(&mut self) {
-        while self.mic_rx.try_pop().is_some() {}
+    /// Drops what was recorded up to now.
+    fn drain(&mut self) {
+        let _dropped = self.samples.clear();
+    }
+}
+
+impl Speaker {
+    /// A speaker with this rate, and the end of its buffer for the device.
+    fn new(rate: u32) -> Result<(Self, ringbuf::HeapCons<f32>), DeviceError> {
+        let (samples, device) = HeapRb::new(rate as usize).split();
+        let resampler = Resampler::new(AMBE_SAMPLE_RATE, rate, AMBE_FRAME_SAMPLES)
+            .map_err(DeviceError::Resampler)?;
+        let speaker = Self {
+            samples,
+            rate,
+            resampler,
+        };
+        Ok((speaker, device))
     }
 
-    /// Play samples. Returns how many of them found the buffer full.
-    fn push_speaker(&mut self, samples: &[f32]) -> usize {
-        push_speaker_samples(&mut self.speaker_tx, samples)
+    /// Plays samples. Returns how many of them found the buffer full.
+    fn push(&mut self, samples: &[f32]) -> usize {
+        push_speaker_samples(&mut self.samples, samples)
     }
 }
 
@@ -1957,13 +2094,18 @@ fn fill_from_mono<S: DeviceSample>(
 
 #[cfg(test)]
 mod tests {
+    use super::computer::{Device, computer};
     use super::{
-        AudioError, AudioMailbox, AudioStatus, AudioWorker, DprsSource, FramePacer, FrameSequence,
-        Resampler, SampleFormat, SessionCommand, SlowDataTextMessage, TxSlowData,
-        captured_pcm_frame, geo, select_supported_configuration, slowdata,
+        AudioCommand, AudioError, AudioHandle, AudioIo, AudioMailbox, AudioStatus, AudioWorker,
+        DeviceError, Direction, DprsSource, FramePacer, FrameSequence, Microphone, Resampler,
+        SampleFormat, SessionCommand, SlowDataTextMessage, Speaker, TxSlowData, TxSource,
+        VoiceFrame, captured_pcm_frame, geo, run_audio_worker, select_supported_configuration,
+        slowdata,
     };
     use dstar_gateway_core::slowdata::{SlowData, SlowDataCollector};
     use mbelib_rs::sample_to_f32;
+    use ringbuf::traits::{Observer as _, Producer as _};
+    use std::time::{Duration, Instant};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1975,6 +2117,227 @@ mod tests {
         sample_format: hound::SampleFormat::Int,
     };
 
+    /// Milliseconds from one turn of the audio thread to the next one. It
+    /// sleeps for 5 ms, and the system wakes it a little later.
+    const TURN: u64 = 6;
+
+    /// A file with one second of a constant level.
+    fn one_second(directory: &tempfile::TempDir) -> Result<std::path::PathBuf, hound::Error> {
+        let path = directory.path().join("second.wav");
+        let mut file = hound::WavWriter::create(&path, WAV)?;
+        for _ in 0..8_000 {
+            file.write_sample(8192_i16)?;
+        }
+        file.finalize()?;
+        Ok(path)
+    }
+
+    #[test]
+    fn the_microphone_is_sent_as_fast_as_it_records() -> TestResult {
+        let (mut worker, _unused, _status) = worker();
+        let (sender, mut session) = tokio::sync::mpsc::channel(128);
+        worker.session_tx = sender;
+        let (microphone, mut device) = Microphone::new(8_000)?;
+        worker.audio.microphone = Some(microphone);
+        *worker.control.identity() = Some("W1AW".parse()?);
+        worker.handle_command(AudioCommand::StartTx);
+        let start = Instant::now();
+        for millisecond in 1..=2_000 {
+            let _recorded = device.push_slice(&[0.25; 8]);
+            if millisecond % TURN == 0 {
+                worker.pump_tx(start + Duration::from_millis(millisecond));
+            }
+        }
+        let mut frames = 0;
+        while let Ok(command) = session.try_recv() {
+            frames += u32::from(matches!(command, SessionCommand::TxFrame(_)));
+        }
+        assert!(frames >= 98, "{frames} frames of 20 ms in two seconds");
+        let microphone = worker.audio.microphone.as_ref().ok_or("no microphone")?;
+        let waiting = microphone.samples.occupied_len();
+        assert!(waiting < 2 * 160, "{waiting} samples are not sent yet");
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_is_sent_in_the_time_that_it_lasts() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (mut worker, _unused, _status) = worker();
+        let (sender, _session) = tokio::sync::mpsc::channel(128);
+        worker.session_tx = sender;
+        *worker.control.identity() = Some("W1AW".parse()?);
+        worker.transmit_file(&one_second(&directory)?);
+        let start = Instant::now();
+        let end = (0..5_000)
+            .step_by(6)
+            .find(|millisecond| {
+                worker.pump_tx(start + Duration::from_millis(*millisecond));
+                worker.tx.is_none()
+            })
+            .ok_or("the transmission does not end")?;
+        // One second, and 40 ms for the delay of the encoder.
+        assert!((1_040..1_060).contains(&end), "it ended after {end} ms");
+        Ok(())
+    }
+
+    #[test]
+    fn the_silence_lasts_two_seconds_and_nothing_else_is_sent_meanwhile() -> TestResult {
+        let (mut worker, _unused, status) = worker();
+        let (sender, mut session) = tokio::sync::mpsc::channel(128);
+        worker.session_tx = sender;
+        *worker.control.identity() = Some("W1AW".parse()?);
+        let text: SlowDataTextMessage = "good evening".parse()?;
+        worker.tx_text = Some(text);
+        worker.handle_command(AudioCommand::TransmitSilence);
+        let start = Instant::now();
+        let mut remaining = Vec::new();
+        let mut milliseconds = 0;
+        while worker.tx.is_some() && milliseconds < 5_000 {
+            for report in status.drain() {
+                if let AudioStatus::TxProgress(Some(progress)) = report {
+                    remaining.push(progress.remaining);
+                }
+            }
+            for other in [
+                AudioCommand::StartTx,
+                AudioCommand::TransmitFile {
+                    path: "unused.wav".into(),
+                },
+                AudioCommand::TransmitSilence,
+            ] {
+                worker.handle_command(other);
+                let reports = status.drain();
+                assert!(
+                    matches!(
+                        reports.as_slice(),
+                        [AudioStatus::Error(AudioError::AlreadyTransmitting)]
+                    ),
+                    "after {milliseconds} ms: {reports:?}"
+                );
+            }
+            worker.pump_tx(start + Duration::from_millis(milliseconds));
+            milliseconds += TURN;
+        }
+        assert!(
+            (2_000..2_020).contains(&milliseconds),
+            "it ended after {milliseconds} ms"
+        );
+        let steps = (0..=100).rev().map(|frames| super::FRAME_TIME * frames);
+        assert_eq!(remaining, Vec::from_iter(steps), "what the window shows");
+
+        assert!(
+            matches!(session.try_recv()?, SessionCommand::StartTx),
+            "the start"
+        );
+        let mut receiver = SlowDataCollector::new();
+        let mut sequence = FrameSequence::ZERO;
+        let mut texts = 0;
+        for number in 0..100 {
+            let command = session.try_recv()?;
+            let SessionCommand::TxFrame(frame) = command else {
+                return Err(format!("frame {number}: {command:?}").into());
+            };
+            assert_eq!(frame.ambe, VoiceFrame::silence().ambe, "frame {number}");
+            for received in receiver.push(sequence, frame.slow_data) {
+                assert_eq!(received?, SlowData::Text(text), "frame {number}");
+                texts += 1;
+            }
+            sequence = sequence.next();
+        }
+        // 95 of the frames have slow data. That is 47 blocks, four for a text.
+        assert_eq!(texts, 11, "the text goes on while others are refused");
+        assert!(
+            matches!(session.try_recv()?, SessionCommand::EndTx),
+            "the end"
+        );
+        assert!(session.try_recv().is_err(), "one transmission");
+        Ok(())
+    }
+
+    #[test]
+    fn what_was_stopped_while_it_waited_does_not_begin() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = one_second(&directory)?;
+        let recordings = directory.path().join("recordings");
+        let start_and_stop = |case| match case {
+            "voice" => [AudioCommand::StartTx, AudioCommand::StopTx],
+            "file" => [
+                AudioCommand::TransmitFile { path: path.clone() },
+                AudioCommand::StopTx,
+            ],
+            "silence" => [AudioCommand::TransmitSilence, AudioCommand::StopTx],
+            "playback" => [
+                AudioCommand::PlayFile { path: path.clone() },
+                AudioCommand::StopPlayback,
+            ],
+            _ => [
+                AudioCommand::StartRecording {
+                    directory: recordings.clone(),
+                },
+                AudioCommand::StopRecording,
+            ],
+        };
+        // Whether a thread that finds both requests at once begins something.
+        let begins = |requests: [AudioCommand; 2]| -> Result<bool, Box<dyn std::error::Error>> {
+            let (handle, status, queue) = AudioHandle::test_handle();
+            handle.set_connected(Some("W1AW".parse()?));
+            for request in requests {
+                handle.send(request);
+            }
+            // Without a handle the thread ends after its last command.
+            drop(handle);
+            let (sender, mut session) = tokio::sync::mpsc::channel(8);
+            let computer = computer(&[Device::Microphone, Device::Speaker]);
+            let mut worker =
+                AudioWorker::new(computer, queue.commands, sender, status, queue.control);
+            worker.select_devices(None, None);
+            worker.run();
+            let speaker = worker.audio.speaker.as_ref().ok_or("no speaker")?;
+            Ok(session.try_recv().is_ok()
+                || speaker.samples.occupied_len() > 0
+                || recordings.exists())
+        };
+        // The recording comes last, because its directory stays.
+        for case in ["voice", "file", "silence", "playback", "recording"] {
+            let [start, stop] = start_and_stop(case);
+            assert!(!begins([start, stop])?, "{case}: stopped");
+            let [start, stop] = start_and_stop(case);
+            assert!(begins([stop, start])?, "{case}: started again");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_is_played_without_a_gap() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let file = one_second(&directory)?;
+        // Milliseconds that the device asks for at a time.
+        for block in [10, 50] {
+            let (mut worker, _session, _status) = worker();
+            let (speaker, mut device) = Speaker::new(8_000)?;
+            worker.audio.speaker = Some(speaker);
+            worker.play_file(&file);
+            let start = Instant::now();
+            let mut played = Vec::new();
+            for millisecond in 0..1_200 {
+                if millisecond % TURN == 0 {
+                    worker.pump_playback(start + Duration::from_millis(millisecond));
+                }
+                if millisecond % block == 5 {
+                    let mut samples = vec![0.0_f32; usize::try_from(block * 8)?];
+                    super::fill_from_mono(&mut samples, 1, &mut device);
+                    played.append(&mut samples);
+                }
+            }
+            let heard = played.iter().take_while(|sample| **sample > 0.0).count();
+            assert_eq!(
+                heard, 8_000,
+                "samples until a silence, {block} ms at a time"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_file_starts_one_transmission_at_a_time() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -1985,6 +2348,7 @@ mod tests {
         }
         file.finalize()?;
         let (mut worker, mut session, status) = worker();
+        *worker.control.identity() = Some("W1AW".parse()?);
         let refusal = || {
             let last = status.drain().pop();
             match last {
@@ -2003,8 +2367,8 @@ mod tests {
             matches!(
                 reports.as_slice(),
                 [
-                    AudioStatus::Transmitting(true),
-                    AudioStatus::FileTx(Some(_))
+                    AudioStatus::TxProgress(Some(_)),
+                    AudioStatus::Transmitting(true)
                 ]
             ),
             "{reports:?}"
@@ -2033,8 +2397,7 @@ mod tests {
             matches!(refusal()?, AudioError::SessionBusy),
             "the session has no room for another start"
         );
-        assert!(!worker.tx_active, "a refused file is not sent");
-        assert!(worker.tx_file.is_none(), "a refused file is closed");
+        assert!(worker.tx.is_none(), "a refused file is not sent");
         Ok(())
     }
 
@@ -2054,14 +2417,16 @@ mod tests {
         let (mut worker, _unused, _status) = worker();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
         worker.session_tx = sender;
-        worker.tx_file = Some(super::WavStream::open(&path, 8000)?);
-        worker.tx_active = true;
-        let start = std::time::Instant::now();
+        worker.tx = Some(TxSource::File {
+            samples: Box::new(super::WavStream::open(&path, 8000)?),
+            tail_frames: 0,
+        });
+        let start = Instant::now();
         worker.tx_pacer = FramePacer::new(start);
         let mut frames = Vec::new();
         let mut ended = false;
         for tick in 0..5 {
-            worker.pump_tx(start + std::time::Duration::from_millis(tick * 20));
+            worker.pump_tx(start + Duration::from_millis(tick * 20));
             while let Ok(command) = receiver.try_recv() {
                 match command {
                     SessionCommand::TxFrame(frame) => {
@@ -2157,12 +2522,161 @@ mod tests {
         *worker.control.identity() = Some("W1AW".parse()?);
         worker.tx_my_call = "OTHER".to_owned();
         worker.tx_gps = geo::position_report(40.5, -60.25, '>', "test");
-        assert!(worker.prepare_tx_identity(), "with a link");
+        assert!(worker.prepare_transmission(), "with a link");
         assert_eq!(worker.tx_my_call, "W1AW", "callsign");
         assert!(!worker.tx_slow_data.blocks.is_empty(), "the position");
         *worker.control.identity() = None;
-        assert!(!worker.prepare_tx_identity(), "without a link");
+        assert!(!worker.prepare_transmission(), "without a link");
         Ok(())
+    }
+
+    #[test]
+    fn a_computer_without_a_microphone_plays_what_it_receives() -> TestResult {
+        for devices in [
+            &[Device::Speaker][..],
+            &[Device::BrokenMicrophone, Device::Speaker],
+        ] {
+            let (mut worker, mut session, status) = worker();
+            worker.audio = AudioIo::open(&computer(devices), None, None, &status);
+            let reports = status.drain();
+            assert!(reports.is_empty(), "listening works: {reports:?}");
+
+            worker.handle_command(AudioCommand::RxStart);
+            for _ in 0..10 {
+                worker.handle_command(AudioCommand::RxFrame(VoiceFrame::silence()));
+            }
+            worker.handle_command(AudioCommand::RxEnd);
+            let speaker = worker.audio.speaker.as_ref().ok_or("no speaker")?;
+            let waiting = speaker.samples.occupied_len();
+            assert!(waiting > 9 * 960, "{waiting} samples wait for the device");
+
+            *worker.control.identity() = Some("W1AW".parse()?);
+            worker.handle_command(AudioCommand::StartTx);
+            let reports = status.drain();
+            assert!(
+                matches!(
+                    reports.as_slice(),
+                    [AudioStatus::Error(AudioError::NoMicrophone)]
+                ),
+                "a transmission says what is missing: {reports:?}"
+            );
+            assert!(session.try_recv().is_err(), "nothing is sent");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_computer_without_a_speaker_sends_the_microphone() -> TestResult {
+        let (mut worker, _unused, status) = worker();
+        let (sender, mut session) = tokio::sync::mpsc::channel(8);
+        worker.session_tx = sender;
+        worker.audio = AudioIo::open(&computer(&[Device::Microphone]), None, None, &status);
+        assert!(worker.audio.microphone.is_some(), "it is open");
+        let reports = status.drain();
+        assert!(
+            matches!(
+                reports.as_slice(),
+                [AudioStatus::Error(AudioError::Device(
+                    DeviceError::Missing(Direction::Output)
+                ))]
+            ),
+            "nothing can be heard: {reports:?}"
+        );
+        worker.handle_command(AudioCommand::PlayFile {
+            path: "unused.wav".into(),
+        });
+        let reports = status.drain();
+        assert!(
+            matches!(
+                reports.as_slice(),
+                [AudioStatus::Error(AudioError::NoSpeaker)]
+            ),
+            "a file is not played: {reports:?}"
+        );
+
+        // A microphone whose samples the test delivers.
+        let (microphone, mut device) = Microphone::new(48_000)?;
+        worker.audio.microphone = Some(microphone);
+        *worker.control.identity() = Some("W1AW".parse()?);
+        let _before = device.push_slice(&[0.5; 1920]);
+        worker.handle_command(AudioCommand::StartTx);
+        let start = Instant::now();
+        worker.pump_tx(start);
+        let _after = device.push_slice(&[0.5; 960]);
+        worker.pump_tx(start + Duration::from_millis(20));
+        worker.pump_tx(start + Duration::from_millis(40));
+        assert!(
+            matches!(session.try_recv()?, SessionCommand::StartTx),
+            "the start"
+        );
+        assert!(
+            matches!(session.try_recv()?, SessionCommand::TxFrame(_)),
+            "what was said after the start"
+        );
+        assert!(session.try_recv().is_err(), "and nothing from before it");
+        Ok(())
+    }
+
+    #[test]
+    fn a_selected_device_that_does_not_open_leaves_the_other_one_alone() {
+        let both = [
+            Device::BrokenMicrophone,
+            Device::Microphone,
+            Device::Speaker,
+        ];
+        for (input, output, open) in [
+            (Some("Microphone"), Some("Speaker"), (true, true)),
+            (Some("BrokenMicrophone"), Some("Speaker"), (false, true)),
+            (Some("Headset"), None, (false, true)),
+            (Some("Microphone"), Some("Headset"), (true, false)),
+        ] {
+            let status = AudioMailbox::default();
+            let audio = AudioIo::open(&computer(&both), input, output, &status);
+            assert_eq!(
+                (audio.microphone.is_some(), audio.speaker.is_some()),
+                open,
+                "{input:?} and {output:?}"
+            );
+            let reports = status.drain();
+            assert_eq!(
+                reports.len(),
+                usize::from(open != (true, true)),
+                "{input:?} and {output:?}: {reports:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_speaker_that_is_not_chosen_is_not_missed() {
+        let devices = [
+            Device::BrokenSpeaker,
+            Device::Speaker,
+            Device::BrokenMicrophone,
+            Device::Microphone,
+        ];
+        for (output, errors) in [(Some("Speaker"), 0), (None, 1)] {
+            let (handle, status, requests) = AudioHandle::test_handle();
+            let (session, _receiver) = tokio::sync::mpsc::channel(1);
+            handle.send(AudioCommand::SelectDevices {
+                input: Some("Microphone".to_owned()),
+                output: output.map(str::to_owned),
+            });
+            // Without a handle the thread ends after its last command.
+            drop(handle);
+            run_audio_worker(
+                computer(&devices),
+                requests.commands,
+                session,
+                status.clone(),
+                requests.control,
+            );
+            let reports = status.drain();
+            let failures = reports
+                .iter()
+                .filter(|report| matches!(report, AudioStatus::Error(_)))
+                .count();
+            assert_eq!(failures, errors, "speaker {output:?}: {reports:?}");
+        }
     }
 
     fn worker() -> (
@@ -2174,7 +2688,7 @@ mod tests {
         let (session, session_receiver) = tokio::sync::mpsc::channel(1);
         let status = AudioMailbox::default();
         let worker = AudioWorker::new(
-            None,
+            computer(&[]),
             receiver,
             session,
             status.clone(),
@@ -2186,16 +2700,17 @@ mod tests {
     #[test]
     fn the_end_of_a_transmission_waits_for_room_in_the_session() -> TestResult {
         let (mut worker, mut session, _status) = worker();
-        worker.session_tx.try_send(SessionCommand::TxSilence)?;
-        worker.tx_active = true;
+        let frame = SessionCommand::TxFrame(VoiceFrame::silence());
+        worker.session_tx.try_send(frame)?;
+        worker.tx = Some(TxSource::Microphone);
         worker.end_transmission();
-        assert!(!worker.tx_active, "no more frames");
+        assert!(worker.tx.is_none(), "no more frames");
         assert!(worker.pending_end.is_some(), "the queue is full");
         worker.flush_end();
         assert!(worker.pending_end.is_some(), "the queue is still full");
         assert!(
-            matches!(session.try_recv()?, SessionCommand::TxSilence),
-            "the command that filled the queue"
+            matches!(session.try_recv()?, SessionCommand::TxFrame(_)),
+            "the last frame, which filled the queue"
         );
         worker.flush_end();
         assert!(
@@ -2227,7 +2742,9 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             "the start of the transmission is out of date"
         );
-        handle.send(AudioCommand::StartRecording);
+        handle.send(AudioCommand::StartRecording {
+            directory: "unused".into(),
+        });
         handle.send(AudioCommand::StopRecording);
         let queued = receiver.try_recv()?;
         assert_ne!(
@@ -2291,22 +2808,71 @@ mod tests {
     }
 
     #[test]
-    fn a_pacer_lets_a_frame_pass_every_20_ms_and_makes_up_for_nothing() {
-        let start = std::time::Instant::now();
+    fn a_recording_has_all_that_came_before_the_end() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (handle, status, queue) = AudioHandle::test_handle();
+        handle.set_connected(Some("W1AW".parse()?));
+        let (sender, mut session) = tokio::sync::mpsc::channel(8);
+        let mut worker =
+            AudioWorker::new(computer(&[]), queue.commands, sender, status, queue.control);
+        worker.start_recording(directory.path());
+        // All of this comes while the thread sleeps or opens a device.
+        for command in [
+            AudioCommand::RxStart,
+            AudioCommand::RxFrame(VoiceFrame::silence()),
+            AudioCommand::RxLost,
+            AudioCommand::RxEnd,
+            AudioCommand::TransmitSilence,
+            AudioCommand::RxStart,
+            AudioCommand::RxFrame(VoiceFrame::silence()),
+        ] {
+            handle.send(command);
+        }
+        worker
+            .control
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        worker.run();
+        let recording = std::fs::read_dir(directory.path())?
+            .next()
+            .ok_or("there is no recording")??;
+        assert_eq!(
+            hound::WavReader::open(recording.path())?.duration(),
+            3 * 160,
+            "samples of three frames"
+        );
+        assert!(session.try_recv().is_err(), "no transmission begins");
+        Ok(())
+    }
+
+    #[test]
+    fn a_pacer_makes_up_for_a_late_turn_but_not_for_a_pause() {
+        let start = Instant::now();
         let mut pacer = FramePacer::new(start);
-        assert!(pacer.take(start), "the first frame, at once");
-        assert!(!pacer.take(start), "a second one at the same time");
-        assert!(
-            !pacer.take(start + std::time::Duration::from_millis(19)),
-            "after 19 ms"
-        );
-        assert!(
-            pacer.take(start + std::time::Duration::from_millis(20)),
-            "after 20 ms"
-        );
-        let later = start + std::time::Duration::from_secs(10);
-        assert!(pacer.take(later), "after a pause");
-        assert!(!pacer.take(later), "one frame for the whole pause");
+        for (milliseconds, passes) in [
+            // The first frame at once, the next one 20 ms later.
+            (0, true),
+            (0, false),
+            (19, false),
+            (20, true),
+            // The frame for 40 ms comes late, the one for 60 ms does not.
+            (58, true),
+            (59, false),
+            (60, true),
+            // The one for 80 ms is so late that another one would be due.
+            (100, true),
+            (100, false),
+            (119, false),
+            (120, true),
+            // One frame for a long pause.
+            (10_000, true),
+            (10_000, false),
+            (10_019, false),
+            (10_020, true),
+        ] {
+            let now = start + Duration::from_millis(milliseconds);
+            assert_eq!(pacer.take(now), passes, "after {milliseconds} ms");
+        }
     }
 
     #[test]

@@ -10,7 +10,8 @@ Windows.
 cargo run -p sextant
 ```
 
-1. Click `W1TEST` at the top right, enter your callsign and click `Done`.
+1. Click `SET CALLSIGN` at the top right, enter your callsign and click `Done`.
+   Before that, Sextant sends nothing.
 2. Click `POLARIS C` at the top left. The list of the reflectors opens.
 3. Choose the module of the reflector in the field `REFLECTOR`, A to E.
 4. Click `↻` to load the REF reflectors, and type a part of the name into the
@@ -19,7 +20,8 @@ cargo run -p sextant
 
 Whoever talks appears in large amber letters, with the text and the position
 that the station sends. A click on the callsign opens its page at QRZ.com. The
-stations that were heard before stand on the right. `Unlink` ends the link.
+stations that were heard before stand on the right. `Unlink` ends the link. As
+long as Sextant tries to link, `Cancel` stands in its place.
 
 REF reflectors accept only callsigns that are registered for D-STAR:
 <https://regist.dstargateway.org>. On Linux the build needs the headers of ALSA
@@ -28,11 +30,11 @@ REF reflectors accept only callsigns that are registered for D-STAR:
 ## Try it without the Internet
 
 The workspace has a reflector for tests, which runs on your computer. Start it,
-start Sextant in a second terminal, and click `POLARIS` in the list with module
-C. Then let another station send 1.2 seconds of silence:
+start Sextant in a second terminal, enter your callsign, and click `POLARIS` in
+the list with module C. Then let another station send 1.2 seconds of silence:
 
 ```sh
-cargo run -p dstar-gateway-server --bin polaris
+cargo run -p polaris
 cargo run -p sextant
 cargo run -p dstar-gateway --example send_voice -- N0CALL XRF000 127.0.0.1:30001 C --transmit
 ```
@@ -42,10 +44,11 @@ to you, but [stargazer](../stargazer/README.md) can record it from the module.
 
 ## Talk
 
-Click `TRANSMIT`, or hold the space bar while no text field has the cursor. A
-second click ends the transmission, and so does releasing the space bar. The bar
-beside `MIC` shows how loud you are. Every repeater that is linked to the module
-sends your voice on the air.
+Click `TRANSMIT` to begin and again to end, or hold the space bar while no text
+field has the cursor. Neither ends what the other one began. A transmission of
+the space bar also ends when you switch to another program. The bar beside `MIC`
+shows how loud you are. Every repeater that is linked to the module sends your
+voice on the air.
 
 `MSG` is a text of up to 20 characters that goes with each transmission.
 `⌖ BEACON` opens a form for your position: latitude and longitude in degrees,
@@ -75,11 +78,14 @@ address there, and it comes without encryption.
 
 The tools are on the page `DEBUG`, beside a log of what happened:
 
-- `● Record RX to WAV` saves what you hear from now on, until you stop it or
-  close the window.
+- `● Record RX to WAV` saves what you hear from now on, until you stop it or end
+  Sextant: by closing the window, with Cmd+Q or with Ctrl-C in the terminal.
 - `Play locally` and `Transmit` take the path of a WAV file with 16-bit samples,
   1 to 8 channels and 8 to 192 kHz, of at most five minutes and 64 MiB.
 - `TX silence 2s` sends two seconds of silence, to test the link.
+
+While a file or the silence is sent, your voice is not. `Stop transmission` ends
+it earlier.
 
 ## Allow the microphone on macOS
 
@@ -115,16 +121,16 @@ the defaults, says why and renames the file to `settings.toml.unused-1`, or to
 the next free number.
 
 Each run also has a log file, whose path it prints. It names stations and IP
-addresses, and Sextant never deletes an old one. The option `--help` tells how
-to log more, and what the exit codes mean.
+addresses. On macOS and Linux only you can read it. Sextant never deletes an old
+one. The option `--help` tells how to log more, and what the exit codes mean.
 
 ## Limits
 
-- Sextant needs a microphone and a speaker. Without one of them there is no
-  sound, but the window works.
-- An attempt to link can take 35 seconds, and only closing the window ends it
-  earlier. The same holds for the attempts to make a lost link again, which go
-  on until one succeeds.
+- Without a microphone you can listen, and `TRANSMIT` says that it is missing.
+  Without a speaker you can only talk. After you have connected a device, click
+  `Refresh device list` in the settings and select it there.
+- An attempt to link can take 35 seconds. A lost link is tried again until an
+  attempt succeeds or you click `Cancel`.
 - What the window calls `TX ACTIVE` is the audio that goes to the reflector.
   Whether a repeater sends it on the air is not known here.
 

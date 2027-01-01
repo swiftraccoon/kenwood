@@ -48,7 +48,7 @@ impl fmt::Display for DeviceError {
         match self {
             Self::Missing(direction) => write!(
                 f,
-                "there is no {direction} device; Sextant needs one for input and one for output"
+                "there is no {direction} device; connect one and select it in the settings"
             ),
             Self::NamedMissing { direction, name } => write!(
                 f,
@@ -97,17 +97,23 @@ impl Error for DeviceError {
 pub(crate) enum AudioError {
     /// 256 commands wait for the audio thread.
     QueueFull,
-    /// The audio thread has ended or is about to.
+    /// The audio thread has ended.
     WorkerStopped,
+    /// The audio thread was still at work when the program ended.
+    Unfinished,
+    /// The audio thread has panicked.
+    Panicked,
     /// There is no link to transmit on.
     NotConnected,
     /// The session has not taken the end of the last transmission yet.
     TxEnding,
     /// 32 commands wait for the session.
     SessionBusy,
-    /// No audio device is open.
-    NoDevice,
-    /// The microphone or a file is being sent.
+    /// No input device is open, so there is nothing to send.
+    NoMicrophone,
+    /// No output device is open to play a file.
+    NoSpeaker,
+    /// Another transmission is under way.
     AlreadyTransmitting,
     /// This many samples did not fit into the speaker buffer.
     SpeakerOverflow(usize),
@@ -129,8 +135,6 @@ pub(crate) enum AudioError {
     Recording(hound::Error),
     /// The file of a recording was not created or synced.
     Io(io::Error),
-    /// The account has no configuration directory, which holds the recordings.
-    NoConfigurationDirectory,
     /// The callsign cannot be the source of a D-PRS sentence.
     Gps(DprsSourceError),
 }
@@ -140,10 +144,21 @@ impl fmt::Display for AudioError {
         match self {
             Self::QueueFull => f.write_str("the audio is busy; try again"),
             Self::WorkerStopped => f.write_str("the audio has stopped; start Sextant again"),
+            Self::Unfinished => f.write_str(
+                "a sound device or the disk does not answer; a recording may lack its end",
+            ),
+            Self::Panicked => {
+                f.write_str("the audio ended with a fault; a recording may lack its end")
+            }
             Self::NotConnected => f.write_str("not linked; link before you transmit"),
             Self::TxEnding => f.write_str("the last transmission is still ending; try again"),
             Self::SessionBusy => f.write_str("the link does not keep up; nothing more is sent"),
-            Self::NoDevice => f.write_str("no audio device is open; select one in the settings"),
+            Self::NoMicrophone => {
+                f.write_str("no microphone is open; connect one and select it in the settings")
+            }
+            Self::NoSpeaker => {
+                f.write_str("no speaker is open; connect one and select it in the settings")
+            }
             Self::AlreadyTransmitting => f.write_str("already transmitting; end that first"),
             Self::SpeakerOverflow(samples) => {
                 write!(f, "speaker buffer full; {samples} samples lost")
@@ -161,9 +176,6 @@ impl fmt::Display for AudioError {
             Self::Device(error) => error.fmt(f),
             Self::Recording(error) => write!(f, "the recording failed: {error}"),
             Self::Io(error) => write!(f, "the file of the recording failed: {error}"),
-            Self::NoConfigurationDirectory => {
-                f.write_str("cannot record: there is no configuration directory")
-            }
             Self::Gps(error) => write!(f, "the beacon is not sent: {error}"),
         }
     }

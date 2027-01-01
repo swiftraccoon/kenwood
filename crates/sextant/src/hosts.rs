@@ -6,11 +6,11 @@
 
 use std::net::Ipv4Addr;
 
-use dstar_gateway::auth::{AuthClient, AuthError};
+use dstar_gateway::auth::AuthError;
 use dstar_gateway_core::hosts::{HostDirectory, HostEndpoint, HostEntry, HostName, HostSource};
-use dstar_gateway_core::types::{ProtocolKind, RoutingCallsign};
+use dstar_gateway_core::types::ProtocolKind;
 
-/// The reflector `polaris` of `dstar-gateway-server` on this computer.
+/// The reflector of the program `polaris` on this computer.
 pub(crate) fn polaris() -> HostEntry {
     let Ok(name) = HostName::new("POLARIS") else {
         unreachable!("letters make a valid host name");
@@ -30,15 +30,6 @@ pub(crate) fn polaris() -> HostEntry {
 /// The answer of the `DPlus` login server.
 pub(crate) type DirectoryUpdate = Result<HostDirectory, AuthError>;
 
-/// Logs in at the `DPlus` login server and returns the reflectors it lists.
-///
-/// # Errors
-///
-/// The server does not answer, or its answer cannot be read.
-pub(crate) async fn fetch_auth_directory(callsign: RoutingCallsign) -> DirectoryUpdate {
-    AuthClient::new().authenticate(callsign.into()).await
-}
-
 /// The reflectors, and the line below them that tells where they come from.
 pub(crate) struct ReflectorDirectory {
     hosts: HostDirectory,
@@ -50,7 +41,8 @@ impl ReflectorDirectory {
     pub(crate) fn bundled() -> Self {
         Self {
             hosts: std::iter::once(polaris()).collect(),
-            status: "↻ loads the REF reflectors from the DPlus login server".to_owned(),
+            status: "↻ sends your callsign to the DPlus login server and loads the REF reflectors"
+                .to_owned(),
         }
     }
 

@@ -14,12 +14,13 @@ use std::time::Duration;
 use crate::audio::{AudioCommand, AudioHandle};
 use crate::geo::PositionReader;
 use crate::hosts::DirectoryUpdate;
+use dstar_gateway::auth::AuthClient;
 use dstar_gateway::tokio_shell::{AsyncSession, Connector, LinkError, ShellError, fresh_stream_id};
 use dstar_gateway_core::header::DstarHeader;
 use dstar_gateway_core::hosts::HostEndpoint;
 use dstar_gateway_core::session::client::{Event, VoiceEndReason};
 use dstar_gateway_core::slowdata::{
-    self, SlowData, SlowDataCollector, SlowDataError, SlowDataTextMessage,
+    SlowData, SlowDataCollector, SlowDataError, SlowDataTextMessage,
 };
 use dstar_gateway_core::types::{
     FrameArrival, FrameOrder, FrameSequence, RoutingCallsign, StreamId, Suffix,
@@ -32,15 +33,19 @@ use tokio::time::Instant;
 
 pub(crate) use self::config::ConnectConfig;
 pub(crate) use self::control::{ControlState, SessionEvents, SessionHandle};
+use self::directory::DirectoryLoader;
 
 mod config;
 mod control;
+mod directory;
 
 /// A link and what it was made with. The header of each transmission names the
 /// callsigns and modules of `cfg`, also if the form in the window has changed.
 struct ActiveSession {
     runtime: AsyncSession,
     cfg: ConnectConfig,
+    /// The transmission that comes over this link.
+    received: EventState,
 }
 
 /// What the window and the audio thread ask of the session.
@@ -50,9 +55,6 @@ pub(crate) enum SessionCommand {
     Connect(ConnectConfig),
     /// Load the list of the `DPlus` login server with this callsign.
     RefreshDirectory(RoutingCallsign),
-    /// Send 100 frames of silence in steps of 20 ms, as a transmission of its
-    /// own.
-    TxSilence,
     /// Begin a transmission: choose a stream ID and send the header.
     StartTx,
     /// Send a frame. Without a transmission it is ignored.
@@ -87,7 +89,7 @@ impl From<&DstarHeader> for RxRoute {
 }
 
 /// The state of the link.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConnStatus {
     /// There is no link.
     Disconnected,
@@ -177,9 +179,6 @@ pub(crate) enum SessionEvent {
         last_heard_secs: f32,
     },
 }
-
-/// A request to the login server, which runs beside the link.
-type DirectoryFetch = std::pin::Pin<Box<dyn Future<Output = DirectoryUpdate> + Send>>;
 
 /// The transmission that is being sent, with the number of its next frame.
 #[derive(Debug)]
@@ -341,18 +340,12 @@ fn decide_runtime_event(event: Event, state: &mut EventState) -> Vec<EventDecisi
         // Not the end that the operator asks for: the call that ends the link
         // takes that event itself. A status that stayed on `Connected` would
         // hide that every transmission fails.
-        Event::Disconnected { reason } => {
-            *state = EventState::default();
-            vec![
-                // The link may have ended in the middle of a transmission.
-                EventDecision::AudioRxEnd,
-                EventDecision::EmitSessionEvent(SessionEvent::Error(format!(
-                    "the link ended: {reason}"
-                ))),
-                EventDecision::ClearSession,
-                EventDecision::EmitSessionEvent(SessionEvent::Status(ConnStatus::Disconnected)),
-            ]
-        }
+        Event::Disconnected { reason } => vec![
+            EventDecision::EmitSessionEvent(SessionEvent::Error(format!(
+                "the link ended: {reason}"
+            ))),
+            EventDecision::ClearSession,
+        ],
         // The status line shows how long ago the reflector was heard. In the
         // event log these would hide all other lines.
         Event::Keepalive { .. } => {
@@ -370,6 +363,7 @@ fn decide_runtime_event(event: Event, state: &mut EventState) -> Vec<EventDecisi
 }
 
 /// Runs until the window asks for the end, or its side of a channel is gone.
+/// `login` asks the login server, for the list and for `DPlus` links.
 #[expect(
     clippy::too_many_lines,
     reason = "one loop that waits for five things at once; with a function for each command their order would be hard to see"
@@ -379,10 +373,11 @@ pub(crate) async fn run(
     mut terminal: watch::Receiver<ControlState>,
     evt_tx: SessionEvents,
     audio: AudioHandle,
+    login: AuthClient,
 ) {
-    let connector = Connector::new();
+    let connector = Connector::new().with_auth_client(login.clone());
+    let mut directory = DirectoryLoader::new(login, evt_tx.clone());
     let mut session: Option<ActiveSession> = None;
-    let mut rx_state = EventState::default();
     // Frames that were sent of the transmission in `tx_stream`.
     let mut tx_frame_count: u32 = 0;
     // `Some` between `StartTx` and `EndTx`.
@@ -392,39 +387,33 @@ pub(crate) async fn run(
     let mut health_tick = tokio::time::interval(Duration::from_secs(1));
     health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut terminal_generation = 0;
-    let mut directory_fetch: Option<DirectoryFetch> = None;
 
     loop {
         let request = *terminal.borrow_and_update();
-        if request.generation != terminal_generation || request.shutdown {
+        if request.shutdown {
+            break;
+        }
+        if request.generation != terminal_generation {
             terminal_generation = request.generation;
             reconnect = Reconnect::default();
-            directory_fetch = None;
-            while cmd_rx.try_recv().is_ok() {}
-            retire_session(&mut session, &mut tx_stream, &audio, &evt_tx).await;
-            if request.shutdown {
-                break;
+            // What waits belongs to the link or asks for one, except the
+            // request for the list.
+            while let Ok(command) = cmd_rx.try_recv() {
+                if let SessionCommand::RefreshDirectory(callsign) = command {
+                    directory.load(callsign);
+                }
             }
+            retire_session(&mut session, &mut tx_stream, &audio, &evt_tx).await;
         }
         tokio::select! {
             biased;
             changed = terminal.changed() => {
                 if changed.is_err() { break; }
             }
-            update = next_directory_update(&mut directory_fetch), if directory_fetch.is_some() => {
-                directory_fetch = None;
-                let _sent = evt_tx.send(SessionEvent::DirectoryUpdate(update)).await;
-            }
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
                 match cmd {
-                    SessionCommand::RefreshDirectory(callsign) => {
-                        if directory_fetch.is_none() {
-                            directory_fetch = Some(Box::pin(crate::hosts::fetch_auth_directory(callsign)));
-                        } else {
-                            let _sent = evt_tx.send(SessionEvent::Log("the list is loading already".to_owned())).await;
-                        }
-                    }
+                    SessionCommand::RefreshDirectory(callsign) => directory.load(callsign),
                     SessionCommand::Connect(cfg) => {
                         if session.is_some() {
                             let _unused = evt_tx.send(SessionEvent::Log("already linked".into())).await;
@@ -443,26 +432,6 @@ pub(crate) async fn run(
                                 let _unused = evt_tx.send(SessionEvent::Error(format!("connect failed: {e}"))).await;
                                 let _unused = evt_tx.send(SessionEvent::Status(ConnStatus::Disconnected)).await;
                             }
-                        }
-                    }
-                    SessionCommand::TxSilence => {
-                        let Some(active) = session.as_mut() else {
-                            let _unused = evt_tx.send(SessionEvent::Log("cannot transmit: not linked".into())).await;
-                            continue;
-                        };
-                        if tx_stream.is_some() {
-                            // One link carries one transmission at a time.
-                            let _unused = evt_tx.send(SessionEvent::Log("already transmitting".into())).await;
-                            continue;
-                        }
-                        let result = tokio::select! {
-                            biased;
-                            _ = terminal.changed() => continue,
-                            result = tx_silence(active, &mut tx_stream, &evt_tx) => result,
-                        };
-                        if let Err(e) = result {
-                            let _unused = evt_tx.send(SessionEvent::Error(format!("the transmission failed: {e}"))).await;
-                            lose_session(&mut session, &mut tx_stream, &audio, &evt_tx, &mut reconnect).await;
                         }
                     }
                     SessionCommand::StartTx => {
@@ -531,13 +500,13 @@ pub(crate) async fn run(
                 }
             }
             event = next_event_opt(session.as_mut()) => {
-                let Some(ev) = event else {
+                let (Some(ev), Some(active)) = (event, session.as_mut()) else {
                     // The socket failed, for example without a network.
                     lose_session(&mut session, &mut tx_stream, &audio, &evt_tx, &mut reconnect).await;
                     continue;
                 };
                 tracing::trace!(event = ?ev, "runtime event");
-                for decision in decide_runtime_event(ev, &mut rx_state) {
+                for decision in decide_runtime_event(ev, &mut active.received) {
                     match decision {
                         EventDecision::EmitSessionEvent(se) => {
                             let _unused = evt_tx.send(se).await;
@@ -568,12 +537,13 @@ pub(crate) async fn run(
                             last_heard_secs: age.as_secs_f32(),
                         })
                         .await;
-                    if rx_state.rx_frame_count > 0 {
+                    let received = &active.received;
+                    if received.rx_frame_count > 0 {
                         let _unused = evt_tx
                             .send(SessionEvent::RxStats {
-                                received: rx_state.rx_frame_count,
-                                lost: rx_state.frames_lost,
-                                late: rx_state.frames_late,
+                                received: received.rx_frame_count,
+                                lost: received.frames_lost,
+                                late: received.frames_late,
                             })
                             .await;
                     }
@@ -601,13 +571,6 @@ pub(crate) async fn run(
         }
     }
     retire_session(&mut session, &mut tx_stream, &audio, &evt_tx).await;
-}
-
-async fn next_directory_update(request: &mut Option<DirectoryFetch>) -> DirectoryUpdate {
-    match request {
-        Some(future) => future.await,
-        None => std::future::pending().await,
-    }
 }
 
 /// Links to the reflector of `cfg` and shows the progress. From then on the
@@ -647,6 +610,7 @@ async fn connect(
     Some(Ok(ActiveSession {
         runtime: link.session,
         cfg,
+        received: EventState::default(),
     }))
 }
 
@@ -670,8 +634,8 @@ async fn lose_session(
     }
 }
 
-/// Ends the transmission and the link, if there is one, and waits until the
-/// session is over.
+/// Ends the link, if there is one, with the transmissions in both directions,
+/// and waits until the session is over.
 async fn retire_session(
     session: &mut Option<ActiveSession>,
     tx_stream: &mut Option<TxStream>,
@@ -680,6 +644,7 @@ async fn retire_session(
 ) {
     audio.set_connected(None);
     if let Some(mut active) = session.take() {
+        audio.send(AudioCommand::RxEnd);
         let _sent = events
             .send(SessionEvent::Status(ConnStatus::Disconnecting))
             .await;
@@ -786,48 +751,6 @@ async fn start_tx(
     });
     active.runtime.send_header(header, sid).await?;
     Ok(sid)
-}
-
-/// Send 100 frames of silence in steps of 20 ms. After a failure, or if it is
-/// cancelled, `tx_stream` still has the stream, so that [`retire_session`] ends
-/// it.
-async fn tx_silence(
-    active: &mut ActiveSession,
-    tx_stream: &mut Option<TxStream>,
-    evt_tx: &SessionEvents,
-) -> Result<(), ShellError> {
-    let sid = start_tx(active, tx_stream).await?;
-    let total_frames = 100_u32;
-    let _unused = evt_tx
-        .send(SessionEvent::Log(format!(
-            "your transmission {sid} begins: {total_frames} frames of silence"
-        )))
-        .await;
-
-    for _ in 0..total_frames {
-        let Some(stream) = tx_stream.as_mut() else {
-            return Ok(());
-        };
-        let sequence = stream.seq;
-        let frame = VoiceFrame {
-            slow_data: slowdata::filler(sequence),
-            ..VoiceFrame::silence()
-        };
-        active.runtime.send_voice(sid, sequence, frame).await?;
-        stream.seq = sequence.next();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    if let Some(stream) = tx_stream.as_ref() {
-        active.runtime.send_eot(sid, stream.seq).await?;
-    }
-    *tx_stream = None;
-    let _unused = evt_tx
-        .send(SessionEvent::Log(format!(
-            "your transmission {sid} ended after {total_frames} frames"
-        )))
-        .await;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -950,52 +873,24 @@ mod tests {
         events
     }
 
-    /// Without the status every further transmission would fail silently.
     #[test]
-    fn disconnected_clears_session_and_emits_status() -> TestResult {
-        let mut state = EventState {
-            rx_frame_count: 5,
-            ..EventState::default()
-        };
+    fn a_lost_link_is_explained_and_given_up() {
         let decisions = decide_runtime_event(
             Event::Disconnected {
                 reason: DisconnectReason::KeepaliveInactivity,
             },
-            &mut state,
+            &mut EventState::default(),
         );
-        assert_eq!(
-            decisions.len(),
-            4,
-            "expected 4 decisions, got {decisions:?}"
-        );
-        let first = decisions.first().ok_or("no decisions emitted")?;
-        assert!(
-            matches!(first, EventDecision::AudioRxEnd),
-            "first, the rest of the audio is played: {first:?}",
-        );
-        let second = decisions.get(1).ok_or("missing second decision")?;
         assert!(
             matches!(
-                second,
-                EventDecision::EmitSessionEvent(SessionEvent::Error(reason))
-                    if reason == "the link ended: nothing came from the reflector for too long"
+                decisions.as_slice(),
+                [
+                    EventDecision::EmitSessionEvent(SessionEvent::Error(reason)),
+                    EventDecision::ClearSession
+                ] if reason == "the link ended: nothing came from the reflector for too long"
             ),
-            "then the operator sees why: {second:?}",
+            "the operator sees why, then the link goes: {decisions:?}"
         );
-        let third = decisions.get(2).ok_or("missing third decision")?;
-        assert!(
-            matches!(third, EventDecision::ClearSession),
-            "without the link, the next command fails: {third:?}",
-        );
-        let fourth = decisions.get(3).ok_or("missing fourth decision")?;
-        assert!(
-            matches!(
-                fourth,
-                EventDecision::EmitSessionEvent(SessionEvent::Status(ConnStatus::Disconnected))
-            ),
-            "the status changes last: {fourth:?}",
-        );
-        Ok(())
     }
 
     #[test]
@@ -1273,13 +1168,23 @@ mod tests {
 
 #[cfg(test)]
 mod lifecycle_tests {
-    use super::{ConnStatus, Reconnect, SessionEvent, SessionEvents, SessionHandle, connect};
-    use crate::audio::AudioHandle;
-    use dstar_gateway::tokio_shell::Connector;
-    use dstar_gateway_core::header::RelayRouting;
-    use dstar_gateway_core::types::{Module, ProtocolKind};
+    use super::{
+        ActiveSession, ConnStatus, EventState, Reconnect, SessionEvent, SessionEvents,
+        SessionHandle, connect, lose_session, next_event_opt,
+    };
+    use crate::audio::{AudioCommand, AudioHandle, AudioRequests};
+    use dstar_gateway::auth::AuthClient;
+    use dstar_gateway::tokio_shell::{AsyncSession, Connector};
+    use dstar_gateway_core::codec::{Packet, StreamEncoder, VoicePacket};
+    use dstar_gateway_core::header::{DstarHeader, RelayRouting};
+    use dstar_gateway_core::session::client::{DExtra, Event, Session};
+    use dstar_gateway_core::types::{FrameSequence, Module, ProtocolKind, StreamId, Suffix};
+    use dstar_gateway_core::voice::VoiceFrame;
+    use dstar_gateway_core::{Driver, NullSink};
     use std::time::Duration;
-    use tokio::net::UdpSocket;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, UdpSocket};
+    use tokio::task::JoinHandle;
     use tokio::time::Instant;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1302,6 +1207,21 @@ mod lifecycle_tests {
         )?)
     }
 
+    /// Starts the session. The rest are the ends of its channels that otherwise
+    /// belong to the window and to the audio thread.
+    fn start(login: AuthClient) -> (SessionHandle, SessionEvents, AudioRequests, JoinHandle<()>) {
+        let (handle, commands, terminal) = SessionHandle::channel();
+        let events = SessionEvents::default();
+        let (audio, _reports, requests) = AudioHandle::test_handle();
+        let session = super::run(commands, terminal, events.clone(), audio, login);
+        (handle, events, requests, tokio::spawn(session))
+    }
+
+    /// A login server that is not there, so that no test asks the real one.
+    fn no_login() -> AuthClient {
+        AuthClient::new().with_endpoint(([127, 0, 0, 1], 1).into())
+    }
+
     /// Answers the next request of a station.
     async fn answer(reflector: &UdpSocket, packet: &[u8]) -> std::io::Result<()> {
         let (_length, station) = reflector.recv_from(&mut [0; 64]).await?;
@@ -1315,7 +1235,7 @@ mod lifecycle_tests {
         let config = loopback_config(reflector.local_addr()?, false)?;
         let (_handle, _commands, mut terminal) = SessionHandle::channel();
         let events = SessionEvents::default();
-        let (audio, _status) = AudioHandle::test_handle();
+        let (audio, ..) = AudioHandle::test_handle();
         let connector = Connector::new();
         let (link, answered) = tokio::join!(
             connect(&connector, config, &mut terminal, &audio, &events),
@@ -1341,7 +1261,7 @@ mod lifecycle_tests {
         );
         let (ended, answered) = tokio::join!(
             active.runtime.disconnect(),
-            answer(&reflector, b"W1AW    A NAK\0"),
+            answer(&reflector, b"DISCONNECTED"),
         );
         answered?;
         ended?;
@@ -1354,7 +1274,7 @@ mod lifecycle_tests {
         let config = loopback_config(reflector.local_addr()?, false)?;
         let (_handle, _commands, mut terminal) = SessionHandle::channel();
         let events = SessionEvents::default();
-        let (audio, _status) = AudioHandle::test_handle();
+        let (audio, ..) = AudioHandle::test_handle();
         let connector = Connector::new();
         let (link, answered) = tokio::join!(
             connect(&connector, config, &mut terminal, &audio, &events),
@@ -1379,16 +1299,14 @@ mod lifecycle_tests {
     async fn disconnect_cancels_an_in_progress_handshake_without_audio_devices() -> TestResult {
         let server = UdpSocket::bind("127.0.0.1:0").await?;
         let config = loopback_config(server.local_addr()?, false)?;
-        let (handle, commands, terminal) = SessionHandle::channel();
-        let events = SessionEvents::default();
-        let (audio, _status) = AudioHandle::test_handle();
-        let mut task = tokio::spawn(super::run(commands, terminal, events.clone(), audio));
+        let (handle, events, _requests, mut task) = start(no_login());
         handle.try_send(super::SessionCommand::Connect(config))?;
         let mut bytes = [0; 64];
         let _packet =
             tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut bytes)).await??;
         handle.disconnect();
-        let disconnected = tokio::time::timeout(Duration::from_millis(200), async {
+        // The handshake would end by itself after 5 seconds.
+        let disconnected = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if matches!(
                     events.try_recv(),
@@ -1412,6 +1330,55 @@ mod lifecycle_tests {
             disconnected.is_ok(),
             "disconnect waited for connection completion"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_leaves_the_request_for_the_list_alone() -> TestResult {
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let login = AuthClient::new().with_endpoint(server.local_addr()?);
+        let limit = Duration::from_secs(5);
+        let request = || -> Result<_, dstar_gateway_core::types::TypeError> {
+            Ok(super::SessionCommand::RefreshDirectory("W1AW".parse()?))
+        };
+        for under_way in [false, true] {
+            let (handle, events, _requests, task) = start(login.clone());
+            handle.try_send(request()?)?;
+            let mut station = None;
+            if under_way {
+                station = Some(tokio::time::timeout(limit, server.accept()).await??.0);
+                handle.try_send(request()?)?;
+                until(|| {
+                    came(
+                        &events,
+                        |event| matches!(event, SessionEvent::Log(line) if line == "the list is loading already"),
+                    )
+                })
+                .await?;
+            }
+            handle.disconnect();
+            let mut station = match station {
+                Some(station) => station,
+                None => tokio::time::timeout(limit, server.accept()).await??.0,
+            };
+            let _length = station.read_exact(&mut [0; 56]).await?;
+            let list = [
+                b"\x22\xC0\x01\0\0\0\0\0".as_slice(),
+                b"192.0.2.30\0\0\0\0\0\0",
+                b"REF030  A\x80",
+            ];
+            station.write_all(&list.concat()).await?;
+            drop(station);
+            until(|| {
+                came(
+                    &events,
+                    |event| matches!(event, SessionEvent::DirectoryUpdate(Ok(list)) if list.len() == 1),
+                )
+            })
+            .await?;
+            handle.shutdown();
+            task.await?;
+        }
         Ok(())
     }
 
@@ -1460,7 +1427,7 @@ mod lifecycle_tests {
         let mut packet = [0; 64];
         loop {
             let (length, station) = reflector.try_recv_from(&mut packet).ok()?;
-            if packet.get(..length) == Some(b"W1AW    AB\0") {
+            if packet.get(..length) == Some(b"W1AW    AB\x0B") {
                 return Some(station);
             }
         }
@@ -1470,10 +1437,7 @@ mod lifecycle_tests {
     async fn a_lost_link_is_made_again_until_the_operator_chooses_another() -> TestResult {
         let lost = UdpSocket::bind("127.0.0.1:0").await?;
         let chosen = UdpSocket::bind("127.0.0.1:0").await?;
-        let (handle, commands, terminal) = SessionHandle::channel();
-        let events = SessionEvents::default();
-        let (audio, _status) = AudioHandle::test_handle();
-        let task = tokio::spawn(super::run(commands, terminal, events.clone(), audio));
+        let (handle, events, _requests, task) = start(no_login());
         let long = Duration::from_secs(120);
 
         let config = loopback_config(lost.local_addr()?, true)?;
@@ -1532,6 +1496,271 @@ mod lifecycle_tests {
 
         handle.shutdown();
         task.await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_attempts_to_make_a_lost_link_again() -> TestResult {
+        let long = Duration::from_secs(120);
+        for moment in ["during an attempt", "between two attempts"] {
+            let reflector = UdpSocket::bind("127.0.0.1:0").await?;
+            let (handle, events, _requests, task) = start(no_login());
+            let config = loopback_config(reflector.local_addr()?, true)?;
+            handle.try_send(super::SessionCommand::Connect(config))?;
+            let station = until(|| request(&reflector)).await?;
+            let _sent = reflector.send_to(b"W1AW    ABACK\0", station).await?;
+            until(|| came(&events, is_connected)).await?;
+
+            // The reflector falls silent and does not answer the next attempt.
+            let passed = pass(long, || request(&reflector).is_some()).await;
+            assert!(passed < long, "{moment}: no attempt was made");
+            if moment == "between two attempts" {
+                let passed = pass(long, || came(&events, is_first_failure).is_some()).await;
+                assert!(passed < long, "{moment}: the first one goes on");
+            }
+            while events.try_recv().is_ok() {}
+            handle.disconnect();
+            until(|| {
+                came(&events, |event| {
+                    matches!(event, SessionEvent::Status(ConnStatus::Disconnected))
+                })
+            })
+            .await?;
+            while request(&reflector).is_some() {}
+            let passed = pass(long, || request(&reflector).is_some()).await;
+            assert_eq!(passed, long, "{moment}: another attempt follows the stop");
+
+            handle.shutdown();
+            task.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_drops_a_link_that_was_asked_for_and_waits() -> TestResult {
+        let long = Duration::from_secs(120);
+        let first = UdpSocket::bind("127.0.0.1:0").await?;
+        let second = UdpSocket::bind("127.0.0.1:0").await?;
+        let (handle, events, _requests, task) = start(no_login());
+        for reflector in [&first, &second] {
+            let config = loopback_config(reflector.local_addr()?, false)?;
+            handle.try_send(super::SessionCommand::Connect(config))?;
+        }
+        let _station = until(|| request(&first)).await?;
+        handle.disconnect();
+        until(|| {
+            came(&events, |event| {
+                matches!(event, SessionEvent::Status(ConnStatus::Disconnected))
+            })
+        })
+        .await?;
+        let passed = pass(long, || request(&second).is_some()).await;
+        assert_eq!(passed, long, "the second link is made after the stop");
+
+        handle.shutdown();
+        task.await?;
+        Ok(())
+    }
+
+    /// What the next packet of the station is, without the keepalives.
+    fn next_packet(reflector: &UdpSocket) -> Option<&'static str> {
+        let mut packet = [0; 64];
+        loop {
+            let (length, _station) = reflector.try_recv_from(&mut packet).ok()?;
+            let packet = packet.get(..length)?;
+            return match Packet::decode(ProtocolKind::DExtra, packet, &mut NullSink).ok()? {
+                Packet::Poll(_) => continue,
+                Packet::Unlink { .. } => Some("unlink"),
+                Packet::Voice(VoicePacket::Header { .. }) => Some("header"),
+                Packet::Voice(VoicePacket::Frame { .. }) => Some("frame"),
+                Packet::Voice(VoicePacket::End { .. }) => Some("end"),
+                _ => Some("another packet"),
+            };
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_own_transmission_and_then_the_link() -> TestResult {
+        let reflector = UdpSocket::bind("127.0.0.1:0").await?;
+        let (handle, events, _requests, task) = start(no_login());
+        let config = loopback_config(reflector.local_addr()?, false)?;
+        handle.try_send(super::SessionCommand::Connect(config))?;
+        let station = until(|| request(&reflector)).await?;
+        let _sent = reflector.send_to(b"W1AW    ABACK\0", station).await?;
+        until(|| came(&events, is_connected)).await?;
+
+        handle.try_send(super::SessionCommand::StartTx)?;
+        handle.try_send(super::SessionCommand::TxFrame(VoiceFrame::silence()))?;
+        let mut packets = Vec::new();
+        until(|| {
+            packets.extend(next_packet(&reflector));
+            packets.contains(&"frame").then_some(())
+        })
+        .await?;
+        handle.disconnect();
+        until(|| {
+            packets.extend(next_packet(&reflector));
+            packets.contains(&"unlink").then_some(())
+        })
+        .await?;
+        packets.dedup();
+        assert_eq!(packets, ["header", "frame", "end", "unlink"], "the order");
+
+        handle.shutdown();
+        task.await?;
+        Ok(())
+    }
+
+    /// The start of a transmission, with its first three frames.
+    fn transmission() -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+        let stream = StreamEncoder {
+            protocol: ProtocolKind::DExtra,
+            stream_id: StreamId::new(0x1234).ok_or("0 is no stream")?,
+            header: DstarHeader {
+                flags: dstar_gateway_core::HeaderFlags::NONE,
+                rpt2: "POLARISG".parse()?,
+                rpt1: "POLARISB".parse()?,
+                ur_call: "CQCQCQ".parse()?,
+                my_call: "N0CALL".parse()?,
+                my_suffix: Suffix::EMPTY,
+            },
+        };
+        let mut packets = stream.encode_start();
+        let mut sequence = FrameSequence::ZERO;
+        for _ in 0..3 {
+            packets.push(stream.encode_frame(sequence, &VoiceFrame::silence()));
+            sequence = sequence.next();
+        }
+        Ok(packets)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_link_ends_the_transmission_that_is_received() -> TestResult {
+        let long = Duration::from_secs(120);
+        let reflector = UdpSocket::bind("127.0.0.1:0").await?;
+        let (handle, events, requests, task) = start(no_login());
+        let config = loopback_config(reflector.local_addr()?, false)?;
+
+        handle.try_send(super::SessionCommand::Connect(config.clone()))?;
+        let station = until(|| request(&reflector)).await?;
+        let _sent = reflector.send_to(b"W1AW    ABACK\0", station).await?;
+        until(|| came(&events, is_connected)).await?;
+        for packet in transmission()? {
+            let _sent = reflector.send_to(&packet, station).await?;
+        }
+        let requests = std::sync::Mutex::new(requests);
+        let mut played = Vec::new();
+        until(|| {
+            played.extend(requests.lock().ok()?.commands());
+            (played.len() >= 4).then_some(())
+        })
+        .await?;
+        let requests = requests.into_inner()?;
+        assert!(
+            matches!(
+                played.as_slice(),
+                [
+                    AudioCommand::RxStart,
+                    AudioCommand::RxFrame(_),
+                    AudioCommand::RxFrame(_),
+                    AudioCommand::RxFrame(_)
+                ]
+            ),
+            "the transmission is played: {played:?}"
+        );
+
+        handle.disconnect();
+        let passed = pass(long, || {
+            came(&events, |event| {
+                matches!(event, SessionEvent::Status(ConnStatus::Disconnected))
+            })
+            .is_some()
+        })
+        .await;
+        assert!(passed < long, "the link does not end");
+        let ended = requests.commands();
+        assert!(
+            matches!(ended.as_slice(), [AudioCommand::RxEnd]),
+            "the audio thread learns of the end: {ended:?}"
+        );
+
+        handle.try_send(super::SessionCommand::Connect(config))?;
+        let station = until(|| request(&reflector)).await?;
+        let _sent = reflector.send_to(b"W1AW    ABACK\0", station).await?;
+        until(|| came(&events, is_connected)).await?;
+        let mut reports = Vec::new();
+        let _passed = pass(Duration::from_secs(3), || {
+            reports.extend(std::iter::from_fn(|| events.try_recv().ok()));
+            false
+        })
+        .await;
+        assert!(
+            reports
+                .iter()
+                .any(|report| matches!(report, SessionEvent::LinkHealth { .. })),
+            "the link is up: {reports:?}"
+        );
+        assert!(
+            !reports
+                .iter()
+                .any(|report| matches!(report, SessionEvent::RxStats { .. })),
+            "counters of the link before: {reports:?}"
+        );
+
+        handle.shutdown();
+        task.await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_socket_ends_the_transmission_that_is_received() -> TestResult {
+        let peer = "[::1]:30001".parse()?;
+        let now = Instant::now().into_std();
+        let mut linking = Session::<DExtra, _>::builder()
+            .callsign("W1AW".parse()?)
+            .local_module(Module::A)
+            .reflector_module(Module::B)
+            .peer(peer)
+            .build()
+            .connect(now)?;
+        let _request = linking.poll_transmit().ok_or("no request to link")?;
+        linking.handle_input(now, peer, b"W1AW    ABACK\0")?;
+        // It cannot send to an IPv6 address, so the first keepalive fails.
+        let socket = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        let mut session = Some(ActiveSession {
+            runtime: AsyncSession::spawn(linking.promote()?, socket),
+            cfg: loopback_config(peer, true)?,
+            received: EventState::default(),
+        });
+        while let Some(event) = next_event_opt(session.as_mut()).await {
+            assert!(
+                matches!(event, Event::Connected { .. }),
+                "nothing says that the link ended: {event:?}"
+            );
+        }
+
+        let events = SessionEvents::default();
+        let (audio, _reports, requests) = AudioHandle::test_handle();
+        let mut reconnect = Reconnect::to(&loopback_config(peer, true)?);
+        lose_session(&mut session, &mut None, &audio, &events, &mut reconnect).await;
+        assert!(session.is_none(), "the link is given up");
+        let commands = requests.commands();
+        assert!(
+            matches!(commands.as_slice(), [AudioCommand::RxEnd]),
+            "the audio thread learns of the end: {commands:?}"
+        );
+        let shown = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            matches!(
+                shown.as_slice(),
+                [
+                    SessionEvent::Error(reason),
+                    SessionEvent::Status(ConnStatus::Disconnected),
+                    SessionEvent::Log(next)
+                ] if reason.starts_with("the link ended: ") && next == "reconnecting in 0s"
+            ),
+            "the operator sees the reason and the next attempt: {shown:?}"
+        );
         Ok(())
     }
 

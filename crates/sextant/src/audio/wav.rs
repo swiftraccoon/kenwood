@@ -15,7 +15,7 @@ use std::time::Duration;
 use mbelib_rs::sample_to_f32;
 use rubato::Resampler as _;
 
-use super::Resampler;
+use super::{Progress, Resampler};
 
 /// The largest file: 64 MiB.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -23,24 +23,6 @@ const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DURATION_SECONDS: u64 = 300;
 /// Samples of a channel that are read and resampled at once.
 const INPUT_CHUNK: usize = 1024;
-
-/// How far a file is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileProgress {
-    remaining: Duration,
-    total: Duration,
-}
-
-impl FileProgress {
-    /// Time to its end.
-    pub(crate) const fn remaining(self) -> Duration {
-        self.remaining
-    }
-    /// Its length.
-    pub(crate) const fn total(self) -> Duration {
-        self.total
-    }
-}
 
 fn sample_duration(samples: u64, rate: NonZeroU32) -> Duration {
     let rate = u64::from(rate.get());
@@ -183,8 +165,8 @@ impl<R: Read> WavStream<R> {
     }
 
     /// How far the output is.
-    pub(super) fn progress(&self) -> FileProgress {
-        FileProgress {
+    pub(super) fn progress(&self) -> Progress {
+        Progress {
             remaining: sample_duration(self.output_remaining, self.output_rate),
             total: sample_duration(self.output_total, self.output_rate),
         }
@@ -311,13 +293,13 @@ mod tests {
         let bytes = pcm(&[1; 8000], 1, 8000)?;
         let mut stream = WavStream::from_reader(hound::WavReader::new(Cursor::new(bytes))?, 8000)?;
         assert_eq!(
-            stream.progress().remaining(),
+            stream.progress().remaining,
             std::time::Duration::from_secs(1),
             "at the beginning"
         );
         assert_eq!(stream.next_samples(160)?.len(), 160, "the first frame");
         assert_eq!(
-            stream.progress().remaining(),
+            stream.progress().remaining,
             std::time::Duration::from_millis(980),
             "after one frame"
         );

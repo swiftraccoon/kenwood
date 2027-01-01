@@ -59,7 +59,7 @@ fn link_dot(ui: &mut egui::Ui, color: egui::Color32) {
 }
 
 /// Draws the header: the reflector and the state of the link on the left, and
-/// the pages, the callsign and the settings on the right.
+/// the end of the link, the pages, the callsign and the settings on the right.
 pub(crate) fn header(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let connected = matches!(app.status, ConnStatus::Connected { .. });
@@ -125,11 +125,23 @@ pub(crate) fn header(app: &mut App, ui: &mut egui::Ui) {
             mycall_indicator(app, ui);
             page_toggle(app, ui, Page::Debug, "DEBUG");
             page_toggle(app, ui, Page::Operator, "OPERATOR");
-            if connected && ui.button("Unlink").clicked() {
+            if let Some(word) = end_link_word(&app.status)
+                && ui.button(word).clicked()
+            {
                 app.try_disconnect();
             }
         });
     });
+}
+
+/// What the button says that ends the link, or the attempts to make one. `None`
+/// if there is nothing to end.
+const fn end_link_word(status: &ConnStatus) -> Option<&'static str> {
+    match status {
+        ConnStatus::Connecting { .. } => Some("Cancel"),
+        ConnStatus::Connected { .. } => Some("Unlink"),
+        ConnStatus::Disconnected | ConnStatus::Disconnecting => None,
+    }
 }
 
 /// The own callsign, which a click opens in the settings. It is always there,

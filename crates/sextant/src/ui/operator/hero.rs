@@ -5,51 +5,29 @@
 
 use std::fmt::Write as _;
 
+use dstar_gateway_core::hosts::HostEndpoint;
 use eframe::egui;
 
-use crate::app::App;
+use crate::app::{App, TxControl};
 use crate::session::ConnStatus;
 use crate::theme;
 use crate::ui::Overlay;
 use crate::ui::format::elapsed_mmss;
 
-/// What the large display shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeroState {
-    /// There is no link.
-    NotLinked,
-    /// There is a link, and nobody is heard.
-    Listening,
-    /// Somebody is heard.
-    Receiving,
-    /// Audio of the microphone or of a file is sent.
-    Transmitting,
-}
-
-/// What to show. The own transmission goes before a received one.
-const fn derive_state(connected: bool, active_tx: bool, rx_active: bool) -> HeroState {
-    if !connected {
-        HeroState::NotLinked
-    } else if active_tx {
-        HeroState::Transmitting
-    } else if rx_active {
-        HeroState::Receiving
-    } else {
-        HeroState::Listening
-    }
-}
-
-/// Draws the display.
+/// Draws the display. The state of the link goes first, then the own
+/// transmission, then a received one.
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
-    let connected = matches!(app.status, ConnStatus::Connected { .. });
-    let state = derive_state(connected, app.active_tx, app.rx_active_since.is_some());
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() * 0.18);
-        match state {
-            HeroState::NotLinked => not_linked(app, ui),
-            HeroState::Listening => listening(app, ui),
-            HeroState::Receiving => receiving(app, ui),
-            HeroState::Transmitting => transmitting(app, ui),
+        match &app.status {
+            ConnStatus::Disconnected => not_linked(app, ui),
+            ConnStatus::Connecting { peer } => linking(peer, ui),
+            ConnStatus::Disconnecting => {
+                ui.label(theme::section_label("unlinking"));
+            }
+            ConnStatus::Connected { .. } if app.active_tx => transmitting(app, ui),
+            ConnStatus::Connected { .. } if app.rx_active_since.is_some() => receiving(app, ui),
+            ConnStatus::Connected { .. } => listening(app, ui),
         }
     });
 }
@@ -64,10 +42,21 @@ fn big_callsign(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
 }
 
 /// Without a link: a button for the reflectors, and one for each of the first
-/// four favorites.
+/// four favorites. Before that, the own callsign has to be entered.
 fn not_linked(app: &mut App, ui: &mut egui::Ui) {
     ui.label(theme::section_label("not linked"));
     ui.add_space(8.0);
+    if app.callsign.trim().is_empty() {
+        ui.label(
+            egui::RichText::new("Enter your amateur radio callsign to begin")
+                .color(theme::TEXT_SECONDARY),
+        );
+        ui.add_space(8.0);
+        if ui.button("Enter callsign").clicked() {
+            app.overlay = Overlay::Settings;
+        }
+        return;
+    }
     ui.label(egui::RichText::new("Choose a reflector to begin").color(theme::TEXT_SECONDARY));
     ui.add_space(8.0);
     if ui.button("⌕ Open directory").clicked() {
@@ -88,6 +77,18 @@ fn not_linked(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     }
+}
+
+/// During the attempts to link: the address, and what ends them.
+fn linking(peer: &HostEndpoint, ui: &mut egui::Ui) {
+    ui.label(theme::section_label("linking"));
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(format!("Trying to reach {peer}")).color(theme::TEXT_SECONDARY));
+    ui.label(
+        egui::RichText::new("click Cancel to end")
+            .text_style(egui::TextStyle::Small)
+            .color(theme::TEXT_SECONDARY),
+    );
 }
 
 /// While nobody is heard: a line that slowly gets brighter and darker, and the
@@ -220,7 +221,7 @@ fn position_line(app: &App, ui: &mut egui::Ui) {
     );
 }
 
-/// While audio is sent: the own callsign and the time.
+/// While audio is sent: the own callsign, the time, and what ends it.
 fn transmitting(app: &App, ui: &mut egui::Ui) {
     ui.label(
         egui::RichText::new("● TX ACTIVE")
@@ -228,37 +229,18 @@ fn transmitting(app: &App, ui: &mut egui::Ui) {
             .color(theme::TX),
     );
     big_callsign(ui, app.callsign.trim(), theme::TEXT_PRIMARY);
+    let end = match app.tx_control {
+        TxControl::Button => "click TX ACTIVE to end",
+        TxControl::SpaceBar => "release SPACE to end",
+    };
     if let Some(since) = app.tx_active_since {
         ui.label(
             egui::RichText::new(format!(
-                "{} · release SPACE or click to end",
+                "{} · {end}",
                 elapsed_mmss(since.elapsed().as_secs())
             ))
             .text_style(egui::TextStyle::Small)
             .color(theme::TEXT_SECONDARY),
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{HeroState, derive_state};
-
-    #[test]
-    fn the_link_goes_first_and_the_own_transmission_second() {
-        for (connected, sending, receiving, shown) in [
-            (false, false, false, HeroState::NotLinked),
-            (false, true, true, HeroState::NotLinked),
-            (true, false, false, HeroState::Listening),
-            (true, false, true, HeroState::Receiving),
-            (true, true, false, HeroState::Transmitting),
-            (true, true, true, HeroState::Transmitting),
-        ] {
-            assert_eq!(
-                derive_state(connected, sending, receiving),
-                shown,
-                "linked: {connected}, sending: {sending}, receiving: {receiving}"
-            );
-        }
     }
 }

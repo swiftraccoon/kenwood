@@ -30,6 +30,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
                 ui.label("Callsign");
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut app.callsign)
+                        .hint_text("your callsign")
                         .font(egui::TextStyle::Monospace)
                         .desired_width(120.0),
                 );

@@ -12,10 +12,15 @@ there is no library to document.
 - Requests to stop a transmission, a recording, a playback, the link or the
   program go through the counters of `audio::AudioControl` and
   `session::SessionHandle`. Never send them through a queue, which can be full.
-- `main` waits for the audio thread and for the session after the window has
-  closed and before the runtime ends. Closing a device or syncing a file can
-  take any time, so wait for them nowhere else.
-- The process tests use only arguments that end before the window opens.
+- `Program::on_exit` waits for the audio thread, the session and the files, each
+  with a limit. After Cmd+Q on macOS `run_native` does not return, so nothing
+  that has to happen at the end may stand behind it. A signal closes the window
+  and gets there, too.
+- Closing a device or syncing a file can take any time, so wait for them nowhere
+  else.
+- The process tests use only arguments that end before the window opens. The
+  tests of `program.rs` run what is beside the window, with made-up devices and
+  a reflector of their own, and end it in every way.
 
 ## Audio
 
@@ -24,8 +29,16 @@ there is no library to document.
 - A WAV file to play or to send has 16-bit integers, 1 to 8 channels, 8 to 192
   kHz, at most 64 MiB and five minutes. A sample that cannot be read is an
   error, never silence.
-- A file goes out in steps of 20 ms. After a delay the lost time is not made up.
+- Frames are sent, and files are played, in steps of 20 ms. The audio thread is
+  a little late at every step, so `FramePacer` counts from the time when a frame
+  was due, not from the time when it went out. A delay of 20 ms or more is not
+  made up. Test with turns of 6 ms, as the thread has them.
 - Samples and messages that find a buffer full are counted and reported.
+- All that is transmitted comes from the audio thread, one `TxSource` at a time.
+  A loop of the session would hold up its other commands.
+- A microphone or a speaker that is missing never keeps the other one from
+  working. Test that with `audio::computer`, a computer with made-up devices; no
+  test opens a real one.
 
 ## Window
 
@@ -37,6 +50,14 @@ there is no library to document.
   something was sent on the air.
 - At most one `Overlay` is open. Keep it an enum: Clippy counts every `bool` in
   `App` (`struct_excessive_bools`).
+- `app::window_tests` draws the whole window in memory and clicks its buttons by
+  their words. Test there what a button does and when it is shown. `App` gets
+  the directory of its files from `main`, so that no test reaches the real one.
+- Whatever begins a transmission also ends it (`TxControl`); only the end of the
+  link and `Stop transmission` end every one. A new way to begin one needs its
+  place there.
+- Read keys only in `App::show`. While the window is hidden, only
+  `App::take_reports` runs, and egui then repeats the keys of the last frame.
 - The times of heard stations are in UTC and no `Instant`, since the file is
   read after a restart. The event log uses the clock that the user chose
   (`TimeMode`), local time at first.
@@ -61,8 +82,13 @@ there is no library to document.
   without the present value is not used: the program starts with its defaults,
   says so and renames the file. Never read settings without this check. Change
   the value when one of the sources is no longer trusted.
-- At most one request to the login server is under way. A request to stop the
-  link drops it, too.
+- At most one request for the list of the login server is under way
+  (`session::directory`), and only the end of the program drops it. The window
+  says that the list is loading until the answer or a failure comes.
+- No test asks the real login server: `session::run` gets its `AuthClient` from
+  the caller.
+- Send nothing before the user has entered a callsign, and never put a made-up
+  one into the settings: the login server and the reflectors get to know it.
 
 ## License
 

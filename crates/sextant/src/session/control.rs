@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, watch};
 
-use super::{SessionCommand, SessionEvent};
+use super::{ConnStatus, SessionCommand, SessionEvent};
 
 /// The window's side: a queue of commands, and requests to stop that need no
 /// place in it.
@@ -58,8 +58,8 @@ impl SessionHandle {
         self.commands.clone()
     }
 
-    /// Ends the link or the attempts to link. Commands that wait and a request
-    /// for the directory are dropped.
+    /// Ends the link or the attempts to link, and drops the commands that wait.
+    /// Only a request for the list of the login server goes on.
     pub(crate) fn disconnect(&self) {
         self.control
             .send_modify(|state| state.generation = state.generation.wrapping_add(1));
@@ -74,13 +74,32 @@ impl SessionHandle {
     }
 }
 
+/// Whether the window needs no `waiting` event any more after this one.
+///
+/// The end of a link takes away what the window shows of it, so the window has
+/// to see it even if the next attempt to link follows at once.
+const fn replaces(event: &SessionEvent, waiting: &SessionEvent) -> bool {
+    use SessionEvent::{LinkHealth, RxStats, Status};
+
+    match (event, waiting) {
+        (Status(status), Status(ConnStatus::Disconnected)) => {
+            matches!(status, ConnStatus::Disconnected)
+        }
+        (Status(_), Status(_))
+        | (RxStats { .. }, RxStats { .. })
+        | (LinkHealth { .. }, LinkHealth { .. }) => true,
+        _ => false,
+    }
+}
+
 /// How many events wait for the window. Received audio does not come this way.
 const EVENT_CAPACITY: usize = 1024;
 
 /// The events that wait for the window. Both sides have a copy of this handle.
 ///
-/// A new status, new counters and a new link age replace the ones before. If
-/// too many other events wait, the oldest are dropped and counted.
+/// A new status, new counters and a new link age replace the ones before,
+/// except that the end of a link stays before a newer status. If too many other
+/// events wait, the oldest are dropped and counted.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionEvents(Arc<Mutex<EventState>>);
 
@@ -94,7 +113,7 @@ struct EventState {
 impl SessionEvents {
     /// Adds an event. The returned future is ready: nothing waits for the
     /// window.
-    pub(super) fn send(
+    pub(crate) fn send(
         &self,
         event: SessionEvent,
     ) -> std::future::Ready<Result<(), std::convert::Infallible>> {
@@ -102,18 +121,7 @@ impl SessionEvents {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let replace = matches!(
-            event,
-            SessionEvent::Status(_)
-                | SessionEvent::RxStats { .. }
-                | SessionEvent::LinkHealth { .. }
-        );
-        if replace {
-            let kind = std::mem::discriminant(&event);
-            state
-                .events
-                .retain(|previous| std::mem::discriminant(previous) != kind);
-        }
+        state.events.retain(|waiting| !replaces(&event, waiting));
         if state.events.len() == EVENT_CAPACITY {
             let disposable = state
                 .events
@@ -170,6 +178,42 @@ mod tests {
         assert_eq!(terminal.borrow().generation, 1, "end of the link");
         handle.shutdown();
         assert!(terminal.borrow().shutdown, "end of the session");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_newest_state_waits_and_so_does_the_end_of_a_link() -> TestResult {
+        let connecting = ConnStatus::Connecting {
+            peer: "127.0.0.1:30001".parse()?,
+        };
+        let connected = ConnStatus::Connected {
+            reflector: "POLARIS".to_owned(),
+            module: 'C',
+        };
+        let ended = ConnStatus::Disconnected;
+        for (sent, expected) in [
+            (
+                vec![&connected, &ConnStatus::Disconnecting],
+                vec![&ConnStatus::Disconnecting],
+            ),
+            (vec![&connected, &ended], vec![&ended]),
+            (vec![&ended, &connecting], vec![&ended, &connecting]),
+            (
+                vec![&ended, &connecting, &connected],
+                vec![&ended, &connected],
+            ),
+            (vec![&ended, &connecting, &ended], vec![&ended]),
+        ] {
+            let events = SessionEvents::default();
+            for status in &sent {
+                events.send(SessionEvent::Status((*status).clone())).await?;
+            }
+            let mut waiting = Vec::new();
+            while let Ok(SessionEvent::Status(status)) = events.try_recv() {
+                waiting.push(status);
+            }
+            assert_eq!(waiting.iter().collect::<Vec<_>>(), expected, "{sent:?}");
+        }
         Ok(())
     }
 
