@@ -18,12 +18,17 @@
 //! | Windows | `%LOCALAPPDATA%\PROGRAM\logs` |
 //! | Others | `$XDG_STATE_HOME/PROGRAM`, or `~/.local/state/PROGRAM` |
 //!
+//! A log can hold callsigns, positions and messages. On Unix only the user can
+//! read it: a new file has the mode 0600, and a new directory 0700. A directory
+//! that exists keeps its mode. On Windows both get the permissions of the
+//! directory that holds them.
+//!
 //! A thread of its own writes the file, so a slow disk does not delay the
 //! program. It drops events when more than 128,000 wait. The file is therefore
 //! a help for finding errors, not a complete record.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -314,8 +319,14 @@ fn create(program: &str) -> Result<(File, PathBuf), LogFileError> {
         |name| std::env::var_os(name),
     )
     .ok_or(LogFileError::NoDirectory)?;
-    fs::create_dir_all(&directory).map_err(|source| LogFileError::Directory {
-        path: directory.clone(),
+    create_in(&directory, program)
+}
+
+/// Create this directory, unless it exists, and the file of a session that
+/// starts now.
+fn create_in(directory: &Path, program: &str) -> Result<(File, PathBuf), LogFileError> {
+    create_directory(directory).map_err(|source| LogFileError::Directory {
+        path: directory.to_owned(),
         source,
     })?;
     let start = OffsetDateTime::now_utc()
@@ -350,18 +361,33 @@ fn directory(
     }
 }
 
+/// Create a directory and those above it, as far as they do not exist yet. On
+/// Unix only the user can use the new ones.
+fn create_directory(path: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    let _builder = builder.recursive(true);
+    #[cfg(unix)]
+    let _builder = std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 /// Create a file under this name, or under the name and the first free number.
+/// On Unix only the user can use it.
 ///
 /// Two sessions can start within one second. The system creates a file for one
 /// of them only, so neither shortens the file of the other.
 fn create_new(name: &Path) -> io::Result<(File, PathBuf)> {
+    let mut options = OpenOptions::new();
+    let _options = options.write(true).create_new(true);
+    #[cfg(unix)]
+    let _options = std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let numbered = (1..=MAXIMUM_SUFFIX).map(|number| {
         let mut name = name.as_os_str().to_owned();
         name.push(format!(".{number}"));
         PathBuf::from(name)
     });
     for path in std::iter::once(name.to_owned()).chain(numbered) {
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match options.open(&path) {
             Ok(file) => return Ok((file, path)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -375,6 +401,7 @@ fn create_new(name: &Path) -> io::Result<(File, PathBuf)> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::Write as _;
 
     use super::*;
@@ -420,6 +447,38 @@ mod tests {
             !name.exists(),
             "failed creation must not leave a log behind"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_can_read_a_log() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = |path: &Path| -> io::Result<String> {
+            let mode = fs::metadata(path)?.permissions().mode();
+            Ok(format!("{:o}", mode & 0o777))
+        };
+        let home = tempfile::tempdir()?;
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o755))?;
+        let above = home.path().join("state");
+        let directory = above.join("listen");
+        let (_file, path) = create_in(&directory, "listen")?;
+        let (_second, numbered) = create_new(&path)?;
+        for (path, expected) in [
+            (path.as_path(), "600"),
+            (&numbered, "600"),
+            (&directory, "700"),
+            (&above, "700"),
+            // It was there before.
+            (home.path(), "755"),
+        ] {
+            assert_eq!(mode(path)?, expected, "{}", path.display());
+        }
+
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o750))?;
+        let (_file, _path) = create_in(&directory, "listen")?;
+        assert_eq!(mode(&directory)?, "750", "what the user has set stays");
         Ok(())
     }
 

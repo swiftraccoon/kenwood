@@ -1,7 +1,10 @@
 #![doc = include_str!("../README.md")]
 
-#[cfg(all(test, not(any(feature = "env-file", feature = "logging"))))]
-use tempfile as _;
+#[cfg(all(
+    test,
+    not(any(feature = "prompt", feature = "runtime", feature = "signals"))
+))]
+use tokio as _;
 
 pub mod accessibility;
 #[cfg(feature = "clap")]
@@ -11,6 +14,12 @@ mod exit;
 mod layout;
 #[cfg(feature = "logging")]
 pub mod logging;
+#[cfg(feature = "prompt")]
+pub mod prompt;
+#[cfg(feature = "runtime")]
+pub mod runtime;
+#[cfg(feature = "signals")]
+pub mod signals;
 pub mod testing;
 mod timestamp;
 #[cfg(feature = "env-file")]

@@ -1,9 +1,19 @@
 //! Support for the tests of a program.
 
+use std::fs::File;
 use std::io;
-use std::process::{Output, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::Exit;
+#[cfg(unix)]
+use crate::Signal;
+
+/// How long [`wait_for`] tries, and the pause between two attempts.
+const PATIENCE: Duration = Duration::from_secs(20);
+const PAUSE: Duration = Duration::from_millis(10);
 
 /// Message of the error that ended a program.
 ///
@@ -83,10 +93,177 @@ pub fn closed_pipe() -> io::Result<Stdio> {
     Ok(writer.into())
 }
 
+/// A program that runs while the test goes on. Dropping it kills the program.
+///
+/// ```no_run
+/// use std::process::Command;
+/// use cli_console::Signal;
+/// use cli_console::testing::Program;
+/// let mut listen = Program::start(&mut Command::new("listen"), "listen.log")?;
+/// let line = listen.wait_for_line("listens at ")?;
+/// # #[cfg(unix)]
+/// listen.send(Signal::Terminate)?;
+/// assert_eq!(listen.wait_for_end()?.code(), Some(0), "{line}");
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct Program {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Program {
+    /// Start a program and write what it prints on stderr to the file `log`.
+    ///
+    /// An existing file is replaced. The program gets no input, and what it
+    /// prints on stdout is thrown away.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system if it cannot create the file or start
+    /// the program.
+    pub fn start(command: &mut Command, log: impl Into<PathBuf>) -> io::Result<Self> {
+        let log = log.into();
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(File::create(&log)?)
+            .spawn()?;
+        Ok(Self { child, log })
+    }
+
+    /// What the program has printed on stderr until now.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system if it cannot read the file, or if the
+    /// text is no UTF-8.
+    pub fn log(&self) -> io::Result<String> {
+        std::fs::read_to_string(&self.log)
+    }
+
+    /// Wait until a line with `text` is in the log, and return the first one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::log`] and [`wait_for`].
+    pub fn wait_for_line(&self, text: &str) -> io::Result<String> {
+        wait_for(text, || Ok(complete_line(&self.log()?, text)))
+    }
+
+    /// Send a signal to the program.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error with the exit status if the program has ended, or the
+    /// error of the system.
+    #[cfg(unix)]
+    pub fn send(&mut self, signal: Signal) -> io::Result<()> {
+        if let Some(status) = self.child.try_wait()? {
+            // Another process can have its number by now.
+            return Err(io::Error::other(format!("the program ended: {status}")));
+        }
+        send(signal, self.child.id())
+    }
+
+    /// Wait until the program ends by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the system and of [`wait_for`].
+    pub fn wait_for_end(&mut self) -> io::Result<ExitStatus> {
+        wait_for("the end of the program", || self.child.try_wait())
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        // Neither does anything after the end.
+        let _killed = self.child.kill();
+        let _ended = self.child.wait();
+    }
+}
+
+/// The first line of `log` with `text`. The last line can be incomplete, and
+/// does not count then.
+fn complete_line(log: &str, text: &str) -> Option<String> {
+    log.split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
+        .find(|line| line.contains(text))
+        .map(str::to_owned)
+}
+
+/// Try until there is a result, for at most 20 seconds.
+///
+/// A test waits in this way for what another process does. `what` names it in
+/// the error.
+///
+/// # Errors
+///
+/// Returns the first error of `attempt`, or [`io::ErrorKind::TimedOut`] if
+/// there is no result in time.
+pub fn wait_for<T>(what: &str, attempt: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
+    wait_within(PATIENCE, what, attempt)
+}
+
+/// [`wait_for`] with another limit.
+fn wait_within<T>(
+    limit: Duration,
+    what: &str,
+    mut attempt: impl FnMut() -> io::Result<Option<T>>,
+) -> io::Result<T> {
+    let start = Instant::now();
+    loop {
+        if let Some(result) = attempt()? {
+            return Ok(result);
+        }
+        if start.elapsed() >= limit {
+            let error = format!("waited in vain for {what}");
+            return Err(io::Error::new(io::ErrorKind::TimedOut, error));
+        }
+        thread::sleep(PAUSE);
+    }
+}
+
+/// Send a signal to the process of the test itself.
+///
+/// This is for a program that no test can start, for example because it opens a
+/// window. Its test runs the parts that end the program. It has to take the
+/// signals first, with `signals::EndSignals`: otherwise they end the test.
+///
+/// # Errors
+///
+/// Returns the error of the system.
+#[cfg(unix)]
+pub fn raise(signal: Signal) -> io::Result<()> {
+    send(signal, std::process::id())
+}
+
+/// Send a signal to the process with the number `process`.
+#[cfg(unix)]
+fn send(signal: Signal, process: u32) -> io::Result<()> {
+    let name = match signal {
+        Signal::Hangup => "HUP",
+        Signal::Interrupt => "INT",
+        Signal::Terminate => "TERM",
+    };
+    // The standard library can only kill a process.
+    let status = Command::new("sh")
+        .args(["-c", r#"kill -s "$0" "$1""#, name, &process.to_string()])
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        let error = format!("cannot send {name} to process {process}: {status}");
+        Err(io::Error::other(error))
+    }
+}
+
 /// Command lines of `program` that a Markdown text shows, split into words.
 ///
 /// These are the lines in fenced code blocks that start with the name of the
-/// program or with `cargo run -p PROGRAM --`. Each result begins with the name.
+/// program or with `cargo run -p PROGRAM --`. Each result begins with the name
+/// of the program.
 ///
 /// As in a shell, a line that ends with a backslash goes on in the next one,
 /// white space separates words, single or double quotes keep it in a word, and
@@ -206,8 +383,6 @@ pub fn parse_commands<C: clap::Parser>(markdown: &str) -> Result<Vec<C>, String>
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use super::*;
 
     #[test]
@@ -330,6 +505,89 @@ mod tests {
             let result = final_error(&other, Exit::Failure);
             assert!(result.is_err(), "{other:?}");
         }
+    }
+
+    #[test]
+    fn a_test_waits_for_a_line_and_for_the_end_of_a_program() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        // A test program ends with an error if it does not know an option.
+        let mut program = Program::start(
+            Command::new(std::env::current_exe()?).arg("--unknown"),
+            directory.path().join("log"),
+        )?;
+        let line = program.wait_for_line("unknown")?;
+        assert!(program.log()?.contains(&line), "{line}");
+        let status = program.wait_for_end()?;
+        assert!(!status.success(), "{status}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_gets_a_signal_and_does_not_outlive_the_test() -> io::Result<()> {
+        const SCRIPT: &str = "
+            trap 'exit 7' TERM
+            echo ready >&2
+            for second in 1 2 3 4 5 6 7 8 9; do sleep 1 & wait $!; done";
+
+        let directory = tempfile::tempdir()?;
+        let start = || {
+            Program::start(
+                Command::new("sh").args(["-c", SCRIPT]),
+                directory.path().join("log"),
+            )
+        };
+        let mut asked = start()?;
+        assert_eq!(asked.wait_for_line("ready")?, "ready", "the whole line");
+        asked.send(Signal::Terminate)?;
+        assert_eq!(asked.wait_for_end()?.code(), Some(7), "its own code");
+        let late = asked.send(Signal::Terminate);
+        let late = late.map_err(|error| error.to_string());
+        let message = "the program ended: exit status: 7".to_owned();
+        assert_eq!(late, Err(message), "nobody is there any more");
+
+        let killed = start()?;
+        let process = killed.child.id().to_string();
+        let exists = || {
+            Command::new("sh")
+                .args(["-c", r#"kill -0 "$0""#, &process])
+                .stderr(Stdio::null())
+                .status()
+        };
+        assert!(exists()?.success(), "it runs");
+        drop(killed);
+        assert!(!exists()?.success(), "it does not run any more");
+        Ok(())
+    }
+
+    #[test]
+    fn an_incomplete_line_does_not_count() {
+        let log = "linked W1AW\nlinked N0CALL\nunli";
+        assert_eq!(
+            complete_line(log, "linked").as_deref(),
+            Some("linked W1AW"),
+            "the first line"
+        );
+        assert_eq!(complete_line(log, "unli"), None, "not yet complete");
+    }
+
+    #[test]
+    fn a_wait_ends_with_a_result_an_error_or_its_limit() {
+        let mut attempts = 0;
+        let third = wait_for("the third attempt", || {
+            attempts += 1;
+            Ok((attempts == 3).then_some(attempts))
+        });
+        assert!(matches!(third, Ok(3)), "{third:?}");
+
+        let refused = wait_for::<()>("nothing", || Err(io::Error::other("refused")));
+        let refused = refused.map_err(|error| error.to_string());
+        assert_eq!(refused, Err("refused".to_owned()), "error of an attempt");
+
+        let late = wait_within::<()>(Duration::ZERO, "a station", || Ok(None));
+        let late = late.map_err(|error| (error.kind(), error.to_string()));
+        let message = "waited in vain for a station".to_owned();
+        assert_eq!(late, Err((io::ErrorKind::TimedOut, message)), "limit");
     }
 
     #[test]
