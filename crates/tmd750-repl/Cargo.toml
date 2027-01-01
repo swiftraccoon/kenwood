@@ -17,7 +17,6 @@ clap = { version = "4.6.7", features = ["derive"] }
 cli-console = { path = "../cli-console", features = ["clap", "logging"] }
 dstar-station = { path = "../dstar-station" }
 durable-file = { path = "../durable-file" }
-kenwood-schema = { path = "../kenwood-schema" }
 kenwood-tmd750 = { path = "../tmd750", features = ["bluetooth"] }
 kenwood-transport = { path = "../kenwood-transport", default-features = false, features = [
     "native-bluetooth",

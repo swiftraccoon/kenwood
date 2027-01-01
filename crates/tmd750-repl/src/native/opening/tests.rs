@@ -153,16 +153,14 @@ impl Backend for FakeBackend {
         })
     }
 
-    fn wait(&mut self, duration: Duration) -> impl Future<Output = ()> {
-        std::future::poll_fn(move |_| {
-            if let Ok(mut log) = self.log.lock() {
-                log.push(Seen::Wait(duration));
-            }
-            if self.cancel_on_wait {
-                self.cancelled.store(true, Ordering::Relaxed);
-            }
-            std::task::Poll::Ready(())
-        })
+    async fn wait(&mut self, duration: Duration) {
+        if let Ok(mut log) = self.log.lock() {
+            log.push(Seen::Wait(duration));
+        }
+        if self.cancel_on_wait {
+            self.cancelled.store(true, Ordering::Relaxed);
+            tokio::time::sleep(duration).await;
+        }
     }
 }
 
@@ -461,7 +459,7 @@ async fn wrong_address_invalid_channel_and_fixed_channel_mismatch_close_without_
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancellation_before_dispatch_or_during_wait_prevents_next_open() -> TestResult {
     let mut cancelled = Harness::new([success(27)])?;
     cancelled.backend.cancelled.store(true, Ordering::Relaxed);
@@ -485,7 +483,12 @@ async fn cancellation_before_dispatch_or_during_wait_prevents_next_open() -> Tes
 
     let mut waiting = Harness::new([eligible_failure(), success(27)])?;
     waiting.backend.cancel_on_wait = true;
+    let began = Instant::now();
     let selected = waiting.run(BluetoothService::SerialPort).await?;
+    assert!(
+        began.elapsed() < RETRY_DELAY,
+        "a cancellation ends the wait at once"
+    );
     assert!(
         selected.opened.is_none() && !selected.history.succeeded(),
         "cancelled wait cannot produce success"

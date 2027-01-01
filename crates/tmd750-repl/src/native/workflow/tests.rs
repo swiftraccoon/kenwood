@@ -14,6 +14,7 @@ use kenwood_tmd750::types::{Address, Page, Region};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
 use super::*;
+use crate::mcp::wlan::fixture::looks_for_wlan;
 use crate::native::{OpenFailure, Opened};
 
 type TestResult = AppResult<()>;
@@ -192,7 +193,8 @@ struct Fixture {
     script: MockTransport,
     close_fails: bool,
     cancel_on_close: bool,
-    cancel_on_ack: bool,
+    /// With how many further ACKs of the radio the operator cancels.
+    cancel_on_ack: Option<usize>,
     address: Option<String>,
     channel: u8,
     open_error: Option<TransportError>,
@@ -204,7 +206,7 @@ impl Fixture {
             script,
             close_fails: false,
             cancel_on_close: false,
-            cancel_on_ack: false,
+            cancel_on_ack: None,
             address: None,
             channel: 27,
             open_error: None,
@@ -242,8 +244,13 @@ impl Transport for Connection {
             &self.log,
             Seen::Read(self.id, bytes.get(..count).unwrap_or_default().to_vec()),
         )?;
-        if self.fixture.cancel_on_ack && bytes.get(..count) == Some([ACK].as_slice()) {
-            self.cancelled.store(true, Ordering::Relaxed);
+        if bytes.get(..count) == Some([ACK].as_slice())
+            && let Some(left) = &mut self.fixture.cancel_on_ack
+        {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                self.cancelled.store(true, Ordering::Relaxed);
+            }
         }
         Ok(count)
     }
@@ -272,11 +279,15 @@ impl Drop for Connection {
     }
 }
 
+/// How long a wait has gone on when Ctrl-C comes.
+const STOPPED_AFTER: Duration = Duration::from_secs(1);
+
 struct FakeBackend {
     fixtures: VecDeque<Fixture>,
     log: Log,
     cancelled: Arc<AtomicBool>,
     opens: usize,
+    /// Stop [`STOPPED_AFTER`] the start of each wait, which then goes on.
     cancel_during_wait: bool,
     /// Sleep through each wait, so a paused-clock test sees the settle pass.
     wait_advances_clock: bool,
@@ -331,9 +342,10 @@ impl Backend for FakeBackend {
             log.push(Seen::Wait(duration));
         }
         if self.cancel_during_wait {
+            tokio::time::sleep(STOPPED_AFTER).await;
             self.cancelled.store(true, Ordering::Relaxed);
         }
-        if self.wait_advances_clock {
+        if self.cancel_during_wait || self.wait_advances_clock {
             tokio::time::sleep(duration).await;
         }
     }
@@ -369,9 +381,17 @@ impl Exit {
     }
 }
 
-fn fixed(exit: Exit) -> AppResult<MockTransport> {
+/// A radio that does not transmit, and enters programming mode.
+fn entered() -> MockTransport {
     let mut script = identity(b"FV 1.02\r");
+    script.expect(b"SQ 0\r", b"SQ 0,7\r");
+    script.expect(b"SQ 0,7\r", b"SQ 0,7\r");
     script.expect(b"0M PROGRAM\r", b"0M\r");
+    script
+}
+
+fn fixed(exit: Exit) -> AppResult<MockTransport> {
+    let mut script = entered();
     for page in [
         Page::new(Address::new(8)?, 40)?,
         Page::new(Address::new(327_681)?, 255)?,
@@ -396,14 +416,15 @@ fn configuration_pages() -> Vec<Page> {
         .collect()
 }
 
-fn configuration_entry() -> MockTransport {
-    let mut script = identity(b"FV 1.02\r");
-    script.expect(b"0M PROGRAM\r", b"0M\r");
+/// The same for a backup, which wants WLAN to be off.
+fn entered_for_a_backup() -> MockTransport {
+    let mut script = entered();
+    looks_for_wlan(&mut script, false);
     script
 }
 
 fn configuration(exit: Exit) -> MockTransport {
-    let mut script = configuration_entry();
+    let mut script = entered_for_a_backup();
     for page in configuration_pages() {
         page_read(&mut script, page);
     }
@@ -418,7 +439,7 @@ fn fresh_gateway(reply: &[u8]) -> MockTransport {
 }
 
 /// A fresh connection whose radio holds the `ID` reply for `hold` after the
-/// read for it begins, as it does until about 20 s after a programming exit.
+/// read for it begins, as it does until 20 to 24 s after a programming exit.
 fn held_identity(hold: Duration) -> MockTransport {
     let mut script = MockTransport::new();
     script.queue_read_delayed(b"ID TM-D750\r", hold);
@@ -536,7 +557,7 @@ async fn status_has_exact_read_only_schedule_and_retires_its_owner() -> TestResu
     assert_eq!(opens(&events), 1);
     assert_eq!(
         writes(&events, 0).len(),
-        28,
+        29,
         "the script has every command in order, and nothing else was sent"
     );
     assert!(position(&events, &Seen::Close(0))? < position(&events, &Seen::Drop(0))?);
@@ -587,6 +608,8 @@ async fn fixed_probe_retains_owner_during_settle_before_fresh_gateway_check() ->
             b"ID\r".as_slice(),
             b"FV\r",
             b"TY\r",
+            b"SQ 0\r",
+            b"SQ 0,7\r",
             b"0M PROGRAM\r",
             &[b'R', 0, 0, 8, 40],
             &[ACK],
@@ -603,7 +626,7 @@ async fn fixed_probe_retains_owner_during_settle_before_fresh_gateway_check() ->
     assert_eq!(events.get(exit + 1), Some(&Seen::Read(0, vec![ACK])));
     let close = position(&events, &Seen::Close(0))?;
     let drop = position(&events, &Seen::Drop(0))?;
-    let settle = position(&events, &Seen::Wait(Duration::from_secs(5)))?;
+    let settle = position(&events, &Seen::Wait(BLUETOOTH_SETTLE))?;
     let fresh = position(&events, &Seen::Open(1, endpoint()?.address.to_string()))?;
     assert!(exit < settle && settle < close && close < drop && drop < fresh);
     assert!(position(&events, &Seen::Close(1))? < position(&events, &Seen::Drop(1))?);
@@ -619,15 +642,23 @@ async fn fixed_probe_retains_owner_during_settle_before_fresh_gateway_check() ->
     Ok(())
 }
 
+/// What is left for the first reply when the wait after the exit is over and
+/// the connection opens at once.
+fn left_for_the_first_reply() -> Duration {
+    BLUETOOTH_EXIT_REPLY_BOUND.saturating_sub(BLUETOOTH_SETTLE)
+}
+
 #[tokio::test(start_paused = true)]
-async fn fresh_check_waits_for_a_reply_held_until_twenty_seconds_after_exit() -> TestResult {
-    // The five-second settle passes and the reopen takes no time, so the
-    // radio holds the fresh `ID` for 15 s: its reply comes 20 s after the
-    // exit, past a deadline counted from the send alone.
+async fn fresh_check_waits_for_a_reply_until_the_exit_reply_bound() -> TestResult {
+    let held = left_for_the_first_reply().saturating_sub(Duration::from_secs(1));
+    assert!(
+        held > BLUETOOTH_FIRST_REPLY_TIMEOUT,
+        "the time for the first reply of another connection would be over"
+    );
     let (result, events) = execute_with_faults(
         [
             Fixture::new(fixed(Exit::Taken)?),
-            Fixture::new(held_fresh_gateway(Duration::from_secs(15))),
+            Fixture::new(held_fresh_gateway(held)),
         ],
         Operation::FixedMcp,
         Faults {
@@ -646,12 +677,11 @@ async fn fresh_check_waits_for_a_reply_held_until_twenty_seconds_after_exit() ->
 
 #[tokio::test(start_paused = true)]
 async fn fresh_check_gives_up_at_the_exit_reply_bound() -> TestResult {
-    // Sent five seconds after the exit, the fresh `ID` may wait 25 s, to the
-    // 30 s bound; a reply held 26 s is past it.
+    let left = left_for_the_first_reply();
     let (result, events) = execute_with_faults(
         [
             Fixture::new(fixed(Exit::Taken)?),
-            Fixture::new(held_identity(Duration::from_secs(26))),
+            Fixture::new(held_identity(left + Duration::from_secs(1))),
         ],
         Operation::FixedMcp,
         Faults {
@@ -667,7 +697,7 @@ async fn fresh_check_gives_up_at_the_exit_reply_bound() -> TestResult {
         .and_then(|fresh| fresh.operation_error.as_ref())
         .ok_or("fresh check recorded no error")?
         .to_string();
-    assert!(error.contains("after 25s"), "{error}");
+    assert!(error.contains(&format!("after {left:?}")), "{error}");
     assert_eq!(writes(&events, 1), [b"ID\r".as_slice()]);
     Ok(())
 }
@@ -866,7 +896,7 @@ async fn eligible_open_retry_never_repeats_mcp_or_forgets_the_first_failure() ->
     .await?;
     assert!(result.succeeded(), "{result:?}");
     assert_eq!(opens(&events), 3);
-    assert_eq!(writes(&events, 0).len(), 9);
+    assert_eq!(writes(&events, 0).len(), 11);
     assert_eq!(writes(&events, 1), Vec::<Vec<u8>>::new());
     assert_eq!(
         writes(&events, 2),
@@ -910,7 +940,7 @@ async fn exhausted_open_retries_leave_the_completed_mcp_evidence_intact() -> Tes
     .await?;
     assert!(!result.succeeded());
     assert_eq!(opens(&events), 3);
-    assert_eq!(writes(&events, 0).len(), 9);
+    assert_eq!(writes(&events, 0).len(), 11);
     assert!(result.fresh_cat.is_none());
     let history = result.fresh_opening.ok_or("missing failed attempts")?;
     assert_eq!(history.attempts.len(), 2);
@@ -930,8 +960,10 @@ async fn exhausted_open_retries_leave_the_completed_mcp_evidence_intact() -> Tes
     Ok(())
 }
 
-#[tokio::test]
+/// Ctrl-C ends the wait at once and not only when it would be over.
+#[tokio::test(start_paused = true)]
 async fn cancellation_during_settle_still_retires_the_original_owner() -> TestResult {
+    let started = tokio::time::Instant::now();
     let (result, events) = execute_with_faults(
         [Fixture::new(fixed(Exit::Taken)?)],
         Operation::FixedMcp,
@@ -941,12 +973,13 @@ async fn cancellation_during_settle_still_retires_the_original_owner() -> TestRe
         },
     )
     .await?;
+    let took = started.elapsed();
+    assert!(took < STOPPED_AFTER * 2, "{took:?}");
     assert!(!result.succeeded());
     assert!(result.settle_error.is_some());
     assert_eq!(opens(&events), 1);
     assert!(
-        position(&events, &Seen::Wait(Duration::from_secs(5)))?
-            < position(&events, &Seen::Close(0))?
+        position(&events, &Seen::Wait(BLUETOOTH_SETTLE))? < position(&events, &Seen::Close(0))?
     );
     assert!(position(&events, &Seen::Close(0))? < position(&events, &Seen::Drop(0))?);
     Ok(())
@@ -976,7 +1009,7 @@ async fn failed_settle_capture_still_retires_the_original_owner_without_reopenin
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn configuration_backup_recovers_on_the_discovered_channel_and_loads_offline() -> TestResult {
     let mut original = Fixture::new(configuration(Exit::Taken));
     original.channel = 19;
@@ -993,7 +1026,11 @@ async fn configuration_backup_recovers_on_the_discovered_channel_and_loads_offli
     assert_eq!(pages.len(), 1138);
     assert_eq!(pages.iter().map(|page| page.len()).sum::<usize>(), 289_968);
     let original_writes = writes(&events, 0);
-    assert_eq!(original_writes.len(), 5 + pages.len() * 2);
+    assert_eq!(
+        original_writes.len(),
+        7 + (8 + pages.len()) * 2,
+        "eight pages say whether WLAN is on"
+    );
     assert_eq!(
         original_writes.last().map(Vec::as_slice),
         Some(b"E".as_slice())
@@ -1016,7 +1053,7 @@ async fn configuration_backup_recovers_on_the_discovered_channel_and_loads_offli
         [b"ID\r".as_slice(), b"FV\r", b"TY\r", b"GW\r"]
     );
     let exit = position(&events, &Seen::Write(0, b"E".to_vec()))?;
-    let settle = position(&events, &Seen::Wait(POST_EXIT_SETTLE))?;
+    let settle = position(&events, &Seen::Wait(BLUETOOTH_SETTLE))?;
     let close = position(&events, &Seen::Close(0))?;
     let drop = position(&events, &Seen::Drop(0))?;
     let retry = position(&events, &Seen::Open(1, endpoint()?.address.to_string()))?;
@@ -1046,20 +1083,19 @@ async fn configuration_backup_recovers_on_the_discovered_channel_and_loads_offli
     assert_eq!(snapshot.identity().firmware.as_str(), "1.02");
     let memory = snapshot.configuration();
     assert_eq!(memory.pages().len(), 1138);
-    let name = kenwood_tmd750::memory::menu_field("pm.PmName1").ok_or("PM1 registry field")?;
-    assert_eq!(
-        memory.field(&name.descriptor, None)?,
-        kenwood_schema::DecodedFieldValue::Text("B".repeat(16))
-    );
+    let other = memory
+        .pages()
+        .find(|(_, bytes)| bytes.iter().any(|byte| *byte != 0x42));
+    assert_eq!(other, None, "every page holds what the radio sent");
     assert!(crate::mcp::snapshot::Snapshot::load_for_usb_write(&path).is_err());
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn configuration_failure_keeps_prior_pages_and_cleanup_without_exit_or_recovery() -> TestResult
 {
     let pages = configuration_pages();
-    let mut script = configuration_entry();
+    let mut script = entered_for_a_backup();
     page_read(&mut script, *pages.first().ok_or("first page")?);
     script.expect(
         &Header::read_request(*pages.get(1).ok_or("second page")?),
@@ -1105,43 +1141,73 @@ async fn configuration_failure_keeps_prior_pages_and_cleanup_without_exit_or_rec
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn configuration_cancellation_after_a_page_ack_exits_once_without_reopening() -> TestResult {
-    let mut script = configuration_entry();
-    page_read(
-        &mut script,
-        *configuration_pages().first().ok_or("first page")?,
-    );
+    // In the first of the eight pages that tell about WLAN, and after them in the
+    // first one of the configuration.
+    for (ack, pages) in [(1, 0), (9, 1)] {
+        let mut script = entered_for_a_backup();
+        for page in configuration_pages().into_iter().take(pages) {
+            page_read(&mut script, page);
+        }
+        script.expect(b"E", &[ACK]);
+        let mut fixture = Fixture::new(script);
+        fixture.cancel_on_ack = Some(ack);
+        let (result, events) = execute([fixture], Operation::ConfigurationBackup).await?;
+        assert!(!result.succeeded());
+        assert_eq!(opens(&events), 1);
+        assert_eq!(
+            writes(&events, 0).last().map(Vec::as_slice),
+            Some(b"E".as_slice())
+        );
+        assert!(!events.iter().any(|event| matches!(event, Seen::Wait(_))));
+        let Some(Observation::ConfigurationBackup {
+            backup,
+            close_error,
+            ..
+        }) = result.original
+        else {
+            return Err("missing configuration evidence".into());
+        };
+        assert!(close_error.is_none());
+        let evidence = serde_json::to_value(backup.ok_or("missing backup")?)?;
+        assert_eq!(
+            evidence
+                .pointer("/outcome/status")
+                .and_then(serde_json::Value::as_str),
+            Some("cancelled")
+        );
+        assert_eq!(
+            evidence.get("exit").and_then(serde_json::Value::as_str),
+            Some("acknowledged")
+        );
+        let segments = evidence
+            .get("segments")
+            .and_then(serde_json::Value::as_array);
+        assert_eq!(segments.map(Vec::len), Some(pages));
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_configuration_is_not_read_with_wlan_on() -> TestResult {
+    let mut script = entered();
+    looks_for_wlan(&mut script, true);
     script.expect(b"E", &[ACK]);
-    let mut fixture = Fixture::new(script);
-    fixture.cancel_on_ack = true;
-    let (result, events) = execute([fixture], Operation::ConfigurationBackup).await?;
+    let (result, events) = execute([Fixture::new(script)], Operation::ConfigurationBackup).await?;
     assert!(!result.succeeded());
     assert_eq!(opens(&events), 1);
+    let mut lines = Vec::new();
+    let original = result.original.ok_or("missing configuration evidence")?;
+    original.append_failures(&mut lines);
     assert_eq!(
-        writes(&events, 0).last().map(Vec::as_slice),
-        Some(b"E".as_slice())
-    );
-    assert!(!events.iter().any(|event| matches!(event, Seen::Wait(_))));
-    let Some(Observation::ConfigurationBackup {
-        backup,
-        close_error,
-        ..
-    }) = result.original
-    else {
-        return Err("missing configuration evidence".into());
-    };
-    assert!(close_error.is_none());
-    let evidence = serde_json::to_value(backup.ok_or("missing backup")?)?;
-    assert_eq!(
-        evidence
-            .pointer("/outcome/status")
-            .and_then(serde_json::Value::as_str),
-        Some("cancelled")
-    );
-    assert_eq!(
-        evidence.get("exit").and_then(serde_json::Value::as_str),
-        Some("acknowledged")
+        lines,
+        [
+            "Configuration read failed: WLAN (Menu 710) is on in PM1, and the operation panel \
+             can crash before this is done; turn it off first, with mcp wlan off over USB or at \
+             the radio, or make a backup without --startup-pictures at the USB port of the main \
+             unit."
+        ]
     );
     Ok(())
 }
@@ -1190,7 +1256,7 @@ async fn configuration_cannot_recover_after_failed_exit_close_or_settle_capture(
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn configuration_preserves_failed_fresh_gateway_and_does_not_repeat_programming() -> TestResult
 {
     let (result, events) = execute(
@@ -1217,7 +1283,7 @@ async fn configuration_preserves_failed_fresh_gateway_and_does_not_repeat_progra
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn configuration_pages_cannot_override_a_failed_fresh_owner_retirement() -> TestResult {
     let mut fresh = Fixture::new(fresh_gateway(b"GW 0\r"));
     fresh.close_fails = true;

@@ -5,6 +5,7 @@ use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kenwood_tmd750::radio::backup::McpBackupReport;
+use kenwood_tmd750::transport::Interface;
 use kenwood_tmd750::{Identity, Radio};
 use kenwood_transport::Transport;
 
@@ -84,7 +85,7 @@ pub(super) async fn read<T: Transport>(
         let should_cancel = || cancelled.load(Ordering::Relaxed);
         Some(
             radio
-                .backup_mcp_until_exit(should_cancel, print_progress)
+                .backup_mcp_until_exit(Some(Interface::Bluetooth), should_cancel, print_progress)
                 .await,
         )
     } else {

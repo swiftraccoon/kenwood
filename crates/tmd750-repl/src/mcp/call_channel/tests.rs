@@ -2,6 +2,7 @@
 //! change, the band check, the journal description and the endpoint gate.
 
 use clap::ValueEnum;
+use kenwood_tmd750::types::{ChannelTransmit, OffsetFrequency};
 
 use super::*;
 use crate::mcp::channels::tests::{TestError, stored_backup};
@@ -36,6 +37,51 @@ fn an_edit_replaces_only_the_receive_frequency() -> TestResult {
             "after_hz": 446_100_000,
         }))
     );
+    Ok(())
+}
+
+/// A change of the receive frequency moves the transmit frequency, unless the
+/// channel has one of its own.
+#[test]
+fn the_text_says_where_the_channel_transmits() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let report = stored_backup(directory.path())?;
+    let snapshot = Snapshot::load(&report)?;
+    let prepared = edit(report, Channel::UhfFm, "446.100").prepare(&snapshot)?;
+    let record = prepared.after;
+    let with = |transmit| {
+        let mut record = record.clone();
+        record.set_transmit(transmit);
+        record
+    };
+    let offset = OffsetFrequency::new(5_000_000)?;
+    let mut in_reverse = with(ChannelTransmit::Plus(offset));
+    in_reverse.set_reverse(true)?;
+    // No command could send such a URCALL.
+    let mut with_a_strange_call = with(ChannelTransmit::Minus(offset));
+    with_a_strange_call.ur_call = StoredCallsign::from_bytes([0xFF; 8]);
+    let split = ChannelTransmit::Split(Frequency::new(447_000_000)?);
+    for (record, expected) in [
+        (
+            with(ChannelTransmit::Simplex),
+            "446.100000 MHz FM, simplex, step 25 kHz",
+        ),
+        (
+            in_reverse,
+            "451.100000 MHz FM, offset +5.000000 MHz, step 25 kHz, reverse, \
+             transmits on 446.100000 MHz",
+        ),
+        (
+            with_a_strange_call,
+            "446.100000 MHz FM, offset -5.000000 MHz, step 25 kHz",
+        ),
+        (
+            with(split),
+            "446.100000 MHz FM, split, transmits on 447.000000 MHz, step 25 kHz",
+        ),
+    ] {
+        assert_eq!(text(&record), expected);
+    }
     Ok(())
 }
 

@@ -5,7 +5,6 @@
 use clap as _;
 use dstar_station as _;
 use durable_file as _;
-use kenwood_schema as _;
 use kenwood_tmd750 as _;
 use kenwood_transport as _;
 use mmdvm as _;
@@ -64,9 +63,7 @@ fn automatic_bluetooth_local_commands_never_launch_discovery() -> TestResult {
     for command in [
         vec!["help"],
         vec!["quit"],
-        vec!["mcp", "menu", "list"],
         vec!["mcp", "settings", "list", "921"],
-        vec!["mcp", "text", "list"],
         vec!["mcp", "backup", "--help"],
         vec!["dstar", "probe", "--help"],
     ] {
@@ -138,7 +135,7 @@ fn a_wrong_command_line_ends_with_the_usage_code_before_any_radio_access() -> Te
 
 #[test]
 fn printed_lines_have_the_time_and_at_most_80_characters() -> TestResult {
-    for command in [vec!["help"], vec!["mcp", "text", "list"]] {
+    for command in [vec!["help"], vec!["mcp", "settings", "list"]] {
         let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
             .arg("--timestamps")
             .args(&command)
@@ -191,8 +188,8 @@ fn a_native_write_refuses_before_helper_validation_or_capture() -> TestResult {
             "--bluetooth-helper",
             "/not/a/native/helper",
         ])
-        .args(["mcp", "menu", "apply", "--backup", "/not/a/backup"])
-        .args(["--apply", "--profile", "PM Off", "radio.Beep", "true"])
+        .args(["mcp", "settings", "apply", "--backup", "/not/a/backup"])
+        .args(["--apply", "921=3"])
         .output()?;
     assert!(!result.status.success(), "{result:?}");
     let stderr = String::from_utf8(result.stderr)?;
@@ -234,6 +231,26 @@ fn unsupported_native_operations_stop_before_helper_validation_or_capture() -> T
         let stderr = String::from_utf8(result.stderr)?;
         assert!(stderr.contains("native Bluetooth"), "{stderr}");
         assert!(!stderr.contains("/not/a/native/helper"), "{stderr}");
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn another_system_refuses_native_bluetooth_and_creates_nothing() -> TestResult {
+    for command in [vec!["id"], vec!["mcp", "probe"]] {
+        let directory = tempfile::tempdir()?;
+        let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
+            .current_dir(directory.path())
+            .args(["--bluetooth-address", "01:23:45:67:89:AB"])
+            .args(&command)
+            .output()?;
+        let error = final_error(&result, Exit::Failure)?;
+        assert!(
+            error.starts_with("native Bluetooth is currently available only on macOS"),
+            "{command:?}: {error}"
+        );
         assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
     }
     Ok(())
@@ -709,6 +726,7 @@ VOX: off
 DV Gateway: Off
 GPS: on, PC output off
 Bluetooth: on
+microSD card: ready
 ";
     for (command, input) in [(["status"].as_slice(), ""), (&[], "status\n")] {
         let directory = tempfile::tempdir()?;

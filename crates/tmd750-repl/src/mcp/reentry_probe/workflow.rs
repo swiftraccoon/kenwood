@@ -12,6 +12,7 @@ use kenwood_tmd750::types::DvGatewayMode;
 use kenwood_transport::Transport;
 use serde::Serialize;
 
+use super::super::other_ports::OtherPorts;
 use super::super::reconnect::{self, Backend, ReadinessVerification, SkipReason};
 use super::super::{Failure, ProbeEvidence, close_transport, verification_eligibility};
 use crate::capture::{CaptureTransport, Event, Recorder, TranscriptSummary};
@@ -191,6 +192,14 @@ async fn run_session(
         mut original,
         post_exit,
     } = captures;
+    let mut others = match OtherPorts::hold(backend, endpoint, baud, &mut original) {
+        Ok(others) => others,
+        Err(failure) => {
+            result.open_error = Some(failure);
+            result.synchronize(&mut original);
+            return result;
+        }
+    };
     original.record(Event::OpenRequested {
         path: &endpoint.path,
         baud,
@@ -232,8 +241,13 @@ async fn run_session(
         result.post_exit = ReadinessVerification::skipped(reason, post_exit.summary());
         return result;
     }
-    let core = radio.probe_mcp(|| cancelled.load(Ordering::Relaxed)).await;
-    result.close(radio.into_transport()).await;
+    let mut core = radio.probe_mcp(|| cancelled.load(Ordering::Relaxed)).await;
+    let (transport, has_ended) = others.end_if_lost(radio).await;
+    if has_ended {
+        core.mark_ended_elsewhere();
+    }
+    result.close(transport).await;
+    others.close().await;
     result.post_exit = verify(
         backend, endpoint, baud, &core, &result, post_exit, cancelled,
     )

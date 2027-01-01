@@ -3,8 +3,11 @@
 //! 1. The journal gets the new pages and the pages as they were in the backup.
 //! 2. The radio must have the identity of the backup, and over native Bluetooth
 //!    DV Gateway Mode Off.
-//! 3. In programming mode every page of the plan is compared with the backup.
-//!    If one has neither its old nor its new bytes, nothing is written.
+//! 3. In programming mode WLAN has to be off in the profile in use, or nothing
+//!    is written. Then every page of the plan is compared with the backup. If
+//!    one has neither its old nor its new bytes, nothing is written. A change
+//!    that the operation panel could undo, such as one of the time zone, waits
+//!    for the panel first.
 //! 4. Each page that changes is recorded in the journal, written and read back.
 //!    A page that has its new bytes already is skipped.
 //! 5. After programming mode, the radio must answer over a new connection as
@@ -24,29 +27,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::error::McpError;
 use kenwood_tmd750::radio::Progress;
-use kenwood_tmd750::radio::menu::{MenuUpdateError, MenuUpdatePlan};
-use kenwood_tmd750::radio::programming::{PageReplacement, SessionExit};
+use kenwood_tmd750::radio::programming::{McpCompareExchangeReport, McpSession, PageReplacement};
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, TMD750_MAIN_PID, TMD750_PANEL_PID};
 use kenwood_tmd750::types::{DvGatewayMode, Page};
-use kenwood_tmd750::{Error, Identity, Radio, Setting};
+use kenwood_tmd750::{Error, Identity, Profile, Radio, Setting};
 use kenwood_transport::Transport;
+use kenwood_transport::bluetooth::BluetoothAddress;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::Mutex;
 
-use super::link::{Opening, Refusal, ReportEndpoint, UsbLink, WriteLink};
+use super::link::{NativeLink, Opening, Refusal, ReportEndpoint, UsbLink, WriteLink};
 use super::reconnect::{PostExit, SkipReason, SystemBackend};
 use super::{
     ExitDisposition, Failure, IdentityEvidence, close_transport, finish_on_interrupt,
-    print_in_background,
+    print_in_background, wlan,
 };
 use crate::capture::{
-    Artifacts, CaptureKind, Recorder, TranscriptSummary, save_report, synchronize_in_background,
+    Artifacts, BackgroundSync, CaptureKind, Recorder, TranscriptSummary, save_report,
 };
 use crate::native::opening::History;
-use crate::{AppResult, CommandError};
+use crate::{AppResult, CommandError, native};
 
 #[cfg(test)]
 mod tests;
@@ -54,8 +57,6 @@ mod tests;
 /// A command that writes pages, with its words in messages and reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlanKind {
-    /// `mcp menu apply`.
-    Menu,
     /// `mcp repeater set`.
     Repeater,
     /// `mcp channel-names apply`.
@@ -94,7 +95,6 @@ impl PlanKind {
     /// Its name at the start of a sentence.
     const fn label(self) -> &'static str {
         match self {
-            Self::Menu => "Menu update",
             Self::Repeater => "Repeater update",
             Self::ChannelNames => "Channel name update",
             Self::CallsignList => "Callsign list update",
@@ -117,7 +117,6 @@ impl PlanKind {
     /// Its name inside a sentence.
     const fn noun(self) -> &'static str {
         match self {
-            Self::Menu => "menu update",
             Self::Repeater => "repeater update",
             Self::ChannelNames => "channel name update",
             Self::CallsignList => "callsign list update",
@@ -140,7 +139,6 @@ impl PlanKind {
     /// The name of its report at the start of a sentence.
     const fn report_label(self) -> &'static str {
         match self {
-            Self::Menu => "Menu report",
             Self::Repeater => "Repeater report",
             Self::ChannelNames => "Channel name report",
             Self::CallsignList => "Callsign list report",
@@ -163,7 +161,6 @@ impl PlanKind {
     /// The name of its report inside a sentence.
     const fn report_noun(self) -> &'static str {
         match self {
-            Self::Menu => "menu report",
             Self::Repeater => "repeater report",
             Self::ChannelNames => "channel name report",
             Self::CallsignList => "callsign list report",
@@ -186,7 +183,6 @@ impl PlanKind {
     /// The `operation` of its report.
     const fn operation(self) -> &'static str {
         match self {
-            Self::Menu => "menu_update",
             Self::Repeater => "repeater_update",
             Self::ChannelNames => "channel_names_update",
             Self::CallsignList => "callsign_list_update",
@@ -209,7 +205,6 @@ impl PlanKind {
     /// The file name of its journal.
     pub(super) const fn journal(self) -> &'static str {
         match self {
-            Self::Menu => "menu-journal.jsonl",
             Self::Repeater => "repeater-journal.jsonl",
             Self::ChannelNames => "channel-names-journal.jsonl",
             Self::CallsignList => "callsign-list-journal.jsonl",
@@ -229,32 +224,25 @@ impl PlanKind {
         }
     }
 
-    /// The `format_version` of its report, over native Bluetooth or USB.
-    const fn format_version(self, native: bool) -> u8 {
-        match (self, native) {
-            (Self::Menu, false) | (Self::MemoryChannels, _) => 4,
-            (Self::Menu, true)
-            | (
-                Self::ChannelNames
-                | Self::GroupNames
-                | Self::Vfo
-                | Self::PositionMemory
-                | Self::Repeater,
-                _,
-            ) => 3,
-            (
-                Self::CallsignList
-                | Self::CallChannel
-                | Self::MicE
-                | Self::Dtmf
-                | Self::ChannelGroups
-                | Self::Wifi
-                | Self::Restore
-                | Self::Settings
-                | Self::StartupPicture,
-                _,
-            ) => 2,
-            (Self::GatewayDestination, _) => 1,
+    /// The `format_version` of its report.
+    const fn format_version(self) -> u8 {
+        match self {
+            Self::MemoryChannels => 4,
+            Self::ChannelNames
+            | Self::GroupNames
+            | Self::Vfo
+            | Self::PositionMemory
+            | Self::Repeater => 3,
+            Self::CallsignList
+            | Self::CallChannel
+            | Self::MicE
+            | Self::Dtmf
+            | Self::ChannelGroups
+            | Self::Wifi
+            | Self::Restore
+            | Self::Settings
+            | Self::StartupPicture => 2,
+            Self::GatewayDestination => 1,
         }
     }
 }
@@ -293,25 +281,11 @@ pub(super) struct PagePlan<'a> {
     pub(super) replacements: &'a [PageReplacement],
     /// What the change is, for the first record of the journal.
     description: Map<String, Value>,
-    /// The plan of `mcp menu apply`, which has its own method of the library.
-    menu: Option<&'a MenuUpdatePlan>,
     pub(super) afterwards: Afterwards,
 }
 
 impl<'a> PagePlan<'a> {
-    /// The pages of `mcp menu apply`.
-    pub(super) fn menu(plan: &'a MenuUpdatePlan, description: Map<String, Value>) -> Self {
-        Self {
-            kind: PlanKind::Menu,
-            identity: plan.identity(),
-            replacements: plan.replacements(),
-            description,
-            menu: Some(plan),
-            afterwards: Afterwards::SameMode,
-        }
-    }
-
-    /// The pages of any other command.
+    /// The pages that `kind` writes to the radio with this identity.
     pub(super) const fn pages(
         kind: PlanKind,
         identity: &'a Identity,
@@ -323,7 +297,6 @@ impl<'a> PagePlan<'a> {
             identity,
             replacements,
             description,
-            menu: None,
             afterwards: Afterwards::SameMode,
         }
     }
@@ -374,6 +347,13 @@ pub(super) struct WorkflowResult {
     /// Whether a page differs from the backup, so that nothing was written.
     #[serde(skip)]
     pub(super) outdated_backup: bool,
+    /// The profile in use, if WLAN is on in it. Then nothing was written.
+    #[serde(skip)]
+    pub(super) with_wlan_on: Option<Profile>,
+    /// Whether this run compares a page with the backup in which `mcp wlan off`
+    /// changes something.
+    #[serde(skip)]
+    pub(super) compares_wlan: bool,
     /// Whether a request was damaged on its way, so that a page may have changed
     /// that is not in the lists above.
     #[serde(skip)]
@@ -406,6 +386,8 @@ impl WorkflowResult {
             possible_pages: Vec::new(),
             verified_pages: Vec::new(),
             outdated_backup: false,
+            with_wlan_on: None,
+            compares_wlan: false,
             damaged_request: false,
             opening: None,
             open_error: None,
@@ -487,6 +469,16 @@ impl WorkflowResult {
             ExitDisposition::Acknowledged if self.outdated_backup => format!(
                 "{noun} stopped; the radio no longer matches the backup and nothing was written. Take a new backup and repeat the command. Captures are in {captures}"
             ),
+            ExitDisposition::Acknowledged if self.with_wlan_on.is_some() => {
+                let next = if self.compares_wlan {
+                    "make a new backup, and repeat the command with that"
+                } else {
+                    "and repeat the command"
+                };
+                format!(
+                    "{noun} stopped; WLAN is on and nothing was written. Turn it off with mcp wlan off, {next}. Captures are in {captures}"
+                )
+            }
             ExitDisposition::NotEntered | ExitDisposition::Acknowledged => {
                 format!("{noun} incomplete; nothing was written. Inspect {captures}")
             }
@@ -552,20 +544,21 @@ enum JournalEvent<'a> {
     },
 }
 
-fn record_journal(journal: &mut Recorder<File>, event: JournalEvent<'_>) -> io::Result<()> {
+/// Record `event` while no session is open.
+async fn record_journal(journal: &mut Recorder<File>, event: JournalEvent<'_>) -> io::Result<()> {
+    // The session can have broken off during the last sync.
+    journal.finish_synchronization().await?;
     journal.record(event);
     journal.synchronize()
 }
 
-fn prepare_journal(journal: &mut Recorder<File>, plan: &PagePlan<'_>) -> io::Result<()> {
-    record_journal(
-        journal,
-        JournalEvent::Prepared {
-            identity: IdentityEvidence::from(plan.identity),
-            description: &plan.description,
-            pages: plan.replacements.iter().map(IntendedPage::from).collect(),
-        },
-    )
+async fn prepare_journal(journal: &mut Recorder<File>, plan: &PagePlan<'_>) -> io::Result<()> {
+    let event = JournalEvent::Prepared {
+        identity: IdentityEvidence::from(plan.identity),
+        description: &plan.description,
+        pages: plan.replacements.iter().map(IntendedPage::from).collect(),
+    };
+    record_journal(journal, event).await
 }
 
 /// The transcript file once more, to sync it before a write is journaled.
@@ -573,9 +566,8 @@ fn prepare_journal(journal: &mut Recorder<File>, plan: &PagePlan<'_>) -> io::Res
 /// After a failure every later sync fails, too.
 struct RawSynchronization {
     file: File,
+    background: BackgroundSync,
     error: Option<Failure>,
-    #[cfg(test)]
-    fail_next: bool,
 }
 
 /// What happens before a page is written: the transcript and then the intent to
@@ -604,12 +596,11 @@ impl Intents<'_> {
 }
 
 impl RawSynchronization {
-    const fn new(file: File) -> Self {
+    fn new(file: File) -> Self {
         Self {
             file,
+            background: BackgroundSync::default(),
             error: None,
-            #[cfg(test)]
-            fail_next: false,
         }
     }
 
@@ -617,8 +608,8 @@ impl RawSynchronization {
         if let Some(error) = &self.error {
             return Err(io::Error::other(error.to_string()));
         }
-        let result = match self.handle() {
-            Ok(file) => synchronize_in_background(file).await,
+        let result = match self.file.try_clone() {
+            Ok(file) => self.background.synchronize(file).await,
             Err(error) => Err(error),
         };
         if let Err(error) = &result {
@@ -627,19 +618,12 @@ impl RawSynchronization {
         result
     }
 
-    #[cfg(test)]
-    fn handle(&mut self) -> io::Result<File> {
-        if std::mem::take(&mut self.fail_next) {
-            return Err(io::Error::other(
-                "injected pre-write capture synchronization failure",
-            ));
-        }
-        self.file.try_clone()
-    }
-
-    #[cfg(not(test))]
-    fn handle(&self) -> io::Result<File> {
-        self.file.try_clone()
+    /// The first failure. The last sync can still be running, when the session
+    /// could not go on meanwhile.
+    async fn failure(mut self) -> Option<Failure> {
+        let last = self.background.finish().await;
+        self.error
+            .or_else(|| last.err().map(|error| Failure::from_error(&error)))
     }
 }
 
@@ -694,11 +678,18 @@ async fn operate(
         .into());
     }
     check_cancellation(kind, cancelled)?;
+    let is_cancelled = || cancelled.load(Ordering::Relaxed);
+    let mut session = match radio.enter_mcp_unless(is_cancelled).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return Err(cancellation(kind).into()),
+        Err(error) => {
+            if radio.may_be_in_programming_mode() {
+                result.exit = ExitDisposition::RecoveryRequired;
+            }
+            return Err(error.into());
+        }
+    };
     result.exit = ExitDisposition::RecoveryRequired;
-    let mut session = radio
-        .enter_mcp()
-        .await
-        .inspect_err(|error| result.exit = SessionExit::after_failed_entry(error).into())?;
     let intents = Mutex::new(Intents {
         kind,
         journal,
@@ -710,16 +701,14 @@ async fn operate(
         let (intents, page) = (&intents, page.clone());
         async move { intents.lock().await.save(&page).await }
     };
-    let outcome = match plan.menu {
-        Some(menu) => {
-            session
-                .compare_exchange_menu_update(menu, before_write, print_progress)
-                .await
+    let outcome = match session.profile_with_wlan_on().await {
+        Ok(None) => exchange(&mut session, plan.replacements, before_write, is_cancelled).await,
+        Ok(profile) => {
+            result.with_wlan_on = profile;
+            result.compares_wlan = wlan::is_in(plan.replacements);
+            Ok(None)
         }
-        None => session
-            .compare_exchange_pages(plan.replacements, before_write, print_progress)
-            .await
-            .map_err(MenuUpdateError::from),
+        Err(error) => Err(error),
     };
     let cause = outcome.as_ref().err().and_then(cause_of);
     result.outdated_backup = matches!(cause, Some(McpError::CompareMismatch { .. }));
@@ -733,11 +722,43 @@ async fn operate(
             Err(error) => result.cleanup_error = Some(Failure::from_error(&error)),
         }
     }
-    let report = outcome?;
+    let Some(report) = outcome? else {
+        if let Some(profile) = result.with_wlan_on {
+            return Err(CommandError(wlan::refusal(profile)).into());
+        }
+        return Err(cancellation(kind).into());
+    };
     result.compared_pages =
         evidence(&[report.compared_pages, report.already_written_pages.clone()].concat());
     result.already_written_pages = evidence(&report.already_written_pages);
     Ok(())
+}
+
+/// Steps 3 and 4 in the open session, or `None` when the run is cancelled
+/// before them.
+async fn exchange<T, S>(
+    session: &mut McpSession<'_, T>,
+    replacements: &[PageReplacement],
+    before_write: impl FnMut(&PageReplacement) -> S,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Option<McpCompareExchangeReport>, Error>
+where
+    T: Transport,
+    S: Future<Output = io::Result<()>>,
+{
+    let left = session.clock_setup_left(replacements).await?;
+    if !left.is_zero() {
+        let line = format!(
+            "Waiting {:.0} s: until then the operation panel sets up its clock and could undo the change.",
+            left.as_secs_f64().ceil()
+        );
+        session.keep_alive_while(print_in_background(line)).await?;
+    }
+    if !session.wait_unless(left, is_cancelled).await? {
+        return Ok(None);
+    }
+    let report = session.compare_exchange_pages(replacements, before_write, print_progress);
+    report.await.map(Some)
 }
 
 fn evidence(pages: &[Page]) -> Vec<PageEvidence> {
@@ -754,13 +775,14 @@ async fn print_progress(progress: Progress) {
     }
 }
 
-/// What ended the comparison or the writing of the pages, if it is an error of
-/// programming mode.
-fn cause_of(error: &MenuUpdateError) -> Option<&McpError> {
-    let MenuUpdateError::Operation(Error::Mcp(McpError::Interrupted { source, .. })) = error else {
-        return None;
+/// What ended the [`exchange`], if it is an error of programming mode. Only the
+/// comparison and the writing of the pages wrap it.
+fn cause_of(error: &Error) -> Option<&McpError> {
+    let cause = match error {
+        Error::Mcp(McpError::Interrupted { source, .. }) => &**source,
+        cause => cause,
     };
-    match &**source {
+    match cause {
         Error::Mcp(cause) => Some(cause),
         _ => None,
     }
@@ -814,7 +836,13 @@ async fn original(
         }
         Err(error) => result.capture_error = Some(Failure::from_error(&error)),
     }
-    if let Some(error) = raw.error {
+    // Before the wait for the disk, because the radio waits for a second only.
+    let (mut transport, has_ended) = link.end_if_lost(radio).await;
+    if has_ended {
+        result.exit = ExitDisposition::Acknowledged;
+        result.cleanup_error = None;
+    }
+    if let Some(error) = raw.failure().await {
         result.capture_error = Some(error);
     }
     if matches!(result.exit, ExitDisposition::Acknowledged) {
@@ -831,8 +859,8 @@ async fn original(
             result.hold_error = Some(Failure::from_error(&error));
         }
     }
-    let mut transport = radio.into_transport();
     result.close_error = close_transport(&mut transport).await;
+    link.release().await;
     transport.into_recorder()
 }
 
@@ -848,7 +876,7 @@ pub(super) async fn run_workflow(
         mut original,
         mut post_exit,
     } = captures;
-    match prepare_journal(journal, plan) {
+    match prepare_journal(journal, plan).await {
         Err(error) => result.journal_error = Some(Failure::from_error(&error)),
         Ok(()) => match check_cancellation(plan.kind, cancelled) {
             Err(error) => result.operation_error = Some(Failure::from_error(&error)),
@@ -873,10 +901,8 @@ pub(super) async fn run_workflow(
     }
     result.transcript = original.summary();
     drop(original);
-    if let Err(error) = record_journal(
-        journal,
-        JournalEvent::OriginalFinished { evidence: &result },
-    ) {
+    let event = JournalEvent::OriginalFinished { evidence: &result };
+    if let Err(error) = record_journal(journal, event).await {
         let _first = result
             .journal_error
             .get_or_insert_with(|| Failure::from_error(&error));
@@ -914,7 +940,8 @@ pub(super) async fn run_workflow(
         link.verify_post_exit(plan.identity, gateway, post_exit, cancellation)
             .await
     };
-    if let Err(error) = record_journal(journal, JournalEvent::Finished { evidence: &result }) {
+    let event = JournalEvent::Finished { evidence: &result };
+    if let Err(error) = record_journal(journal, event).await {
         let _first = result
             .journal_error
             .get_or_insert_with(|| Failure::from_error(&error));
@@ -984,10 +1011,36 @@ pub(super) async fn run_usb(
     .await
 }
 
+/// Write `plan` over native Bluetooth, if `endpoint` has the `address` of the
+/// radio that the backup came from.
+pub(super) async fn run_native(
+    endpoint: &native::Endpoint,
+    address: &BluetoothAddress,
+    plan: &PagePlan<'_>,
+    output: Option<&Path>,
+    source_backup: &Path,
+) -> AppResult<()> {
+    if endpoint.address != *address {
+        return Err(CommandError(format!(
+            "the selected radio {} is not {address}, the radio of the source backup; nothing was opened",
+            endpoint.address
+        ))
+        .into());
+    }
+    let mut backend = native::SystemBackend;
+    run_prepared(
+        plan,
+        &mut NativeLink::new(&mut backend, endpoint),
+        output,
+        source_backup,
+    )
+    .await
+}
+
 /// Write `plan` over `link` and save the report.
 ///
 /// The transcripts and the journal are on the disk before the radio is opened.
-pub(super) async fn run_prepared(
+async fn run_prepared(
     plan: &PagePlan<'_>,
     link: &mut impl WriteLink,
     output: Option<&Path>,
@@ -1030,7 +1083,7 @@ pub(super) async fn run_prepared(
     workflow.print_failures(kind);
     let succeeded = workflow.succeeded() && signal_error.is_none();
     let report = Report {
-        format_version: kind.format_version(link.native()),
+        format_version: kind.format_version(),
         operation: kind.operation(),
         transport: link.native().then_some("native_bluetooth"),
         verification_scope: "immediate_complete_page_readback_and_fresh_cat_identity_and_gateway_mode",

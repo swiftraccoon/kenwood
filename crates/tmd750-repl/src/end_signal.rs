@@ -37,25 +37,33 @@ pub(crate) fn listen() -> io::Result<impl Future<Output = ()> + Send + 'static> 
     })
 }
 
-/// [`listen`], beginning when this is polled first.
+/// [`listen`], also from this call on. The future has the error, if any.
 #[cfg(unix)]
-pub(crate) async fn received() -> io::Result<()> {
-    listen()?.await;
-    Ok(())
+pub(crate) fn received() -> impl Future<Output = io::Result<()>> + Send + 'static {
+    let listening = listen();
+    async move {
+        listening?.await;
+        Ok(())
+    }
 }
 
-/// [`listen`], beginning when this is polled first, or wait for the end of the
-/// console window. Windows leaves a program some seconds after that, in which
-/// it can leave programming mode or end a transmission.
+/// [`listen`], also from this call on, or wait for the end of the console
+/// window. Windows leaves a program some seconds after that, in which it can
+/// leave programming mode or end a transmission. The future has the error, if
+/// any.
 #[cfg(windows)]
-pub(crate) async fn received() -> io::Result<()> {
-    let mut closed = tokio::signal::windows::ctrl_close()?;
-    let interrupt = listen()?;
-    tokio::select! {
-        () = interrupt => {}
-        _ = closed.recv() => {}
+pub(crate) fn received() -> impl Future<Output = io::Result<()>> + Send + 'static {
+    let closed = tokio::signal::windows::ctrl_close();
+    let interrupt = listen();
+    async move {
+        let mut closed = closed?;
+        let interrupt = interrupt?;
+        tokio::select! {
+            () = interrupt => {}
+            _ = closed.recv() => {}
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -104,13 +112,13 @@ pub(crate) mod tests {
         }
         for signal in [Signal::SIGINT, Signal::SIGHUP, Signal::SIGTERM] {
             let ended = listen()?;
+            let received = received();
+            // Nobody has polled either of them yet.
             raise(signal)?;
             timeout(LIMIT, ended).await?;
-            // The first of the two is polled first.
-            let raised = async { raise(signal) };
-            let (ended, raised) = tokio::join!(biased; timeout(LIMIT, received()), raised);
-            ended??;
-            raised?;
+            timeout(LIMIT, received).await??;
+            // The program goes on although nobody listens any more.
+            raise(signal)?;
         }
         Ok(())
     }

@@ -18,6 +18,9 @@ use serde_json::Value;
 
 use super::{Captures, JournalEvent, Workflow, run};
 use crate::capture::Recorder;
+use crate::mcp::other_ports::fixture::{
+    COMPLETE, COMPLETED_AT_THE_PANEL, ENDED_AT_THE_PANEL, WithPanel,
+};
 use crate::mcp::reconnect::Backend;
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
@@ -115,8 +118,17 @@ fn fresh_script(gateway: u8) -> MockTransport {
     mock
 }
 
-fn original_script() -> Result<MockTransport, TestError> {
+/// A radio that does not transmit, and is asked to enter programming mode next.
+fn receiving_script() -> MockTransport {
     let mut mock = identity_script();
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
+    mock
+}
+
+/// A session until both pages are read.
+fn read_script() -> Result<MockTransport, TestError> {
+    let mut mock = receiving_script();
     mock.expect(ENTER, b"0M\r");
     for (page, fill) in pages()?.into_iter().zip([0x11, 0x22]) {
         let mut response = Header::write_request(page).to_vec();
@@ -124,6 +136,11 @@ fn original_script() -> Result<MockTransport, TestError> {
         mock.expect(&Header::read_request(page), &response);
         mock.expect(&[ACK], &[ACK]);
     }
+    Ok(mock)
+}
+
+fn original_script() -> Result<MockTransport, TestError> {
+    let mut mock = read_script()?;
     mock.expect(&[EXIT], &[ACK]);
     Ok(mock)
 }
@@ -155,20 +172,13 @@ impl Connection {
         );
         assert_eq!(bytes, b"ID\r", "every new handle must begin with identity");
         if self.id.is_multiple_of(2) {
+            let [.., requested, completed, _command] = records.as_slice() else {
+                return Err("the open is not in the transcript".into());
+            };
             assert_eq!(
-                records.len(),
-                3,
+                (kind(requested), kind(completed)),
+                (Some("open_requested"), Some("open_completed")),
                 "original open request and completion precede first CAT request"
-            );
-            assert_eq!(
-                records.first().and_then(kind),
-                Some("open_requested"),
-                "opening intent must precede CAT dispatch"
-            );
-            assert_eq!(
-                records.get(1).and_then(kind),
-                Some("open_completed"),
-                "opening completion must precede CAT dispatch"
             );
         } else {
             assert!(
@@ -250,12 +260,7 @@ impl TestBackend {
     fn before_open(&self) -> TestResult {
         if self.opens.is_multiple_of(2) {
             let original = records(&self.directory.join(transcript_name(self.opens)))?;
-            assert_eq!(
-                original.len(),
-                1,
-                "original opening request must already be retained"
-            );
-            let request = original.first().ok_or("opening request missing")?;
+            let request = original.last().ok_or("opening request missing")?;
             assert_eq!(
                 kind(request),
                 Some("open_requested"),
@@ -517,6 +522,8 @@ async fn two_fixed_pairs_record_each_open_and_finish_evidence_before_the_next_pa
                 b"ID\r".as_slice(),
                 b"FV\r",
                 b"TY\r",
+                b"SQ 0\r",
+                b"SQ 0,7\r",
                 ENTER,
                 &Header::read_request(global),
                 &[ACK],
@@ -560,7 +567,7 @@ async fn two_fixed_pairs_record_each_open_and_finish_evidence_before_the_next_pa
 async fn second_entry_enxio_preserves_first_pair_but_never_exits_reconnects_or_retries()
 -> TestResult {
     let mut harness = Harness::new()?;
-    let mut script = identity_script();
+    let mut script = receiving_script();
     script.expect(ENTER, b"");
     let connection = harness.connection(2)?;
     connection.mock = script;
@@ -597,7 +604,14 @@ async fn second_entry_enxio_preserves_first_pair_but_never_exits_reconnects_or_r
     let log = harness.events()?;
     assert_eq!(
         writes(&log, 2),
-        [b"ID\r".as_slice(), b"FV\r", b"TY\r", ENTER],
+        [
+            b"ID\r".as_slice(),
+            b"FV\r",
+            b"TY\r",
+            b"SQ 0\r",
+            b"SQ 0,7\r",
+            ENTER
+        ],
         "uncertain entry permits no page, E, CAT, or retry"
     );
     let after_entry = log
@@ -610,6 +624,45 @@ async fn second_entry_enxio_preserves_first_pair_but_never_exits_reconnects_or_r
         Some([Observation::Close(2), Observation::Dropped(2)].as_slice()),
         "only close and drop may follow failed entry"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_session_holds_the_port_of_the_panel() -> TestResult {
+    let [first, _second] = pages()?;
+    let mut in_the_first_page = receiving_script();
+    in_the_first_page.expect(ENTER, b"0M\r");
+    in_the_first_page.expect_eof(&Header::read_request(first));
+    // The end cannot be written, because the script is over.
+    let before_the_end = read_script()?;
+    let ended_at_the_panel = [&COMPLETED_AT_THE_PANEL[..], &COMPLETE].concat();
+    for (script, is_free, log, succeeds) in [
+        (original_script()?, true, COMPLETE.repeat(2), true),
+        (before_the_end, true, ended_at_the_panel, true),
+        (in_the_first_page, true, ENDED_AT_THE_PANEL.to_vec(), false),
+        (MockTransport::new(), false, Vec::new(), false),
+    ] {
+        let mut harness = Harness::new()?;
+        harness.connection(0)?.mock = script;
+        let mut computer = WithPanel::new(&mut harness.backend, is_free);
+        let result = run(
+            &mut computer,
+            &endpoint(),
+            kenwood_tmd750::transport::DEFAULT_BAUD,
+            harness.captures.take().ok_or("no captures")?,
+            &mut harness.journal,
+            &harness.cancelled,
+        )
+        .await;
+        assert_eq!(computer.log(), log);
+        assert_eq!(result.succeeded(), succeeds, "{result:?}");
+        let report = serde_json::to_value(&result)?;
+        let exit = report.pointer("/sessions/0/probe/exit");
+        assert_eq!(
+            exit.and_then(Value::as_str),
+            is_free.then_some("acknowledged")
+        );
+    }
     Ok(())
 }
 

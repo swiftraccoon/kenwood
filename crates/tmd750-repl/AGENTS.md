@@ -9,7 +9,7 @@
   comment on the variant in `McpCommand` would take its place.
 - A new `mcp` command that needs no radio returns `Some` in `run_offline` and
   `Ok(())` in `validate_endpoint_selection`. One that needs a radio returns
-  `None` and requires `--port`, and the message in `run_native_mcp` names it.
+  `None` and requires `--port`.
 - A new `apply` or `set` command has `after_help = WRITE_HELP`, takes the texts
   of `--backup`, `--apply` and `--output` from its neighbors, and
   `next_line_help` on its option struct.
@@ -27,8 +27,7 @@
 
 - Every message is printed with `aprintln!`, and every warning and error with
   `aeprintln!`, of `cli-console` in `Layout::Wrapped`; `src/main.rs` denies the
-  print lints. Only the JSON of `mcp menu describe` and the prompt go to stdout
-  directly.
+  print lints. Only the prompt goes to stdout directly.
 - A session calls `cli_console::check` before each command: it ends, and closes
   the connection, when its output can no longer be written.
 - `Request::parse` reads the command line before anything is opened. A wrong one
@@ -54,16 +53,21 @@
 ## What may reach the radio
 
 - Every `apply` and `set` reaches the radio only with `--apply` and `--port`.
-  For `mcp menu apply` alone, `--bluetooth` or `--bluetooth-address` can replace
-  `--port`, with a native backup of that radio.
+  For `mcp settings apply` alone, `--bluetooth` or `--bluetooth-address` can
+  replace `--port`, with a native backup of that radio.
 - `mcp reentry-probe` requires `--port` and `--approve-live-test`.
+- `mcp wlan` is one call of `TmD750`. It needs `--port` but no `--apply`,
+  because the user asks for nothing else. It makes no backup and no other file,
+  because a radio with WLAN on is sure to answer only for the first seconds.
+- `mcp card-backup` is one call of `TmD750`, too. It needs `--port`, only reads,
+  and leaves nothing but the file of `--out`.
 - `dstar start` and `dstar probe` turn Terminal Mode on and put the settings
   back. They need no `--apply`, because the user asks for nothing else, and they
   change nothing before a USB port for the modem is there besides the connection
   of the commands, and the reflector is linked.
 - Do not add a command that reaches the radio outside these conditions.
 - Native Bluetooth takes `mcp probe`, `mcp backup` without `--position-memory`
-  and `--startup-pictures`, and `mcp menu apply`. The program refuses every
+  and `--startup-pictures`, and `mcp settings apply`. The program refuses every
   other `mcp` command before it starts the helper.
 - A write over native Bluetooth checks its options, its backup and its value
   before it looks for a radio, and refuses one whose address is not that of the
@@ -75,12 +79,18 @@
 
 ## Writes
 
-- A write of an `mcp` command reaches the radio only through
+- A write of an `mcp` command except `mcp wlan` reaches the radio only through
   `mcp::link::WriteLink` (`UsbLink` or `NativeLink`): open, the DV Gateway Mode
   in which it writes, hold after the exit, check afterwards. Never branch on the
   connection inside a workflow.
 - Every `apply` and `set` hands a `PagePlan` to `mcp::page_apply`. A new one
   adds a `PlanKind` with its words, never a workflow of its own.
+- With WLAN on, the operation panel can crash in programming mode. `TmD750` sees
+  to that itself. Every other workflow that writes, or reads more than a few
+  pages, asks `McpSession::profile_with_wlan_on` right after the entry, and ends
+  the session when WLAN is on. Only a backup without start-up pictures at the
+  port of the main unit does not ask. The refusal comes from
+  `mcp::wlan::refusal`.
 - The check after a write wants the DV Gateway Mode from before. A change with
   which the radio reports another one, or takes no more commands at the port in
   use, says so with `PagePlan::with_afterwards`.
@@ -89,14 +99,28 @@
   plan relied on has changed since the backup.
 - The journal and the progress of a session are callbacks that return futures.
   What can block in them, such as a sync of a file or a print, runs through
-  `capture::synchronize_in_background` or `mcp::print_in_background`: the radio
-  gives up programming mode after a second without a request, and the library
-  keeps the session alive only while it awaits the callback.
-- Before programming mode, `reconnect::settle_before_entry` or `UsbLink` waits
-  until the port of the operation panel has been there for `SETTLE_QUIET`. That
-  port goes away once more after it first answers `ID`, and a command at that
-  moment fails with `ENXIO`. Both open the port that the wait returns, because
-  Linux can give it another path.
+  `capture::BackgroundSync` or `mcp::print_in_background`: the radio gives up
+  programming mode after a second without a request, and the library keeps the
+  session alive only while it awaits the callback.
+- The library drops the future of a callback when the connection fails or the
+  radio falls silent, and a thread that it waited for goes on. What such a
+  thread returns has to be asked for after the session, as
+  `BackgroundSync::finish` does.
+- Before programming mode over USB, `other_ports::settle_and_hold` waits until
+  the port of the operation panel has been there for `SETTLE_QUIET`. That port
+  goes away once more after it first answers `ID`, and a command at that moment
+  fails with `ENXIO`. Open the port that the wait returns, because Linux can
+  give it another path.
+- Every session over USB holds the other USB port of the radio, from before it
+  opens its own until that one is closed: a command of another program there
+  would end programming mode halfway. When the connection fails,
+  `OtherPorts::end_if_lost` ends programming mode at the held port, and comes
+  before the close, because the radio waits for a second only. Calls of `TmD750`
+  do all this themselves.
+- Enter programming mode only with a call that asks whether to stop, such as
+  `Radio::enter_mcp_unless`: it can wait ten seconds for the end of a
+  transmission, and Ctrl-C has to end that. After an error,
+  `Radio::may_be_in_programming_mode` decides about `RecoveryRequired`.
 - After programming mode over USB, the radio is checked with
   `reconnect::verify_readiness`, never with a single `ID`: the port of the panel
   is back within seconds and answers `ID` only later.
@@ -131,8 +155,7 @@
   the modem nor a call may wait for the terminal.
 - A test of the command line names a port that cannot exist, so that it reaches
   no radio.
-- No direct or indirect dependency on `kenwood-thd75`;
-  `tests/dependency_seam.rs` checks the sources and the manifest.
+- No dependency on `kenwood-thd75`, directly or through another package.
 
 ## Reports and files
 
@@ -144,14 +167,21 @@
 - The words in a report are a contract with other programs and do not follow the
   names of the library. Write them with an exhaustive `match`, as
   `src/report_labels.rs` does, never with a `Display` of the library.
-- A changed word or field raises the `format_version` of its report and goes
-  into `REPORTS.md`. The program reads the present format only.
+- A word or a field that gets another name or meaning raises the
+  `format_version` of its report. A new one does not. Both go into
+  `REPORTS.md`. The program reads the present format only.
+- `mcp::snapshot` takes a backup by its pages, its transcripts and the last
+  answer of the radio. Never let it check the lists of ports, the waits or the
+  attempts in a report: the library decides about them and changes them.
 
 ## Tests
 
-- Backups for tests come from `snapshot::tests::fixture()`. Change the `data` of
-  a page in place: the parser refuses a missing, an additional or a moved
-  segment.
+- A test of a backup or a write has `#[tokio::test(start_paused = true)]`. With
+  the real clock, a file that takes 300 ms to save, or a line to print, lets the
+  library ask the radio for a sign of life, which no script expects.
+- Backups for tests come from `snapshot::tests::fixture()`, which has only what
+  the loader reads. Change the `data` of a page in place: the loader refuses a
+  missing, an additional or a moved segment.
 - A write needs byte 2 of the segment at address 8 to be zero, the byte of the
   memory format.
 - Every page of the fixture is filled with `0x42`. Set each byte that a decoder

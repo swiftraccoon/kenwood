@@ -11,24 +11,31 @@ use super::*;
 use crate::mcp::snapshot::tests::patched_backup;
 use crate::mcp::{McpCommand, parse};
 
+mod native_write;
 mod ports;
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-/// A backup with PM Off in use and DV Data Mode off. Every other byte is `0x42`
-/// except the stored `values` of these fields, each in a profile unless it is
-/// global.
-fn backup(
-    directory: &Path,
-    values: &[(MenuFieldId, Option<Profile>, u8)],
-) -> Result<PathBuf, TestError> {
+/// The byte that a field stores, in a profile unless the field is global.
+type Stored = (MenuFieldId, Option<Profile>, u8);
+
+/// A backup with PM Off in use, DV Data Mode off and both bands on the display.
+/// Every other byte is `0x42` except the stored `values`.
+fn backup(directory: &Path, values: &[Stored]) -> Result<PathBuf, TestError> {
+    patched_backup(directory, &patches(values)?)
+}
+
+/// The bytes that such a backup does not fill with `0x42`, by their address.
+fn patches(values: &[Stored]) -> Result<BTreeMap<u32, u8>, TestError> {
     let mut bytes = BTreeMap::from([(10, 0), (0x1A22, 0), (0x4_F009, 0)]);
+    let one_band_shown = Profile::ALL.map(|profile| 0x5_0196 + profile.offset());
+    bytes.extend(one_band_shown.map(|address| (address, 0)));
     for (field, profile, byte) in values {
         let address = field.field().descriptor.address(*profile)?;
         let _filler = bytes.insert(address.as_u32(), *byte);
     }
-    patched_backup(directory, &bytes)
+    Ok(bytes)
 }
 
 /// Beep Volume Level 5 in PM Off and Level 1 in PM1, with VOX off in both.
@@ -528,16 +535,13 @@ async fn apply_opens_nothing_when_nothing_changes() -> TestResult {
 fn apply_hands_over_the_pages_it_relies_on() -> TestResult {
     let directory = tempfile::tempdir()?;
     let snapshot = Snapshot::load_for_usb_write(&beeps(directory.path())?)?;
-    let settings = Settings::new(snapshot.configuration().clone())?;
-    let plan = plan(
-        &settings,
-        &[
-            Setting::BeepVolume.to("Level 3")?,
-            Setting::BeepVolume.to("Level 2")?.in_profile(Profile::Pm1),
-            Setting::Profile2Name.to("Car")?,
-        ],
-    )?;
-    let pages = page_plan(&snapshot, &settings, &plan, Afterwards::SameMode);
+    let changes = [
+        Setting::BeepVolume.to("Level 3")?,
+        Setting::BeepVolume.to("Level 2")?.in_profile(Profile::Pm1),
+        Setting::Profile2Name.to("Car")?,
+    ];
+    let write = Write::new(snapshot, &changes, Some(Interface::MainUnitUsb), false)?;
+    let pages = write.pages();
     assert_eq!(pages.kind.journal(), "settings-journal.jsonl");
     let written: Vec<(u32, bool)> = pages
         .replacements
@@ -558,7 +562,7 @@ fn apply_hands_over_the_pages_it_relies_on() -> TestResult {
         "the first page names the layout of the memory"
     );
     assert_eq!(
-        Value::Object(description(&settings, &plan)),
+        Value::Object(description(&write.settings, &write.plan)),
         json!({"settings": [
             {"setting": "BeepVolume", "slot": 0, "before": "Level 5", "after": "Level 3"},
             {"setting": "BeepVolume", "slot": 1, "before": "Level 1", "after": "Level 2"},

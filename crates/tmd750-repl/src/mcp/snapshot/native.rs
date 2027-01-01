@@ -1,162 +1,41 @@
 //! Reads the report of a backup that was made over native Bluetooth.
 
-use std::path::PathBuf;
-
 use kenwood_transport::bluetooth::{BluetoothAddress, RfcommChannel};
 use serde::Deserialize;
 
-use super::{Backup, FailureEvidence, IdentityEvidence, Provenance, Snapshot, invalid};
+use super::{
+    Backup, IdentityEvidence, NOT_CONFIRMED, Provenance, Snapshot, Transcript, invalid, no_answer,
+};
 use crate::AppResult;
+use crate::capture::Failure;
 
 #[cfg(test)]
-mod tests;
-
-/// The times for an ordinary reply, in milliseconds, with which backups have
-/// been made.
-const CAT_EXCHANGE_TIMEOUTS: [u64; 2] = [1_500, 5_000];
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum OperationKind {
-    ConfigurationBackup,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Operation {
-    kind: OperationKind,
-}
+pub(super) mod tests;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct Endpoint {
     address: String,
     rfcomm_channel: u8,
 }
 
+/// The programming session.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Transcript {
-    file: String,
-    complete: bool,
-    events: u64,
-    // The unit type accepts null only and refuses a report without the field.
-    #[serde(rename = "error")]
-    _error: (),
-}
-
-impl Transcript {
-    fn validates(&self, file: &str) -> bool {
-        self.complete && self.events > 0 && self.file == file
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum RetryAdmission {
-    NativeOpening,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OpeningFailure {
-    error: FailureEvidence,
-    #[serde(rename = "close_error")]
-    _close_error: (),
-    retry_admission: RetryAdmission,
-    host_retirement_confirmed: bool,
-}
-
-impl OpeningFailure {
-    fn retry_admitted(&self) -> bool {
-        matches!(self.retry_admission, RetryAdmission::NativeOpening)
-            && self.host_retirement_confirmed
-            && self.error.present()
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Attempt {
-    number: u8,
-    started: bool,
-    #[serde(deserialize_with = "super::required_nullable")]
-    resolved: Option<Endpoint>,
-    #[serde(deserialize_with = "super::required_nullable")]
-    error: Option<OpeningFailure>,
-    #[serde(rename = "interruption")]
-    _interruption: (),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct History {
-    attempts: Vec<Attempt>,
-    #[serde(rename = "retry_error")]
-    _retry_error: (),
-    #[serde(rename = "capture_error")]
-    _capture_error: (),
-    transcript: Transcript,
-}
-
-impl History {
-    fn validates(&self, endpoint: &Endpoint, completed: &Transcript, file: &str) -> bool {
-        if !self.transcript.validates(file)
-            || !completed.validates(file)
-            || self.transcript.events >= completed.events
-            || !(1..=2).contains(&self.attempts.len())
-        {
-            return false;
-        }
-        self.attempts.iter().enumerate().all(|(index, attempt)| {
-            attempt.started
-                && usize::from(attempt.number) == index + 1
-                && if index + 1 == self.attempts.len() {
-                    attempt.resolved.as_ref() == Some(endpoint) && attempt.error.is_none()
-                } else {
-                    attempt.resolved.is_none()
-                        && attempt
-                            .error
-                            .as_ref()
-                            .is_some_and(OpeningFailure::retry_admitted)
-                }
-        })
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Observation {
-    kind: OperationKind,
+struct Session {
     backup: Backup,
-    /// DV Gateway Mode before the session, in the backups of earlier versions.
-    #[serde(rename = "gateway_before", default)]
-    _gateway_before: Option<u8>,
+    // The unit type accepts null only and refuses a report without the field.
     #[serde(rename = "close_error")]
     _close_error: (),
     transcript: Transcript,
 }
 
+/// The check that the radio answers after the session, over a new connection.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum CatScope {
-    Gateway,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CatObservation {
-    scope: CatScope,
-    #[serde(deserialize_with = "super::required_nullable")]
+struct Answer {
     identity: Option<IdentityEvidence>,
-    #[serde(deserialize_with = "super::required_nullable")]
     gateway: Option<u8>,
-    #[serde(rename = "band_a")]
-    _band_a: (),
-    #[serde(rename = "band_b")]
-    _band_b: (),
-    #[serde(deserialize_with = "super::required_nullable")]
-    operation_error: Option<FailureEvidence>,
+    // With this function, a report without the field is refused.
+    #[serde(deserialize_with = "Option::deserialize")]
+    operation_error: Option<Failure>,
     #[serde(rename = "close_error")]
     _close_error: (),
     #[serde(rename = "capture_error")]
@@ -165,76 +44,37 @@ struct CatObservation {
     transcript: Transcript,
 }
 
-impl CatObservation {
-    fn validate(&self, identity: &IdentityEvidence) -> AppResult<()> {
+impl Answer {
+    /// Fail unless the radio `identity` answered every question.
+    fn confirm(&self, identity: &IdentityEvidence) -> AppResult<()> {
         if let Some(error) = &self.operation_error {
-            let details = std::iter::once(&error.message)
-                .chain(&error.causes)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(": ");
-            return invalid(&format!(
-                "native backup is incomplete: fresh CAT verification failed: {details}"
-            ));
+            return no_answer(error);
         }
-        if !matches!(self.scope, CatScope::Gateway)
-            || self.identity.as_ref() != Some(identity)
-            || self.gateway.is_none()
-            || self.cancelled
+        if self.identity.as_ref() == Some(identity)
+            && self.gateway.is_some()
+            && !self.cancelled
+            && self.transcript.complete
         {
-            return invalid(
-                "native backup is incomplete: the fresh CAT identity and Gateway reads must be complete, matching, and uncancelled",
-            );
+            Ok(())
+        } else {
+            invalid(NOT_CONFIRMED)
         }
-        Ok(())
     }
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Workflow {
     original_endpoint: Endpoint,
-    original_opening: History,
-    original: Observation,
+    original: Session,
     fresh_endpoint: Endpoint,
-    fresh_opening: History,
-    fresh_cat: CatObservation,
+    fresh_cat: Answer,
     #[serde(rename = "settle_error")]
     _settle_error: (),
-    settle_transcript: Transcript,
 }
 
-/// The whole report. `mcp probe` writes one of another form.
+/// The report of a backup over native Bluetooth.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Document {
-    // Checked with the header.
-    #[serde(rename = "format_version")]
-    _format_version: u8,
-    operation: Operation,
-    transport: String,
-    requested_address: String,
-    #[serde(
-        rename = "helper_executable",
-        deserialize_with = "super::required_nullable"
-    )]
-    _helper_executable: Option<PathBuf>,
-    service: String,
-    post_exit_service: String,
-    maximum_original_open_attempts: u8,
-    maximum_post_exit_open_attempts: u8,
-    post_exit_settle_milliseconds: u64,
-    post_exit_reply_bound_milliseconds: u64,
-    open_retry_delay_milliseconds: u64,
-    open_budget_milliseconds: u64,
-    first_reply_timeout_milliseconds: u64,
-    cat_exchange_timeout_milliseconds: u64,
-    close_budget_milliseconds: u64,
-    identity_assurance: String,
-    #[serde(rename = "started_at_utc")]
-    _started_at_utc: String,
-    #[serde(rename = "finished_at_utc")]
-    _finished_at_utc: String,
     workflow: Workflow,
     #[serde(rename = "signal_error")]
     _signal_error: (),
@@ -242,57 +82,27 @@ pub(super) struct Document {
 }
 
 impl Document {
+    /// How the backup was made. Fails unless it is complete.
     fn validate(&self) -> AppResult<Provenance> {
-        if !matches!(self.operation.kind, OperationKind::ConfigurationBackup)
-            || self.transport != "native_bluetooth"
-            || self.service != "serial_port_0x1101"
-            || self.post_exit_service != "fixed_previously_opened_channel"
-            || self.maximum_original_open_attempts != 2
-            || self.maximum_post_exit_open_attempts != 2
-            || self.post_exit_settle_milliseconds != 5_000
-            || self.post_exit_reply_bound_milliseconds != 30_000
-            || self.open_retry_delay_milliseconds != 1_000
-            || self.open_budget_milliseconds != 25_000
-            || self.first_reply_timeout_milliseconds != 10_000
-            || !CAT_EXCHANGE_TIMEOUTS.contains(&self.cat_exchange_timeout_milliseconds)
-            || self.close_budget_milliseconds != 2_000
-            || self.identity_assurance
-                != "exact_bluetooth_address_and_cat_tuple_not_physical_unit_continuity"
-            || self.cancelled
-        {
-            return invalid("native backup requires the exact bounded lifecycle policy");
+        let Workflow {
+            original_endpoint,
+            original,
+            fresh_endpoint,
+            fresh_cat,
+            ..
+        } = &self.workflow;
+        let backup = &original.backup;
+        backup.confirm_session(&original.transcript)?;
+        fresh_cat.confirm(&backup.identity)?;
+        if self.cancelled {
+            return invalid("its run was cancelled");
         }
-        let workflow = &self.workflow;
-        let original = &workflow.original;
-        let identity = &original.backup.identity;
-        workflow.fresh_cat.validate(identity)?;
-        let address: BluetoothAddress = self.requested_address.parse()?;
-        let channel = RfcommChannel::new(workflow.original_endpoint.rfcomm_channel)?;
-        if address.as_str() != self.requested_address
-            || workflow.original_endpoint.address != self.requested_address
-            || workflow.fresh_endpoint != workflow.original_endpoint
-            || !matches!(original.kind, OperationKind::ConfigurationBackup)
-            || !original.backup.completed()
-            || !workflow.original_opening.validates(
-                &workflow.original_endpoint,
-                &original.transcript,
-                "transcript.jsonl",
-            )
-            || !workflow.fresh_opening.validates(
-                &workflow.fresh_endpoint,
-                &workflow.fresh_cat.transcript,
-                "post-exit-transcript.jsonl",
-            )
-            || !workflow
-                .settle_transcript
-                .validates("post-exit-transcript.jsonl")
-            || workflow.settle_transcript.events >= workflow.fresh_opening.transcript.events
-        {
-            return invalid(
-                "native backup requires complete opening histories, exit, closes, captures, and matching exact-address CAT identity and Gateway reads",
-            );
+        if fresh_endpoint != original_endpoint {
+            return invalid("the radio was read and checked at different Bluetooth endpoints");
         }
-        original.backup.validate_pages()?;
+        let address: BluetoothAddress = original_endpoint.address.parse()?;
+        let channel = RfcommChannel::new(original_endpoint.rfcomm_channel)?;
+        backup.validate_pages()?;
         Ok(Provenance::NativeBluetooth { address, channel })
     }
 

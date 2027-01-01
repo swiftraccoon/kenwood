@@ -35,8 +35,6 @@ use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::thread::JoinHandleExt;
 #[cfg(unix)]
 use std::thread::JoinHandle;
-#[cfg(unix)]
-use std::time::Duration;
 
 #[cfg(unix)]
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -44,6 +42,9 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use tokio::io::Interest;
 #[cfg(unix)]
 use tokio::io::unix::AsyncFd;
+
+#[cfg(unix)]
+use super::{CANCELLATION_POLL, until_cancelled};
 
 #[cfg(test)]
 mod tests;
@@ -55,8 +56,6 @@ const MAX_LINE_BYTES: usize = 4096;
 const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 #[cfg(unix)]
 const READ_BYTES: usize = 1024;
-#[cfg(unix)]
-const CANCELLATION_POLL: Duration = Duration::from_millis(10);
 
 /// A complete command or an orderly end of input.
 #[derive(Debug, PartialEq, Eq)]
@@ -557,7 +556,7 @@ impl ReadyInput {
             let descriptor = self.descriptor.as_ref().ok_or_else(input_closed)?;
             let mut ready = tokio::select! {
                 biased;
-                () = cancelled_input(cancelled) => return Ok(Event::Interrupted),
+                () = until_cancelled(cancelled) => return Ok(Event::Interrupted),
                 ready = descriptor.readable() => ready?,
             };
             let mut bytes = [0; READ_BYTES];
@@ -583,12 +582,5 @@ impl ReadyInput {
             descriptor.into_inner().restore()?;
         }
         Ok(())
-    }
-}
-
-#[cfg(unix)]
-async fn cancelled_input(cancelled: &AtomicBool) {
-    while !cancelled.load(Ordering::Relaxed) {
-        tokio::time::sleep(CANCELLATION_POLL).await;
     }
 }

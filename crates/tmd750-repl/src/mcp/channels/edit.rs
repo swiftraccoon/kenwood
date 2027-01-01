@@ -139,13 +139,6 @@ impl EditSelection {
                     }
                 }
                 after.edit(address, &edit)?;
-                let entry = after.entry(address)?;
-                if edit.reverse == Some(true) && entry.record().is_some_and(StoredChannel::split) {
-                    return Err(CommandError(format!(
-                        "channel {address} transmits on a frequency of its own and has no reverse"
-                    ))
-                    .into());
-                }
             } else {
                 after.clear(address);
             }

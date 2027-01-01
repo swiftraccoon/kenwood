@@ -274,7 +274,7 @@ fn a_tune_takes_the_step_and_shift_the_radio_takes() -> TestResult {
         [StepSize::Hz12500, StepSize::Hz20000]
     );
     let repeater = edit(report, Some(["a", "147.000"]), None).prepare(&snapshot)?;
-    assert_eq!(repeater.after.vfo(Band::A).shift, ShiftDirection::Plus);
+    assert_eq!(repeater.after.vfo(Band::A).shift(), ShiftDirection::Plus);
     Ok(())
 }
 

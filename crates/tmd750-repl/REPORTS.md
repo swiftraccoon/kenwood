@@ -54,7 +54,7 @@ the radio's Menu 800: `before.d750` from before Terminal Mode is turned on, and
 | `transcript` | `{"file", "complete", "events", "error"}`: whether the file holds everything |
 | `slot` | The profile: 0 is PM Off, 1 to 5 are PM1 to PM5, `null` is a value of the whole radio |
 | DV Gateway Mode | 0 Off, 1 Direct, 2 Terminal; in some places `{"state", "raw"}` with that number in `raw` and `off`, `direct`, `terminal` or `unnamed` in `state` |
-| `exit` | `not_entered`, `acknowledged`, `not_acknowledged` (the radio did not confirm the end of programming mode) or `recovery_required` (it may still be in it) |
+| `exit` | `not_entered`, `acknowledged` (the radio confirmed the end of programming mode, here or at its other USB port, or the connection ended or fell silent right after that was sent), `not_acknowledged` (it did not) or `recovery_required` (it may still be in it) |
 | `scope`, `verification_scope`, `identity_assurance` | Fixed texts that say what the run covers |
 
 A check after a session looks for the same port or Bluetooth address and the
@@ -76,6 +76,8 @@ Each line of a transcript or journal has these fields:
 | `write_requested` | `bytes` | The bytes to send, written down before they go out |
 | `read_completed` | `bytes` | The bytes received, in the pieces in which they came |
 | `invalid_read_count` | `count`, `capacity` | The driver reported more bytes than there was room for |
+| `other_port_open_requested` | `path`, `baud` | The other USB port of the radio, which stays open during programming mode |
+| `lost_session_end_requested` | `path` | The connection failed before the radio confirmed the end of programming mode, which now goes to that port |
 | `open_requested` | `path`, `baud` | |
 | `baud_requested` | `baud` | |
 | `close_requested` | | |
@@ -87,10 +89,11 @@ Each line of a transcript or journal has these fields:
 | `native_open_requested` | `attempt`, `address`, `service`, `fixed_channel`, `open_budget_milliseconds` | An open over Bluetooth |
 | `native_open_completed` | `attempt`, `resolved` | |
 | `native_open_retry_wait` | `next_attempt`, `milliseconds` | |
-| `post_exit_settle` | `milliseconds`, `ownership` | The connection stays open after programming mode, over Bluetooth |
+| `post_exit_settle` | `milliseconds`, `ownership` | Over Bluetooth, how long the program waits after programming mode before it closes the connection |
 
 `write_completed`, `write_failed`, `open_completed`, `open_failed` and so on
-tell how each step ended; those that failed have an `error`.
+tell how each step ended; those that failed have an `error`. A wait that Ctrl-C
+ended has no `wait_completed`.
 
 In programming mode a request to read is `R`, three bytes of address and the
 length, where 0 stands for 256: `"bytes":[82,0,0,8,40]` reads 40 bytes at
@@ -120,7 +123,6 @@ can look the same. Transcripts have no spaces after colons and commas.
 | `dtmf_memory_update` | `mcp dtmf apply` | 2 | `dtmf-journal.jsonl` |
 | `mic_e_update` | `mcp mic-e apply` | 2 | `mic-e-journal.jsonl` |
 | `startup_picture_update` | `mcp startup-picture apply` | 2 | `startup-picture-journal.jsonl` |
-| `menu_update` | `mcp menu apply` | 4; over Bluetooth 3 | `menu-journal.jsonl` |
 | `gateway_off_reentry_probe` | `mcp reentry-probe` | 4 | `session-journal.jsonl` |
 
 These are over native Bluetooth:
@@ -158,7 +160,9 @@ could not listen for Ctrl-C.
 | `startup_pictures` | The pages of `--startup-pictures`; there only with the option |
 | `complete_configuration` | `true` when every page was read |
 | `entry_reply`, `exit` | How programming mode began and ended |
-| `outcome` | `{"status": "awaiting_cat_verification"}` after a complete session, else `cancelled` or `failed` with `stage` and `error` |
+| `outcome` | `{"status": "awaiting_cat_verification"}` after a complete session, else `cancelled`, `failed` with `stage` and `error`, or `wlan_on` with `slot` and `error` |
+
+With `wlan_on` nothing was read: WLAN is on in `slot`, the profile in use.
 
 A command takes a report as `--backup` only when it is a regular file of at
 most 32 MiB, all pages are present in order, the transcripts are complete,
@@ -187,7 +191,7 @@ The reports of all commands with a journal in the first table, apart from
 | `workflow.exit` | How programming mode ended |
 | `workflow.open_error` | Why the connection could not be opened |
 | `workflow.operation_error` | Why comparing, writing or reading back failed |
-| `workflow.cleanup_error` | Why programming mode could not be left |
+| `workflow.cleanup_error` | Why programming mode could not be left; `null` when the other USB port ended it |
 | `workflow.close_error`, `workflow.capture_error`, `workflow.journal_error` | Why the connection could not be closed, the transcript or the journal not be written |
 | `workflow.opening`, `workflow.hold_error` | Over Bluetooth: the attempts to open, and why the wait after the session failed |
 | `workflow.post_exit` | The check after the session |
@@ -203,15 +207,14 @@ The journal has four kinds of lines:
 | `kind` | Fields |
 |---|---|
 | `prepared` | `identity`, all `pages`, and the change in the field of the next table |
-| `before_write` | The `page` that is written next |
+| `before_write` | The `page` that is written next, unless the connection fails in that moment |
 | `original_finished` | `evidence`: the `workflow` of the report after the session |
 | `finished` | `evidence`: the same after the check |
 
 | Command | Field | Content |
 |---|---|---|
 | `mcp settings apply` | `settings` | A list of `{"setting", "slot", "before", "after"}` with the values as the radio shows them |
-| `mcp menu apply` | `assignments` | A list of `{"field", "slot", "value"}` with the stored value |
-| `mcp restore apply` | `restore` | `source` (`backup` or `d750`), `from` (the path), `pages`, `changed_bytes`, and `kept`: a list like `settings` of what stays, with the value of the radio in `before` and the other one in `after` |
+| `mcp restore apply` | `restore` | `source` (`backup` or `d750`), `from` (the path), `pages`, `changed_bytes`, and `kept`: a list like `settings` of what stays, with the value of the radio in `before` and the other one in `after`. `kept_displays` has the numbers of the profiles whose display goes on showing both bands, or one, although it is not so in the source |
 | `mcp channels apply` | `memory_channels` | A list of `{"channel", "before", "after", "record"}`. The two summaries include tuning, signaling, D-STAR fields with the repeaters, name, group and scan lockout. An empty channel is `empty`, and `before` starts with `undecodable:` for one whose bytes have no meaning. The `record` holds the new `ME` fields, or `null` for a clear. |
 | `mcp channel-names apply` | `channel_names` | A list of `{"channel", "name"}`, `null` for a cleared name. The channel is spelled as on the command line: `000` to `999`, `L00` to `L49`, `U00` to `U49`, `Pri`, `vhf-fm` to `uhf-dv`, or `wx1` to `wx10` |
 | `mcp channel-groups apply` | `channel_groups` | A list of `{"channel", "before", "after"}` |
@@ -255,9 +258,9 @@ The reason of a check that was skipped names what failed before it, such as
 `original_open_failed` or `original_update_incomplete`. With `port_taken`
 nothing failed: the radio takes no commands at this port with its new settings.
 
-Over Bluetooth, `post_exit` has `outcome`, `opening` (the attempts to open),
-`observation` (what the radio answered), `hold_milliseconds` and
-`first_reply_timeout_milliseconds`.
+Over Bluetooth, `post_exit` has `outcome`, `required_gateway_mode`, `opening`
+(the attempts to open), `observation` (what the radio answered),
+`hold_milliseconds` and `first_reply_timeout_milliseconds`.
 
 ### Over native Bluetooth
 
@@ -294,15 +297,3 @@ kilobyte for each.
 errors and `post_exit`. `observer` counts the runs of `ioreg` in
 `requested_samples` and `successful_samples`, and its `outcome` is `stopped`
 after a complete run.
-
-## Files of offline commands
-
-These `--output` options name one new JSON file:
-
-| Command | `operation` | `format_version` | Content |
-|---|---|---|---|
-| `mcp menu preview` | `offline_menu_preview` | 1 | `field`, `slot`, `before`, `after`, and the changed bytes in `pages` |
-| `mcp text preview` | `offline_text_preview` | 2 | `setting`, `slot`, `before`, `after`, and the changed bytes in `pages` |
-
-A changed byte has its `offset` in the page, the `mask` of the bits that belong
-to the setting, and `before` and `after`.

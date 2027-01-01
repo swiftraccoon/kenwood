@@ -34,18 +34,21 @@ fn settings_of(path: &Path) -> Result<Settings, TestError> {
 }
 
 /// Bluetooth is on and the radio in APRS mode in the restored backup, but
-/// nothing turns them on in the radio.
+/// nothing turns them on in the radio. The display stays with the DV Gateway
+/// Mode, whose byte is that of the fixture and so not off.
 #[test]
 fn a_restore_writes_the_changed_pages_and_keeps_the_operating_modes() -> TestResult {
     const BLUETOOTH: u32 = 0x5_0535;
     const TNC_MODE: u32 = 0x5_0198;
+    const ONE_BAND_SHOWN: u32 = 0x5_0196;
     let directory = tempfile::tempdir()?;
-    let now = [(BLUETOOTH, 0), (TNC_MODE, 0)];
+    let now = [(BLUETOOTH, 0), (TNC_MODE, 0), (ONE_BAND_SHOWN, 0)];
     let current = backup(directory.path(), "current.json", &now)?;
+    let then = [(BLUETOOTH, 1), (TNC_MODE, 1), (ONE_BAND_SHOWN, 1)];
     let target = backup(
         directory.path(),
         "target.json",
-        &[(0x40, 0x31), (BLUETOOTH, 1), (TNC_MODE, 1)],
+        &[&[(0x40, 0x31)][..], &then].concat(),
     )?;
     let selection = RestoreSelection {
         backup: current.clone(),
@@ -72,6 +75,7 @@ fn a_restore_writes_the_changed_pages_and_keeps_the_operating_modes() -> TestRes
                 {"setting": "TncMode", "slot": 0, "before": "Off", "after": "APRS"},
                 {"setting": "Bluetooth", "slot": 0, "before": "Off", "after": "On"},
             ],
+            "kept_displays": [0],
         }))
     );
     let unchanged = RestoreSelection {

@@ -20,8 +20,9 @@ use std::time::Instant;
 
 use durable_file::Access;
 use kenwood_transport::{Transport, TransportError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use tokio::task::JoinHandle;
 
 #[cfg(test)]
 mod recording_tests;
@@ -30,7 +31,7 @@ mod recording_tests;
 const TRANSCRIPT: &str = "transcript.jsonl";
 
 /// A recorded error: its display text plus its complete source chain.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Failure {
     /// Display text of the failed operation.
     pub(super) message: String,
@@ -236,6 +237,7 @@ pub(super) struct Recorder<W> {
     source: Option<Arc<io::Error>>,
     cancelled: Arc<AtomicBool>,
     filename: &'static str,
+    background: BackgroundSync,
 }
 
 /// The first failure to record, which every later operation returns.
@@ -277,6 +279,7 @@ impl<W: Write> Recorder<W> {
             source: None,
             cancelled,
             filename,
+            background: BackgroundSync::default(),
         }
     }
 
@@ -383,12 +386,18 @@ impl Recorder<File> {
     }
 
     /// [`Self::synchronize`] while the radio is in programming mode; see
-    /// [`synchronize_in_background`].
+    /// [`BackgroundSync`].
     pub(super) async fn synchronize_in_background(&mut self) -> io::Result<()> {
         let result = match self.writer.try_clone() {
-            Ok(file) => synchronize_in_background(file).await,
+            Ok(file) => self.background.synchronize(file).await,
             Err(error) => Err(error),
         };
+        self.synchronize_with(|_file| result)
+    }
+
+    /// Wait for a [`Self::synchronize_in_background`] whose future was dropped.
+    pub(super) async fn finish_synchronization(&mut self) -> io::Result<()> {
+        let result = self.background.finish().await;
         self.synchronize_with(|_file| result)
     }
 
@@ -406,9 +415,31 @@ impl Recorder<File> {
 /// `sync_all` on a thread of its own.
 ///
 /// The radio gives up programming mode after a second without a request, and a
-/// disk can take longer. The session is kept alive while this is awaited.
-pub(super) async fn synchronize_in_background(file: File) -> io::Result<()> {
-    tokio::task::spawn_blocking(move || file.sync_all()).await?
+/// disk can take longer. The session is kept alive while this is awaited. When
+/// that is not possible any more, the library drops the future that waits, and
+/// the thread goes on. [`Self::finish`] returns its result then.
+#[derive(Debug, Default)]
+pub(super) struct BackgroundSync {
+    running: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl BackgroundSync {
+    /// Sync `file`, after the one before.
+    pub(super) async fn synchronize(&mut self, file: File) -> io::Result<()> {
+        self.finish().await?;
+        self.running = Some(tokio::task::spawn_blocking(move || file.sync_all()));
+        self.finish().await
+    }
+
+    /// Wait for the sync that is still running, if there is one.
+    pub(super) async fn finish(&mut self) -> io::Result<()> {
+        let Some(running) = &mut self.running else {
+            return Ok(());
+        };
+        let result = running.await;
+        self.running = None;
+        result?
+    }
 }
 
 /// One transcript's file, event count, completeness and first failure.
@@ -488,6 +519,12 @@ impl<T, W: Write> CaptureTransport<T, W> {
     /// Summarize the transcript without consuming this wrapper.
     pub(super) fn transcript_summary(&self) -> TranscriptSummary {
         self.recorder.summary()
+    }
+
+    /// Record something that did not happen on this connection, such as an
+    /// exchange at another port.
+    pub(super) fn record(&mut self, event: impl Serialize) {
+        self.recorder.record(event);
     }
 }
 

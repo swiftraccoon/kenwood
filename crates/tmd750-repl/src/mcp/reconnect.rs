@@ -6,7 +6,6 @@
 //! each enumeration, wait and open to the transcript, and [`readiness`] turns
 //! the library's report into JSON.
 
-pub(super) use readiness::MAXIMUM_OPEN_ATTEMPTS;
 pub(crate) use readiness::{ReadinessVerification, verify_readiness};
 
 use std::fs::File;
@@ -20,7 +19,9 @@ use kenwood_tmd750::radio::readiness::{
     await_continuous_enumeration,
 };
 use kenwood_tmd750::transport::reenumeration::OtherRadios;
-use kenwood_tmd750::transport::{Endpoint, RadioPort, SerialCandidate, discover_serial};
+use kenwood_tmd750::transport::{
+    Endpoint, RadioPort, SerialCandidate, discover_serial, other_ports,
+};
 use kenwood_tmd750::types::DvGatewayMode;
 use kenwood_transport::{Transport, TransportError};
 use serde::ser::SerializeStruct;
@@ -104,6 +105,11 @@ pub(crate) trait Backend: Send {
     ) -> Result<Self::Connection, TransportError>;
     /// List the ports without opening one.
     fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError>;
+    /// The USB ports of the radio besides `endpoint`, as the library's
+    /// [`other_ports`] finds them. A backend of a test has none unless it says so.
+    fn other_ports(&mut self, _endpoint: &SerialCandidate) -> Vec<SerialCandidate> {
+        Vec::new()
+    }
     /// Time since the start of this backend.
     fn now(&self) -> Duration;
     /// Wait.
@@ -142,6 +148,12 @@ impl Backend for SystemBackend {
 
     fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError> {
         Ok(self.others.leave_out(discover_serial()?))
+    }
+
+    fn other_ports(&mut self, endpoint: &SerialCandidate) -> Vec<SerialCandidate> {
+        let ports = discover_serial().unwrap_or_default();
+        let others = other_ports(&Endpoint::from(endpoint.clone()), &ports);
+        others.into_iter().cloned().collect()
     }
 
     fn now(&self) -> Duration {
@@ -320,7 +332,7 @@ impl Serialize for ObservedIdentity {
 /// The word is `off`, `direct`, `terminal` or, for a number without a name,
 /// `unnamed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GatewayEvidence(DvGatewayMode);
+pub(super) struct GatewayEvidence(pub(super) DvGatewayMode);
 
 impl Serialize for GatewayEvidence {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

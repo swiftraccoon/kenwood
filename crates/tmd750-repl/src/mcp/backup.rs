@@ -6,6 +6,7 @@
 //! it.
 
 use std::fs::File;
+use std::future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,11 +21,12 @@ use kenwood_tmd750::{Identity, MemoryPart, Profile, Radio};
 use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use tokio::task::JoinHandle;
 
 use super::reconnect::{self, Backend, ReadinessVerification, SkipReason, SystemBackend};
 use super::{
     Endpoint, Failure, IdentityEvidence, POWER_CYCLE, SegmentEvidence, close_transport,
-    finish_on_interrupt, print_in_background,
+    finish_on_interrupt, other_ports, print_in_background, wlan,
 };
 use crate::capture::{
     Artifacts, CaptureKind, CaptureTransport, Recorder, TranscriptSummary, save_report,
@@ -63,7 +65,7 @@ pub(crate) struct BackupRequest {
     #[arg(long, conflicts_with_all = ["position_memory", "startup_pictures"])]
     access_points: bool,
     /// Also read the start-up pictures of all profiles, which takes about two
-    /// minutes more; USB only.
+    /// minutes more; USB only, and with WLAN off.
     #[arg(long)]
     startup_pictures: bool,
 }
@@ -183,10 +185,20 @@ impl BackupEvidence {
     /// did.
     pub(crate) const fn error(&self) -> Option<&Failure> {
         match &self.outcome {
-            BackupOutcome::Failed { error, .. } => Some(error),
+            BackupOutcome::WlanOn { error, .. } | BackupOutcome::Failed { error, .. } => {
+                Some(error)
+            }
             BackupOutcome::AwaitingCatVerification | BackupOutcome::Cancelled => None,
         }
     }
+}
+
+/// Why nothing was read with WLAN on in `profile`, and what to do.
+fn with_wlan_on(profile: Profile) -> CommandError {
+    CommandError(format!(
+        "{}, or make a backup without --startup-pictures at the USB port of the main unit",
+        wlan::refusal(profile)
+    ))
 }
 
 #[derive(Debug, Serialize)]
@@ -194,7 +206,15 @@ impl BackupEvidence {
 enum BackupOutcome {
     AwaitingCatVerification,
     Cancelled,
-    Failed { stage: BackupStage, error: Failure },
+    /// In the profile with this number, which is in use. Nothing was read.
+    WlanOn {
+        slot: u8,
+        error: Failure,
+    },
+    Failed {
+        stage: BackupStage,
+        error: Failure,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -202,6 +222,7 @@ enum BackupOutcome {
 enum BackupStage {
     Identity,
     Entry,
+    Wlan,
     Read { address: u32, length: usize },
     Exit,
 }
@@ -211,11 +232,12 @@ impl From<McpBackupStage> for BackupStage {
         match stage {
             McpBackupStage::Identity => Self::Identity,
             McpBackupStage::Entry => Self::Entry,
+            McpBackupStage::Wlan => Self::Wlan,
             McpBackupStage::Read { page } => Self::Read {
                 address: page.address().as_u32(),
                 length: page.len(),
             },
-            McpBackupStage::Exit => Self::Exit,
+            McpBackupStage::Exit { .. } => Self::Exit,
         }
     }
 }
@@ -239,6 +261,10 @@ impl From<&McpBackupReport> for BackupEvidence {
             outcome: match &report.outcome {
                 McpBackupOutcome::AwaitingCatVerification => BackupOutcome::AwaitingCatVerification,
                 McpBackupOutcome::Cancelled => BackupOutcome::Cancelled,
+                McpBackupOutcome::WlanOn(profile) => BackupOutcome::WlanOn {
+                    slot: profile.index(),
+                    error: Failure::from_error(&with_wlan_on(*profile)),
+                },
                 McpBackupOutcome::Failed { stage, error } => BackupOutcome::Failed {
                     stage: (*stage).into(),
                     error: Failure::from_error(error),
@@ -414,12 +440,11 @@ pub(super) async fn run_workflow(
     if cancelled.load(Ordering::Relaxed) {
         return result;
     }
-    let settled = match reconnect::settle_before_entry(backend, endpoint, &mut original, cancelled)
-        .await
-    {
-        Ok(settled) => settled,
-        Err(error) => {
-            result.open_error = Some(Failure::from_error(&error));
+    let ready = other_ports::settle_and_hold(backend, endpoint, baud, &mut original, cancelled);
+    let (settled, mut others) = match ready.await {
+        Ok(ready) => ready,
+        Err(failure) => {
+            result.open_error = Some(failure);
             result.transcript = original.summary();
             result.post_exit =
                 ReadinessVerification::skipped(SkipReason::OriginalOpenFailed, post_exit.summary());
@@ -430,6 +455,7 @@ pub(super) async fn run_workflow(
         Ok(transport) => transport,
         Err(error) => {
             result.open_error = Some(Failure::from_error(&error));
+            result.transcript = original.summary();
             result.post_exit =
                 ReadinessVerification::skipped(SkipReason::OriginalOpenFailed, post_exit.summary());
             return result;
@@ -437,11 +463,22 @@ pub(super) async fn run_workflow(
     };
     let mut radio = Radio::new(CaptureTransport::new(transport, original));
     let should_cancel = || cancelled.load(Ordering::Relaxed);
-    let backup = radio
-        .backup_mcp_with_parts_until_exit(&scope.parts(), should_cancel, print_progress)
+    let parts = scope.parts();
+    let mut counts = PageCounts::default();
+    let progress = |progress| {
+        counts.print(progress);
+        future::ready(())
+    };
+    let mut backup = radio
+        .backup_mcp_with_parts_until_exit(endpoint.interface(), &parts, should_cancel, progress)
         .await;
-    let mut transport = radio.into_transport();
+    let (mut transport, has_ended) = others.end_if_lost(radio).await;
+    if has_ended {
+        backup.mark_ended_elsewhere();
+    }
     result.close_error = close_transport(&mut transport).await;
+    others.close().await;
+    counts.finish().await;
     result.transcript = transport.into_recorder().summary();
     result.post_exit = match verification_eligibility(
         &backup,
@@ -461,12 +498,47 @@ pub(super) async fn run_workflow(
     result
 }
 
-/// Print the first, every 64th and the last page count.
-pub(crate) async fn print_progress(progress: Progress) {
-    let Progress { done, total } = progress;
-    if done == 1 || done.is_multiple_of(64) || done == total {
-        print_in_background(format!("Configuration pages: {done}/{total}.")).await;
+/// Prints page counts while the session goes on. At the port of the main unit
+/// WLAN can be on, and then the radio can stay silent after a session that
+/// waited for the terminal.
+#[derive(Debug, Default)]
+struct PageCounts(Option<JoinHandle<()>>);
+
+impl PageCounts {
+    /// Print the [`page_count`] of `progress` after those before it.
+    fn print(&mut self, progress: Progress) {
+        let Some(line) = page_count(progress) else {
+            return;
+        };
+        let before = self.0.take();
+        self.0 = Some(tokio::spawn(async move {
+            if let Some(before) = before {
+                let _printed = before.await;
+            }
+            print_in_background(line).await;
+        }));
     }
+
+    /// Wait until all are printed.
+    async fn finish(self) {
+        if let Some(last) = self.0 {
+            let _printed = last.await;
+        }
+    }
+}
+
+/// Print the [`page_count`] of `progress`.
+pub(crate) async fn print_progress(progress: Progress) {
+    if let Some(line) = page_count(progress) {
+        print_in_background(line).await;
+    }
+}
+
+/// The line for the first, every 64th and the last page.
+fn page_count(progress: Progress) -> Option<String> {
+    let Progress { done, total } = progress;
+    let is_told = done == 1 || done.is_multiple_of(64) || done == total;
+    is_told.then(|| format!("Configuration pages: {done}/{total}."))
 }
 
 fn verification_eligibility<'a>(
@@ -510,8 +582,15 @@ fn print_result(result: &WorkflowResult) {
                 aprintln!("Captured {pages} acknowledged {name} pages.");
             }
         }
-        if let McpBackupOutcome::Failed { stage, error } = &backup.outcome {
-            aeprintln!("Configuration read failed at {stage:?}: {error}");
+        match &backup.outcome {
+            McpBackupOutcome::AwaitingCatVerification | McpBackupOutcome::Cancelled => {}
+            McpBackupOutcome::WlanOn(profile) => {
+                aeprintln!("Configuration read failed: {}", with_wlan_on(*profile));
+            }
+            McpBackupOutcome::Failed { stage, error } => {
+                let stage = BackupStage::from(*stage);
+                aeprintln!("Configuration read failed at {stage:?}: {error}");
+            }
         }
         if matches!(
             backup.exit,

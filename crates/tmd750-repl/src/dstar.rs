@@ -213,6 +213,7 @@ impl Printer {
 const fn step_line(step: SessionStep) -> Option<&'static str> {
     match step {
         SessionStep::Settling => Some("Waiting until the USB port of the panel stays."),
+        SessionStep::TurningWlanOff => Some("Turning WLAN off while the memory is read."),
         SessionStep::Reading(_) => Some("Reading the memory of the radio."),
         SessionStep::Writing(_) => Some("Changing the settings."),
         SessionStep::Restarting => Some("Waiting for the radio to start again."),

@@ -2,20 +2,21 @@
 //! Bluetooth, with a transcript and a report.
 //!
 //! After the radio has acknowledged the end of programming mode, the two `mcp`
-//! commands hold the connection for [`POST_EXIT_SETTLE`] and close it. The same
-//! address and channel are opened again, and the radio must answer with the
-//! same identity and tell its DV Gateway Mode. It takes up to
-//! `BLUETOOTH_EXIT_REPLY_BOUND` after the exit for the first reply.
+//! commands hold the connection for [`BLUETOOTH_SETTLE`], without sending
+//! anything, and close it. The same address and channel are opened again, and
+//! the radio must answer with the same identity and tell its DV Gateway Mode.
+//! It takes up to `BLUETOOTH_EXIT_REPLY_BOUND` after the exit for the first
+//! reply.
 
 use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::Identity;
+use kenwood_tmd750::radio::readiness::BLUETOOTH_SETTLE;
 use kenwood_tmd750::radio::{
     BLUETOOTH_EXIT_REPLY_BOUND, BLUETOOTH_FIRST_REPLY_TIMEOUT, DEFAULT_TIMEOUT,
     bluetooth_first_reply_timeout_after_exit,
@@ -40,11 +41,6 @@ mod backup;
 
 #[cfg(test)]
 mod tests;
-
-/// How long the connection stays open after the end of programming mode,
-/// without sending anything. This time is chosen here; the firmware does not
-/// ask for it.
-pub(crate) const POST_EXIT_SETTLE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(tag = "kind", content = "scope", rename_all = "snake_case")]
@@ -349,12 +345,12 @@ pub(crate) async fn settle(
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
     recorder.record(Event::PostExitSettle {
-        milliseconds: POST_EXIT_SETTLE.as_millis(),
+        milliseconds: BLUETOOTH_SETTLE.as_millis(),
         ownership: "original_connection_retained_without_protocol_traffic",
     });
     recorder.synchronize()?;
     if !cancelled.load(Ordering::Relaxed) {
-        backend.wait(POST_EXIT_SETTLE).await;
+        super::wait_unless(backend, BLUETOOTH_SETTLE, cancelled).await;
     }
     if cancelled.load(Ordering::Relaxed) {
         return Err(io::Error::new(
@@ -423,7 +419,7 @@ impl<'a> Report<'a> {
                 0
             },
             post_exit_settle_milliseconds: if operation.needs_recovery() {
-                POST_EXIT_SETTLE.as_millis()
+                BLUETOOTH_SETTLE.as_millis()
             } else {
                 0
             },
@@ -538,19 +534,13 @@ impl<'a> Report<'a> {
 /// Run `operation` and save its report in a new directory: `output_path`, or
 /// one below `captures/`.
 ///
-/// Returns an error on a system other than macOS and after every failure. The
-/// report has a field for each kind of failure.
+/// Returns an error after every failure. The report has a field for each kind
+/// of failure.
 pub(crate) async fn run(
     endpoint: &Endpoint,
     operation: &Operation,
     output_path: Option<&Path>,
 ) -> AppResult<()> {
-    if !cfg!(target_os = "macos") {
-        return Err(CommandError(
-            "native Bluetooth is currently available only on macOS".to_owned(),
-        )
-        .into());
-    }
     cli_console::check()?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let artifacts = Artifacts::create(

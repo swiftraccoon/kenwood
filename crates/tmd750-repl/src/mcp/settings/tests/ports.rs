@@ -43,11 +43,15 @@ fn expected(
     let SettingsCommand::Preview(selection) = request(&arguments)?.command else {
         return Err("not a preview".into());
     };
-    let settings = load(&selection.backup)?;
-    let plan = plan(&settings, &selection.changes()?)?;
+    let snapshot = Snapshot::load_for_usb_write(&selection.backup)?;
+    let changes = selection.changes()?;
     let allowed = selection.allow_disconnect;
-    let afterwards = afterwards(&settings, &plan, Some(interface), allowed);
-    Ok(afterwards.map_err(|error| error.to_string()))
+    Ok(
+        match Write::new(snapshot, &changes, Some(interface), allowed) {
+            Ok(write) => Ok(write.pages().afterwards),
+            Err(refused) => Err(refused.to_string()),
+        },
+    )
 }
 
 #[test]

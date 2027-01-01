@@ -9,6 +9,7 @@ use kenwood_tmd750::Radio;
 use kenwood_tmd750::radio::probe::McpProbeReport;
 use kenwood_transport::Transport;
 
+use super::other_ports::OtherPorts;
 use crate::capture::{CaptureTransport, Failure, TranscriptSummary};
 
 /// What was read, and how the close and the transcript went.
@@ -38,12 +39,19 @@ impl Observation {
     }
 }
 
-/// Read, then close the connection.
-pub(crate) async fn observe(
-    transport: CaptureTransport<impl Transport, File>,
+/// Read, then close the connection. If it fails in programming mode, that ends
+/// at one of `others`.
+pub(super) async fn observe<C: Transport>(
+    transport: CaptureTransport<C, File>,
+    others: &mut OtherPorts<C>,
     cancelled: &AtomicBool,
 ) -> Observation {
-    read(transport, None, cancelled).await.finish().await
+    let (radio, mut probe) = exchange(transport, None, cancelled).await;
+    let (transport, has_ended) = others.end_if_lost(radio).await;
+    if has_ended && let Some(probe) = &mut probe {
+        probe.mark_ended_elsewhere();
+    }
+    PendingClose { transport, probe }.finish().await
 }
 
 /// A read that is over, with its open connection. Nothing more can be sent.
@@ -91,10 +99,22 @@ impl<T: Transport> PendingClose<T> {
 /// `first_reply_timeout` is the time for the first reply only: over native
 /// Bluetooth the radio can hold that one back.
 pub(crate) async fn read<T: Transport>(
-    mut transport: CaptureTransport<T, File>,
+    transport: CaptureTransport<T, File>,
     first_reply_timeout: Option<Duration>,
     cancelled: &AtomicBool,
 ) -> PendingClose<T> {
+    let (radio, probe) = exchange(transport, first_reply_timeout, cancelled).await;
+    PendingClose {
+        transport: radio.into_transport(),
+        probe,
+    }
+}
+
+async fn exchange<T: Transport>(
+    mut transport: CaptureTransport<T, File>,
+    first_reply_timeout: Option<Duration>,
+    cancelled: &AtomicBool,
+) -> (Radio<CaptureTransport<T, File>>, Option<McpProbeReport>) {
     let ready = transport.synchronize().is_ok() && !cancelled.load(Ordering::Relaxed);
     let mut radio = Radio::new(transport);
     if let Some(timeout) = first_reply_timeout {
@@ -105,8 +125,5 @@ pub(crate) async fn read<T: Transport>(
     } else {
         None
     };
-    PendingClose {
-        transport: radio.into_transport(),
-        probe,
-    }
+    (radio, probe)
 }

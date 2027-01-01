@@ -54,6 +54,7 @@ fn terminal_results_preserve_errors_and_bound_commands() -> TestResult {
 mod unix {
     use std::io::Seek;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     use tokio::io::AsyncWriteExt;
     use tokio::net::unix::pipe::{self, Sender};

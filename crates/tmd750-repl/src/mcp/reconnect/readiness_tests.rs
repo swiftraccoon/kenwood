@@ -447,7 +447,7 @@ async fn repeated_silence_ends_with_the_budget() -> TestResult {
     );
     // The host's clock moves by two seconds from one attempt to the next.
     assert!((20..=25).contains(&attempts.len()), "{}", attempts.len());
-    assert!(u64::try_from(attempts.len())? <= MAXIMUM_OPEN_ATTEMPTS);
+    assert!(u64::try_from(attempts.len())? <= readiness::MAXIMUM_OPEN_ATTEMPTS);
     let identity_only: &[&[u8]] = &[b"ID\r"];
     backend.assert_wire(&vec![identity_only; attempts.len()])?;
     Ok(())

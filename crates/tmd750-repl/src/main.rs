@@ -167,11 +167,11 @@ enum ConnectionError {
         #[source]
         source: Box<dyn StdError + Send + Sync>,
     },
-    #[error("{operation}; connection close also failed: {close}")]
+    #[error("{operation}; the end of the connection also failed: {close}")]
     OperationAndClose {
         #[source]
         operation: Box<dyn StdError + Send + Sync>,
-        close: kenwood_transport::TransportError,
+        close: kenwood_tmd750::Error,
     },
 }
 
@@ -294,7 +294,8 @@ async fn run_command(cli: &Cli, one_shot: Option<Command>) -> AppResult<()> {
         }
     }
 
-    let selection = select_connection(cli, discover_serial)?;
+    let has_bluetooth = native::require_macos().is_ok();
+    let selection = select_connection(cli, has_bluetooth, discover_serial)?;
     let ConnectionSelection::Serial(path) = selection else {
         return run_native(cli, one_shot).await;
     };
@@ -316,6 +317,11 @@ async fn run_command(cli: &Cli, one_shot: Option<Command>) -> AppResult<()> {
 async fn run_native_mcp(cli: &Cli, command: &mcp::McpCommand) -> AppResult<()> {
     use native::workflow::Operation;
 
+    if let Some(write) = command.native_write() {
+        let write = write?;
+        let endpoint = resolve_native(cli).await?;
+        return write.run(&endpoint).await;
+    }
     let (operation, output_path) = match command {
         mcp::McpCommand::Probe(request) => (Operation::FixedMcp, request.output()),
         mcp::McpCommand::Backup(request) => {
@@ -326,15 +332,12 @@ async fn run_native_mcp(cli: &Cli, command: &mcp::McpCommand) -> AppResult<()> {
             }
             (Operation::ConfigurationBackup, request.output())
         }
-        mcp::McpCommand::Menu(_) => {
-            let write = command.prepare_native_write()?;
-            let endpoint = resolve_native(cli).await?;
-            return mcp::run_native_write(&endpoint, write).await;
+        _ => {
+            return Err(Box::new(CommandError(
+                "native Bluetooth supports mcp probe, backup and settings apply; every other mcp command that reaches the radio needs USB"
+                    .to_owned(),
+            )));
         }
-        _ => return Err(Box::new(CommandError(
-            "native Bluetooth supports mcp probe, backup and menu apply. The reentry probe, repeater set, channel-names apply, callsign-list apply, gateway-destination apply, call-channel set, mic-e apply, vfo set, dtmf apply, group-names apply, channel-groups apply, channels apply, wifi apply, position apply, startup-picture apply, restore apply and settings apply require USB"
-                .to_owned(),
-        ))),
     };
     let endpoint = resolve_native(cli).await?;
     native::workflow::run(&endpoint, &operation, output_path).await
@@ -398,8 +401,13 @@ enum ConnectionSelection {
     Bluetooth,
 }
 
+/// The connection that the options name, or else the one radio on USB.
+///
+/// With no radio on USB it is the paired one, where `has_bluetooth` says that
+/// this system can open it.
 fn select_connection(
     cli: &Cli,
+    has_bluetooth: bool,
     discover: impl FnOnce() -> Result<Vec<SerialCandidate>, kenwood_transport::TransportError>,
 ) -> AppResult<ConnectionSelection> {
     if let Some(path) = &cli.port {
@@ -410,7 +418,7 @@ fn select_connection(
     }
     let mut candidates = discover()?;
     candidates.retain(SerialCandidate::is_tmd750);
-    if candidates.is_empty() {
+    if candidates.is_empty() && has_bluetooth {
         if cli.baud != DEFAULT_BAUD {
             return Err(CommandError(
                 "no TM-D750 found on USB, and --baud does not apply to Bluetooth".to_owned(),
@@ -464,16 +472,7 @@ async fn probe_path(path: &str, baud: NonZeroU32) -> AppResult<(Radio<Connection
     let mut radio = Radio::new(Connection::Serial(port));
     match identify(&mut radio, is_tmd750).await {
         Ok(identity) => Ok((radio, identity)),
-        Err(error) => {
-            let mut transport = radio.into_transport();
-            match transport.close().await {
-                Ok(()) => Err(Box::new(error)),
-                Err(close) => Err(Box::new(ConnectionError::OperationAndClose {
-                    operation: Box::new(error),
-                    close,
-                })),
-            }
-        }
+        Err(error) => finish_connection(Err(error.into()), radio.close().await),
     }
 }
 
@@ -492,31 +491,34 @@ async fn identify(
     }
 }
 
-async fn run_connected(radio: Radio<Connection>, one_shot: Option<Command>) -> AppResult<()> {
+async fn run_connected<T: Transport + 'static>(
+    radio: Radio<T>,
+    one_shot: Option<Command>,
+) -> AppResult<()> {
     let (radio, session_result) = if let Some(command) = one_shot {
         let (radio, action) = execute_command(radio, command, CommandPolicy::Direct).await;
         (radio, action.map(|_action| ()))
     } else {
         interactive(radio).await
     };
-
-    let mut transport = radio.into_transport();
-    let close_result = transport.close().await;
-    finish_connection(session_result, close_result)
+    // This also ends a transmission, or puts the bands back, if a command could
+    // not.
+    finish_connection(session_result, radio.close().await)
 }
 
-fn finish_connection(
-    operation: AppResult<()>,
-    close: Result<(), kenwood_transport::TransportError>,
-) -> AppResult<()> {
+/// What an operation and the end of the connection after it have given.
+fn finish_connection<R>(
+    operation: AppResult<R>,
+    close: Result<(), kenwood_tmd750::Error>,
+) -> AppResult<R> {
     match (operation, close) {
         (Err(operation), Err(close)) => Err(Box::new(ConnectionError::OperationAndClose {
             operation,
             close,
         })),
         (Err(error), Ok(())) => Err(error),
-        (Ok(()), Err(error)) => Err(Box::new(error)),
-        (Ok(()), Ok(())) => Ok(()),
+        (Ok(_), Err(error)) => Err(Box::new(error)),
+        (Ok(done), Ok(())) => Ok(done),
     }
 }
 
@@ -816,7 +818,7 @@ mod tests {
             std::io::ErrorKind::PermissionDenied,
             "close refused",
         ));
-        let error = finish_connection(Err(Box::new(operation)), Err(close))
+        let error = finish_connection::<()>(Err(Box::new(operation)), Err(close.into()))
             .err()
             .ok_or("both failures discarded")?;
         let Some(ConnectionError::OperationAndClose { operation, close }) =
@@ -830,7 +832,33 @@ mod tests {
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData)
         );
         assert!(
-            matches!(close, kenwood_transport::TransportError::Write(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
+            matches!(close, kenwood_tmd750::Error::Transport(kenwood_transport::TransportError::Write(error)) if error.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+        Ok(())
+    }
+
+    /// The radio has not confirmed the end of a transmission, so the end of the
+    /// session sends it once more. The radio is off by then.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_session_ends_a_transmission() -> TestResult {
+        let mut mock = cat::tests::identified();
+        cat::tests::script_tx(&mut mock);
+        for command in [&b"RX\r"[..], b"ID\r", b"ID\r", b"ID\r", b"RX\r"] {
+            mock.expect_hang(command);
+        }
+        let hold = cat::TransmitHold::new(std::time::Duration::from_millis(1))?;
+        let transmit = Command::Action(cat::Action::Transmit(Band::B, hold));
+        let ended = run_connected(Radio::new(mock), Some(transmit)).await;
+        let error = ended.err().ok_or("the radio may still transmit")?;
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(ConnectionError::OperationAndClose {
+                    close: kenwood_tmd750::Error::ReleaseUnconfirmed { .. },
+                    ..
+                })
+            ),
+            "{error}"
         );
         Ok(())
     }
@@ -1122,12 +1150,12 @@ mod tests {
             "--timestamps",
             "dstar",
             "start",
-            "KQ4NIT",
+            "AB1CDE",
             "REF030C",
         ])?;
         assert_eq!(cli.log.level(), LogLevel::Trace, "--trace asks for a log");
         assert!(cli.timestamps);
-        assert_eq!(cli.command, ["dstar", "start", "KQ4NIT", "REF030C"]);
+        assert_eq!(cli.command, ["dstar", "start", "AB1CDE", "REF030C"]);
         assert_eq!(cli.baud, DEFAULT_BAUD);
         assert!(cli.port.is_none());
         assert!(!cli.bluetooth);
@@ -1238,13 +1266,15 @@ mod tests {
             vid: Some(0x2166),
             pid: Some(0x9032),
         };
+        for has_bluetooth in [true, false] {
+            assert_eq!(
+                select_connection(&cli, has_bluetooth, || Ok(vec![usb.clone()]))?,
+                ConnectionSelection::Serial(usb.path.clone()),
+                "USB remains the first automatic choice"
+            );
+        }
         assert_eq!(
-            select_connection(&cli, || Ok(vec![usb.clone()]))?,
-            ConnectionSelection::Serial(usb.path.clone()),
-            "USB remains the first automatic choice"
-        );
-        assert_eq!(
-            select_connection(&cli, || Ok(vec![]))?,
+            select_connection(&cli, true, || Ok(vec![]))?,
             ConnectionSelection::Bluetooth,
             "a paired radio can be selected without any CLI address"
         );
@@ -1254,15 +1284,26 @@ mod tests {
             pid: None,
         };
         assert_eq!(
-            select_connection(&cli, || Ok(vec![other]))?,
+            select_connection(&cli, true, || Ok(vec![other.clone()]))?,
             ConnectionSelection::Bluetooth,
             "unrelated serial devices cannot suppress Bluetooth discovery"
         );
+        for candidates in [vec![], vec![other]] {
+            let error = select_connection(&cli, false, || Ok(candidates));
+            assert_eq!(
+                error.map_err(|error| error.to_string()),
+                Err(
+                    "no TM-D750 found on USB; connect one of its USB ports and turn the radio on"
+                        .to_owned()
+                ),
+                "a system without native Bluetooth asks for the cable"
+            );
+        }
         let second = SerialCandidate {
             path: "/dev/cu.second".to_owned(),
             ..usb
         };
-        let error = select_connection(&cli, || Ok(vec![usb, second]));
+        let error = select_connection(&cli, true, || Ok(vec![usb, second]));
         assert!(
             error.is_err(),
             "ambiguous USB selection must not choose another radio"
@@ -1279,7 +1320,7 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(std::iter::once("tmd750-repl").chain(arguments))?;
             let enumerated = std::cell::Cell::new(false);
-            let selected = select_connection(&cli, || {
+            let selected = select_connection(&cli, true, || {
                 enumerated.set(true);
                 Ok(vec![])
             })?;
@@ -1297,7 +1338,7 @@ mod tests {
     #[test]
     fn custom_serial_baud_cannot_silently_turn_into_bluetooth() -> TestResult {
         let cli = Cli::try_parse_from(["tmd750-repl", "--baud", "19200"])?;
-        let error = select_connection(&cli, || Ok(vec![]));
+        let error = select_connection(&cli, true, || Ok(vec![]));
         assert!(
             error.is_err_and(|error| error.to_string().contains("--baud")),
             "serial-only settings must not be ignored during fallback"
@@ -1394,18 +1435,10 @@ mod tests {
         let mut mock = MockTransport::new();
         mock.expect(b"RX\r", b"RX\r");
         mock.expect(b"GW\r", b"GW 0\r");
-        mock.expect(b"BC\r", b"BC 1,1\r");
         mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"FV\r", b"FV 1.02\r");
         mock.expect(b"TY\r", b"TY K,2,1\r");
-        mock.expect(b"BC\r", b"BC 1,1\r");
-        mock.expect(b"FQ 1\r", b"FQ 1,0440000000\r");
-        mock.expect(b"FQ 1\r", b"FQ 1,0440000000\r");
-        mock.expect(b"BC\r", b"BC 1,1\r");
-        mock.expect(b"DL\r", b"DL 0\r");
-        mock.expect(b"BC\r", b"BC 1,1\r");
-        mock.expect(b"FQ 1\r", b"FQ 1,0440000000\r");
-        mock.expect(b"TX\r", b"TX 1\r");
+        cat::tests::script_tx(&mut mock);
         mock.expect(b"RX\r", b"RX\r");
         let radio = Radio::new(mock);
         let cancelled = AtomicBool::new(false);
@@ -1414,8 +1447,8 @@ mod tests {
         let (radio, released) =
             execute_command(radio, Command::Action(cat::Action::Receive), policy).await;
         let hold = cat::TransmitHold::new(std::time::Duration::from_millis(1))?;
-        let (radio, transmitted) =
-            execute_command(radio, Command::Action(cat::Action::Transmit(hold)), policy).await;
+        let transmit = cat::Action::Transmit(Band::B, hold);
+        let (radio, transmitted) = execute_command(radio, Command::Action(transmit), policy).await;
 
         assert_eq!(
             (released?, transmitted?),

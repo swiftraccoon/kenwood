@@ -34,11 +34,12 @@ const LISTED_PAGES: usize = 16;
 /// writes only the pages that differ.
 ///
 /// Some settings stay as they are, and are listed when they differ: the profile
-/// in use, the network, Bluetooth, USB and the interfaces, DV Gateway and
+/// in use, WLAN and DHCP, Bluetooth, USB and the interfaces, DV Gateway and
 /// Terminal Mode, Auto Power Off, and what can make the radio transmit by
-/// itself, such as APRS mode, its beacons and the D-STAR data mode. The list of
-/// the recorded voice messages stays too. The GPS position memory and the
-/// start-up pictures are not restored either.
+/// itself, such as APRS mode, its beacons and the D-STAR data mode. In Direct
+/// Mode or Terminal Mode the control band, the PTT band and the display stay,
+/// too. The list of the recorded voice messages, the GPS position memory and
+/// the start-up pictures are not restored.
 #[derive(Debug, Parser)]
 pub(crate) struct RestoreRequest {
     #[command(subcommand)]
@@ -248,6 +249,9 @@ fn print_plan(plan: &RestorePlan) {
     for kept in plan.kept() {
         aprintln!("Keeps {}", settings::kept(kept));
     }
+    for profile in plan.kept_displays() {
+        aprintln!("Keeps the number of bands on the display in {profile}, not the saved one.");
+    }
 }
 
 /// The restore of a radio that holds `current` in the journal: from where, how
@@ -257,6 +261,7 @@ fn description(current: &Settings, plan: &RestorePlan, source: &Source<'_>) -> M
         Source::Backup(path) => ("backup", path),
         Source::File(path) => ("d750", path),
     };
+    let displays = plan.kept_displays().iter().map(|profile| profile.index());
     let mut description = Map::new();
     let _previous = description.insert(
         "restore".to_owned(),
@@ -266,6 +271,7 @@ fn description(current: &Settings, plan: &RestorePlan, source: &Source<'_>) -> M
             "pages": plan.replacements().len(),
             "changed_bytes": changed_bytes(plan),
             "kept": settings::recorded(current, plan.kept()),
+            "kept_displays": displays.collect::<Vec<_>>(),
         }),
     );
     description

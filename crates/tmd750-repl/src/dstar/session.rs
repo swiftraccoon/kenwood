@@ -12,9 +12,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use dstar_station::{DstarStation, LinkState, NotLinked, Reflector, StationConfig, StationEvent};
-use kenwood_tmd750::TmD750;
 use kenwood_tmd750::radio::readiness::ControlHost;
-use kenwood_tmd750::tm_d750::{Terminal, TerminalError};
+use kenwood_tmd750::settings::Difference;
+use kenwood_tmd750::tm_d750::{RunError, Terminal};
+use kenwood_tmd750::{Setting, TmD750};
 use mmdvm::probe::{ProbeError, probe_diagnostics};
 use tokio::sync::{mpsc, oneshot};
 
@@ -37,7 +38,7 @@ pub(super) enum SessionError {
     NotLinked(#[from] NotLinked),
     /// The text says how the radio is set since.
     #[error(transparent)]
-    Radio(#[from] TerminalError),
+    Radio(#[from] RunError),
 }
 
 /// Link to `reflector`, and make the radio a modem that carries calls until
@@ -142,14 +143,16 @@ async fn with_modem<H: ControlHost>(
     directory: &Path,
     tell: Tell<'_>,
     program: impl AsyncFnOnce(Terminal<'_, H>) -> Result<(), AnyError>,
-) -> Result<(), TerminalError> {
+) -> Result<(), RunError> {
     tell(&"Making the radio a D-STAR modem. It starts again for this.");
     let stop = radio.stop_handle();
     let mut goes_back = true;
     let backup = directory.join("before.d750");
     let run = radio.run_terminal(backup, async |terminal| {
-        goes_back = !terminal.report.changed().is_empty();
-        if !goes_back {
+        let changed = terminal.report.changed();
+        goes_back = !changed.is_empty();
+        let is_mode = |change: &Difference| change.setting() == Setting::DvGatewayMode;
+        if !changed.iter().any(is_mode) {
             tell(
                 &"Terminal Mode was on already, and it stays on when this ends. To turn it off, \
                   set DV Gateway Mode (Menu 650) to Off at the radio.",

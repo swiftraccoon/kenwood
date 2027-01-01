@@ -23,8 +23,7 @@ use kenwood_tmd750::radio::readiness::{
 
 /// More attempts than this never fit into [`READINESS_BUDGET`], because
 /// [`RETRY_INTERVAL`] is between two of them.
-pub(in crate::mcp) const MAXIMUM_OPEN_ATTEMPTS: u64 =
-    READINESS_BUDGET.as_secs() / RETRY_INTERVAL.as_secs();
+pub(super) const MAXIMUM_OPEN_ATTEMPTS: u64 = READINESS_BUDGET.as_secs() / RETRY_INTERVAL.as_secs();
 
 /// Whether another attempt followed.
 #[derive(Debug, Serialize)]

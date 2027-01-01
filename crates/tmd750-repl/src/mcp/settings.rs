@@ -15,13 +15,14 @@ use kenwood_tmd750::settings::{
     UnknownSetting, Value as SettingValue,
 };
 use kenwood_tmd750::transport::{Interface, SerialCandidate};
+use kenwood_transport::bluetooth::BluetoothAddress;
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, Afterwards, PagePlan, PlanKind};
 use super::profile::place;
 use super::restore::read_d750;
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError};
+use crate::{AppResult, CommandError, native};
 
 #[cfg(test)]
 mod tests;
@@ -61,6 +62,9 @@ enum SettingsCommand {
     /// Show what changes would do, without a radio.
     Preview(ChangeSelection),
     /// Change settings of the radio.
+    ///
+    /// On macOS also over Bluetooth, with `--bluetooth` in front of `mcp` instead
+    /// of `--port` and a backup that was made over Bluetooth.
     #[command(after_help = super::WRITE_HELP)]
     Apply(ApplyRequest),
 }
@@ -149,6 +153,15 @@ impl SettingsRequest {
         Ok(())
     }
 
+    /// `apply` over native Bluetooth, worked out from its backup; `None` for the
+    /// commands that need no radio.
+    pub(super) fn native_write(&self) -> Option<AppResult<NativeWrite<'_>>> {
+        let SettingsCommand::Apply(request) = &self.command else {
+            return None;
+        };
+        Some(native::require_macos().and_then(|()| NativeWrite::prepare(request)))
+    }
+
     /// What a command prints that needs no radio; `None` for `apply`.
     fn lines(&self) -> Option<AppResult<Vec<String>>> {
         Some(match &self.command {
@@ -186,47 +199,114 @@ async fn run_apply(
     request: &ApplyRequest,
 ) -> AppResult<()> {
     page_apply::admit_usb(endpoint, baud, PlanKind::Settings)?;
-    let changes = request.selection.changes()?;
-    let snapshot = Snapshot::load_for_usb_write(&request.selection.backup)?;
-    let settings = Settings::new(snapshot.configuration().clone())?;
-    let plan = plan(&settings, &changes)?;
-    let afterwards = afterwards(
-        &settings,
-        &plan,
+    let selection = &request.selection;
+    let changes = selection.changes()?;
+    let snapshot = Snapshot::load_for_usb_write(&selection.backup)?;
+    let write = Write::new(
+        snapshot,
+        &changes,
         endpoint.interface(),
-        request.selection.allow_disconnect,
+        selection.allow_disconnect,
     )?;
-    print(&planned_changes(&settings, &changes, &plan));
-    if plan.replacements().is_empty() {
-        return Err(CommandError(
-            "the backup already holds these values; nothing was opened".to_owned(),
-        )
-        .into());
-    }
     page_apply::run_usb(
         endpoint,
         baud,
-        &page_plan(&snapshot, &settings, &plan, afterwards),
+        &write.pages(),
         request.output.as_deref(),
-        &request.selection.backup,
+        &selection.backup,
     )
     .await
 }
 
-/// The pages to write, and unchanged the others that the plan was decided on.
-fn page_plan<'a>(
-    snapshot: &'a Snapshot,
-    settings: &Settings,
-    plan: &'a Plan,
+/// Changes that are worked out from their backup and ready to be written.
+#[derive(Debug)]
+struct Write {
+    snapshot: Snapshot,
+    settings: Settings,
+    plan: Plan,
     afterwards: Afterwards,
-) -> PagePlan<'a> {
-    PagePlan::pages(
-        PlanKind::Settings,
-        snapshot.identity(),
-        plan.guarded_replacements(),
-        description(settings, plan),
-    )
-    .with_afterwards(afterwards)
+}
+
+impl Write {
+    /// Work out `changes` for a computer at the port `interface`, and print them.
+    ///
+    /// Fails when one is refused, and when the backup holds all of them already.
+    fn new(
+        snapshot: Snapshot,
+        changes: &[Change],
+        interface: Option<Interface>,
+        allow_disconnect: bool,
+    ) -> AppResult<Self> {
+        let settings = Settings::new(snapshot.configuration().clone())?;
+        let plan = plan(&settings, changes)?;
+        let afterwards = afterwards(&settings, &plan, interface, allow_disconnect)?;
+        print(&planned_changes(&settings, changes, &plan));
+        if plan.replacements().is_empty() {
+            return Err(CommandError(
+                "the backup already holds these values; nothing was opened".to_owned(),
+            )
+            .into());
+        }
+        Ok(Self {
+            snapshot,
+            settings,
+            plan,
+            afterwards,
+        })
+    }
+
+    /// The pages to write, and unchanged the others that the plan was decided on.
+    fn pages(&self) -> PagePlan<'_> {
+        PagePlan::pages(
+            PlanKind::Settings,
+            self.snapshot.identity(),
+            self.plan.guarded_replacements(),
+            description(&self.settings, &self.plan),
+        )
+        .with_afterwards(self.afterwards)
+    }
+}
+
+/// `mcp settings apply` over native Bluetooth, for the radio of its backup.
+#[derive(Debug)]
+pub(crate) struct NativeWrite<'a> {
+    request: &'a ApplyRequest,
+    write: Write,
+    address: BluetoothAddress,
+}
+
+impl<'a> NativeWrite<'a> {
+    /// Work out the changes of `request` from its backup. One that was made over
+    /// USB is refused, because it does not name the address of its radio.
+    fn prepare(request: &'a ApplyRequest) -> AppResult<Self> {
+        let selection = &request.selection;
+        let changes = selection.changes()?;
+        let (snapshot, address) = Snapshot::load_for_native_write(&selection.backup)?;
+        let write = Write::new(
+            snapshot,
+            &changes,
+            Some(Interface::Bluetooth),
+            selection.allow_disconnect,
+        )?;
+        Ok(Self {
+            request,
+            write,
+            address,
+        })
+    }
+
+    /// Write the changes, unless `endpoint` is another radio than that of the
+    /// backup.
+    pub(crate) async fn run(&self, endpoint: &native::Endpoint) -> AppResult<()> {
+        page_apply::run_native(
+            endpoint,
+            &self.address,
+            &self.write.pages(),
+            self.request.output.as_deref(),
+            &self.request.selection.backup,
+        )
+        .await
+    }
 }
 
 fn print(lines: &[String]) {
@@ -379,7 +459,7 @@ fn command_of(menu: Menu) -> Option<&'static str> {
         "220" => "mcp callsign-list",
         "600" => "mcp dstar-history",
         "711" => "mcp wifi",
-        "800" => "mcp export d750",
+        "800" => "mcp card-backup",
         "802" => "mcp export repeater-list",
         "803" => "mcp export callsign-list",
         "804" => "mcp export hotspot-list",

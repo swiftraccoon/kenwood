@@ -7,12 +7,15 @@ use std::error::Error as StdError;
 use std::sync::Mutex;
 
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
-use kenwood_tmd750::radio::backup::McpBackupReport;
+use kenwood_tmd750::radio::backup::{McpBackupOutcome, McpBackupReport};
 use kenwood_tmd750::transport::{DEFAULT_BAUD, KENWOOD_VID, TMD750_MAIN_PID, TMD750_PANEL_PID};
 use kenwood_tmd750::types::{Address, Page, Region};
 use kenwood_tmd750::{MemoryPart, Profile};
 use kenwood_transport::{MockTransport, TransportError};
+use other_ports::fixture::{COMPLETE, COMPLETED_AT_THE_PANEL, ENDED_AT_THE_PANEL, WithPanel};
 use reconnect::{VerificationOutcome, VerificationStage};
+use serde_json::json;
+use wlan::fixture::looks_for_wlan;
 
 type TestResult = Result<(), Box<dyn StdError + Send + Sync>>;
 
@@ -102,6 +105,8 @@ impl Drop for ObservedConnection {
 struct FakeBackend {
     connections: VecDeque<Result<ObservedConnection, TransportError>>,
     snapshots: VecDeque<Vec<SerialCandidate>>,
+    /// The lists that follow once a connection was opened.
+    after_open: VecDeque<Vec<SerialCandidate>>,
     last_snapshot: Vec<SerialCandidate>,
     observations: Observations,
     elapsed: Duration,
@@ -121,6 +126,7 @@ impl FakeBackend {
                 Ok(ObservedConnection::new(1, fresh, Arc::clone(&observations))),
             ]),
             snapshots: VecDeque::new(),
+            after_open: VecDeque::new(),
             last_snapshot: vec![endpoint()],
             observations,
             elapsed: Duration::ZERO,
@@ -150,6 +156,7 @@ impl Backend for FakeBackend {
             baud.get(),
         ));
         self.opens += 1;
+        self.snapshots.append(&mut self.after_open);
         self.connections
             .pop_front()
             .ok_or_else(|| TransportError::Open {
@@ -211,12 +218,26 @@ fn read(mock: &mut MockTransport, page: Page) {
     mock.expect(&[ACK], &[ACK]);
 }
 
-fn original_script() -> Result<MockTransport, Box<dyn StdError + Send + Sync>> {
+/// A radio that does not transmit, and enters programming mode.
+fn entered_script() -> MockTransport {
     let mut mock = MockTransport::new();
     identity(&mut mock, b"FV 1.02\r");
+    mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+    mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
     mock.expect(b"0M PROGRAM\r", b"0M\r");
+    mock
+}
+
+/// The script of a probe up to its end.
+fn probed_script() -> Result<MockTransport, Box<dyn StdError + Send + Sync>> {
+    let mut mock = entered_script();
     read(&mut mock, Page::new(Address::new(8)?, 40)?);
     read(&mut mock, Page::new(Address::new(327_681)?, 255)?);
+    Ok(mock)
+}
+
+fn original_script() -> Result<MockTransport, Box<dyn StdError + Send + Sync>> {
+    let mut mock = probed_script()?;
     mock.expect(b"E", &[ACK]);
     Ok(mock)
 }
@@ -249,6 +270,8 @@ fn expected_original_writes() -> Vec<Vec<u8>> {
         b"ID\r".as_slice(),
         b"FV\r",
         b"TY\r",
+        b"SQ 0\r",
+        b"SQ 0,7\r",
         b"0M PROGRAM\r",
         &[b'R', 0, 0, 8, 40],
         &[ACK],
@@ -402,19 +425,40 @@ fn backup_script() -> MockTransport {
 
 /// The script of a backup that reads the pages of `parts` too.
 fn backup_script_with(parts: &[MemoryPart]) -> MockTransport {
-    let mut mock = MockTransport::new();
-    identity(&mut mock, b"FV 1.02\r");
-    mock.expect(b"0M PROGRAM\r", b"0M\r");
-    let standard = kenwood_tmd750::protocol::mcp::regions::menu_regions();
-    let standard = standard.into_iter().flat_map(Region::pages);
-    for page in standard.chain(parts.iter().flat_map(|part| part.pages())) {
-        read(&mut mock, page);
-    }
+    let mut mock = backed_up_script(parts);
     mock.expect(b"E", &[ACK]);
     mock
 }
 
-#[tokio::test]
+/// The same up to its end.
+fn backed_up_script(parts: &[MemoryPart]) -> MockTransport {
+    let mut mock = entered_script();
+    let is_picture = |part: &MemoryPart| matches!(part, MemoryPart::StartupPicture(_));
+    if parts.iter().any(is_picture) {
+        looks_for_wlan(&mut mock, false);
+    }
+    read_configuration(&mut mock, parts);
+    mock
+}
+
+/// The script of a backup at the port of the panel, where WLAN has to be off.
+fn panel_backup_script() -> MockTransport {
+    let mut mock = entered_script();
+    looks_for_wlan(&mut mock, false);
+    read_configuration(&mut mock, &[]);
+    mock.expect(b"E", &[ACK]);
+    mock
+}
+
+fn read_configuration(mock: &mut MockTransport, parts: &[MemoryPart]) {
+    let standard = kenwood_tmd750::protocol::mcp::regions::menu_regions();
+    let standard = standard.into_iter().flat_map(Region::pages);
+    for page in standard.chain(parts.iter().flat_map(|part| part.pages())) {
+        read(mock, page);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn backup_reads_complete_scope_then_retires_handle_before_fresh_cat() -> TestResult {
     let mut harness = Harness::new(backup_script(), fresh_script(b"FV 1.02\r"))?;
     let result = harness.run_backup().await?;
@@ -454,9 +498,9 @@ async fn backup_reads_complete_scope_then_retires_handle_before_fresh_cat() -> T
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn panel_endpoint_backup_enters_only_after_the_endpoint_settled() -> TestResult {
-    let mut harness = Harness::new(backup_script(), fresh_script(b"FV 1.02\r"))?;
+    let mut harness = Harness::new(panel_backup_script(), fresh_script(b"FV 1.02\r"))?;
     harness.backend.last_snapshot = vec![panel_endpoint()];
     let result = harness
         .run_backup_on(&panel_endpoint(), backup::Scope::STANDARD)
@@ -491,11 +535,52 @@ async fn panel_endpoint_backup_enters_only_after_the_endpoint_settled() -> TestR
     Ok(())
 }
 
-#[tokio::test]
+/// The radio is in PM1. The panel keeps the pictures, so a backup with them
+/// asks at the main unit's port, too. No other one does there: the scripts of
+/// the other tests would refuse it.
+#[tokio::test(start_paused = true)]
+async fn a_backup_that_needs_the_panel_reads_nothing_with_wlan_on() -> TestResult {
+    for (endpoint, scope) in [
+        (panel_endpoint(), backup::Scope::STANDARD),
+        (endpoint(), scope(&["--startup-pictures"])?),
+    ] {
+        let mut script = entered_script();
+        looks_for_wlan(&mut script, true);
+        script.expect(b"E", &[ACK]);
+        let mut harness = Harness::new(script, fresh_script(b"FV 1.02\r"))?;
+        harness.backend.last_snapshot = vec![endpoint.clone()];
+        let result = harness.run_backup_on(&endpoint, scope).await?;
+        assert!(!result.succeeded(), "{result:?}");
+        let observed = observations(&harness.log)?;
+        assert_no_fresh_open(&observed);
+        assert_eq!(writes(&observed, 0).last(), Some(&b"E".to_vec()));
+
+        let directory = tempfile::tempdir()?;
+        let report = std::fs::read(saved(directory.path(), &endpoint, result)?)?;
+        let report: serde_json::Value = serde_json::from_slice(&report)?;
+        assert_eq!(report.pointer("/backup/exit"), Some(&"acknowledged".into()));
+        assert_eq!(report.pointer("/backup/segments"), Some(&json!([])));
+        assert_eq!(
+            report.pointer("/backup/outcome"),
+            Some(&json!({
+                "status": "wlan_on",
+                "slot": 1,
+                "error": {
+                    "message": "WLAN (Menu 710) is on in PM1, and the operation panel can crash \
+                        before this is done; turn it off first, with mcp wlan off over USB or at \
+                        the radio, or make a backup without --startup-pictures at the USB port \
+                        of the main unit",
+                    "causes": [],
+                },
+            }))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn backup_partial_page_failure_retains_prior_page_without_exit_or_reconnect() -> TestResult {
-    let mut original = MockTransport::new();
-    identity(&mut original, b"FV 1.02\r");
-    original.expect(b"0M PROGRAM\r", b"0M\r");
+    let mut original = entered_script();
     read(&mut original, Page::new(Address::new(8)?, 40)?);
     original.expect(&[b'R', 0, 0, 56, 200], &[b'W', 0, 0, 57, 200]);
     let mut harness = Harness::new(original, fresh_script(b"FV 1.02\r"))?;
@@ -513,7 +598,7 @@ async fn backup_partial_page_failure_retains_prior_page_without_exit_or_reconnec
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn backup_close_failure_keeps_complete_pages_but_prevents_reconnect() -> TestResult {
     let mut harness = Harness::new(backup_script(), fresh_script(b"FV 1.02\r"))?;
     harness.connection(0)?.close_failure = Some(io::ErrorKind::NotConnected);
@@ -542,7 +627,48 @@ async fn backup_close_failure_keeps_complete_pages_but_prevents_reconnect() -> T
     Ok(())
 }
 
-#[tokio::test]
+/// A radio that transmits refuses every change. Ctrl-C ends the wait for the
+/// end of the transmission.
+#[tokio::test(start_paused = true)]
+async fn backup_cancel_while_the_radio_transmits_never_enters() -> TestResult {
+    let mut original = MockTransport::new();
+    identity(&mut original, b"FV 1.02\r");
+    for (reading, change) in [
+        (b"SQ 0\r".as_slice(), b"SQ 0,7\r".as_slice()),
+        (b"VD\r", b"VD 1\r"),
+        (b"GP\r", b"GP 1,0\r"),
+    ] {
+        original.expect(reading, change);
+        for _ in 0..2 {
+            original.expect(change, b"N\r");
+            original.expect(b"ID\r", b"ID TM-D750\r");
+        }
+    }
+    let mut harness = Harness::new(original, MockTransport::new())?;
+    harness.connection(0)?.cancel_on_write =
+        Some((b"GP 1,0\r".to_vec(), Arc::clone(&harness.cancelled)));
+    let result = harness.run_backup().await?;
+    let backup = result.backup.as_ref().ok_or("backup evidence missing")?;
+    assert!(
+        matches!(backup.outcome, McpBackupOutcome::Cancelled),
+        "{backup:?}"
+    );
+    assert_eq!(backup.exit, SessionExit::NotEntered);
+    assert!(
+        matches!(
+            result.post_exit.outcome,
+            VerificationOutcome::Skipped {
+                reason: SkipReason::Cancelled
+            }
+        ),
+        "{result:?}"
+    );
+    assert_no_fresh_open(&observations(&harness.log)?);
+    assert!(!result.succeeded(), "a stopped backup cannot succeed");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn backup_cancel_during_old_close_prevents_reconnect() -> TestResult {
     let mut harness = Harness::new(backup_script(), fresh_script(b"FV 1.02\r"))?;
     harness.connection(0)?.cancel_on_close = Some(Arc::clone(&harness.cancelled));
@@ -561,7 +687,7 @@ async fn backup_cancel_during_old_close_prevents_reconnect() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn backup_fresh_identity_mismatch_retains_backup_and_never_retries() -> TestResult {
     let mut harness = Harness::new(backup_script(), fresh_script(b"FV 1.03\r"))?;
     let result = harness.run_backup().await?;
@@ -590,7 +716,7 @@ async fn backup_fresh_identity_mismatch_retains_backup_and_never_retries() -> Te
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn backup_silent_id_recovery_preserves_pages_and_roundtrips_the_production_report()
 -> TestResult {
     let mut silent = MockTransport::new();
@@ -633,24 +759,15 @@ async fn backup_silent_id_recovery_preserves_pages_and_roundtrips_the_production
             .all(|bytes| !matches!(bytes.first(), Some(b'W' | b'Z')))
     );
 
-    let report = backup::ArtifactReport::new(
-        &endpoint(),
-        DEFAULT_BAUD,
-        "2026-09-12T00:00:00Z".to_owned(),
-        "2026-09-12T00:00:10Z".to_owned(),
-        result,
-        None,
-    );
-    let document = serde_json::to_value(&report)?;
+    let directory = tempfile::tempdir()?;
+    let path = saved(directory.path(), &endpoint(), result)?;
+    let original_bytes = std::fs::read(&path)?;
+    let document: serde_json::Value = serde_json::from_slice(&original_bytes)?;
     assert_eq!(document.get("format_version"), Some(&serde_json::json!(5)));
     assert_eq!(
         document.pointer("/post_exit_verification/attempts/0/outcome/status"),
         Some(&serde_json::json!("failed")),
     );
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("report.json");
-    save_report(&path, &report)?;
-    let original_bytes = std::fs::read(&path)?;
     let snapshot = snapshot::Snapshot::load(&path)?;
     assert_eq!(snapshot.identity().firmware.as_str(), "1.02");
     for region in kenwood_tmd750::protocol::mcp::regions::menu_regions() {
@@ -665,6 +782,93 @@ async fn backup_silent_id_recovery_preserves_pages_and_roundtrips_the_production
     Ok(())
 }
 
+/// Save the report of a backup at `port` as `mcp backup` does, in `directory`.
+fn saved(
+    directory: &std::path::Path,
+    port: &SerialCandidate,
+    result: backup::WorkflowResult,
+) -> Result<PathBuf, Box<dyn StdError + Send + Sync>> {
+    let report = backup::ArtifactReport::new(
+        port,
+        DEFAULT_BAUD,
+        "2026-12-22T00:00:00Z".to_owned(),
+        "2026-12-22T00:01:00Z".to_owned(),
+        result,
+        None,
+    );
+    let path = directory.join("report.json");
+    save_report(&path, &report)?;
+    Ok(path)
+}
+
+/// The program takes its own report again in whatever way the port and the
+/// radio came back after the session.
+#[tokio::test(start_paused = true)]
+async fn a_saved_backup_loads_exactly_if_its_run_succeeded() -> TestResult {
+    let answers = || fresh_script(b"FV 1.02\r");
+    let mut silent = MockTransport::new();
+    silent.expect_hang(b"ID\r");
+    let here = || vec![panel_endpoint()];
+    let moved = SerialCandidate {
+        path: "/dev/cu.moved-panel".to_owned(),
+        ..panel_endpoint()
+    };
+    for (way, lists, first, second, succeeds) in [
+        ("never away", vec![], answers(), None, true),
+        ("away", vec![vec![], here()], answers(), None, true),
+        (
+            "away twice",
+            vec![vec![], here(), here(), vec![], here()],
+            answers(),
+            None,
+            true,
+        ),
+        (
+            "back under another path",
+            vec![vec![], vec![moved]],
+            answers(),
+            None,
+            true,
+        ),
+        (
+            "silent at first",
+            vec![vec![], here()],
+            silent,
+            Some(answers()),
+            true,
+        ),
+        (
+            "back with another firmware",
+            vec![vec![], here()],
+            fresh_script(b"FV 1.03\r"),
+            None,
+            false,
+        ),
+        ("not back", vec![vec![]], answers(), None, false),
+    ] {
+        let mut harness = Harness::new(panel_backup_script(), first)?;
+        if let Some(script) = second {
+            harness.add_connection(script);
+        }
+        harness.backend.last_snapshot = here();
+        harness.backend.after_open = lists.into();
+        let port = panel_endpoint();
+        let result = harness
+            .run_backup_on(&port, backup::Scope::STANDARD)
+            .await?;
+        assert_eq!(
+            result.succeeded(),
+            succeeds,
+            "{way}: {:?}",
+            result.post_exit
+        );
+        let directory = tempfile::tempdir()?;
+        let loaded = snapshot::Snapshot::load(&saved(directory.path(), &port, result)?);
+        assert_eq!(loaded.is_ok(), succeeds, "{way}: {:?}", loaded.err());
+    }
+    Ok(())
+}
+
 /// The scope of `mcp backup` with `flags`.
 fn scope(flags: &[&str]) -> Result<backup::Scope, Box<dyn StdError + Send + Sync>> {
     let words = ["mcp", "backup"].iter().chain(flags);
@@ -675,7 +879,7 @@ fn scope(flags: &[&str]) -> Result<backup::Scope, Box<dyn StdError + Send + Sync
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_backup_reads_and_reports_what_its_flags_ask_for() -> TestResult {
     let positions = [MemoryPart::PositionMemory];
     let pictures = Profile::ALL.map(MemoryPart::StartupPicture);
@@ -701,17 +905,8 @@ async fn a_backup_reads_and_reports_what_its_flags_ask_for() -> TestResult {
         let mut harness = Harness::new(script, fresh_script(b"FV 1.02\r"))?;
         let result = harness.run_backup_on(&endpoint(), scope(flags)?).await?;
         assert!(result.succeeded(), "{flags:?}");
-        let report = backup::ArtifactReport::new(
-            &endpoint(),
-            DEFAULT_BAUD,
-            "2026-12-22T00:00:00Z".to_owned(),
-            "2026-12-22T00:01:00Z".to_owned(),
-            result,
-            None,
-        );
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("report.json");
-        save_report(&path, &report)?;
+        let path = saved(directory.path(), &endpoint(), result)?;
         let document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         assert_eq!(
             (document.get("format_version"), document.get("scope")),
@@ -739,7 +934,7 @@ async fn a_backup_reads_and_reports_what_its_flags_ask_for() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn wifi_backup_uses_a_separate_report_with_all_four_pages() -> TestResult {
     let script = backup_script_with(&[MemoryPart::AccessPoints]);
     let mut harness = Harness::new(script, fresh_script(b"FV 1.02\r"))?;
@@ -747,17 +942,8 @@ async fn wifi_backup_uses_a_separate_report_with_all_four_pages() -> TestResult 
         .run_backup_on(&endpoint(), scope(&["--access-points"])?)
         .await?;
     assert!(result.succeeded(), "Wi-Fi backup complete");
-    let report = backup::ArtifactReport::new(
-        &endpoint(),
-        DEFAULT_BAUD,
-        "2026-12-22T00:00:00Z".to_owned(),
-        "2026-12-22T00:01:00Z".to_owned(),
-        result,
-        None,
-    );
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("report.json");
-    save_report(&path, &report)?;
+    let path = saved(directory.path(), &endpoint(), result)?;
     assert!(
         snapshot::Snapshot::load(&path).is_err(),
         "no standard exports"
@@ -776,7 +962,7 @@ async fn wifi_backup_uses_a_separate_report_with_all_four_pages() -> TestResult 
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_backup_without_the_pages_its_flags_ask_for_has_not_succeeded() -> TestResult {
     let mut harness = Harness::new(backup_script(), fresh_script(b"FV 1.02\r"))?;
     let mut result = harness.run_backup().await?;
@@ -977,13 +1163,87 @@ async fn original_open_failure_has_no_active_retry() -> TestResult {
     Ok(())
 }
 
+/// A session with the panel's port: whether that is free, the log, and how the
+/// session ended.
+type PanelCase = (
+    MockTransport,
+    bool,
+    &'static [&'static str],
+    Option<SessionExit>,
+);
+
+/// A complete session, one whose connection fails after its end was sent, one
+/// in which the end cannot be sent, one whose connection fails in the first
+/// page, and one while another program uses the panel's port. The first three
+/// are `scripts` that have read everything.
+fn panel_cases(scripts: [MockTransport; 3]) -> [PanelCase; 5] {
+    // The end cannot be written when the script is over.
+    let [mut complete, mut after_the_end, before_the_end] = scripts;
+    complete.expect(b"E", &[ACK]);
+    after_the_end.expect_eof(b"E");
+    let mut in_the_first_page = entered_script();
+    in_the_first_page.expect_eof(&[b'R', 0, 0, 8, 40]);
+    let ended = Some(SessionExit::Acknowledged);
+    [
+        (complete, true, &COMPLETE, ended),
+        (after_the_end, true, &COMPLETED_AT_THE_PANEL, ended),
+        (before_the_end, true, &COMPLETED_AT_THE_PANEL, ended),
+        (in_the_first_page, true, &ENDED_AT_THE_PANEL, ended),
+        (MockTransport::new(), false, &[], None),
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_holds_the_port_of_the_panel() -> TestResult {
+    let scripts = [probed_script()?, probed_script()?, probed_script()?];
+    for (script, is_free, log, exit) in panel_cases(scripts) {
+        let mut harness = Harness::new(script, fresh_script(b"FV 1.02\r"))?;
+        let captures = harness.captures.take().ok_or("no captures")?;
+        let mut computer = WithPanel::new(&mut harness.backend, is_free);
+        let result = run_workflow(
+            &mut computer,
+            &endpoint(),
+            DEFAULT_BAUD,
+            captures,
+            &harness.cancelled,
+        )
+        .await;
+        assert_eq!(computer.log(), log);
+        assert_eq!(result.open_error.is_none(), is_free);
+        assert_eq!(result.probe.map(|probe| probe.exit), exit);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backup_holds_the_port_of_the_panel() -> TestResult {
+    let scripts = std::array::from_fn(|_| backed_up_script(&[]));
+    for (script, is_free, log, exit) in panel_cases(scripts) {
+        let mut harness = Harness::new(script, fresh_script(b"FV 1.02\r"))?;
+        let captures = harness.captures.take().ok_or("no captures")?;
+        let mut computer = WithPanel::new(&mut harness.backend, is_free);
+        let result = backup::run_workflow(
+            &mut computer,
+            &endpoint(),
+            DEFAULT_BAUD,
+            backup::Scope::STANDARD,
+            captures.original,
+            captures.post_exit,
+            &harness.cancelled,
+        )
+        .await;
+        assert_eq!(computer.log(), log);
+        assert_eq!(result.open_error.is_none(), is_free);
+        assert_eq!(result.backup.map(|backup| backup.exit), exit);
+    }
+    Ok(())
+}
+
 /// The radio answers with another page and then nothing more. It gets the exit
 /// at last.
 #[tokio::test(start_paused = true)]
 async fn malformed_second_fragment_preserves_first_and_never_reconnects() -> TestResult {
-    let mut original = MockTransport::new();
-    identity(&mut original, b"FV 1.02\r");
-    original.expect(b"0M PROGRAM\r", b"0M\r");
+    let mut original = entered_script();
     read(&mut original, Page::new(Address::new(8)?, 40)?);
     original.expect_partial_then_hang(&[b'R', 5, 0, 1, 255], &[b'W', 5, 0, 2, 255]);
     original.expect_hang(b"E");
@@ -1032,9 +1292,7 @@ async fn malformed_second_fragment_preserves_first_and_never_reconnects() -> Tes
 #[tokio::test]
 async fn cancellation_during_original_read_finishes_page_and_exit_without_reconnect() -> TestResult
 {
-    let mut original = MockTransport::new();
-    identity(&mut original, b"FV 1.02\r");
-    original.expect(b"0M PROGRAM\r", b"0M\r");
+    let mut original = entered_script();
     read(&mut original, Page::new(Address::new(8)?, 40)?);
     original.expect(b"E", &[ACK]);
     let mut harness = Harness::new(original, fresh_script(b"FV 1.02\r"))?;
@@ -1057,7 +1315,7 @@ async fn cancellation_during_original_read_finishes_page_and_exit_without_reconn
     let observed = observations(&harness.log)?;
     let mut expected = expected_original_writes()
         .into_iter()
-        .take(6)
+        .take(8)
         .collect::<Vec<_>>();
     expected.push(b"E".to_vec());
     assert_eq!(writes(&observed, 0), expected);

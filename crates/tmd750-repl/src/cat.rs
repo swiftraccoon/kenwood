@@ -143,8 +143,8 @@ pub(crate) enum KeyingWrite {
 /// A transmit-capable command the radio acknowledges without a readback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
-    /// Key the PTT band (`TX`) for the hold, then release it (`RX`).
-    Transmit(TransmitHold),
+    /// Key this band (`TX`) for the hold, then release it (`RX`).
+    Transmit(Band, TransmitHold),
     /// Release the transmitter (`RX`).
     Receive,
     /// Transmit one APRS beacon (`BE` with the beacon method Manual).
@@ -624,9 +624,12 @@ fn parse_auxiliary_word(word: &str, rest: &[&str]) -> WordResult {
 fn parse_action_word(word: &str, rest: &[&str]) -> WordResult {
     let result = match word {
         "tx" | "transmit" => match rest {
-            [hold] => TransmitHold::parse(hold).map(|hold| Parsed::Action(Action::Transmit(hold))),
+            // Never a band that was not named: this transmits.
+            [band, hold] if let Some(band) = parse_band(band) => {
+                TransmitHold::parse(hold).map(|hold| Parsed::Action(Action::Transmit(band, hold)))
+            }
             _ => Err(ParseError::Syntax(format!(
-                "{word} takes the hold in seconds, 0.001 to {}",
+                "{word} takes a band letter and the hold in seconds, 0.001 to {}, as in {word} a 2",
                 MAX_TRANSMIT_HOLD.as_secs()
             ))),
         },
@@ -1017,7 +1020,8 @@ pub(crate) async fn execute_write<T: Transport>(
         Write::Memory(write) => execute_memory_write(radio, write, policy).await?,
         Write::Bands(roles) => {
             radio.set_band_control(roles).await?;
-            format!("Band roles: {roles} {VERIFIED}.")
+            // The radio can go on naming the PTT band of a packet.
+            format!("Band roles: {roles} set.")
         }
         Write::Display(display) => {
             radio.set_band_display(display).await?;
@@ -1137,7 +1141,8 @@ async fn execute_keying_write<T: Transport>(
     })
 }
 
-/// Run one transmit-capable command and print what the radio acknowledged.
+/// Run one transmit-capable command and print what the radio acknowledged. A
+/// beacon was seen to go out.
 ///
 /// A release the radio did not acknowledge ends with `send rx`; a refused
 /// beacon names what to set first.
@@ -1146,16 +1151,14 @@ pub(crate) async fn execute_action<T: Transport>(
     action: Action,
 ) -> AppResult<()> {
     let text = match action {
-        Action::Transmit(hold) => transmit(radio, hold).await?,
+        Action::Transmit(band, hold) => transmit(radio, band, hold).await?,
         Action::Receive => {
             radio.receive().await?;
             "Transmitter released (RX acknowledged).".to_owned()
         }
         Action::SendBeacon => {
             radio.send_aprs_beacon().await.map_err(beacon_refused)?;
-            "APRS beacon requested (BE acknowledged). Nothing goes out without a callsign and a \
-             position, or with TX Inhibit on."
-                .to_owned()
+            "APRS beacon sent.".to_owned()
         }
         Action::ToggleBeacons => {
             radio.toggle_aprs_beacons().await.map_err(beacon_refused)?;
@@ -1179,33 +1182,38 @@ fn beacon_refused(error: Error) -> Box<dyn std::error::Error + Send + Sync> {
     CommandError(format!("{error}; {first}")).into()
 }
 
-/// Key the PTT band for `hold` or until Ctrl-C, release, and describe the
+/// Key `band` for `hold` or until Ctrl-C, release, and describe the
 /// transmission.
 ///
 /// A terminal window that is closed ends it like Ctrl-C: the radio would go on
-/// transmitting without the program. A listener that fails to start leaves the
+/// transmitting without the program. Neither ends the program before the
+/// transmission either, when the bands have their roles for it and not yet
+/// back. Nothing is transmitted then. A listener that fails to start leaves the
 /// full hold in place.
-async fn transmit<T: Transport>(radio: &mut Radio<T>, hold: TransmitHold) -> AppResult<String> {
-    let band = radio.get_band_control().await?.ptt;
-    let mut keyed = Duration::ZERO;
+async fn transmit<T: Transport>(
+    radio: &mut Radio<T>,
+    band: Band,
+    hold: TransmitHold,
+) -> AppResult<String> {
+    // It listens from here on. The library asks for the stop later.
+    let ended = crate::end_signal::received();
     let mut interrupted = false;
     let stop = async {
-        let started = tokio::time::Instant::now();
         tokio::select! {
             () = tokio::time::sleep(hold.duration()) => {}
-            Ok(()) = crate::end_signal::received() => interrupted = true,
+            Ok(()) = ended => interrupted = true,
         }
-        keyed = started.elapsed();
     };
     match radio.transmit_until(band, stop).await {
-        Ok(()) if interrupted => Ok(format!(
+        Ok(None) => Ok("Stopped before the transmission; nothing was transmitted.".to_owned()),
+        Ok(Some(time)) if interrupted => Ok(format!(
             "Band {band} interrupted after {:.3} s; transmitter released (TX and RX \
              acknowledged).",
-            keyed.as_secs_f64()
+            time.as_secs_f64()
         )),
-        Ok(()) => Ok(format!(
+        Ok(Some(time)) => Ok(format!(
             "Band {band} keyed for {:.3} s, then released (TX and RX acknowledged).",
-            keyed.as_secs_f64()
+            time.as_secs_f64()
         )),
         Err(error @ Error::ReleaseUnconfirmed { .. }) => {
             Err(CommandError(format!("{error}; send rx")).into())
@@ -1281,7 +1289,7 @@ const fn switch(enabled: bool) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kenwood_transport::MockTransport;
 
@@ -1572,22 +1580,14 @@ mod tests {
         assert_eq!(parsed("vox on")?, vox(SelectableVoxMode::Audio));
         assert_eq!(parsed("VOX DATA")?, vox(SelectableVoxMode::Data));
         assert_eq!(parsed("vox")?, Parsed::Read(Read::Vox));
-        assert_eq!(
-            parsed("tx 2.5")?,
-            Parsed::Action(Action::Transmit(TransmitHold::new(Duration::from_millis(
-                2500
-            ))?))
-        );
-        assert_eq!(
-            parsed("transmit 0.001")?,
-            Parsed::Action(Action::Transmit(TransmitHold::new(Duration::from_millis(
-                1
-            ))?))
-        );
-        assert_eq!(
-            parsed("tx 300")?,
-            Parsed::Action(Action::Transmit(TransmitHold::new(MAX_TRANSMIT_HOLD)?))
-        );
+        for (line, band, hold) in [
+            ("tx a 2.5", Band::A, Duration::from_millis(2500)),
+            ("transmit b 0.001", Band::B, Duration::from_millis(1)),
+            ("TX B 300", Band::B, MAX_TRANSMIT_HOLD),
+        ] {
+            let transmit = Action::Transmit(band, TransmitHold::new(hold)?);
+            assert_eq!(parsed(line)?, Parsed::Action(transmit), "{line}");
+        }
         assert_eq!(parsed("rx")?, Parsed::Action(Action::Receive));
         assert_eq!(parsed("RECEIVE")?, Parsed::Action(Action::Receive));
         assert_eq!(parsed("send-beacon")?, Parsed::Action(Action::SendBeacon));
@@ -1601,38 +1601,76 @@ mod tests {
         assert!(TransmitHold::new(Duration::ZERO).is_err());
         assert!(TransmitHold::new(MAX_TRANSMIT_HOLD + Duration::from_millis(1)).is_err());
         for line in [
-            "tx",
-            "tx 0",
-            "tx 0.0",
-            "tx 300.001",
-            "tx 301",
-            "tx -1",
-            "tx 1e2",
-            "tx inf",
-            "tx 1.2345",
-            "tx .5",
-            "tx 5.",
-            "tx 2 3",
+            "tx a 0",
+            "tx a 0.0",
+            "tx a 300.001",
+            "tx a 301",
+            "tx a -1",
+            "tx a 1e2",
+            "tx a inf",
+            "tx a 1.2345",
+            "tx a .5",
+            "tx a 5.",
         ] {
-            assert!(parsed(line).is_err(), "{line:?} must be refused");
+            let refused = parsed(line);
+            assert!(
+                matches!(&refused, Err(ParseError::Syntax(why)) if why.contains("0.001 to 300")),
+                "{line:?}: {refused:?}"
+            );
+        }
+        // A band is never assumed.
+        for line in ["tx", "tx 2", "tx a", "tx 2 a", "tx c 2", "tx a 2 3"] {
+            let refused = parsed(line);
+            assert!(
+                matches!(&refused, Err(ParseError::Syntax(why)) if why.ends_with("as in tx a 2")),
+                "{line:?}: {refused:?}"
+            );
         }
     }
 
-    /// Script how the library sees that nobody tunes the radio. The control band is
-    /// band A.
-    fn script_band_at_rest(mock: &mut MockTransport) {
-        mock.expect(b"BC\r", b"BC 0,1\r");
-        mock.expect(b"FQ 0\r", b"FQ 0,0146520000\r");
-        mock.expect(b"FQ 0\r", b"FQ 0,0146520000\r");
-    }
-
-    #[tokio::test]
-    async fn tnc_and_vox_writes_verify_echo_and_readback() -> TestResult {
+    /// A radio that has said which one it is.
+    pub(crate) fn identified() -> MockTransport {
         let mut mock = MockTransport::new();
         mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"FV\r", b"FV 1.02\r");
         mock.expect(b"TY\r", b"TY K,2,1\r");
+        mock
+    }
+
+    /// Script how the library looks at the bands. The control band is band A.
+    fn script_look(mock: &mut MockTransport) {
+        mock.expect(b"BC\r", b"BC 0,1\r");
+        mock.expect(b"FQ 0\r", b"FQ 0,0146520000\r");
+    }
+
+    /// Script how the library sees that nobody tunes the radio.
+    fn script_band_at_rest(mock: &mut MockTransport) {
+        script_look(mock);
+        script_look(mock);
+    }
+
+    /// Script how the library sees that the radio takes a change, and so does not
+    /// transmit.
+    fn script_takes_changes(mock: &mut MockTransport) {
+        mock.expect(b"VD\r", b"VD 1\r");
+        mock.expect(b"VD 1\r", b"VD 1\r");
+    }
+
+    /// Script how the library turns the TNC off and gives it to band B, as it does
+    /// before APRS and KISS mode.
+    fn script_tnc_off(mock: &mut MockTransport) {
+        mock.expect(b"TN\r", b"TN 0,0\r");
+        mock.expect(b"TN 0,1\r", b"TN 0,1\r");
+        mock.expect(b"TN\r", b"TN 0,1\r");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tnc_and_vox_writes_verify_echo_and_readback() -> TestResult {
+        let mut mock = identified();
+        script_tnc_off(&mut mock);
         script_band_at_rest(&mut mock);
+        script_takes_changes(&mut mock);
+        script_look(&mut mock);
         mock.expect(b"TN 1,1\r", b"TN 1,1\r");
         mock.expect(b"TN\r", b"TN 1,1\r");
         mock.expect(b"VX 2\r", b"VX 2\r");
@@ -1656,15 +1694,14 @@ mod tests {
 
     /// `tnc kiss` is for a program at another port. At this one the command
     /// fails, and the session goes on.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tnc_kiss_gives_the_packets_to_another_port_only() -> TestResult {
-        let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TM-D750\r");
-        mock.expect(b"FV\r", b"FV 1.02\r");
-        mock.expect(b"TY\r", b"TY K,2,1\r");
+        let mut mock = identified();
         for (after_the_end, is_other_port) in [(&b"TN 2,1\r"[..], true), (&b"TN 0,1\r"[..], false)]
         {
-            mock.expect(b"TN\r", b"TN 0,0\r");
+            script_tnc_off(&mut mock);
+            script_takes_changes(&mut mock);
+            mock.expect(b"TN\r", b"TN 0,1\r");
             mock.expect(b"TN 2,1\r", b"TN 2,1\r");
             mock.expect(b"\xC0\xFF\xC0", b"");
             mock.expect(b"TN\r", after_the_end);
@@ -1686,30 +1723,40 @@ mod tests {
         Ok(())
     }
 
-    /// Script what `tx` asks before `TX`. The PTT is on band B.
+    /// Script what `tx b` sends to an [identified] radio before `TX`. The radio
+    /// names band A as PTT band.
     fn script_before_tx(mock: &mut MockTransport) {
-        mock.expect(b"BC\r", b"BC 0,1\r");
-        mock.expect(b"ID\r", b"ID TM-D750\r");
-        mock.expect(b"FV\r", b"FV 1.02\r");
-        mock.expect(b"TY\r", b"TY K,2,1\r");
-        script_band_at_rest(mock);
-        mock.expect(b"BC\r", b"BC 0,1\r");
+        mock.expect(b"BC\r", b"BC 0,0\r");
         mock.expect(b"DL\r", b"DL 0\r");
+        mock.expect(b"PT\r", b"PT 0\r");
+        mock.expect(b"BC 1,0\r", b"BC 1,0\r");
+        mock.expect(b"BC 0,1\r", b"BC 0,1\r");
+        script_band_at_rest(mock);
+    }
+
+    /// Script `tx b` for an [identified] radio, up to the moment at which the
+    /// library has seen that it transmits there.
+    pub(crate) fn script_tx(mock: &mut MockTransport) {
+        script_before_tx(mock);
+        mock.expect(b"TX\r", b"TX 0\r");
         mock.expect(b"BC\r", b"BC 0,1\r");
         mock.expect(b"FQ 0\r", b"FQ 0,0146520000\r");
+        mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+        mock.expect(b"SQ 0,7\r", b"N\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
     }
 
     #[tokio::test]
     async fn tx_keys_for_the_hold_and_then_releases() -> TestResult {
-        let mut mock = MockTransport::new();
-        script_before_tx(&mut mock);
-        mock.expect(b"TX\r", b"TX 0\r");
+        let mut mock = identified();
+        script_tx(&mut mock);
         mock.expect(b"RX\r", b"RX\r");
         mock.expect(b"RX\r", b"RX\r");
         let mut radio = Radio::new(mock);
         let hold = Duration::from_millis(30);
         let started = tokio::time::Instant::now();
-        execute_action(&mut radio, Action::Transmit(TransmitHold::new(hold)?)).await?;
+        let transmit = Action::Transmit(Band::B, TransmitHold::new(hold)?);
+        execute_action(&mut radio, transmit).await?;
         assert!(
             started.elapsed() >= hold,
             "TX is held for the requested time"
@@ -1719,7 +1766,9 @@ mod tests {
         Ok(())
     }
 
-    /// The radio transmits until it gets `RX`, also when the program has ended.
+    /// The radio transmits until it gets `RX`, also when the program has ended. A
+    /// signal that comes while the bands get their roles keeps the radio from
+    /// transmitting, and does not end the program.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_terminal_window_that_is_closed_ends_a_transmission() -> TestResult {
@@ -1730,44 +1779,43 @@ mod tests {
         if !crate::end_signal::tests::is_alone(NAME)? {
             return Ok(());
         }
-        let mut mock = MockTransport::new();
-        script_before_tx(&mut mock);
-        mock.expect(b"TX\r", b"TX 0\r");
-        mock.expect(b"RX\r", b"RX\r");
-        let mut radio = Radio::new(mock);
-        // A signal that comes before the transmission does not end this program.
-        let _listening = crate::end_signal::listen()?;
-        let closed = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if let Err(error) = raise(Signal::SIGHUP) {
-                    return error;
-                }
+        // The library looks twice at the bands before `TX`, with 80 ms in between.
+        for (later, transmits) in [(40, false), (1_000, true)] {
+            let mut mock = identified();
+            if transmits {
+                script_tx(&mut mock);
+                mock.expect(b"RX\r", b"RX\r");
+            } else {
+                script_before_tx(&mut mock);
             }
-        };
-        let hold = TransmitHold::new(Duration::from_secs(30))?;
-        let started = tokio::time::Instant::now();
-        tokio::select! {
-            sent = execute_action(&mut radio, Action::Transmit(hold)) => sent?,
-            error = closed => return Err(error.into()),
+            let mut radio = Radio::new(mock);
+            let hold = TransmitHold::new(Duration::from_secs(30))?;
+            let started = tokio::time::Instant::now();
+            let closed = async {
+                tokio::time::sleep(Duration::from_millis(later)).await;
+                raise(Signal::SIGHUP)
+            };
+            let transmit = execute_action(&mut radio, Action::Transmit(Band::B, hold));
+            let (transmitted, raised) = tokio::join!(transmit, closed);
+            raised?;
+            transmitted?;
+            assert!(started.elapsed() < hold.duration(), "it did not wait");
+            radio.into_transport().assert_complete();
         }
-        assert!(started.elapsed() < hold.duration(), "it did not wait");
-        radio.into_transport().assert_complete();
         Ok(())
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_unanswered_release_tells_the_operator_to_send_rx() -> TestResult {
-        let mut mock = MockTransport::new();
-        script_before_tx(&mut mock);
-        mock.expect(b"TX\r", b"TX 0\r");
+        let mut mock = identified();
+        script_tx(&mut mock);
         mock.expect_hang(b"RX\r");
         for _ in 0..3 {
             mock.expect_hang(b"ID\r");
         }
         let mut radio = Radio::new(mock);
         let hold = TransmitHold::new(Duration::from_millis(1))?;
-        let result = execute_action(&mut radio, Action::Transmit(hold)).await;
+        let result = execute_action(&mut radio, Action::Transmit(Band::B, hold)).await;
         assert!(
             result.as_ref().is_err_and(|error| {
                 let text = error.to_string();
@@ -1780,7 +1828,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_key_up_the_library_released_reports_the_failure_without_send_rx() -> TestResult {
-        let mut mock = MockTransport::new();
+        let mut mock = identified();
         script_before_tx(&mut mock);
         mock.expect_hang(b"TX\r");
         mock.expect(b"ID\r", b"ID TM-D750\r");
@@ -1788,7 +1836,7 @@ mod tests {
         mock.expect(b"RX\r", b"RX\r");
         let mut radio = Radio::new(mock);
         let hold = TransmitHold::new(Duration::from_millis(1))?;
-        let result = execute_action(&mut radio, Action::Transmit(hold)).await;
+        let result = execute_action(&mut radio, Action::Transmit(Band::B, hold)).await;
         assert!(
             result.as_ref().is_err_and(|error| {
                 let text = error.to_string();
@@ -1800,9 +1848,32 @@ mod tests {
         Ok(())
     }
 
+    /// The radio refuses every change while it transmits, and names the band of the
+    /// beacon as PTT band.
+    #[tokio::test(start_paused = true)]
+    async fn send_beacon_returns_when_the_beacon_is_over() -> TestResult {
+        let mut mock = identified();
+        mock.expect(b"PT\r", b"PT 0\r");
+        mock.expect(b"BE\r", b"BE\r");
+        mock.expect(b"TN\r", b"TN 1,0\r");
+        mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+        mock.expect(b"SQ 0,7\r", b"N\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        mock.expect(b"VD\r", b"VD 1\r");
+        mock.expect(b"VD 1\r", b"N\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        mock.expect(b"BC\r", b"BC 1,0\r");
+        mock.expect(b"SQ 0\r", b"SQ 0,7\r");
+        mock.expect(b"SQ 0,7\r", b"SQ 0,7\r");
+        let mut radio = Radio::new(mock);
+        execute_action(&mut radio, Action::SendBeacon).await?;
+        radio.into_transport().assert_complete();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn refused_transmit_and_beacon_report_why_and_what_to_select() -> TestResult {
-        let mut mock = MockTransport::new();
+        let mut mock = identified();
         script_before_tx(&mut mock);
         mock.expect(b"TX\r", b"N\r");
         mock.expect(b"ID\r", b"ID TM-D750\r");
@@ -1815,7 +1886,7 @@ mod tests {
         }
         let mut radio = Radio::new(mock);
         let hold = TransmitHold::new(Duration::from_millis(1))?;
-        let refused = execute_action(&mut radio, Action::Transmit(hold)).await;
+        let refused = execute_action(&mut radio, Action::Transmit(Band::B, hold)).await;
         assert!(
             refused
                 .as_ref()
@@ -1844,19 +1915,19 @@ mod tests {
     fn callsign_text_keeps_its_typed_case_while_keywords_match_in_any_case() -> TestResult {
         let slot = DstarSlot::new(1)?;
         assert_eq!(
-            parsed("CALLSIGN 1 KQ4NIT Test")?,
+            parsed("CALLSIGN 1 AB1CDE Test")?,
             Parsed::Write(Write::Callsign(CallsignWrite::Store(
                 DstarCallsignEntry::new(
                     slot,
                     DstarCallsignText {
-                        callsign: "KQ4NIT".into(),
+                        callsign: "AB1CDE".into(),
                         memo: "Test".into(),
                     }
                 )?
             ))),
             "the keyword matches in any case and the memo keeps its case"
         );
-        let refused = parse(&["callsign", "1", "kq4nit"]);
+        let refused = parse(&["callsign", "1", "ab1cde"]);
         assert!(
             matches!(refused, Some(Err(ParseError::Validation(_)))),
             "the radio refuses small letters in a callsign: {refused:?}"
@@ -1871,9 +1942,9 @@ mod tests {
         );
         assert_eq!(parsed("aprs-callsign")?, Parsed::Read(Read::AprsCallsign));
         assert_eq!(
-            parsed("APRS-CALLSIGN KQ4NIT-9")?,
+            parsed("APRS-CALLSIGN AB1CDE-9")?,
             Parsed::Write(Write::Callsign(CallsignWrite::Aprs(AprsCallsign::new(
-                "KQ4NIT-9"
+                "AB1CDE-9"
             )?)))
         );
         assert_eq!(
@@ -1890,17 +1961,17 @@ mod tests {
         mock.expect(b"ID\r", b"ID TM-D750\r");
         mock.expect(b"FV\r", b"FV 1.02\r");
         mock.expect(b"TY\r", b"TY K,2,1\r");
-        mock.expect(b"DC 1,KQ4NIT,TEST\r", b"DC 1,KQ4NIT,TEST\r");
-        mock.expect(b"DC 1\r", b"DC 1,KQ4NIT,TEST\r");
+        mock.expect(b"DC 1,AB1CDE,TEST\r", b"DC 1,AB1CDE,TEST\r");
+        mock.expect(b"DC 1\r", b"DC 1,AB1CDE,TEST\r");
         mock.expect(b"DC 1,,\r", b"DC 1,,\r");
         mock.expect(b"DC 1\r", b"DC 1,,\r");
-        mock.expect(b"CS KQ4NIT-9\r", b"CS KQ4NIT-9\r");
-        mock.expect(b"CS\r", b"CS KQ4NIT-9\r");
+        mock.expect(b"CS AB1CDE-9\r", b"CS AB1CDE-9\r");
+        mock.expect(b"CS\r", b"CS AB1CDE-9\r");
         let mut radio = Radio::new(mock);
         for line in [
-            "callsign 1 KQ4NIT TEST",
+            "callsign 1 AB1CDE TEST",
             "callsign 1 none",
-            "aprs-callsign KQ4NIT-9",
+            "aprs-callsign AB1CDE-9",
         ] {
             let Parsed::Write(write) = parsed(line)? else {
                 return Err(format!("{line:?} is not a write").into());
@@ -1914,14 +1985,14 @@ mod tests {
     #[test]
     fn out_of_domain_values_are_refused_before_any_io() {
         for line in [
-            "callsign 1 KQ4NIT TEST EXTRA",
-            "callsign 1 KQ4NIT1234",
-            "callsign 1 KQ4NIT TOOLONG",
-            "callsign 1 KQ4,NIT",
-            "callsign 7 KQ4NIT",
-            "aprs-callsign kq4nit",
-            "aprs-callsign KQ4NIT-16",
-            "aprs-callsign KQ4NIT A",
+            "callsign 1 AB1CDE TEST EXTRA",
+            "callsign 1 AB1CDE1234",
+            "callsign 1 AB1CDE TOOLONG",
+            "callsign 1 AB1,CDE",
+            "callsign 7 AB1CDE",
+            "aprs-callsign ab1cde",
+            "aprs-callsign AB1CDE-16",
+            "aprs-callsign AB1CDE A",
             "squelch 32",
             "volume 201",
             "volume loud",

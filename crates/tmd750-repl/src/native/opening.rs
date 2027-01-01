@@ -273,7 +273,7 @@ async fn retry_wait(
             "native retry wait cancelled",
         ));
     }
-    backend.wait(RETRY_DELAY).await;
+    super::wait_unless(backend, RETRY_DELAY, cancelled).await;
     if cancelled.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,

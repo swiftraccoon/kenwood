@@ -149,9 +149,6 @@ fn editing_in_place_guards_unchanged_pages_and_previews_digital_fields() -> Test
     ] {
         assert!(change.after.contains(part), "{part}: {}", change.after);
     }
-    let reversed = request(&["--edit", "005", "--reverse", "on"])?.prepare(&snapshot)?;
-    let change = reversed.changes.first().ok_or("no edit")?;
-    assert!(change.after.contains("reverse"), "{}", change.after);
     let same = request(&["--edit", "005", "--lockout", "off"])?.prepare(&snapshot)?;
     assert!(pages(&same).is_empty(), "a guard is never a write");
     let copy = request(&["--store", "990", "005", "--cross", "88.5/D023"])?.prepare(&snapshot)?;
@@ -332,7 +329,6 @@ fn reject_ambiguous_or_out_of_range_channel_fields() -> TestResult {
         ],
         &["--store", "pri", "a", "--group", "1"],
         &["--store", "pri", "a", "--lockout", "on"],
-        &["--edit", "005", "--split", "446.1", "--reverse", "on"],
         &["--edit", "005", "--mode", "dr"],
         &[
             "--edit",
@@ -348,6 +344,34 @@ fn reject_ambiguous_or_out_of_range_channel_fields() -> TestResult {
     let both = ["--gateway", "W1AW G", "--other-repeater", "W1AW C"];
     let repeater = ["--edit", "005", "--repeater", "W1AW B"];
     assert!(request(&[repeater, both].concat()).is_err(), "one RPT2");
+    Ok(())
+}
+
+/// The frequency and the offset of the same edit are those without reverse.
+#[test]
+fn reverse_exchanges_where_a_channel_receives_and_transmits() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let snapshot = Snapshot::load(&backup(directory.path())?)?;
+    let repeater = ["--edit", "005", "--frequency", "146.940", "--offset=-0.6"];
+    let edit = request(&[&repeater[..], &["--reverse", "on"]].concat())?;
+    let prepared = edit.prepare(&snapshot)?;
+    let change = prepared.changes.first().ok_or("no edit")?;
+    for part in [
+        "146.340000 MHz FM, offset -0.600000 MHz",
+        "reverse, transmits on 146.940000 MHz",
+    ] {
+        assert!(change.after.contains(part), "{part}: {}", change.after);
+    }
+    let fields = change.record.as_deref().ok_or("no ME record")?;
+    assert!(fields.starts_with("0146340000,0000600000,"), "{fields}");
+
+    let split = request(&["--edit", "005", "--split", "446.1", "--reverse", "on"])?;
+    let refused = split.prepare(&snapshot).err().ok_or("it has no reverse")?;
+    assert_eq!(
+        refused.to_string(),
+        "channel 005: a channel with a transmit frequency of its own has no reverse; exchange \
+         its two frequencies instead"
+    );
     Ok(())
 }
 

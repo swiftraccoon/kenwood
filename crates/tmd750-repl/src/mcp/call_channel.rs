@@ -11,7 +11,7 @@ use kenwood_tmd750::Channels;
 use kenwood_tmd750::memory::{CallBand, CallChannel, CallMode};
 use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::{Frequency, StoredChannel};
+use kenwood_tmd750::types::{Frequency, StoredCallsign, StoredChannel};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
@@ -228,18 +228,17 @@ fn preview(edit: &EditRequest) -> AppResult<()> {
 }
 
 fn print_edit(prepared: &Prepared) {
-    aprintln!(
-        "{} before: {} {}",
-        prepared.channel,
-        prepared.before.receive_frequency,
-        prepared.before.mode
-    );
-    aprintln!(
-        "{} after:  {} {}",
-        prepared.channel,
-        prepared.after.receive_frequency,
-        prepared.after.mode
-    );
+    aprintln!("{} before: {}", prepared.channel, text(&prepared.before));
+    aprintln!("{} after:  {}", prepared.channel, text(&prepared.after));
+}
+
+/// Where a channel receives and transmits, with its mode, step and tones.
+fn text(record: &StoredChannel) -> String {
+    let mut record = record.clone();
+    // The text does not have it, and a stored one can be of no use to a command.
+    record.ur_call = StoredCallsign::CQCQCQ;
+    let record = record.cat_record();
+    record.map_or_else(|error| error.to_string(), |record| record.to_string())
 }
 
 /// The change in the journal: the channel and both frequencies.

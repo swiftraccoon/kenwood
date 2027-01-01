@@ -2,9 +2,10 @@
 //!
 //! | Step | USB | Native Bluetooth |
 //! | --- | --- | --- |
-//! | open | wait until the port of the panel stays | the Serial Port service first, then always the channel that it gave |
+//! | open | wait until the port of the panel stays, and hold the other port of the radio | the Serial Port service first, then always the channel that it gave |
 //! | DV Gateway Mode before the session | any | Off |
-//! | after the exit | nothing | hold the connection for [`POST_EXIT_SETTLE`] |
+//! | a connection that fails in programming mode | end that at the other port | nothing |
+//! | after the exit | nothing | hold the connection for [`BLUETOOTH_SETTLE`] |
 //! | check of the radio | [`reconnect::verify_readiness`] | the identity and DV Gateway Mode over a new connection; the time for the first reply counts from the exit |
 
 use std::fs::File;
@@ -12,22 +13,23 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use kenwood_tmd750::Identity;
 use kenwood_tmd750::radio::bluetooth_first_reply_timeout_after_exit;
-use kenwood_tmd750::transport::{SerialCandidate, TMD750_PANEL_PID};
+use kenwood_tmd750::radio::readiness::BLUETOOTH_SETTLE;
+use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::DvGatewayMode;
+use kenwood_tmd750::{Identity, Radio};
 use kenwood_transport::bluetooth::{BluetoothService, RfcommChannel};
 use serde::Serialize;
 use tokio::time::Instant;
 
+use super::other_ports::{OtherPorts, settle_and_hold};
 use super::reconnect::{
-    self, Backend, PostExit, SkipReason, VerificationOutcome, VerificationStage,
+    self, Backend, GatewayEvidence, PostExit, SkipReason, VerificationOutcome, VerificationStage,
 };
 use crate::capture::{CaptureTransport, Event, Failure, Recorder, TranscriptSummary};
 use crate::native;
 use crate::native::cat::{self as native_cat, Observation, Scope};
 use crate::native::opening::{self, History};
-use crate::native::workflow::POST_EXIT_SETTLE;
 
 /// Why there is no connection.
 #[derive(Debug)]
@@ -89,6 +91,15 @@ pub(super) trait WriteLink {
         cancelled: &AtomicBool,
     ) -> io::Result<()>;
 
+    /// [`OtherPorts::end_if_lost`] at the ports that this holds.
+    async fn end_if_lost(
+        &mut self,
+        radio: Radio<CaptureTransport<Self::Connection, File>>,
+    ) -> (CaptureTransport<Self::Connection, File>, bool);
+
+    /// Close the ports that this holds, after the connection of the session.
+    async fn release(&mut self);
+
     /// Check over a new connection that the radio answers with `identity`
     /// and, unless `gateway` is `None`, reports that DV Gateway Mode.
     async fn verify_post_exit(
@@ -110,10 +121,11 @@ pub(super) trait WriteLink {
 }
 
 /// A write over the USB port `endpoint`.
-pub(super) struct UsbLink<'a, B> {
+pub(super) struct UsbLink<'a, B: Backend> {
     backend: &'a mut B,
     endpoint: &'a SerialCandidate,
     baud: std::num::NonZeroU32,
+    others: OtherPorts<B::Connection>,
 }
 
 impl<'a, B: Backend> UsbLink<'a, B> {
@@ -127,6 +139,7 @@ impl<'a, B: Backend> UsbLink<'a, B> {
             backend,
             endpoint,
             baud,
+            others: OtherPorts::NONE,
         }
     }
 }
@@ -139,28 +152,28 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
         mut recorder: Recorder<File>,
         cancelled: &AtomicBool,
     ) -> Opening<Self::Connection> {
-        let mut endpoint = self.endpoint.clone();
-        if endpoint.pid == Some(TMD750_PANEL_PID) {
-            let settled = reconnect::await_settled_endpoint(
-                self.backend,
-                self.endpoint,
-                &mut recorder,
-                cancelled,
-            );
-            match settled.await {
-                Ok(settled) => endpoint = settled,
-                Err(error) => {
-                    let failure = Failure::from_error(&error);
-                    recorder.record(Event::OpenFailed {
-                        error: failure.clone(),
-                    });
-                    return Opening::Refused {
-                        recorder,
-                        refusal: Refusal::Open(failure),
-                    };
-                }
+        let ready = settle_and_hold(
+            self.backend,
+            self.endpoint,
+            self.baud,
+            &mut recorder,
+            cancelled,
+        );
+        let endpoint = match ready.await {
+            Ok((endpoint, others)) => {
+                self.others = others;
+                endpoint
             }
-        }
+            Err(failure) => {
+                recorder.record(Event::OpenFailed {
+                    error: failure.clone(),
+                });
+                return Opening::Refused {
+                    recorder,
+                    refusal: Refusal::Open(failure),
+                };
+            }
+        };
         recorder.record(Event::OpenRequested {
             path: &endpoint.path,
             baud: self.baud,
@@ -209,6 +222,17 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
         _cancelled: &AtomicBool,
     ) -> impl Future<Output = io::Result<()>> {
         std::future::ready(Ok(()))
+    }
+
+    async fn end_if_lost(
+        &mut self,
+        radio: Radio<CaptureTransport<Self::Connection, File>>,
+    ) -> (CaptureTransport<Self::Connection, File>, bool) {
+        self.others.end_if_lost(radio).await
+    }
+
+    async fn release(&mut self) {
+        self.others.close().await;
     }
 
     async fn verify_post_exit(
@@ -323,6 +347,17 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
         native::workflow::settle(self.backend, post_exit, cancelled).await
     }
 
+    fn end_if_lost(
+        &mut self,
+        radio: Radio<CaptureTransport<Self::Connection, File>>,
+    ) -> impl Future<Output = (CaptureTransport<Self::Connection, File>, bool)> {
+        std::future::ready((radio.into_transport(), false))
+    }
+
+    fn release(&mut self) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
+
     async fn verify_post_exit(
         &mut self,
         identity: &Identity,
@@ -341,7 +376,7 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
             cancelled,
         )
         .await;
-        let verification = match opened {
+        let mut verification = match opened {
             Err(recorder) => NativeVerification::unopened(history, recorder.summary(), cancelled),
             Ok(captured) => {
                 let first_reply_timeout = bluetooth_first_reply_timeout_after_exit(
@@ -362,6 +397,7 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
                 NativeVerification::observed(identity, history, observation, first_reply_timeout)
             }
         };
+        verification.required_gateway_mode = gateway.map(GatewayEvidence);
         PostExit::Native(Box::new(verification))
     }
 
@@ -414,7 +450,9 @@ pub(super) struct NativeVerification {
     service: &'static str,
     hold_milliseconds: u128,
     first_reply_timeout_milliseconds: Option<u128>,
-    required_gateway_mode: &'static str,
+    /// The mode that the radio had to report; nothing when it was not asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_gateway_mode: Option<GatewayEvidence>,
     opening: Option<History>,
     observation: Option<Observation>,
     /// The transcript of the check.
@@ -428,9 +466,9 @@ impl NativeVerification {
         Self {
             identity_assurance: "exact_bluetooth_address_and_cat_tuple_not_physical_unit_continuity",
             service: "fixed_previously_opened_channel",
-            hold_milliseconds: POST_EXIT_SETTLE.as_millis(),
+            hold_milliseconds: BLUETOOTH_SETTLE.as_millis(),
             first_reply_timeout_milliseconds: None,
-            required_gateway_mode: "off",
+            required_gateway_mode: None,
             opening: None,
             observation: None,
             transcript,

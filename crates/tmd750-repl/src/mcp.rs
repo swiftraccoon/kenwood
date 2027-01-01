@@ -17,7 +17,6 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::Identity;
-use kenwood_tmd750::radio::menu::MenuUpdatePlan;
 use kenwood_tmd750::radio::probe::{
     McpProbeOutcome, McpProbeReport, McpProbeSegment, McpProbeStage,
 };
@@ -38,6 +37,7 @@ mod aprs_history;
 pub(crate) mod backup;
 mod call_channel;
 mod callsign_list;
+mod card_backup;
 mod channel_groups;
 mod channel_names;
 mod channels;
@@ -50,9 +50,8 @@ pub(crate) mod fixed;
 mod gateway_destination;
 mod group_names;
 mod link;
-mod menu;
-mod menu_apply;
 mod mic_e;
+mod other_ports;
 mod page_apply;
 mod position;
 mod profile;
@@ -63,9 +62,9 @@ mod restore;
 mod settings;
 pub(crate) mod snapshot;
 mod startup_picture;
-mod text;
 mod vfo;
 mod wifi;
+pub(crate) mod wlan;
 #[cfg(test)]
 mod workflow_tests;
 
@@ -74,15 +73,18 @@ mod workflow_tests;
 /// `backup` reads the configuration of the radio into a report, and the other
 /// commands work on that report. `apply` and `set` write what changes back to
 /// the radio. `list`, `names`, `describe`, `show`, `preview`, `compare`,
-/// `export`, `dstar-history` and `aprs-history` need no radio.
+/// `export`, `dstar-history` and `aprs-history` need no radio. `card-backup`
+/// saves a file for the memory card of the radio.
 #[derive(Debug, Parser)]
 #[command(
     name = "mcp",
     color = clap::ColorChoice::Never,
     after_help = "Commands that reach the radio need --port PATH in front of mcp, as in \
-        tmd750-repl --port /dev/cu.usbmodem101 mcp backup. On macOS backup, probe and menu \
-        apply also take --bluetooth there. The radio stops receiving for the session and \
-        starts again after it."
+        tmd750-repl --port /dev/cu.usbmodem101 mcp backup. On macOS backup, probe and \
+        settings apply also take --bluetooth there. The radio stops receiving for the \
+        session and starts again after it.\n\n\
+        Turn WLAN off first, with mcp wlan off: with WLAN on, the operation panel can crash \
+        during the session, and the radio then switches itself off."
 )]
 struct McpCli {
     #[command(subcommand)]
@@ -107,7 +109,9 @@ make a new backup before the next change.";
 // variant would take its place.
 #[derive(Debug, Subcommand)]
 pub(crate) enum McpCommand {
+    Wlan(wlan::WlanRequest),
     Backup(backup::BackupRequest),
+    CardBackup(card_backup::CardBackupRequest),
     Settings(settings::SettingsRequest),
     Restore(restore::RestoreRequest),
     Channels(channels::ChannelsRequest),
@@ -127,8 +131,6 @@ pub(crate) enum McpCommand {
     Export(export::ExportRequest),
     DstarHistory(dstar_history::DstarHistoryRequest),
     AprsHistory(aprs_history::AprsHistoryRequest),
-    Menu(menu::MenuRequest),
-    Text(text::TextRequest),
     Probe(ProbeRequest),
     ReentryProbe(reentry_probe::Request),
 }
@@ -138,8 +140,8 @@ impl McpCommand {
     /// the program opens the same port again after the session.
     pub(crate) fn validate_endpoint_selection(&self, explicit_port: bool) -> AppResult<()> {
         match self {
+            Self::Wlan(request) => request.validate_endpoint_selection(explicit_port),
             Self::Settings(request) => request.validate_endpoint_selection(explicit_port),
-            Self::Menu(request) => request.validate_endpoint_selection(explicit_port),
             Self::Repeater(request) => request.validate_endpoint_selection(explicit_port),
             Self::ChannelNames(request) => request.validate_endpoint_selection(explicit_port),
             Self::ChannelGroups(request) => request.validate_endpoint_selection(explicit_port),
@@ -155,10 +157,12 @@ impl McpCommand {
             Self::Restore(request) => request.validate_endpoint_selection(explicit_port),
             Self::Channels(request) => request.validate_endpoint_selection(explicit_port),
             Self::Wifi(request) => request.validate_endpoint_selection(explicit_port),
-            Self::Text(_) | Self::Export(_) | Self::DstarHistory(_) | Self::AprsHistory(_) => {
+            Self::Export(_) | Self::DstarHistory(_) | Self::AprsHistory(_) => Ok(()),
+            Self::Probe(_) | Self::Backup(_) | Self::CardBackup(_) | Self::ReentryProbe(_)
+                if explicit_port =>
+            {
                 Ok(())
             }
-            Self::Probe(_) | Self::Backup(_) | Self::ReentryProbe(_) if explicit_port => Ok(()),
             Self::Probe(_) => Err(Box::new(crate::CommandError(
                 "mcp probe requires an explicit --port before mcp; USB paths are not physical radio identities"
                     .to_owned(),
@@ -166,9 +170,21 @@ impl McpCommand {
             Self::Backup(_) => Err(Box::new(crate::CommandError(
                 "mcp backup requires an explicit --port before mcp".to_owned(),
             ))),
+            Self::CardBackup(_) => Err(Box::new(crate::CommandError(
+                "mcp card-backup requires an explicit --port before mcp".to_owned(),
+            ))),
             Self::ReentryProbe(_) => Err(Box::new(crate::CommandError(
                 "mcp reentry-probe requires an explicit --port before mcp".to_owned(),
             ))),
+        }
+    }
+
+    /// The command as a write over native Bluetooth, worked out from its backup
+    /// before a radio is looked for; `None` for a command that cannot write there.
+    pub(crate) fn native_write(&self) -> Option<AppResult<settings::NativeWrite<'_>>> {
+        match self {
+            Self::Settings(request) => request.native_write(),
+            _ => None,
         }
     }
 }
@@ -176,9 +192,7 @@ impl McpCommand {
 /// Run a command that needs no radio; `None` for the others.
 pub(crate) fn run_offline(request: &McpCommand) -> Option<AppResult<()>> {
     match request {
-        McpCommand::Text(request) => Some(text::run(request)),
         McpCommand::Settings(request) => settings::run_offline(request),
-        McpCommand::Menu(request) => menu::run_offline(request),
         McpCommand::Repeater(request) => repeater::run_offline(request),
         McpCommand::ChannelNames(request) => channel_names::run_offline(request),
         McpCommand::ChannelGroups(request) => channel_groups::run_offline(request),
@@ -197,7 +211,11 @@ pub(crate) fn run_offline(request: &McpCommand) -> Option<AppResult<()>> {
         McpCommand::Export(request) => Some(export::run(request)),
         McpCommand::DstarHistory(request) => Some(dstar_history::run(request)),
         McpCommand::AprsHistory(request) => Some(aprs_history::run(request)),
-        McpCommand::Probe(_) | McpCommand::ReentryProbe(_) | McpCommand::Backup(_) => None,
+        McpCommand::Wlan(_)
+        | McpCommand::Probe(_)
+        | McpCommand::ReentryProbe(_)
+        | McpCommand::Backup(_)
+        | McpCommand::CardBackup(_) => None,
     }
 }
 
@@ -354,7 +372,7 @@ impl From<McpProbeStage> for Stage {
             McpProbeStage::Entry => Self::Entry,
             McpProbeStage::GlobalRead => Self::GlobalRead,
             McpProbeStage::ProfileRead => Self::SlotRead,
-            McpProbeStage::Exit => Self::Exit,
+            McpProbeStage::Exit { .. } => Self::Exit,
         }
     }
 }
@@ -396,46 +414,6 @@ enum ProbeError {
     Report { source: io::Error },
 }
 
-/// `mcp menu apply` over native Bluetooth, worked out before a radio is looked
-/// for. It goes to the radio of its backup only.
-pub(crate) struct NativeWrite<'a> {
-    request: &'a menu::ApplyRequest,
-    plan: MenuUpdatePlan,
-    address: kenwood_transport::bluetooth::BluetoothAddress,
-}
-
-impl McpCommand {
-    /// Work out `mcp menu apply` from a backup that was made over native
-    /// Bluetooth. Every other command fails.
-    pub(crate) fn prepare_native_write(&self) -> AppResult<NativeWrite<'_>> {
-        if !cfg!(target_os = "macos") {
-            return Err(Box::new(crate::CommandError(
-                "native Bluetooth is currently available only on macOS".to_owned(),
-            )));
-        }
-        let Self::Menu(request) = self else {
-            return Err(Box::new(crate::CommandError(
-                "the only mcp write over native Bluetooth is mcp menu apply".to_owned(),
-            )));
-        };
-        let (request, plan, address) = request.prepare_native()?;
-        Ok(NativeWrite {
-            request,
-            plan,
-            address,
-        })
-    }
-}
-
-/// Run `write` over native Bluetooth. It fails when `endpoint` is not the radio
-/// of the backup.
-pub(crate) async fn run_native_write(
-    endpoint: &crate::native::Endpoint,
-    write: NativeWrite<'_>,
-) -> AppResult<()> {
-    menu_apply::run_native(endpoint, &write.plan, &write.address, write.request).await
-}
-
 /// Run a command over the USB port `endpoint`.
 pub(crate) async fn run(
     endpoint: &SerialCandidate,
@@ -443,12 +421,12 @@ pub(crate) async fn run(
     request: &McpCommand,
 ) -> AppResult<()> {
     match request {
+        McpCommand::Wlan(request) => wlan::run(endpoint, baud, request).await,
         McpCommand::Probe(request) => run_probe(endpoint, baud, request).await,
         McpCommand::ReentryProbe(request) => reentry_probe::run(endpoint, baud, request).await,
         McpCommand::Backup(request) => backup::run(endpoint, baud, request).await,
-        McpCommand::Text(request) => text::run(request),
+        McpCommand::CardBackup(request) => card_backup::run(endpoint, baud, request).await,
         McpCommand::Settings(request) => settings::run_selected(endpoint, baud, request).await,
-        McpCommand::Menu(request) => menu::run_selected(endpoint, baud, request).await,
         McpCommand::Repeater(request) => repeater::run_selected(endpoint, baud, request).await,
         McpCommand::ChannelNames(request) => {
             channel_names::run_selected(endpoint, baud, request).await
@@ -617,23 +595,26 @@ async fn run_workflow(
             ReadinessVerification::skipped(SkipReason::Cancelled, post_exit.summary());
         return result;
     }
-    let settled =
-        match reconnect::settle_before_entry(backend, endpoint, &mut original, cancelled).await {
-            Ok(settled) => settled,
-            Err(error) => {
-                result.open_error = Some(Failure::from_error(&error));
-                result.transcript = original.summary();
-                return result;
-            }
-        };
+    let ready = other_ports::settle_and_hold(backend, endpoint, baud, &mut original, cancelled);
+    let (settled, mut others) = match ready.await {
+        Ok(ready) => ready,
+        Err(failure) => {
+            result.open_error = Some(failure);
+            result.transcript = original.summary();
+            return result;
+        }
+    };
     let transport = match backend.open(&settled, baud) {
         Ok(transport) => transport,
         Err(error) => {
             result.open_error = Some(Failure::from_error(&error));
+            result.transcript = original.summary();
             return result;
         }
     };
-    let observed = fixed::observe(CaptureTransport::required(transport, original), cancelled).await;
+    let transport = CaptureTransport::required(transport, original);
+    let observed = fixed::observe(transport, &mut others, cancelled).await;
+    others.close().await;
     result.close_error = observed.close_error;
     result.transcript = observed.transcript;
     let Some(probe) = observed.probe else {
@@ -760,6 +741,7 @@ fn print_probe_result(report: &McpProbeReport) {
             aprintln!("MCP probe cancelled at a complete exchange boundary.");
         }
         McpProbeOutcome::Failed { stage, error } => {
+            let stage = Stage::from(*stage);
             aeprintln!("MCP probe failed at {stage:?}: {error}");
         }
     }
@@ -849,10 +831,10 @@ mod tests {
     }
 
     #[test]
-    fn offline_text_dispatch_requires_no_endpoint() -> TestResult {
-        let request = parse(&["mcp", "text", "list"].map(str::to_owned))?;
+    fn an_offline_command_requires_no_endpoint() -> TestResult {
+        let request = parse(&["mcp", "settings", "list", "921"].map(str::to_owned))?;
         request.validate_endpoint_selection(false)?;
-        run_offline(&request).ok_or("text must dispatch before discovery")??;
+        run_offline(&request).ok_or("it must run before discovery")??;
         assert!(
             run_offline(&parse(&["mcp", "backup"].map(str::to_owned))?).is_none(),
             "backup must stay on explicit hardware branch"

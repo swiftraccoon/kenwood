@@ -46,9 +46,9 @@ enum ExportCommand {
     /// Write a `.d750` file.
     ///
     /// The official program and the radio (Menu 800) make files of this kind. None
-    /// from this command has been opened with the program or imported by a radio
-    /// yet. Do not import one at the radio (Menu 810): a backup lacks lists that
-    /// the import replaces, among them the paired Bluetooth devices.
+    /// from this command has been opened with the program yet. Do not import one at
+    /// the radio (Menu 810): a backup lacks lists that the import replaces, among
+    /// them the paired Bluetooth devices. `mcp card-backup` makes a file for that.
     D750(D750Request),
     /// Write the D-STAR repeater list as a card file (Menu 802).
     RepeaterList(ListRequest),
@@ -304,7 +304,7 @@ fn import_warning(configuration: &Configuration) -> Option<String> {
     let mut missing: Vec<&str> = missing.map(|(list, _)| *list).collect();
     missing.push("other bytes that the radio takes");
     Some(format!(
-        "Do not import this file at the radio (Menu 810). It lacks: {}. The fill would replace what the radio holds there.",
+        "Do not import this file at the radio (Menu 810). It lacks: {}. The fill would replace what the radio holds there. mcp card-backup saves a file for that menu.",
         missing.join(", ")
     ))
 }

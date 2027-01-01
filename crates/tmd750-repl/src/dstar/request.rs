@@ -18,8 +18,9 @@ front of dstar: the commands go over Bluetooth then, and the USB port becomes th
 The radio starts again when this begins and when it ends, which takes about half a minute each \
 time, and longer over Bluetooth. The program sets the DV Gateway Mode (Menu 650), the TERM Mode \
 (Menu 670), the name of the modem (Menu 673) and its interface (Menu 986), and turns off APRS on \
-band A. At the end it puts them back. If that fails, or if the program is killed, set Menu 650 to \
-Off at the radio.";
+band A. At the end it puts them back. If WLAN (Menu 710) is on, it can be off for some seconds \
+meanwhile. If the settings are not put back, or if the program is killed, set Menu 650 to Off at \
+the radio, and look at Menu 710.";
 
 /// Use the radio as a D-STAR modem.
 ///

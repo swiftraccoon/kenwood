@@ -90,6 +90,7 @@ fn selected_retry_uses_native_stage_and_independent_cleanup_evidence() {
     for stage in [
         BluetoothOpenStage::ContextAllocation,
         BluetoothOpenStage::SdpStart,
+        BluetoothOpenStage::ConnectDeadline,
         BluetoothOpenStage::SdpCompletion,
         BluetoothOpenStage::SdpDeadline,
         BluetoothOpenStage::RfcommStart,

@@ -55,7 +55,7 @@ fn only_complete_detached_evidence_permits_verification() -> TestResult {
     for outcome in [
         McpProbeOutcome::Cancelled,
         McpProbeOutcome::Failed {
-            stage: McpProbeStage::Exit,
+            stage: McpProbeStage::Exit { was_stopped: false },
             error: kenwood_tmd750::Error::Timeout {
                 operation: TimeoutOperation::Acknowledgement(AckStage::Exit),
                 timeout: Duration::from_millis(1),

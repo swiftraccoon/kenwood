@@ -241,7 +241,7 @@ async fn prompt_reuses_parser_and_keeps_startup_only_commands_off_the_wire() -> 
         "raw MD 0,1",
         "mcp backup",
         "dstar probe",
-        "dstar start KQ4NIT",
+        "dstar start AB1CDE",
         "help",
         "mode b",
         "quit",
@@ -256,7 +256,7 @@ async fn prompt_reuses_parser_and_keeps_startup_only_commands_off_the_wire() -> 
 
 #[tokio::test]
 async fn invalid_batch_command_fails_before_later_input() -> TestResult {
-    for rejected in ["bad-command", "dstar start KQ4NIT", "mcp backup"] {
+    for rejected in ["bad-command", "dstar start AB1CDE", "mcp backup"] {
         let harness = Harness::new()?;
         let transport = harness.captured(admitted(), false, None)?;
         let mut commands = Commands::Prompt(Input::batch(&[rejected, "help"]));
@@ -439,6 +439,49 @@ async fn started_write_finishes_readback_before_cancellation_closes_the_owner() 
     assert_eq!(evidence.termination, Termination::Interrupted);
     assert!(evidence.operation_error.is_none(), "{evidence:?}");
     assert_eq!(evidence.commands_completed, 1);
+    harness.assert_retired_once()
+}
+
+/// The radio has not answered the `RX` of `tx`, and would go on transmitting.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_session_ends_a_transmission() -> TestResult {
+    let harness = Harness::new()?;
+    let mut script = admitted();
+    script.expect(b"GW\r", b"GW 0\r");
+    crate::cat::tests::script_tx(&mut script);
+    for command in [&b"RX\r"[..], b"ID\r", b"ID\r", b"ID\r"] {
+        script.expect_hang(command);
+    }
+    script.expect(b"RX\r", b"RX\r");
+    script.expect(b"ID\r", b"ID TM-D750\r");
+    let transport = harness.captured(script, false, None)?;
+    let mut commands = Commands::Prompt(Input::lines(&["tx b 0.001"]));
+    let evidence = session(transport, &mut commands, &harness.cancelled).await;
+    assert!(evidence.operation_error.is_some(), "{evidence:?}");
+    assert!(evidence.close_error.is_none(), "{evidence:?}");
+    harness.assert_retired_once()
+}
+
+/// The radio answers nothing any more after `TX`. Both the command and the end
+/// of the session try to end the transmission, and each says that it could not.
+#[tokio::test(start_paused = true)]
+async fn a_failed_command_does_not_hide_a_failed_end() -> TestResult {
+    let harness = Harness::new()?;
+    let mut script = admitted();
+    script.expect(b"GW\r", b"GW 0\r");
+    crate::cat::tests::script_tx(&mut script);
+    for command in [&b"RX\r"[..], b"ID\r", b"ID\r", b"ID\r", b"RX\r"] {
+        script.expect_hang(command);
+    }
+    let transport = harness.captured(script, false, None)?;
+    let mut commands = Commands::Prompt(Input::lines(&["tx b 0.001"]));
+    let evidence = session(transport, &mut commands, &harness.cancelled).await;
+    let error = evidence.operation_error.ok_or("it has to fail")?;
+    let error = error.to_string();
+    let (operation, end) = error
+        .split_once("; the end of the connection also failed: ")
+        .ok_or_else(|| format!("one of the two errors is missing: {error}"))?;
+    assert!(!operation.is_empty() && !end.is_empty(), "{error}");
     harness.assert_retired_once()
 }
 

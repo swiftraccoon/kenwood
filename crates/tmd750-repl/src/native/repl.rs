@@ -290,7 +290,8 @@ async fn session_with_output(
             let result;
             (radio, result) =
                 execute(radio, commands, cancelled, &mut evidence, check_output).await;
-            if let Err(error) = result {
+            // This ends a transmission, or puts the bands back, if a command could not.
+            if let Err(error) = crate::finish_connection(result, radio.finish().await) {
                 evidence.operation_error = Some(Failure::from_error(error.as_ref()));
             }
         }
@@ -425,12 +426,6 @@ fn output_failure() -> Option<Failure> {
 
 /// Run `command`, or a session when there is none, and save the report.
 pub(crate) async fn run(endpoint: &Endpoint, command: Option<Command>) -> AppResult<()> {
-    if !cfg!(target_os = "macos") {
-        return Err(CommandError(
-            "native Bluetooth is currently available only on macOS".to_owned(),
-        )
-        .into());
-    }
     let cancelled = Arc::new(AtomicBool::new(false));
     let artifacts = Artifacts::create(CaptureKind::NativeBluetooth, None, Arc::clone(&cancelled))?;
     let started_at_utc = OffsetDateTime::now_utc().format(&Rfc3339)?;

@@ -34,7 +34,9 @@ pub(super) struct Fields {
     /// Transmit step in kHz for split operation.
     #[arg(long, value_name = "KHZ", value_parser = parse_step)]
     tx_step: Option<StepSize>,
-    /// Reverse the receive and transmit frequencies.
+    /// Turn reverse on or off, as the key REV does: the receive and transmit
+    /// frequencies change places. --frequency and --offset of the same edit are
+    /// those without reverse. A split channel has no reverse.
     #[arg(long, value_name = "on|off", value_parser = parse_switch)]
     reverse: Option<bool>,
     /// Send a tone in Hz, such as 88.5, or turn analog signaling off.

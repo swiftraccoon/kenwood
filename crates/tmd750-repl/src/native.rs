@@ -5,9 +5,7 @@
 //! on other systems every search and every open fails.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-#[cfg(any(target_os = "macos", test))]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[cfg(any(target_os = "macos", test))]
@@ -20,6 +18,7 @@ use serde::ser::SerializeStruct;
 
 use crate::capture::Failure;
 use crate::connection::Connection;
+use crate::{AppResult, CommandError};
 
 pub(crate) mod cat;
 pub(crate) mod discovery;
@@ -30,7 +29,17 @@ pub(crate) mod repl;
 mod tests;
 pub(crate) mod workflow;
 
-/// The Bluetooth device to open.
+/// Fail on a system other than macOS.
+pub(crate) fn require_macos() -> AppResult<()> {
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let message = "native Bluetooth is currently available only on macOS";
+    Err(CommandError(message.to_owned()).into())
+}
+
+/// The Bluetooth device to open, as [`discovery::resolve`] finds it, which
+/// fails on a system other than macOS.
 #[derive(Clone, Debug)]
 pub(crate) struct Endpoint {
     pub(crate) address: BluetoothAddress,
@@ -180,6 +189,7 @@ const fn retryable_open_stage(stage: BluetoothOpenStage) -> bool {
         stage,
         BluetoothOpenStage::ContextAllocation
             | BluetoothOpenStage::SdpStart
+            | BluetoothOpenStage::ConnectDeadline
             | BluetoothOpenStage::SdpCompletion
             | BluetoothOpenStage::SdpDeadline
             | BluetoothOpenStage::RfcommStart
@@ -194,8 +204,7 @@ const fn retryable_open_stage(stage: BluetoothOpenStage) -> bool {
 /// A connection that comes later is closed, and the open waits for that before
 /// it fails, so that it can take longer than this.
 pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(25);
-/// Time between two looks at the cancellation flag while a helper runs.
-#[cfg(any(target_os = "macos", test))]
+/// Time between two looks at the cancellation flag.
 const CANCELLATION_POLL: Duration = Duration::from_millis(10);
 /// Time for a connection to close.
 pub(crate) const CLOSE_BUDGET: Duration = Duration::from_secs(2);
@@ -229,6 +238,22 @@ impl Backend for SystemBackend {
     }
 }
 
+/// Wait until `cancelled` is set.
+async fn until_cancelled(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::Relaxed) {
+        tokio::time::sleep(CANCELLATION_POLL).await;
+    }
+}
+
+/// Let `backend` wait for `duration`, or until `cancelled` is set.
+async fn wait_unless(backend: &mut impl Backend, duration: Duration, cancelled: &AtomicBool) {
+    tokio::select! {
+        biased;
+        () = backend.wait(duration) => {}
+        () = until_cancelled(cancelled) => {}
+    }
+}
+
 /// Run `worker` on a blocking task and wait for its end, also after a
 /// cancellation and when `budget` is over. A connection that it returns too
 /// late is closed.
@@ -254,7 +279,8 @@ where
     let completed = tokio::select! {
         biased;
         result = &mut task => Some(result),
-        () = cancelled_or_deadline(cancelled, deadline) => None,
+        () = until_cancelled(cancelled) => None,
+        () = tokio::time::sleep_until(deadline) => None,
     };
     let stopped = cancelled.load(Ordering::Relaxed);
     if !stopped
@@ -294,14 +320,6 @@ where
         }
     }
     Err(Box::new(failure))
-}
-
-#[cfg(any(target_os = "macos", test))]
-async fn cancelled_or_deadline(cancelled: &AtomicBool, deadline: tokio::time::Instant) {
-    while !cancelled.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep_until((tokio::time::Instant::now() + CANCELLATION_POLL).min(deadline))
-            .await;
-    }
 }
 
 /// Close `transport` within `CLOSE_BUDGET` and return the failure, if there is
