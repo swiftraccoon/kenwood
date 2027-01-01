@@ -574,7 +574,7 @@ mod tests {
                     "callsign": "W1AW",
                     "lat": 40.5,
                     "lon": -60.25,
-                    "symbol": "#",
+                    "symbol": "/#",
                     "comment": "/Test",
                     "at_frame": frames.ok_or("frames")? - 1,
                 }],

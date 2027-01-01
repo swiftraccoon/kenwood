@@ -5,7 +5,8 @@
 # https://regist.dstargateway.org
 callsign = "N0CALL"
 
-# The directory of the recordings. "recordings" if not set.
+# The directory of the recordings, "recordings" if not set. At most 83 bytes: the
+# socket of `stargazer ctl` is in it, and systems limit the path of a socket.
 recordings_dir = "recordings"
 
 # Whether each recording gets a WAV file. true if not set.

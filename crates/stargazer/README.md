@@ -51,7 +51,7 @@ Start the reflector and the recorder, each in its own terminal, then send 1.2
 seconds of silence from a third one:
 
 ```sh
-cargo run -p dstar-gateway-server --bin polaris
+cargo run -p polaris
 cargo run -p stargazer
 cargo run -p dstar-gateway --example send_voice -- N0CALL XRF000 127.0.0.1:30001 A --transmit
 ```
@@ -86,7 +86,7 @@ element of a list. Unless the table says otherwise, a field without a value is
 
 | Field | Meaning | Unit or values |
 | --- | --- | --- |
-| `schema` | layout of this file | `stargazer-recording/1` |
+| `schema` | layout of this file | `stargazer-recording/2` |
 | `writer` | program that wrote it | such as `stargazer/0.2.0` |
 | `reflector`, `module` | the target | such as `REF030` and `C` |
 | `protocol` | protocol of the link; none after an import | `dplus`, `dextra`, `dcs` |
@@ -117,7 +117,7 @@ element of a list. Unless the table says otherwise, a field without a value is
 | `slow_data.dprs` | positions that the station sent | list of objects |
 | `slow_data.dprs[].callsign` | the station, as the position names it | text |
 | `slow_data.dprs[].lat`, `slow_data.dprs[].lon` | the position; north and east are positive | degrees |
-| `slow_data.dprs[].symbol` | code of the APRS symbol, without its table | 1 character |
+| `slow_data.dprs[].symbol` | the APRS symbol: its table, then its code | 2 characters; `/>` is a car |
 | `slow_data.dprs[].comment` | text after the position | text |
 | `slow_data.dprs[].at_frame` | received frame that completed the position | index from 0 |
 | `audio.wav` | whether there is a `.wav` file | `true`, `false` |

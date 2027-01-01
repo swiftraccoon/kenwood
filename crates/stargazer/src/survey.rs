@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead as _, Read as _, Seek as _, Write as _};
+use std::io::{self, BufRead as _, Read as _, Seek as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -568,9 +568,11 @@ impl io::Write for BoundedLine {
     }
 }
 
+/// Add a line to a log. `write` gets the text together with the line break, so
+/// that a program which is killed does not leave one without the other.
 fn append_bytes(
     path: &Path,
-    bytes: &[u8],
+    text: &[u8],
     mut write: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
 ) -> Result<(), ArchiveError> {
     crate::writer::create_log(path)?;
@@ -592,9 +594,8 @@ fn append_bytes(
             return Err(ArchiveError::Unterminated(path.to_owned()));
         }
     }
-    let result = write(&mut file, bytes)
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all());
+    let line = [text, b"\n"].concat();
+    let result = write(&mut file, &line).and_then(|()| file.sync_all());
     if let Err(write) = result {
         if let Err(rollback) = file.set_len(original).and_then(|()| file.sync_all()) {
             return Err(ArchiveError::Rollback {
@@ -1081,6 +1082,8 @@ impl ActivityRanking {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1250,6 +1253,20 @@ mod tests {
         right = left.clone();
         right.ts += chrono::TimeDelta::nanoseconds(1);
         assert_ne!(left.key(), right.key());
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_and_its_end_are_written_in_one_piece() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("activity.jsonl");
+        let mut pieces = Vec::new();
+        append_bytes(&path, b"first", |file, bytes| {
+            pieces.push(bytes.to_vec());
+            file.write_all(bytes)
+        })?;
+        assert_eq!(pieces, [b"first\n"], "what is written at once");
+        assert_eq!(std::fs::read(&path)?, b"first\n", "and nothing else");
         Ok(())
     }
 

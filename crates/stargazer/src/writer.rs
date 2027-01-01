@@ -88,7 +88,8 @@ struct DprsDoc {
     callsign: String,
     lat: f64,
     lon: f64,
-    symbol: char,
+    /// The character of its table, then its code.
+    symbol: String,
     comment: Option<String>,
     at_frame: usize,
 }
@@ -147,7 +148,7 @@ fn build_doc(rec: &CompletedRecording, audio: &AudioOutcome) -> RecordingDoc {
     });
 
     RecordingDoc {
-        schema: "stargazer-recording/1",
+        schema: "stargazer-recording/2",
         writer: format!("stargazer/{}", env!("CARGO_PKG_VERSION")),
         reflector: rec.origin.target().reflector().to_string(),
         module: rec.origin.target().module().as_char().to_string(),
@@ -190,12 +191,13 @@ fn build_doc(rec: &CompletedRecording, audio: &AudioOutcome) -> RecordingDoc {
 
 fn dprs_doc(seen: &DprsSeen) -> DprsDoc {
     let position = seen.report.position();
+    let symbol = seen.report.symbol();
     let comment = seen.report.comment();
     DprsDoc {
         callsign: seen.source.to_string(),
         lat: position.latitude.degrees(),
         lon: position.longitude.degrees(),
-        symbol: seen.report.symbol().code_char(),
+        symbol: String::from_iter([symbol.table_char(), symbol.code_char()]),
         comment: (!comment.is_empty()).then(|| comment.to_owned()),
         at_frame: seen.at_frame,
     }
@@ -424,7 +426,7 @@ mod tests {
         };
         let doc = serde_json::to_value(build_doc(&rec, &audio))?;
 
-        assert_eq!(*at(&doc, "/schema")?, "stargazer-recording/1");
+        assert_eq!(*at(&doc, "/schema")?, "stargazer-recording/2");
         assert_eq!(*at(&doc, "/reflector")?, "REF030");
         assert_eq!(*at(&doc, "/module")?, "C");
         assert_eq!(*at(&doc, "/protocol")?, "dplus");
@@ -506,7 +508,9 @@ mod tests {
         document.header = None;
         written.append(&mut fields(&serde_json::to_value(&document)?, ""));
 
-        let explained: BTreeSet<String> = include_str!("../README.md")
+        let readme = include_str!("../README.md");
+        assert!(readme.contains(document.schema), "the number of the layout");
+        let explained: BTreeSet<String> = readme
             .lines()
             .skip_while(|line| !line.starts_with("| Field |"))
             .skip(2)
@@ -516,6 +520,22 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert_eq!(explained, written, "the table of the README and a document");
+        Ok(())
+    }
+
+    #[test]
+    fn a_symbol_has_its_table_and_its_code() -> TestResult {
+        // One of each table, and one with a letter on it.
+        for symbol in ["/>", r"\-", "I&"] {
+            let (table, code) = symbol.split_at(1);
+            let report = format!("!4030.00N{table}06015.00W{code}");
+            let document = serde_json::to_value(dprs_doc(&DprsSeen {
+                source: aprs::dprs::DprsSource::new("W1AW")?,
+                report: aprs::AprsPosition::from_bytes(report.as_bytes())?,
+                at_frame: 0,
+            }))?;
+            assert_eq!(*at(&document, "/symbol")?, symbol, "{report}");
+        }
         Ok(())
     }
 

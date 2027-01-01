@@ -15,6 +15,8 @@ use aprs as _;
 use checked_newtype as _;
 use clap::{Parser, Subcommand};
 use cli_console::logging::Logging;
+use cli_console::runtime::Runtime;
+use cli_console::signals::EndSignals;
 use cli_console::{Exit, aprintln};
 use dstar_gateway as _;
 use dstar_gateway_core::RoutingCallsign;
@@ -30,11 +32,15 @@ use serde_json as _;
 #[cfg(test)]
 use tempfile as _;
 use thiserror as _;
+#[cfg(unix)]
+use tokio::sync::mpsc;
 use toml as _;
 
 use stargazer::config::{Config, TargetKey};
+#[cfg(unix)]
+use stargazer::control::{CommandRequest, Coordinator};
 use stargazer::harvest::{DashboardUrl, HarvestOptions};
-use stargazer::survey::{ActivityRanking, MIN_INTERVAL_SECS, SurveyLimits};
+use stargazer::survey::{ActivityRanking, MIN_INTERVAL_SECS, SurveyLimits, Surveyor};
 
 /// End of a command. `main` prints the error.
 type CommandResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -83,10 +89,10 @@ enum Cmd {
     /// that gateways reported to it, and adds the new ones to
     /// DIR/dplusmon/activity.jsonl. The website learns your callsign.
     ///
-    /// Runs until Ctrl-C, or until the archive cannot be written. After a failed
-    /// poll it waits longer, up to 16 times the interval. A warning says when
-    /// transmissions may have been missed between two polls. Run only one survey
-    /// for a directory.
+    /// Runs until Ctrl-C or SIGTERM, or until the archive cannot be written. After
+    /// a failed poll it waits longer, up to 16 times the interval. A warning says
+    /// when transmissions may have been missed between two polls. Run only one
+    /// survey for a directory.
     #[command(verbatim_doc_comment)]
     Survey {
         /// Keep the collection in this directory.
@@ -100,7 +106,7 @@ enum Cmd {
             value_parser = clap::value_parser!(u64).range(MIN_INTERVAL_SECS..)
         )]
         interval: u64,
-        /// Poll once and exit.
+        /// Poll once and exit, with code 1 if the poll failed.
         #[arg(long)]
         once: bool,
         /// Your callsign, if not the one in the settings file.
@@ -263,10 +269,9 @@ fn parse_date(s: &str) -> Result<chrono::NaiveDate, String> {
 }
 
 fn main() -> Exit {
-    cli_console::run(run)
+    cli_console::run(|args| -> CommandResult { Runtime::new()?.block_on(run(args)) })
 }
 
-#[tokio::main]
 async fn run(args: Args) -> CommandResult {
     let filter = if args.verbose { "debug" } else { "info" };
     let _log = Logging::on_stderr(filter).start(env!("CARGO_PKG_NAME"));
@@ -367,11 +372,9 @@ fn import_dvrec(
 /// Send a command to the running recorder and print its answer.
 #[cfg(unix)]
 async fn ctl(config_path: &std::path::Path, action: CtlAction) -> CommandResult {
-    use stargazer::control::{Command, SOCKET_FILE, request};
+    use stargazer::control::{Command, request, socket_path};
 
-    let socket = Config::load(config_path)?
-        .recordings_dir()
-        .join(SOCKET_FILE);
+    let socket = socket_path(Config::load(config_path)?.recordings_dir())?;
     let command = match action {
         CtlAction::Status => Command::Status,
         CtlAction::Disable { target } => Command::Disable(target),
@@ -393,9 +396,10 @@ fn ctl(_config_path: &std::path::Path, _action: CtlAction) -> std::future::Ready
 /// Record the targets of the settings file until a signal comes.
 #[cfg(unix)]
 async fn record(config_path: &std::path::Path) -> CommandResult {
-    use stargazer::control::{Coordinator, DISABLED_FILE};
+    use stargazer::control::{DISABLED_FILE, socket_path};
 
     let config = Config::load(config_path)?;
+    let socket = socket_path(config.recordings_dir())?;
     durable_file::create_directories(config.recordings_dir(), Access::Standard)?;
     let _instance_lock = claim_instance(config.recordings_dir()).map_err(|error| {
         format!(
@@ -418,40 +422,23 @@ async fn record(config_path: &std::path::Path) -> CommandResult {
     let disabled = config.recordings_dir().join(DISABLED_FILE);
     let mut coordinator = Coordinator::new(config, config_path.to_path_buf(), writer)
         .map_err(|error| format!("{}: {error}", disabled.display()))?;
-    let socket_path = coordinator.socket_path();
-    let listener = bind_control_socket(&socket_path)
+    let mut signals = EndSignals::new()?;
+    let listener = bind_control_socket(&socket)
         .await
-        .map_err(|error| format!("control socket {}: {error}", socket_path.display()))?;
+        .map_err(|error| format!("control socket {}: {error}", socket.display()))?;
     coordinator.spawn_initial();
-    let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(16);
+    let (request_tx, mut request_rx) = mpsc::channel(16);
     let server = tokio::spawn(stargazer::control::serve_socket(listener, request_tx));
-    tracing::info!(socket = %socket_path.display(), "control socket ready (`stargazer ctl status`)");
+    tracing::info!(socket = %socket.display(), "control socket ready (`stargazer ctl status`)");
 
-    let mut failures = Vec::new();
-    let mut reconcile = tokio::time::interval(Duration::from_millis(250));
-    loop {
-        tokio::select! {
-            sig = tokio::signal::ctrl_c() => {
-                match sig {
-                    Ok(()) => tracing::info!("stopping after Ctrl-C"),
-                    Err(error) => failures.push(format!("cannot wait for Ctrl-C: {error}")),
-                }
-                break;
-            }
-            () = terminate_signal() => {
-                tracing::info!("stopping after SIGTERM");
-                break;
-            }
-            request = request_rx.recv() => {
-                let Some(stargazer::control::CommandRequest { command, reply }) = request else { break };
-                let response = coordinator.handle(command).await;
-                log_completions(&response.completions);
-                let _delivered = reply.send(response.answer);
-            }
-            _tick = reconcile.tick() => log_completions(&coordinator.reconcile().await),
-        }
+    // A command that is being carried out is not waited for: what it has
+    // changed stays, and the end stops the targets all at once.
+    tokio::select! {
+        signal = signals.recv() => tracing::info!(%signal, "stopping"),
+        () = carry_out(&mut coordinator, &mut request_rx) => {}
     }
 
+    let mut failures = Vec::new();
     drop(request_rx);
     match server.await {
         Ok(Ok(())) => {}
@@ -459,13 +446,31 @@ async fn record(config_path: &std::path::Path) -> CommandResult {
         Err(error) => failures.push(format!("control socket: {error}")),
     }
     log_completions(&coordinator.shutdown_all().await);
-    if let Err(error) = std::fs::remove_file(&socket_path) {
-        failures.push(format!("cannot remove {}: {error}", socket_path.display()));
+    if let Err(error) = std::fs::remove_file(&socket) {
+        failures.push(format!("cannot remove {}: {error}", socket.display()));
     }
     if failures.is_empty() {
         Ok(())
     } else {
         Err(failures.join("; ").into())
+    }
+}
+
+/// Carry out the commands that come, and start targets again whose task has
+/// ended, until no more command can come.
+#[cfg(unix)]
+async fn carry_out(coordinator: &mut Coordinator, requests: &mut mpsc::Receiver<CommandRequest>) {
+    let mut reconcile = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            request = requests.recv() => {
+                let Some(CommandRequest { command, reply }) = request else { return };
+                let response = coordinator.handle(command).await;
+                log_completions(&response.completions);
+                let _delivered = reply.send(response.answer);
+            }
+            _tick = reconcile.tick() => log_completions(&coordinator.reconcile().await),
+        }
     }
 }
 
@@ -529,7 +534,7 @@ fn log_completions(completions: &[stargazer::control::TargetCompletion]) {
     }
 }
 
-/// Poll the website until Ctrl-C.
+/// Collect what the website shows, in one poll or until a signal comes.
 async fn survey(
     out: &std::path::Path,
     interval: u64,
@@ -537,28 +542,48 @@ async fn survey(
     limits: SurveyLimits,
     operator: RoutingCallsign,
 ) -> CommandResult {
-    if Duration::from_secs(interval)
+    let interval = Duration::from_secs(interval);
+    if interval
         .checked_mul(16)
         .and_then(|duration| tokio::time::Instant::now().checked_add(duration))
         .is_none()
     {
         return Err("--interval is too long".into());
     }
-    let mut surveyor = stargazer::survey::Surveyor::new(out, limits, operator)?;
+    let mut surveyor = Surveyor::new(out, limits, operator)?;
+    let mut signals = EndSignals::new()?;
     tracing::info!(
         archive = %out.display(),
-        interval_s = interval,
+        interval_s = interval.as_secs(),
         seeded_events = surveyor.total_seen(),
         "polling DPLUSMON"
     );
 
+    // The polls wait only for the website and for the time of the next one, so
+    // a signal cuts off nothing that they write.
+    tokio::select! {
+        signal = signals.recv() => {
+            if once {
+                return Err(format!("ended before the poll was complete: {signal}").into());
+            }
+            tracing::info!(%signal, "survey stopped");
+            Ok(())
+        }
+        result = poll_website(&mut surveyor, interval, once) => result,
+    }
+}
+
+/// Poll the website once, or until the archive cannot be written.
+async fn poll_website(surveyor: &mut Surveyor, interval: Duration, once: bool) -> CommandResult {
     let mut consecutive_errors: u32 = 0;
     loop {
-        // Only a failure of the archive ends the survey.
         let rec = surveyor.poll_once().await?;
-        if let Some(err) = rec.error() {
+        if let Some(error) = rec.error() {
+            if once {
+                return Err(format!("the poll failed: {error}").into());
+            }
             consecutive_errors = consecutive_errors.saturating_add(1);
-            tracing::warn!(error = %err, consecutive = consecutive_errors, "poll failed");
+            tracing::warn!(%error, consecutive = consecutive_errors, "poll failed");
         } else {
             consecutive_errors = 0;
             tracing::info!(
@@ -578,18 +603,11 @@ async fn survey(
             return Ok(());
         }
         let factor = 1u32 << consecutive_errors.min(4);
-        let sleep = Duration::from_secs(interval)
+        let next = interval
             .checked_mul(factor)
             .and_then(|duration| tokio::time::Instant::now().checked_add(duration))
             .ok_or("the time of the next poll is out of range")?;
-        tokio::select! {
-            () = tokio::time::sleep_until(sleep) => {}
-            result = tokio::signal::ctrl_c() => {
-                result.map_err(|error| format!("cannot wait for Ctrl-C: {error}"))?;
-                tracing::info!("survey stopped");
-                return Ok(());
-            }
-        }
+        tokio::time::sleep_until(next).await;
     }
 }
 
@@ -741,20 +759,6 @@ fn report(out: &std::path::Path, window_hours: u64, maximum_line: NonZeroUsize) 
         aprintln!("(no reflector activity in window; is the survey running?)");
     }
     Ok(())
-}
-
-/// Wait for SIGTERM, with which launchd and systemd stop a service.
-#[cfg(unix)]
-async fn terminate_signal() {
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut sig) => {
-            let _unused = sig.recv().await;
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "SIGTERM would end the recorder without saving; use Ctrl-C");
-            std::future::pending::<()>().await;
-        }
-    }
 }
 
 #[cfg(test)]

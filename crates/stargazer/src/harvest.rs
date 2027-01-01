@@ -18,7 +18,7 @@
 //! row.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::str::FromStr;
@@ -1450,9 +1450,16 @@ fn existing_files(dir: &Path) -> std::io::Result<BTreeSet<String>> {
 fn append_manifest(published_dir: &Path, record: &ManifestRecord) -> Result<(), HarvestError> {
     let path = published_dir.join("harvest.jsonl");
     crate::writer::create_log(&path)?;
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    writeln!(file, "{}", serde_json::to_string(record)?)?;
-    Ok(())
+    let log = std::fs::OpenOptions::new().append(true).open(path)?;
+    write_record(log, record)
+}
+
+/// Write a record together with the end of its line, so that a program which is
+/// killed does not leave one without the other.
+fn write_record(mut log: impl Write, record: &ManifestRecord) -> Result<(), HarvestError> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    Ok(log.write_all(&line)?)
 }
 
 #[cfg(test)]
@@ -1460,6 +1467,40 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Keeps what is written at once.
+    #[derive(Default)]
+    struct Pieces(Vec<String>);
+
+    impl Write for &mut Pieces {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.push(String::from_utf8_lossy(bytes).into_owned());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_record_and_the_end_of_its_line_are_written_in_one_piece() -> TestResult {
+        let record = ManifestRecord::File(FileRecord {
+            fetched_at: DateTime::UNIX_EPOCH,
+            file_name: "a.mp3".to_owned(),
+            url: "http://127.0.0.1/a.mp3".to_owned(),
+            http_status: Some(200),
+            bytes: 3,
+            reason: FetchReason::Salvage,
+            local_stem: None,
+            error: None,
+        });
+        let mut pieces = Pieces::default();
+        write_record(&mut pieces, &record)?;
+        let line = format!("{}\n", serde_json::to_string(&record)?);
+        assert_eq!(pieces.0, [line], "what is written at once");
+        Ok(())
+    }
 
     fn robots_disallows(robots: &str, path: &str) -> bool {
         RobotsRules::new(robots).disallows(path)

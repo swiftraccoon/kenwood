@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Messages and exit codes of commands that use neither the network nor a
-//! running recorder.
+//! Messages and exit codes of commands that reach neither a website nor a
+//! reflector.
 
+use std::net::TcpListener;
 use std::process::Command;
 
 use cli_console::Exit;
@@ -39,6 +40,32 @@ fn stargazer(directory: &tempfile::TempDir, arguments: &[&str]) -> Command {
         .env_remove("RUST_LOG")
         .args(arguments);
     command
+}
+
+/// Write settings with one target, `XRF001-C`, and return the file.
+#[cfg(unix)]
+fn settings(
+    directory: &tempfile::TempDir,
+    recordings: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let file = directory.path().join("stargazer.toml");
+    let recordings = toml::Value::String(recordings.to_owned());
+    let settings = format!(
+        r#"
+callsign = "N0CALL"
+max_capture_seconds = 60
+max_concurrent_captures = 4
+recordings_dir = {recordings}
+
+[[record]]
+reflector = "XRF001"
+protocol = "dextra"
+host = "reflector.example"
+modules = ["C"]
+"#
+    );
+    std::fs::write(&file, settings)?;
+    Ok(file)
 }
 
 #[test]
@@ -90,39 +117,58 @@ fn a_failed_command_prints_one_error() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_single_poll_that_fails_is_a_failure() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    // The survey asks a proxy instead of the website, and nobody listens there.
+    let proxy = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let output = stargazer(&directory, &["survey", "--once", "--operator", "N0CALL"])
+        .env("RUST_LOG", "off")
+        .env("HTTPS_PROXY", format!("http://{proxy}"))
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()?;
+    let error = final_error(&output, Exit::Failure)?;
+    assert!(error.starts_with("the poll failed: "), "{error}");
+    let polls = std::fs::read_to_string(directory.path().join("survey/dplusmon/polls.jsonl"))?;
+    assert_eq!(polls.lines().count(), 1, "the poll is in the log: {polls}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_that_is_too_long_for_the_control_socket_is_not_created() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let recordings = "x".repeat(200);
+    let _file = settings(&directory, &recordings)?;
+    for arguments in [&[][..], &["ctl", "status"]] {
+        let output = stargazer(&directory, arguments).output()?;
+        let error = final_error(&output, Exit::Failure)?;
+        let start = format!("recordings_dir {recordings} is ");
+        assert!(error.starts_with(&start), "{arguments:?}: {error}");
+        let end = "; choose a shorter one";
+        assert!(error.ends_with(end), "{arguments:?}: {error}");
+    }
+    let files = std::fs::read_dir(directory.path())?.count();
+    assert_eq!(files, 1, "only the settings are there");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_control_command_prints_the_answer_and_fails_if_it_is_a_refusal() -> TestResult {
-    use stargazer::control::{CommandRequest, Coordinator, DISABLED_FILE, SOCKET_FILE};
+    use stargazer::control::{CommandRequest, Coordinator, DISABLED_FILE, socket_path};
 
     let directory = tempfile::tempdir()?;
     let archive = directory.path().join("archive");
     std::fs::create_dir(&archive)?;
     // The recorder makes no link to a disabled target.
     std::fs::write(archive.join(DISABLED_FILE), "XRF001-C\n")?;
-    let settings = directory.path().join("stargazer.toml");
-    std::fs::write(
-        &settings,
-        format!(
-            r#"
-callsign = "N0CALL"
-max_capture_seconds = 60
-max_concurrent_captures = 4
-recordings_dir = {}
-
-[[record]]
-reflector = "XRF001"
-protocol = "dextra"
-host = "reflector.example"
-modules = ["C"]
-"#,
-            toml::Value::String(archive.to_string_lossy().into_owned())
-        ),
-    )?;
+    let settings = settings(&directory, &archive.to_string_lossy())?;
     let writer = std::sync::Arc::new(stargazer::writer::Writer::new(archive.clone(), false));
     let config = stargazer::config::Config::load(&settings)?;
     let mut coordinator = Coordinator::new(config, settings, writer)?;
-    let listener = tokio::net::UnixListener::bind(archive.join(SOCKET_FILE))?;
+    let listener = tokio::net::UnixListener::bind(socket_path(&archive)?)?;
     let (sender, mut requests) = tokio::sync::mpsc::channel(1);
     let server = tokio::spawn(stargazer::control::serve_socket(listener, sender));
     let recorder = tokio::spawn(async move {

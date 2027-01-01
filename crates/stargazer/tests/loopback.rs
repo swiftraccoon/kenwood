@@ -54,7 +54,7 @@ fn transmission() -> Vec<Vec<u8>> {
             my_suffix: Suffix::from_wire_bytes(*b"D75 "),
         },
     };
-    let mut packets = Vec::from_iter(stream.encode_header());
+    let mut packets = stream.encode_start();
     // The encoder writes no flags, but other senders do.
     if let Some(flag) = packets.first_mut().and_then(|header| header.get_mut(15)) {
         *flag = 0x40;

@@ -26,11 +26,12 @@ use crate::config::{Config, ConfigError, Target, TargetKey};
 use crate::session::TargetSummary;
 use crate::writer::Writer;
 
-/// The name of the control socket in the recordings directory.
-pub const SOCKET_FILE: &str = ".stargazer-ctl.sock";
 /// The name of the file in the recordings directory that lists the disabled
 /// targets, one in each line, such as `REF030-C`.
 pub const DISABLED_FILE: &str = ".disabled-targets";
+/// The name of the control socket in the recordings directory.
+#[cfg(unix)]
+const SOCKET_FILE: &str = ".stargazer-ctl.sock";
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg(unix)]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -260,11 +261,6 @@ impl Coordinator {
             completions: Vec::new(),
             stopping: false,
         })
-    }
-    /// The path of the control socket.
-    #[must_use]
-    pub fn socket_path(&self) -> PathBuf {
-        self.config.recordings_dir.join(SOCKET_FILE)
     }
     /// Start all targets that are neither disabled nor running. Needs a Tokio
     /// runtime.
@@ -536,6 +532,44 @@ fn switched(key: &TargetKey, state: &str, saved: Result<(), durable_file::Error>
             "{key} {state}, but only until the recorder restarts: {error}"
         )),
     }
+}
+
+/// A recordings directory with too long a path for the control socket in it.
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "recordings_dir {} is {excess} bytes too long, since systems limit the path of \
+     the control socket in it; choose a shorter one",
+    directory.display()
+)]
+pub struct DirectoryTooLong {
+    directory: PathBuf,
+    excess: usize,
+}
+
+/// The path of the control socket in a recordings directory.
+///
+/// # Errors
+///
+/// Returns an error if the path is longer than the system allows for a socket,
+/// which is 103 bytes on macOS and 107 bytes on Linux.
+#[cfg(unix)]
+pub fn socket_path(recordings_dir: &Path) -> Result<PathBuf, DirectoryTooLong> {
+    use std::os::unix::net::SocketAddr;
+
+    let path = recordings_dir.join(SOCKET_FILE);
+    let length = path.as_os_str().len();
+    // The standard library knows the limit of the system, but does not tell it.
+    let excess = (0..length)
+        .take_while(|excess| SocketAddr::from_pathname("x".repeat(length - excess)).is_err())
+        .count();
+    if excess == 0 {
+        return Ok(path);
+    }
+    Err(DirectoryTooLong {
+        directory: recordings_dir.to_owned(),
+        excess,
+    })
 }
 
 /// A command that came through the socket.
@@ -1096,10 +1130,38 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_directory_is_refused_exactly_if_the_system_refuses_the_socket() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let named = |length: usize| directory.path().join("x".repeat(length));
+        let longest = (1..200)
+            .take_while(|length| socket_path(&named(*length)).is_ok())
+            .last()
+            .ok_or("no directory is short enough")?;
+        std::fs::create_dir(named(longest))?;
+        let _socket = std::os::unix::net::UnixListener::bind(socket_path(&named(longest))?)?;
+
+        std::fs::create_dir(named(longest + 1))?;
+        let refused = std::os::unix::net::UnixListener::bind(named(longest + 1).join(SOCKET_FILE));
+        assert!(refused.is_err(), "one byte more: {refused:?}");
+        for excess in [1, 30] {
+            let refused = socket_path(&named(longest + excess));
+            assert!(
+                matches!(&refused, Err(error) if error.excess == excess),
+                "{excess} bytes more: {refused:?}"
+            );
+        }
+
+        let sample = socket_path(Path::new(&"x".repeat(83)));
+        assert!(sample.is_ok(), "the sample settings say 83: {sample:?}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_recorder_that_says_nothing_has_not_answered() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join(SOCKET_FILE);
+        let path = socket_path(directory.path())?;
         let result = request(&path, &Command::Status).await;
         assert!(
             matches!(&result, Err(RequestError::Connection { socket, .. }) if *socket == path),
@@ -1126,7 +1188,7 @@ mod tests {
     async fn socket_roundtrip_and_occupied_listener_probe_are_bounded() -> TestResult {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join(SOCKET_FILE);
+        let path = socket_path(directory.path())?;
         assert!(!recorder_already_running(&path).await?);
         let listener = tokio::net::UnixListener::bind(&path)?;
         assert!(

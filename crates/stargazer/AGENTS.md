@@ -27,7 +27,9 @@ a downloader for the recordings that they publish.
 - A packet log becomes a recording only if all its lines and its file name have
   the same stream ID, and if its header fields fit into a D-STAR header.
 - The layout of the `.ambe` file, described at `features::FrameArchive`, is a
-  contract with its readers. A change of the layout changes the version.
+  contract with its readers. A change of the layout changes the version. The
+  metadata has its version in `schema`, which changes when a field gets another
+  content.
 
 ## Settings and documents
 
@@ -52,8 +54,13 @@ a downloader for the recordings that they publish.
   attempt at any point.
 - The end of the recorder waits for the disk without a time limit. Never leave a
   task behind that still saves a recording.
+- The recorder and the survey take Ctrl-C and SIGTERM from one `EndSignals`,
+  which they make before their work and keep until the end. A new one for each
+  wait would lose what comes between two waits. A signal drops the work where it
+  waits, so it waits only where nothing is half written.
 - Recording and `ctl` need Unix sockets. A lock in the recordings directory
-  keeps a second recorder out.
+  keeps a second recorder out. The path of the socket comes from
+  `control::socket_path`, which refuses a directory that is too long for it.
 - An answer to `ctl` says what the recorder does, never what the reflector
   knows.
 - A command returns the error that ends it and `main` prints that error; events
@@ -76,9 +83,9 @@ a downloader for the recordings that they publish.
   also of one that failed or was cancelled.
 - Save a page before it is read, and never replace one. Keep its texts as they
   are.
-- Add a line to a log of the survey under a lock, and sync it before its
-  transmission counts as known. After a failed write, cut the file back to its
-  old length; if that fails, too, return both errors.
+- Add a line to a log of the survey under a lock and in one write, and sync it
+  before its transmission counts as known. After a failed write, cut the file
+  back to its old length; if that fails, too, return both errors.
 - Never skip a damaged line or an unreadable directory entry without an error.
   Read the log line by line and export features row by row, since both can be
   larger than the memory.
