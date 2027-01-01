@@ -333,7 +333,8 @@ struct RadioSettingDefinition: Identifiable, Hashable, Sendable {
     let domain: RadioSettingDomain
     /// The menu in which the radio shows the setting, such as 506 or 91A.
     let menuNumber: String?
-    let schemaReference: String?
+    /// Where the setting begins in the radio's memory, in hexadecimal digits.
+    let memoryAddress: String?
     let requiresRestart: Bool
     let requiresReconnect: Bool
     let isSpecializedEditor: Bool
@@ -365,12 +366,6 @@ enum RadioSettingCatalogSource: Equatable, Sendable {
     case designPreview
     /// The list of all settings in the core. It holds no values.
     case builtIn
-    case radioSnapshot(device: String, capturedAt: Date)
-
-    var isLive: Bool {
-        if case .radioSnapshot = self { return true }
-        return false
-    }
 }
 
 struct RadioSettingCatalog: Equatable, Sendable {
@@ -516,7 +511,7 @@ extension RadioSettingCatalog {
             summary: summary,
             domain: domain,
             menuNumber: nil,
-            schemaReference: nil,
+            memoryAddress: nil,
             requiresRestart: restart,
             requiresReconnect: reconnect,
             isSpecializedEditor: specialized
@@ -532,7 +527,7 @@ private extension RadioSettingDefinition {
     var searchableText: String {
         var fields = [id, group.title, title, summary, domain.kindTitle, domain.summary]
         if let menuNumberLabel { fields.append(menuNumberLabel) }
-        if let schemaReference { fields.append(schemaReference) }
+        if let memoryAddress { fields.append(memoryAddress) }
         if case .choice(let options) = domain {
             fields.append(contentsOf: options.map(\.label))
         }

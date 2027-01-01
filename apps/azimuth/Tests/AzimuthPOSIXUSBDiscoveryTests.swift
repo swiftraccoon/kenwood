@@ -18,6 +18,7 @@ final class AzimuthPOSIXUSBDiscoveryTests: XCTestCase {
         )
         defer { try? FileManager.default.removeItem(at: directory) }
         for name in [
+            "cu.usbmodemD",
             "cu.usbmodemC",
             "cu.usbmodemB",
             "tty.usbmodemA",
@@ -33,23 +34,29 @@ final class AzimuthPOSIXUSBDiscoveryTests: XCTestCase {
         let radioA = directory.appendingPathComponent("cu.usbmodemA").path
         let unrelatedB = directory.appendingPathComponent("cu.usbmodemB").path
         let radioC = directory.appendingPathComponent("cu.usbmodemC").path
-        let verified = POSIXAzimuthUSBSerialLink.availableDevicePaths(
+        let withoutEntryD = directory.appendingPathComponent("cu.usbmodemD").path
+        let radio = POSIXAzimuthUSBSerialLink.USBIdentity(
+            vendorID: POSIXAzimuthUSBSerialLink.thD75VendorID,
+            productID: POSIXAzimuthUSBSerialLink.thD75ProductID
+        )
+        let verified = POSIXAzimuthUSBSerialLink.availableDeviceDescriptors(
             directory: directory.path,
-            identityProvider: { path in
-                if path == radioA || path == radioC {
-                    return .init(
-                        vendorID: POSIXAzimuthUSBSerialLink.thD75VendorID,
-                        productID: POSIXAzimuthUSBSerialLink.thD75ProductID
-                    )
+            registeredDevice: { path in
+                switch path {
+                case radioA: .init(identity: radio, usbDeviceRegistryEntryID: 1)
+                case radioC: .init(identity: radio, usbDeviceRegistryEntryID: 3)
+                case withoutEntryD: .init(identity: radio, usbDeviceRegistryEntryID: 0)
+                case unrelatedB: .init(
+                    identity: .init(vendorID: 0x2341, productID: 0x0043),
+                    usbDeviceRegistryEntryID: 2
+                )
+                default: nil
                 }
-                if path == unrelatedB {
-                    return .init(vendorID: 0x2341, productID: 0x0043)
-                }
-                return nil
             }
         )
 
-        XCTAssertEqual(verified, [radioA, radioC])
+        XCTAssertEqual(verified.map(\.path), [radioA, radioC])
+        XCTAssertEqual(verified.map(\.usbDeviceRegistryEntryID), [1, 3])
     }
 
     func testImplicitSelectionRejectsMultipleVerifiedRadios() throws {

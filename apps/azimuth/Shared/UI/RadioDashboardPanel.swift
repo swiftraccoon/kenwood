@@ -135,9 +135,9 @@ struct RadioDashboardPanel: View {
         Label("APRS activity", systemImage: "antenna.radiowaves.left.and.right")
             .font(.headline)
         if status.sessionID == 0 {
-            Text("No KISS session recorded on this connection.")
+            Text("APRS has not run on this connection.")
         } else {
-            Text(status.phase.isActive ? "Live KISS session" : "Last KISS session")
+            Text(status.phase.isActive ? "APRS is running" : "APRS has ended")
                 .font(.subheadline.weight(.medium))
             Text("Received \(status.receivedPackets) · Sent \(status.transmittedPackets) · Decode errors \(status.decodeFailures) · Dropped \(status.droppedActivities)")
                 .font(.callout.monospacedDigit())

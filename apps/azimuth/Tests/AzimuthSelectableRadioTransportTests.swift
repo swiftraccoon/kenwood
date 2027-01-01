@@ -105,16 +105,20 @@ private final class AzimuthRouterMockBluetoothLink: AzimuthBluetoothByteLink,
     private var recordedWrites: [[UInt8]] = []
     private var reads: [[UInt8]] = []
     private var blockIdentityRead: Bool
+    private var opensThatFail: Int
+    private var cancelsItsReader = false
     private var identityContinuation: CheckedContinuation<String?, Never>?
 
     init(
         serialNumber: String?,
         matchedAddress: String? = nil,
-        blockIdentityRead: Bool = false
+        blockIdentityRead: Bool = false,
+        opensThatFail: Int = 0
     ) {
         self.serialNumber = serialNumber
         resolvedAddress = matchedAddress
         self.blockIdentityRead = blockIdentityRead
+        self.opensThatFail = opensThatFail
         var continuation: AsyncStream<Void>.Continuation!
         identityReadStarted = AsyncStream { continuation = $0 }
         identityReadStartedContinuation = continuation
@@ -153,8 +157,19 @@ private final class AzimuthRouterMockBluetoothLink: AzimuthBluetoothByteLink,
         lock.withLock { reads.append(bytes) }
     }
 
+    /// Cancel the task of each read before the read returns its bytes.
+    func cancelReaders() {
+        lock.withLock { cancelsItsReader = true }
+    }
+
     func open() async throws {
-        lock.withLock { opens += 1 }
+        try lock.withLock {
+            opens += 1
+            guard opensThatFail == 0 else {
+                opensThatFail -= 1
+                throw BluetoothLinkError.BluetoothUnavailable(detail: "the radio did not answer")
+            }
+        }
     }
 
     func close() async {
@@ -166,7 +181,10 @@ private final class AzimuthRouterMockBluetoothLink: AzimuthBluetoothByteLink,
     }
 
     func read(maxBytes: Int) async throws -> [UInt8] {
-        lock.withLock {
+        if lock.withLock({ cancelsItsReader }) {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        return lock.withLock {
             guard !reads.isEmpty else { return [] }
             return Array(reads.removeFirst().prefix(maxBytes))
         }
@@ -411,7 +429,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
 
     func testCancelledOlderDiscoveryCannotOverwriteNewerInventory() async throws {
         let bluetoothFactory = AzimuthOutOfOrderBluetoothFactory()
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: bluetoothFactory
         )
@@ -489,6 +507,22 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         XCTAssertEqual(link.closeCount, 1)
     }
 
+    func testAFailedBluetoothOpeningSaysWhatFailedAndWhatToDo() async throws {
+        let link = AzimuthRouterMockBluetoothLink(serialNumber: nil, opensThatFail: 1)
+        let transport = AzimuthBluetoothRadioTransport(
+            endpoint: Self.firstBluetooth,
+            factory: makeFactory(firstLink: link)
+        )
+
+        let error = try await captureError { try await transport.open() }
+
+        XCTAssertEqual(
+            error.localizedDescription,
+            "The radio did not answer. Switch Bluetooth on at the radio (Menu 930), "
+                + "pair it with this Mac and bring it within range, then connect again."
+        )
+    }
+
     func testBluetoothCloseFencesSuspendedOpenIdentityPublication() async throws {
         let link = AzimuthRouterMockBluetoothLink(
             serialNumber: "B3B00001",
@@ -526,7 +560,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             serialNumber: "B3B00001",
             blockIdentityRead: true
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: makeFactory(firstLink: link)
         )
@@ -566,7 +600,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             macOSUSBDeviceRegistryEntryID: 0x101
         )
         let usbFactory = makeUSBFactory(transport: usb)
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: factory
         )
@@ -608,7 +642,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         )
         let factory = makeFactory()
         let usbFactory = makeUSBFactory(transport: usb)
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: factory
         )
@@ -644,7 +678,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             serialNumber: "B3B00001",
             macOSUSBDeviceRegistryEntryID: 0
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(transport: usb),
             bluetoothFactory: makeFactory()
         )
@@ -663,7 +697,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         )
         let factory = makeFactory(matchingLink: matching)
         let usb = AzimuthRouterMockTransport(device: Self.firstUSB.device)
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(transport: usb),
             bluetoothFactory: factory
         )
@@ -679,19 +713,46 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         XCTAssertEqual(factory.serialRequests, ["B3B00001"])
         XCTAssertEqual(matchedSerialNumber, "B3B00001")
         XCTAssertEqual(matching.openCount, 1)
-        let resolvedEndpointID = await router.selectedEndpointID
-        XCTAssertEqual(resolvedEndpointID, Self.firstBluetooth.id)
+        let resolved = await router.selectedRadioEndpoint()
+        XCTAssertEqual(resolved?.id, Self.firstBluetooth.id)
         XCTAssertEqual(router.device.id, Self.firstBluetooth.id)
         await router.close()
+    }
 
+    func testAChosenBluetoothAddressIsOpenedWithoutASerialNumber() async throws {
+        let chosen = AzimuthRouterMockBluetoothLink(serialNumber: nil)
+        let checked = AzimuthRouterMockBluetoothLink(
+            serialNumber: "B3B00001",
+            matchedAddress: Self.firstBluetooth.address
+        )
+        let factory = makeFactory(
+            exactLinks: [Self.firstBluetooth.address: chosen],
+            matchingLink: checked
+        )
+        let router = AzimuthSelectableRadioTransport(
+            usbFactory: makeUSBFactory(),
+            bluetoothFactory: factory
+        )
+        _ = try await router.availableEndpointSnapshot()
+
+        // After it moved DV Gateway to USB, the app opens the address again and
+        // compares the serial number.
+        try await router.selectEndpoint(id: Self.firstBluetooth.id)
+        try await router.selectSoleUSBForBluetoothMMDVM()
+        try await router.selectOriginalBluetoothAfterUSBRouting(
+            expectedSerialNumber: "B3B00001"
+        )
+        try await router.open()
+        await router.close()
+        XCTAssertEqual(checked.openCount, 1)
+
+        // Later the user connects. The radio can be in DV Gateway mode again,
+        // where it tells no serial number.
         try await router.selectEndpoint(id: Self.firstBluetooth.id)
         try await router.open()
-        XCTAssertEqual(factory.serialRequests, ["B3B00001"])
-        XCTAssertEqual(
-            factory.qualifiedRequests,
-            ["\(Self.firstBluetooth.address)|B3B00001"]
-        )
-        XCTAssertEqual(matching.openCount, 2)
+        XCTAssertEqual(factory.exactRequests, [Self.firstBluetooth.address])
+        XCTAssertEqual(chosen.openCount, 1)
+        XCTAssertEqual(checked.openCount, 1)
         await router.close()
     }
 
@@ -707,7 +768,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         )
         let factory = makeFactory(matchingLink: matching)
         factory.replaceDevices([qualified])
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: factory
         )
@@ -744,7 +805,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         )
         let factory = makeFactory()
         factory.replaceDevices([first, second])
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: factory
         )
@@ -764,7 +825,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         XCTAssertTrue(factory.qualifiedRequests.isEmpty)
     }
 
-    func testSameRadioFallbackCanBeReselectedAndRemainsSerialQualified() async throws {
+    func testTheAddressFoundBySerialNumberCanBeChosen() async throws {
         let arbitrarilyNamed = AzimuthBluetoothEndpoint(
             address: "10-20-30-40-50-60",
             displayName: "Field Control"
@@ -773,9 +834,15 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             serialNumber: "B3B00001",
             matchedAddress: arbitrarilyNamed.address
         )
-        let factory = makeFactory(matchingLink: matching)
+        let factory = makeFactory(
+            exactLinks: [
+                arbitrarilyNamed.address:
+                    AzimuthRouterMockBluetoothLink(serialNumber: nil),
+            ],
+            matchingLink: matching
+        )
         factory.replaceDevices([arbitrarilyNamed])
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: factory
         )
@@ -791,12 +858,9 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         try await router.open()
 
         XCTAssertEqual(factory.serialRequests, ["B3B00001"])
-        XCTAssertEqual(
-            factory.qualifiedRequests,
-            ["\(arbitrarilyNamed.address)|B3B00001"]
-        )
-        let reselectedEndpointID = await router.selectedEndpointID
-        XCTAssertEqual(reselectedEndpointID, arbitrarilyNamed.id)
+        XCTAssertEqual(factory.exactRequests, [arbitrarilyNamed.address])
+        let reselected = await router.selectedRadioEndpoint()
+        XCTAssertEqual(reselected?.id, arbitrarilyNamed.id)
         await router.close()
     }
 
@@ -806,7 +870,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             matchedAddress: Self.firstBluetooth.address
         )
         let factory = makeFactory(matchingLink: matching)
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: factory
         )
@@ -816,9 +880,10 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         await router.close()
 
         _ = try await router.availableEndpointSnapshot()
-        try await router.selectEndpoint(id: Self.firstBluetooth.id)
+        _ = try await router.selectBluetooth(matchingSerialNumber: "B3B00001")
         try await router.open()
 
+        XCTAssertEqual(factory.serialRequests, ["B3B00001"])
         XCTAssertEqual(
             factory.qualifiedRequests,
             ["\(Self.firstBluetooth.address)|B3B00001"]
@@ -837,7 +902,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         )
         let factory = makeFactory(matchingLink: matching)
         factory.replaceDevices([custom])
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: factory
         )
@@ -849,8 +914,9 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         let refreshed = try await router.availableEndpointSnapshot()
         XCTAssertTrue(refreshed.endpoints.contains { $0.id == custom.id })
 
-        try await router.selectEndpoint(id: custom.id)
+        _ = try await router.selectBluetooth(matchingSerialNumber: "B3B00001")
         try await router.open()
+        XCTAssertEqual(factory.serialRequests, ["B3B00001"])
         XCTAssertEqual(
             factory.qualifiedRequests,
             ["\(custom.address)|B3B00001"]
@@ -869,7 +935,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         )
         let factory = makeFactory(matchingLink: matching)
         factory.replaceDevices([custom])
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: factory
         )
@@ -893,7 +959,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
 
     func testRecoveryCanSelectUSBAgainBeforeOpen() async throws {
         let usb = AzimuthRouterMockTransport(device: Self.firstUSB.device)
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(transport: usb),
             bluetoothFactory: makeFactory()
         )
@@ -915,7 +981,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
     func testBluetoothMMDVMHandoffSelectsSoleExactUSBEndpoint() async throws {
         let endpoint = Self.noDescriptorSerialUSB
         let usb = AzimuthRouterMockTransport(device: endpoint.device)
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(endpoint: endpoint, transport: usb),
             bluetoothFactory: makeFactory()
         )
@@ -925,11 +991,10 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         let fallbackAvailable = try await router.hasSoleVerifiedUSBEndpoint()
         XCTAssertTrue(fallbackAvailable)
         try await router.selectSoleUSBForBluetoothMMDVM()
-        let selectedEndpointID = await router.selectedEndpointID
         let selectedEndpoint = await router.selectedRadioEndpoint()
 
         XCTAssertNil(endpoint.usbSerialNumber)
-        XCTAssertEqual(selectedEndpointID, endpoint.id)
+        XCTAssertEqual(selectedEndpoint?.id, endpoint.id)
         XCTAssertEqual(selectedEndpoint?.detail, endpoint.devicePath)
         XCTAssertEqual(usb.openCount, 0)
     }
@@ -945,7 +1010,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         )
         let usb = AzimuthRouterMockTransport(device: original.device)
         let usbFactory = makeUSBFactory(endpoint: original, transport: usb)
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: makeFactory()
         )
@@ -987,7 +1052,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
                 reenumerated.id: usb,
             ]
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: makeFactory()
         )
@@ -1031,7 +1096,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
                 secondCandidate.id: second,
             ]
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: makeFactory()
         )
@@ -1057,7 +1122,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
                 Self.secondUSB.id: second,
             ]
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: makeFactory()
         )
@@ -1080,7 +1145,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             matchedAddress: Self.firstBluetooth.address
         )
         let factory = makeFactory(matchingLink: qualified)
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(endpoint: endpoint, transport: usb),
             bluetoothFactory: factory
         )
@@ -1108,6 +1173,71 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         await router.close()
     }
 
+    func testBytesThatALinkHasGivenReachACancelledRead() async throws {
+        let link = AzimuthRouterMockBluetoothLink(serialNumber: nil)
+        link.enqueueRead([0x42])
+        link.cancelReaders()
+        let router = AzimuthSelectableRadioTransport(
+            usbFactory: makeUSBFactory(),
+            bluetoothFactory: makeFactory(
+                exactLinks: [Self.firstBluetooth.address: link]
+            )
+        )
+        _ = try await router.availableEndpointSnapshot()
+        try await router.selectEndpoint(id: Self.firstBluetooth.id)
+        try await router.open()
+
+        // The link has no second copy, so an error here would lose them.
+        let bytes = try await Task { try await router.read(maxBytes: 8) }.value
+
+        XCTAssertEqual(bytes, [0x42])
+        await router.close()
+    }
+
+    func testBluetoothAddressGetsASerialNumberOnlyWhenTheRadioThereHasIt() async throws {
+        let qualified = AzimuthRouterMockBluetoothLink(
+            serialNumber: "B3B00001",
+            matchedAddress: Self.firstBluetooth.address,
+            opensThatFail: 1
+        )
+        let factory = makeFactory(matchingLink: qualified)
+        let router = AzimuthSelectableRadioTransport(
+            usbFactory: makeUSBFactory(),
+            bluetoothFactory: factory
+        )
+        _ = try await router.availableEndpointSnapshot()
+
+        // Another radio is at this address, so the open with the serial number
+        // fails. The address must stay free for that radio.
+        try await router.selectEndpoint(id: Self.firstBluetooth.id)
+        try await router.selectSoleUSBForBluetoothMMDVM()
+        try await router.selectOriginalBluetoothAfterUSBRouting(
+            expectedSerialNumber: "B3B00001"
+        )
+        _ = try await captureError { try await router.open() }
+        var address = try await router.knownQualifiedBluetoothAddress(
+            expectedSerialNumber: "B3B00001"
+        )
+        XCTAssertNil(address)
+        try await router.selectEndpoint(id: Self.firstBluetooth.id)
+        try await router.open()
+        XCTAssertEqual(factory.exactRequests, [Self.firstBluetooth.address])
+        await router.close()
+
+        // This time the radio has the serial number.
+        try await router.selectSoleUSBForBluetoothMMDVM()
+        try await router.selectOriginalBluetoothAfterUSBRouting(
+            expectedSerialNumber: "B3B00001"
+        )
+        try await router.open()
+        address = try await router.knownQualifiedBluetoothAddress(
+            expectedSerialNumber: "B3B00001"
+        )
+        XCTAssertEqual(address, Self.firstBluetooth.address)
+        XCTAssertEqual(qualified.openCount, 2)
+        await router.close()
+    }
+
     func testClosedBluetoothEndpointIsPromotedForExactSerialQualifiedReconnect() async throws {
         let raw = AzimuthRouterMockBluetoothLink(serialNumber: nil)
         let qualified = AzimuthRouterMockBluetoothLink(
@@ -1118,7 +1248,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             exactLinks: [Self.firstBluetooth.address: raw],
             matchingLink: qualified
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: factory
         )
@@ -1146,7 +1276,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
 
     func testBluetoothReconnectQualificationRejectsAChangedSelection() async throws {
         let factory = makeFactory()
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: factory
         )
@@ -1174,7 +1304,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         let factory = makeFactory(
             exactLinks: [Self.secondBluetooth.address: exact]
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: factory
         )
@@ -1182,7 +1312,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         try await router.selectEndpoint(id: Self.secondBluetooth.id)
         try await router.selectSoleUSBForBluetoothMMDVM()
 
-        try await router.restoreOriginalBluetoothAfterUSBRoutingFailure()
+        try await router.restoreOriginalBluetooth()
         try await router.open()
 
         XCTAssertEqual(factory.exactRequests, [Self.secondBluetooth.address])
@@ -1202,7 +1332,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
                 Self.secondUSB.id: second,
             ]
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: makeFactory()
         )
@@ -1219,8 +1349,8 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             error as? AzimuthRadioSelectionError,
             .bluetoothMmdvmUSBFallbackUnavailable(attachedUSBCount: 2)
         )
-        let selectedEndpointID = await router.selectedEndpointID
-        XCTAssertEqual(selectedEndpointID, Self.firstBluetooth.id)
+        let selectedEndpoint = await router.selectedRadioEndpoint()
+        XCTAssertEqual(selectedEndpoint?.id, Self.firstBluetooth.id)
         XCTAssertEqual(first.openCount, 0)
         XCTAssertEqual(second.openCount, 0)
     }
@@ -1232,7 +1362,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         )
         let factory = makeFactory()
         factory.replaceDevices([Self.firstBluetooth, duplicate])
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: factory
         )
@@ -1251,7 +1381,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             endpoints: [],
             transports: [:]
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: makeFactory()
         )
@@ -1264,6 +1394,39 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         let endpoints = try await selector.refreshEndpoints().endpoints
         XCTAssertEqual(endpoints.map(\.transport), [.bluetooth, .bluetooth])
         XCTAssertFalse(endpoints.contains { $0.transport == .usb })
+    }
+
+    func testAzimuthStartsWithoutUSBWhenTwoRadiosHaveTheSameSerialNumber() async throws {
+        let sameSerial = AzimuthUSBEndpoint(
+            id: Self.firstUSB.id,
+            displayName: Self.secondUSB.displayName,
+            devicePath: Self.secondUSB.devicePath,
+            usbSerialNumber: Self.firstUSB.usbSerialNumber,
+            usbDeviceRegistryEntryID: 0x201
+        )
+        let usbFactory = AzimuthRouterMockUSBFactory(
+            endpoints: [Self.firstUSB, sameSerial],
+            transports: [:]
+        )
+        let router = AzimuthSelectableRadioTransport(
+            usbFactory: usbFactory,
+            bluetoothFactory: makeFactory()
+        )
+
+        XCTAssertTrue(router.initialEndpoints.isEmpty)
+        let selected = await router.selectedRadioEndpoint()
+        XCTAssertNil(selected)
+        let error = try await captureError {
+            _ = try await router.availableEndpointSnapshot()
+        }
+        XCTAssertEqual(
+            error as? RadioEndpointSelectionError,
+            .duplicateEndpoint(id: Self.firstUSB.id)
+        )
+
+        usbFactory.replaceEndpoints([Self.firstUSB])
+        let endpoints = try await router.availableEndpointSnapshot().endpoints
+        XCTAssertEqual(endpoints.map(\.transport), [.usb, .bluetooth, .bluetooth])
     }
 
     func testSecondUSBSelectionBuildsOnlyItsExactPathTransport() async throws {
@@ -1279,7 +1442,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
                 Self.secondUSB.id: second,
             ]
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: makeFactory()
         )
@@ -1305,7 +1468,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             endpoint: Self.secondUSB,
             transport: usb
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: makeFactory()
         )
@@ -1351,7 +1514,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             endpoints: [oldEndpoint],
             transports: [oldEndpoint.id: usb]
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: makeFactory()
         )
@@ -1387,7 +1550,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             endpoints: [oldEndpoint],
             transports: [:]
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: makeFactory()
         )
@@ -1411,7 +1574,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
     func testBluetoothDiscoveryFailureStillPublishesFreshUSBEndpoint() async throws {
         let bluetoothFactory = makeFactory()
         bluetoothFactory.failDiscovery(with: RouterDiscoveryError.bluetoothDenied)
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: bluetoothFactory
         )
@@ -1421,17 +1584,17 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
         XCTAssertEqual(snapshot.endpoints.map(\.id), [Self.firstUSB.id])
         XCTAssertNil(snapshot.pairedBluetoothDeviceCount)
         XCTAssertEqual(snapshot.endpoints.first?.detail, Self.firstUSB.devicePath)
-        XCTAssertTrue(
-            snapshot.warning?.contains("Bluetooth connections unavailable") == true
+        XCTAssertEqual(
+            snapshot.warning,
+            "Azimuth could not look for radios over Bluetooth: Bluetooth permission was denied."
         )
-        XCTAssertTrue(snapshot.warning?.contains("permission was denied") == true)
     }
 
     func testEndpointRefreshUsesUSBSnapshotTakenAfterBlockedBluetoothDiscovery() async throws {
         let bluetoothFactory = makeFactory()
         bluetoothFactory.blockNextDiscovery()
         let usbFactory = makeUSBFactory()
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: usbFactory,
             bluetoothFactory: bluetoothFactory
         )
@@ -1452,7 +1615,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
 
     func testBluetoothSelectionUsesRetainedSnapshotWithoutSecondHelperLaunch() async throws {
         let bluetoothFactory = makeFactory()
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: bluetoothFactory
         )
@@ -1480,7 +1643,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
             devices: [arbitrarilyNamed],
             exactLinks: [arbitrarilyNamed.address: exact]
         )
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: bluetoothFactory
         )
@@ -1500,7 +1663,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
     func testZeroPairedDevicesReportsKnownZeroWithoutPickerRows() async throws {
         let bluetoothFactory = makeFactory()
         bluetoothFactory.replaceDevices([])
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: bluetoothFactory
         )
@@ -1515,7 +1678,7 @@ final class AzimuthSelectableRadioTransportTests: XCTestCase {
     func testBluetoothSelectionRejectsIdentifierAbsentFromRetainedSnapshot() async throws {
         let bluetoothFactory = makeFactory()
         bluetoothFactory.replaceDevices([Self.firstBluetooth])
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: makeUSBFactory(),
             bluetoothFactory: bluetoothFactory
         )

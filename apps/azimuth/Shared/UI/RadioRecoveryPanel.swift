@@ -40,7 +40,7 @@ struct RadioRecoveryPanel: View {
                                     .font(.caption.monospaced()).textSelection(.enabled)
                             }
                             if item.ready {
-                                Text(item.isTuning
+                                Text(item.kind == .tuning
                                     ? "Restore with USB attached. The radio can restart during the saved-mode check."
                                     : "Restoration checks the live pages before reversing recognized changes. The radio can restart.")
                             }

@@ -10,8 +10,8 @@ import Foundation
 public struct AzimuthBluetoothEndpoint: Identifiable, Sendable, Equatable {
     public let address: String
     public let displayName: String
-    /// CAT serial proved during same-radio USB-to-Bluetooth recovery. When
-    /// present, every later exact-address open re-proves this identity.
+    /// Serial number that the radio at this address told when it was opened with
+    /// a check of the number. It leads from a serial number to the address.
     public let verifiedCATSerialNumber: String?
 
     public var id: String {
@@ -56,6 +56,7 @@ public protocol AzimuthBluetoothByteLink: AnyObject, Sendable {
     func open() async throws
     func close() async
     func write(_ bytes: [UInt8]) async throws
+    /// Read as `AzimuthRadioTransport.read(maxBytes:)` does.
     func read(maxBytes: Int) async throws -> [UInt8]
 }
 
@@ -89,56 +90,6 @@ public protocol AzimuthBluetoothLinkFactory: Sendable {
     func makeLink(
         matchingExpectedUSBSerialNumber serialNumber: String
     ) async throws -> any AzimuthBluetoothByteLink
-}
-
-/// Closure-backed bridge used to adapt generated Bluetooth core objects.
-///
-/// Production composition supplies closures backed by the generated core;
-/// tests can supply deterministic in-memory links through the same boundary.
-public struct AzimuthBluetoothCoreBridge: AzimuthBluetoothLinkFactory, Sendable {
-    public typealias EndpointDiscovery = @Sendable () async throws
-        -> AzimuthBluetoothDiscoverySnapshot
-    public typealias ExactLinkBuilder = @Sendable (String) async throws
-        -> any AzimuthBluetoothByteLink
-    public typealias QualifiedLinkBuilder = @Sendable (String, String) async throws
-        -> any AzimuthBluetoothByteLink
-    private let discover: EndpointDiscovery
-    private let buildExactLink: ExactLinkBuilder
-    private let buildQualifiedLink: QualifiedLinkBuilder
-    private let buildMatchingLink: ExactLinkBuilder
-
-    public init(
-        discover: @escaping EndpointDiscovery,
-        buildExactLink: @escaping ExactLinkBuilder,
-        buildQualifiedLink: @escaping QualifiedLinkBuilder,
-        buildMatchingLink: @escaping ExactLinkBuilder
-    ) {
-        self.discover = discover
-        self.buildExactLink = buildExactLink
-        self.buildQualifiedLink = buildQualifiedLink
-        self.buildMatchingLink = buildMatchingLink
-    }
-
-    public func pairedDeviceDiscovery() async throws -> AzimuthBluetoothDiscoverySnapshot {
-        try await discover()
-    }
-
-    public func makeLink(exactAddress: String) async throws -> any AzimuthBluetoothByteLink {
-        try await buildExactLink(exactAddress)
-    }
-
-    public func makeLink(
-        exactAddress: String,
-        matchingExpectedUSBSerialNumber serialNumber: String
-    ) async throws -> any AzimuthBluetoothByteLink {
-        try await buildQualifiedLink(exactAddress, serialNumber)
-    }
-
-    public func makeLink(
-        matchingExpectedUSBSerialNumber serialNumber: String
-    ) async throws -> any AzimuthBluetoothByteLink {
-        try await buildMatchingLink(serialNumber)
-    }
 }
 
 private enum AzimuthBluetoothTransportTarget: Sendable {
@@ -292,7 +243,10 @@ public actor AzimuthBluetoothRadioTransport: AzimuthRadioTransport {
             currentHardwareSerialNumber = nil
             currentMatchedAddress = nil
             await openedLink?.close()
-            let reason = Self.describe(error)
+            var reason = azimuthConnectionProblem(error)
+            if case BluetoothLinkError.BluetoothUnavailable = error {
+                reason += " Switch Bluetooth on at the radio (Menu 930), pair it with this Mac and bring it within range, then connect again."
+            }
             updateState(.failed(message: reason))
             throw AzimuthRadioTransportError.openFailed(reason: reason)
         }
@@ -327,12 +281,9 @@ public actor AzimuthBluetoothRadioTransport: AzimuthRadioTransport {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            await failCurrentLink(
-                link,
-                generation: attempt,
-                reason: Self.describe(error)
-            )
-            throw AzimuthRadioTransportError.writeFailed(reason: Self.describe(error))
+            let reason = azimuthConnectionProblem(error)
+            await failCurrentLink(link, generation: attempt, reason: reason)
+            throw AzimuthRadioTransportError.writeFailed(reason: reason)
         }
     }
 
@@ -348,7 +299,9 @@ public actor AzimuthBluetoothRadioTransport: AzimuthRadioTransport {
         let attempt = generation
         do {
             let bytes = try await link.read(maxBytes: maxBytes)
-            try ensureCurrent(attempt)
+            // Bytes that the link has given are returned to a cancelled task
+            // too. Nobody else gets them.
+            guard attempt == generation else { throw CancellationError() }
             if bytes.isEmpty {
                 await failCurrentLink(
                     link,
@@ -360,7 +313,7 @@ public actor AzimuthBluetoothRadioTransport: AzimuthRadioTransport {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            let reason = Self.describe(error)
+            let reason = azimuthConnectionProblem(error)
             await failCurrentLink(link, generation: attempt, reason: reason)
             throw AzimuthRadioTransportError.readFailed(reason: reason)
         }
@@ -408,13 +361,5 @@ public actor AzimuthBluetoothRadioTransport: AzimuthRadioTransport {
     private func updateState(_ next: AzimuthRadioTransportState) {
         currentState = next
         stateContinuation.yield(next)
-    }
-
-    private static func describe(_ error: Error) -> String {
-        if let localized = error as? LocalizedError,
-           let description = localized.errorDescription {
-            return description
-        }
-        return String(describing: error)
     }
 }

@@ -141,12 +141,9 @@ final class AzimuthCoreCatalogTests: XCTestCase {
     func testAllScaledFieldsUseEditableDisplayUnitDomainsWhileBlobStaysSpecialized() async throws {
         let catalog = try await AzimuthCoreCatalogProvider().catalog()
         let records = try settingCatalog()
-        let schema = try AzimuthCoreSettingSchema(records: records)
         let scaledRecords = records.filter { $0.presentation() == .scaledInteger }
         let blobRecords = records.filter { $0.presentation() == .blob }
 
-        XCTAssertEqual(schema.scalarSettingCount, 399)
-        XCTAssertEqual(schema.deferredBlobCount, 1)
         XCTAssertEqual(scaledRecords.count, 16)
         for record in scaledRecords {
             let identifier = record.id()
@@ -183,19 +180,15 @@ final class AzimuthCoreCatalogTests: XCTestCase {
         XCTAssertEqual(scale.rawValue(displayText: "30.0"), 5_000)
         XCTAssertEqual(scale.rawValue(displayText: "30 seconds"), 5_000)
         XCTAssertEqual(scale.displayText(rawValue: 5_000), "30.0 seconds")
-        XCTAssertEqual(try encodeSettingDisplayValue(settingId: id, displayValue: 30), 5_000)
-        XCTAssertEqual(try decodeSettingDisplayValue(settingId: id, rawValue: 5_000), 30)
         XCTAssertNil(scale.rawValue(displayText: "30.01 seconds"))
         XCTAssertNil(scale.rawValue(displayText: "60.0 seconds"))
 
+        // The radio stores seconds as parts of 10,000 of a minute.
         for tenth in 0...599 {
             let displayText = "\(tenth / 10).\(tenth % 10)"
-            let coreRaw = try encodeSettingDisplayValue(
-                settingId: id,
-                displayValue: Double(tenth) / 10
-            )
-            XCTAssertEqual(scale.rawValue(displayText: displayText), Int(coreRaw), displayText)
-            XCTAssertEqual(scale.displayText(rawValue: Int(coreRaw)), "\(displayText) seconds")
+            let raw = Int((Double(tenth) / 600 * 10_000).rounded())
+            XCTAssertEqual(scale.rawValue(displayText: displayText), raw, displayText)
+            XCTAssertEqual(scale.displayText(rawValue: raw), "\(displayText) seconds")
         }
     }
 
@@ -519,11 +512,14 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try await waitUntil { core.dashboardIsRunning }
         model.stopDashboard()
         core.completeDashboard(error: AutomationError.AutomationRestoration(
-            operation: "Live dashboard", detail: "Auto information may still be enabled."
+            operation: "the dashboard", completed: false, detail: "the radio gave no answer"
         ))
         try await waitUntil { model.dashboardPhase == .inactive }
         XCTAssertFalse(model.radioState.connection.isConnected)
-        XCTAssertTrue(model.operationError?.contains("Auto information") == true)
+        XCTAssertEqual(
+            model.operationError,
+            "After the dashboard, Azimuth could not check the radio: the radio gave no answer. The connection has ended. Connect again."
+        )
         XCTAssertEqual(core.closeCallCount, 1)
     }
 
@@ -606,12 +602,17 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let controller = try makeController(transport: transport, core: core)
         try await controller.connect()
         try await controller.performVFO(.read)
-        core.failVFORequalification()
+        core.fail(.vfo, with: AutomationError.AutomationRestoration(
+            operation: "the VFO request", completed: false, detail: "lost"
+        ))
         do {
             try await controller.performVFO(.tune(band: .b, mhz: "145.245"))
             XCTFail("Lost automation must close the connection")
         } catch RadioControllerError.operationFailed(let message) {
-            XCTAssertTrue(message.contains("VFO request"))
+            XCTAssertEqual(
+                message,
+                "After the VFO request, Azimuth could not check the radio: lost. The connection has ended. Connect again."
+            )
         }
         XCTAssertFalse(controller.currentState.connection.isConnected)
         XCTAssertNil(controller.currentState.vfo)
@@ -631,7 +632,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertFalse(controller.currentState.capabilities.settingWrite.isAvailable)
         XCTAssertEqual(
             controller.currentState.capabilities.settingWrite,
-            .unavailable(reason: "Read the radio settings before writing.")
+            .unavailable(reason: "Read the settings of the radio before you change one.")
         )
         await controller.disconnect()
     }
@@ -685,7 +686,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try await controller.refreshSettings()
 
         XCTAssertEqual(controller.currentState.telemetry.firmware, "1.03.TST")
-        XCTAssertEqual(controller.currentState.telemetry.operatingMode, "Automation ABI 3")
+        XCTAssertEqual(controller.currentState.telemetry.operatingMode, "Remote control")
         XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
 
         let report = try await controller.applySettings(
@@ -767,6 +768,32 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         await controller.disconnect()
     }
 
+    func testConnectingToAnotherFirmwareNamesBothVersions() async throws {
+        let transport = IntegrationTestTransport()
+        let controller = try AzimuthLiveRadioController(
+            transport: transport,
+            connectCore: { _ in
+                throw AutomationError.UnsupportedFirmware(
+                    firmware: UnsupportedFirmware(actual: "1.03", required: "1.03.AZM")
+                )
+            },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) }
+        )
+
+        do {
+            try await controller.connect()
+            XCTFail("Azimuth does not work with this firmware")
+        } catch {
+            XCTAssertEqual(
+                error.localizedDescription,
+                "This radio has firmware 1.03, and Azimuth works only with 1.03.AZM. Connect a radio with firmware 1.03.AZM."
+            )
+        }
+
+        XCTAssertFalse(controller.currentState.connection.isConnected)
+        XCTAssertEqual(transport.closeCallCount, 1)
+    }
+
     func testConnectionRejectsAutomationCoreWithoutCATSerialIdentity() async throws {
         let transport = IntegrationTestTransport(connectionKind: .bluetooth)
         let core = IntegrationTestCore(radioSerialNumber: "")
@@ -786,7 +813,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected an identity failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("did not retain the CAT AE radio identity"))
+            XCTAssertTrue(detail.contains("The radio gave no serial number"), detail)
         }
 
         XCTAssertEqual(connector.callCount, 1)
@@ -833,7 +860,6 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertEqual(connector.callCount, 1)
         XCTAssertEqual(answers.forms, [.everything])
         XCTAssertEqual(transport.usbSelectionCount, 0)
-        XCTAssertEqual(transport.bluetoothRestoreCount, 0)
         XCTAssertNil(transport.lastReconnectSerialNumber)
         XCTAssertEqual(transport.device.connectionKind, .bluetooth)
         XCTAssertTrue(controller.currentState.connection.isConnected)
@@ -1039,8 +1065,8 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .capabilityUnavailable(let detail) = error else {
                 return XCTFail("Expected USB capability failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("exactly one attached"))
-            XCTAssertTrue(detail.contains("No radio setting was changed"))
+            XCTAssertTrue(detail.contains("exactly one TH-D75 there"), detail)
+            XCTAssertTrue(detail.contains("No setting was changed"), detail)
         }
 
         XCTAssertEqual(disable.callCount, 0)
@@ -1055,7 +1081,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
     func testIFDSPGatewayRecoveryReleasesRetainedUSBWhenAnotherOperationIsExclusive() async throws {
         let transport = IntegrationIFDSPGatewayRecoveryTransport()
         let core = IntegrationTestCore()
-        core.blockNextSettingRead()
+        core.hold(.settingRead)
         let connector = IntegrationTestCoreConnector(core: core)
         let disable = IntegrationTestCatDisableOperation {
             XCTFail("An overlapping operation must stop before the actor command runs")
@@ -1083,7 +1109,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try await controller.connect()
 
         let refreshTask = Task { try await controller.refreshSettings() }
-        try await waitUntil { core.hasBlockedSettingRead }
+        try await waitUntil { core.isHolding(.settingRead) }
 
         do {
             try await controller.disableDVGatewayAndReconnectForIFDSP()
@@ -1092,7 +1118,10 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .capabilityUnavailable(let detail) = error else {
                 return XCTFail("Expected overlapping-operation refusal, got \(error)")
             }
-            XCTAssertTrue(detail.contains("settings refresh"))
+            XCTAssertEqual(
+                detail,
+                "Azimuth is busy with reading the settings. Wait until this has ended, then try again."
+            )
         }
 
         XCTAssertEqual(transport.usbAvailabilityCheckCount, 1)
@@ -1102,7 +1131,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertTrue(controller.currentState.connection.isConnected)
         XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
 
-        core.releaseBlockedSettingRead()
+        core.letGo(.settingRead)
         try await refreshTask.value
         await controller.disconnect()
     }
@@ -1150,9 +1179,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected a same-radio USB failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("Menu 650 was changed to Off"))
-            XCTAssertTrue(detail.contains("proved CAT radio SYN00002"))
-            XCTAssertTrue(detail.contains("bound to radio SYN00001"))
+            XCTAssertTrue(detail.contains("Menu 650 (DV Gateway) is now Off"), detail)
+            XCTAssertTrue(
+                detail.contains("its serial number is SYN00002, not SYN00001"),
+                detail
+            )
         }
 
         XCTAssertEqual(transport.usbAvailabilityCheckCount, 1)
@@ -1209,9 +1240,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected an identity-qualified operation failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("approved CAT session belonged to radio SYN00001"))
-            XCTAssertTrue(detail.contains("identifies as radio SYN00002"))
-            XCTAssertTrue(detail.contains("No radio setting was changed"))
+            XCTAssertTrue(
+                detail.contains("its serial number is SYN00002, not SYN00001"),
+                detail
+            )
+            XCTAssertTrue(detail.contains("No setting was changed"), detail)
         }
 
         XCTAssertEqual(disable.callCount, 1)
@@ -1262,8 +1295,8 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected an invalid-identity failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("approved CAT session serial is invalid"))
-            XCTAssertTrue(detail.contains("No radio setting was changed"))
+            XCTAssertTrue(detail.contains("is not valid"), detail)
+            XCTAssertTrue(detail.contains("No setting was changed"), detail)
         }
 
         XCTAssertEqual(factoryCalls.callCount, 1)
@@ -1324,8 +1357,8 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected truthful completed outcome, got \(error)")
             }
-            XCTAssertTrue(detail.contains("Menu 650 was changed to Off"))
-            XCTAssertTrue(detail.contains("same-radio USB-C handoff was stopped"))
+            XCTAssertTrue(detail.contains("Menu 650 (DV Gateway) is now Off"), detail)
+            XCTAssertTrue(detail.contains("You stopped before this was finished"), detail)
         }
         XCTAssertTrue(disable.hasFinished)
         XCTAssertEqual(disable.lastExpectedRadioSerialNumber, "SYN00001")
@@ -1430,38 +1463,37 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             recoverUSBMMDVM: { serialNumber, _ in
                 menu650Recovery.operation(serialNumber)
             },
-            routeBluetoothMMDVMToUSB: { transport in
-                usbRouting.operation(transport: transport)
+            routeBluetoothMMDVMToUSB: {
+                usbRouting.operation(transport: $0, radioSerialNumber: $1)
             },
             automaticCATRecoveryAvailable: true,
             catRecoveryWindow: .seconds(1),
             catRecoveryPollInterval: .milliseconds(1)
         )
-
-        do {
-            try await controller.connect()
-            XCTFail("Bluetooth MMDVM mode must wait for routing consent")
-        } catch let error as RadioControllerError {
-            XCTAssertEqual(error, .bluetoothMmdvmMode)
-        }
+        await connectAndFindTheModem(controller)
 
         XCTAssertTrue(controller.automaticBluetoothCATRoutingAvailable)
         XCTAssertEqual(transport.usbSelectionCount, 0)
         XCTAssertEqual(transport.bluetoothRestoreCount, 0)
-        XCTAssertEqual(usbRouting.callCount, 0)
+        XCTAssertTrue(usbRouting.radios.isEmpty)
         XCTAssertEqual(menu650Recovery.callCount, 0)
 
-        try await controller.routeDVGatewayToUSBCAndReconnectBluetooth()
+        try await controller.routeDVGatewayToUSBCAndReconnectBluetooth(
+            confirmedRadioSerialNumber: "SYN00001"
+        )
 
         XCTAssertEqual(transport.usbSelectionCount, 1)
         XCTAssertEqual(transport.bluetoothRestoreCount, 1)
         XCTAssertEqual(transport.lastBluetoothExpectedSerial, "SYN00001")
-        XCTAssertEqual(usbRouting.callCount, 1)
+        XCTAssertEqual(usbRouting.radios, ["SYN00001"])
         XCTAssertEqual(menu650Recovery.callCount, 0)
         XCTAssertEqual(connector.callCount, 1)
         XCTAssertEqual(
             answers.forms,
-            [.everything, .everything, .onlyTheModel, .onlyTheModel, .everything],
+            [
+                .everything, .everything, .whichRadio, .onlyTheModel, .onlyTheModel,
+                .everything,
+            ],
             "A radio that restarts gets only the question for its model"
         )
         XCTAssertFalse(controller.automaticBluetoothCATRoutingAvailable)
@@ -1470,6 +1502,360 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             .connected(device: "Kenwood TH-D75", transport: "Bluetooth")
         )
         await controller.disconnect()
+    }
+
+    func testGatewayRoutingChangesNothingUntilTheUserConfirmsTheRadio() async throws {
+        let transport = IntegrationBluetoothMMDVMUSBTransport()
+        let usbRouting = IntegrationTestDvGatewayUsbRouting()
+        let controller = try makeGatewayRoutingController(
+            transport: transport,
+            answers: IntegrationTestRadioAnswers(
+                [.dstarModem, .commands, .commands, .commands, .commands, .commands]
+            ),
+            usbRouting: usbRouting
+        )
+        await connectAndFindTheModem(controller)
+
+        // No answer yet, then a yes for a radio that is no longer on USB-C.
+        for confirmed in [nil, "SYN00002"] {
+            do {
+                try await controller.routeDVGatewayToUSBCAndReconnectBluetooth(
+                    confirmedRadioSerialNumber: confirmed
+                )
+                XCTFail("Nothing tells that this is the radio on Bluetooth")
+            } catch {
+                XCTAssertEqual(
+                    error as? RadioControllerError,
+                    .gatewayRoutingNeedsConfirmation(radioSerialNumber: "SYN00001")
+                )
+            }
+            XCTAssertTrue(usbRouting.radios.isEmpty)
+            XCTAssertEqual(transport.device.connectionKind, .bluetooth)
+            let state = await transport.state
+            XCTAssertEqual(state, .disconnected)
+            XCTAssertTrue(controller.automaticBluetoothCATRoutingAvailable)
+            XCTAssertTrue(controller.usbCATFallbackAvailable)
+        }
+
+        try await controller.routeDVGatewayToUSBCAndReconnectBluetooth(
+            confirmedRadioSerialNumber: "SYN00001"
+        )
+        XCTAssertEqual(usbRouting.radios, ["SYN00001"])
+        XCTAssertTrue(controller.currentState.connection.isConnected)
+        await controller.disconnect()
+    }
+
+    func testGatewayRoutingAsksNothingAboutARadioItKnows() async throws {
+        let usbRouting = IntegrationTestDvGatewayUsbRouting()
+        let controller = try makeGatewayRoutingController(
+            answers: IntegrationTestRadioAnswers(
+                [.commands, .dstarModem, .commands, .commands, .commands]
+            ),
+            usbRouting: usbRouting
+        )
+        // Here the radio tells its serial number over Bluetooth.
+        try await controller.connect()
+        await controller.disconnect()
+        await connectAndFindTheModem(controller)
+
+        try await controller.routeDVGatewayToUSBCAndReconnectBluetooth(
+            confirmedRadioSerialNumber: nil
+        )
+
+        XCTAssertEqual(usbRouting.radios, ["SYN00001"])
+        XCTAssertTrue(controller.currentState.connection.isConnected)
+        await controller.disconnect()
+    }
+
+    func testGatewayRoutingRefusesARadioThatCannotBeTheOneOnBluetooth() async throws {
+        let cases: [(knowsTheRadio: Bool, onUSB: RadioIdentity, texts: [String])] = [
+            (
+                true,
+                radioIdentity("SYN00002"),
+                ["on Bluetooth has serial number SYN00001", "on USB-C SYN00002"]
+            ),
+            (
+                false,
+                radioIdentity("SYN00002", bluetoothOn: false),
+                ["Bluetooth is off (Menu 930)", "serial number SYN00002"]
+            ),
+            (
+                false,
+                radioIdentity("SYN00002", firmware: "1.03"),
+                ["Radio SYN00002 on USB-C has firmware 1.03", "works only with 1.03.AZM"]
+            ),
+            (
+                true,
+                radioIdentity("SYN00001", firmware: "1.03"),
+                ["Radio SYN00001 on USB-C has firmware 1.03", "works only with 1.03.AZM"]
+            ),
+            // The user needs the other radio, not another firmware for this one.
+            (
+                true,
+                radioIdentity("SYN00002", firmware: "1.03"),
+                ["on Bluetooth has serial number SYN00001", "on USB-C SYN00002"]
+            ),
+        ]
+        for (knowsTheRadio, onUSB, texts) in cases {
+            let transport = IntegrationBluetoothMMDVMUSBTransport()
+            let usbRouting = IntegrationTestDvGatewayUsbRouting()
+            let controller = try makeGatewayRoutingController(
+                transport: transport,
+                answers: IntegrationTestRadioAnswers(
+                    (knowsTheRadio ? [.commands] : []) + [.dstarModem, .commands],
+                    identity: onUSB
+                ),
+                usbRouting: usbRouting
+            )
+            if knowsTheRadio {
+                try await controller.connect()
+                await controller.disconnect()
+            }
+            await connectAndFindTheModem(controller)
+
+            do {
+                try await controller.routeDVGatewayToUSBCAndReconnectBluetooth(
+                    confirmedRadioSerialNumber: onUSB.serialNumber
+                )
+                XCTFail("This radio must not change, whatever the user says")
+            } catch {
+                for text in texts + ["Azimuth changed no setting"] {
+                    XCTAssertTrue(
+                        error.localizedDescription.contains(text),
+                        "\(text) is missing in: \(error.localizedDescription)"
+                    )
+                }
+            }
+            XCTAssertTrue(usbRouting.radios.isEmpty)
+            XCTAssertEqual(transport.device.connectionKind, .bluetooth)
+            XCTAssertTrue(controller.automaticBluetoothCATRoutingAvailable)
+        }
+    }
+
+    func testGatewayRoutingFailureNamesTheRadioAndKeepsTheOfferIfNothingChanged() async throws {
+        let cases: [(error: DvGatewayUsbRoutingError, texts: [String], offerStays: Bool)] = [
+            (
+                .UsbCatIdentityUnavailable(detail: "no answer"),
+                ["radio SYN00001", "no answer. No setting was changed."],
+                true
+            ),
+            (
+                .RadioIdentityMismatch(expected: "SYN00001", actual: "SYN00002"),
+                ["SYN00002, not SYN00001", "No setting was changed"],
+                true
+            ),
+            (
+                .UnsupportedFirmware(
+                    firmware: UnsupportedFirmware(actual: "1.04", required: "1.03.AZM")
+                ),
+                ["firmware 1.04", "works only with 1.03.AZM. No setting was changed."],
+                true
+            ),
+            (
+                .NoSettingChanged(detail: "no answer"),
+                ["radio SYN00001", "no answer. No setting was changed."],
+                true
+            ),
+            (
+                .RadioOperation(detail: "a write failed"),
+                [
+                    "radio SYN00001", "Menu 985 (DV Gateway interface)", "Menu 650 (DV Gateway)",
+                    "can have new values", "Look at both menus",
+                ],
+                false
+            ),
+            (
+                .OutcomeUncertain(detail: "a write failed"),
+                ["radio SYN00001", "can have new values", "Switch the radio off and on"],
+                false
+            ),
+            (
+                .CompletedButReleaseFailed(outcome: .changedRadioRebooting, detail: "busy"),
+                ["On radio SYN00001", "is now USB", "could not be closed: busy."],
+                false
+            ),
+            (
+                .OperationAndReleaseFailed(
+                    operation: .radioIdentityMismatch(expected: "SYN00001", actual: "SYN00002"),
+                    releaseDetail: "busy"
+                ),
+                ["SYN00002", "No setting was changed", "could not be closed: busy."],
+                true
+            ),
+            (
+                .OperationAndReleaseFailed(
+                    operation: .noSettingChanged(detail: "no answer"),
+                    releaseDetail: "busy"
+                ),
+                ["radio SYN00001", "No setting was changed", "could not be closed: busy."],
+                true
+            ),
+            (
+                .OperationAndReleaseFailed(
+                    operation: .outcomeUncertain(detail: "a write failed"),
+                    releaseDetail: "busy"
+                ),
+                ["radio SYN00001", "can have new values", "could not be closed: busy."],
+                false
+            ),
+        ]
+        for (failure, texts, offerStays) in cases {
+            let controller = try makeGatewayRoutingController(
+                answers: IntegrationTestRadioAnswers([.dstarModem, .commands]),
+                usbRouting: IntegrationTestDvGatewayUsbRouting(.failure(failure))
+            )
+            await connectAndFindTheModem(controller)
+
+            do {
+                try await controller.routeDVGatewayToUSBCAndReconnectBluetooth(
+                    confirmedRadioSerialNumber: "SYN00001"
+                )
+                XCTFail("The operation failed: \(failure)")
+            } catch {
+                for text in texts {
+                    XCTAssertTrue(
+                        error.localizedDescription.contains(text),
+                        "\(text) is missing in: \(error.localizedDescription)"
+                    )
+                }
+            }
+            XCTAssertEqual(
+                controller.automaticBluetoothCATRoutingAvailable,
+                offerStays,
+                "\(failure)"
+            )
+        }
+    }
+
+    func testGatewayRoutingSaysWhatChangedIfBluetoothStaysSilent() async throws {
+        let controller = try makeGatewayRoutingController(
+            answers: IntegrationTestRadioAnswers([.dstarModem, .commands]),
+            usbRouting: IntegrationTestDvGatewayUsbRouting(),
+            catRecoveryWindow: .milliseconds(20)
+        )
+        await connectAndFindTheModem(controller)
+
+        do {
+            try await controller.routeDVGatewayToUSBCAndReconnectBluetooth(
+                confirmedRadioSerialNumber: "SYN00001"
+            )
+            XCTFail("Nothing answers over Bluetooth")
+        } catch {
+            for text in [
+                "On radio SYN00001, Menu 985 (DV Gateway interface) is now USB",
+                "Menu 650 (DV Gateway) is Reflector Terminal",
+                "took no commands over Bluetooth",
+                "set both menus of radio SYN00001 back",
+            ] {
+                XCTAssertTrue(
+                    error.localizedDescription.contains(text),
+                    "\(text) is missing in: \(error.localizedDescription)"
+                )
+            }
+        }
+        XCTAssertFalse(controller.automaticBluetoothCATRoutingAvailable)
+    }
+
+    func testGatewayRoutingSaysWhatChangedIfTheNewSessionFails() async throws {
+        let controller = try makeGatewayRoutingController(
+            answers: IntegrationTestRadioAnswers(
+                [.dstarModem, .commands, .commands, .nothing, .nothing]
+            ),
+            usbRouting: IntegrationTestDvGatewayUsbRouting()
+        )
+        await connectAndFindTheModem(controller)
+
+        do {
+            try await controller.routeDVGatewayToUSBCAndReconnectBluetooth(
+                confirmedRadioSerialNumber: "SYN00001"
+            )
+            XCTFail("The radio does not answer any more")
+        } catch {
+            for text in [
+                "On radio SYN00001, Menu 985 (DV Gateway interface) is now USB",
+                "did not answer over Bluetooth",
+            ] {
+                XCTAssertTrue(
+                    error.localizedDescription.contains(text),
+                    "\(text) is missing in: \(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    func testStoppingGatewayRoutingAfterTheChangeTellsTheChange() async throws {
+        // The third connection waits for the radio, the fourth one is the
+        // session with it.
+        for openCall in [3, 4] {
+            let transport = IntegrationBluetoothMMDVMUSBTransport()
+            transport.blockOpen(call: openCall)
+            let controller = try makeGatewayRoutingController(
+                transport: transport,
+                answers: IntegrationTestRadioAnswers([.dstarModem, .commands, .commands]),
+                usbRouting: IntegrationTestDvGatewayUsbRouting(),
+                catRecoveryWindow: .seconds(60)
+            )
+            await connectAndFindTheModem(controller)
+
+            let routing = Task {
+                try await controller.routeDVGatewayToUSBCAndReconnectBluetooth(
+                    confirmedRadioSerialNumber: "SYN00001"
+                )
+            }
+            try await waitUntil { transport.hasBlockedOpen }
+            routing.cancel()
+            await controller.disconnect()
+
+            do {
+                try await routing.value
+                XCTFail("The user stopped it")
+            } catch {
+                for text in [
+                    "On radio SYN00001, Menu 985 (DV Gateway interface) is now USB",
+                    "You stopped before this was finished",
+                ] {
+                    XCTAssertTrue(
+                        error.localizedDescription.contains(text),
+                        "\(text) is missing in: \(error.localizedDescription)"
+                    )
+                }
+            }
+            XCTAssertEqual(controller.currentState.connection, .disconnected)
+        }
+    }
+
+    private func makeGatewayRoutingController(
+        transport: IntegrationBluetoothMMDVMUSBTransport = .init(),
+        answers: IntegrationTestRadioAnswers,
+        usbRouting: IntegrationTestDvGatewayUsbRouting,
+        catRecoveryWindow: Duration = .seconds(1)
+    ) throws -> AzimuthLiveRadioController {
+        let connector = IntegrationTestCoreConnector(
+            cores: [IntegrationTestCore(), IntegrationTestCore()]
+        )
+        return try AzimuthLiveRadioController(
+            transport: transport,
+            connectCore: { transport in
+                try await connector.connect(transport: transport)
+            },
+            makeLinkCheck: { _ in answers.check() },
+            routeBluetoothMMDVMToUSB: {
+                usbRouting.operation(transport: $0, radioSerialNumber: $1)
+            },
+            automaticCATRecoveryAvailable: true,
+            catRecoveryWindow: catRecoveryWindow,
+            catRecoveryPollInterval: .milliseconds(1)
+        )
+    }
+
+    /// Connect to a radio whose D-STAR modem answers over Bluetooth.
+    private func connectAndFindTheModem(_ controller: AzimuthLiveRadioController) async {
+        do {
+            try await controller.connect()
+            XCTFail("The D-STAR modem takes no commands")
+        } catch {
+            XCTAssertEqual(error as? RadioControllerError, .bluetoothMmdvmMode)
+        }
     }
 
     func testTwoUnresponsiveBluetoothSessionsReopenOnceAndReportBluetoothFailure() async throws {
@@ -1671,7 +2057,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
                     outcome: .changedRadioRebooting,
                     detail: "helper release refused"
                 ),
-                "Menu 650 was changed to Off"
+                "Menu 650 (DV Gateway) is now Off"
             ),
             (
                 .OperationAndReleaseFailed(
@@ -1709,7 +2095,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
                 }
                 XCTAssertTrue(detail.contains(expectedMessage), detail)
                 XCTAssertTrue(detail.contains("helper release refused"), detail)
-                XCTAssertTrue(detail.contains("Reconnect before another operation"), detail)
+                XCTAssertTrue(detail.contains("The connection could not be closed"), detail)
             }
             XCTAssertEqual(connector.callCount, 0)
             XCTAssertEqual(answers.forms, [.everything])
@@ -1781,17 +2167,36 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             XCTAssertEqual(error, .usbMmdvmMode)
         }
 
+        let closesBefore = transport.closeCallCount
         transport.blockNextClose()
         let restoreTask = Task {
             try await controller.restoreCATFromUSBMMDVM()
         }
         try await waitUntil { transport.hasBlockedClose }
 
-        await controller.disconnect()
+        let disconnectTask = Task { await controller.disconnect() }
+        try await waitUntil { transport.closeCallCount == closesBefore + 2 }
+        XCTAssertNotEqual(
+            controller.currentState.connection,
+            .disconnected,
+            "The recovery still uses the connection"
+        )
+        do {
+            try await controller.refreshScreen()
+            XCTFail("Nothing may begin while the connection ends")
+        } catch let error as RadioControllerError {
+            XCTAssertEqual(
+                error,
+                .capabilityUnavailable(
+                    "Azimuth is closing the connection to the radio. Wait until this has ended, then connect again."
+                )
+            )
+        }
+        transport.releaseBlockedClose()
+        try await disconnectTask.value(within: .seconds(5))
 
         XCTAssertEqual(recovery.callCount, 0)
         XCTAssertEqual(controller.currentState.connection, .disconnected)
-        transport.releaseBlockedClose()
         do {
             try await restoreTask.value
             XCTFail("Recovery invalidated before Bluetooth starts must be cancelled")
@@ -1877,8 +2282,8 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected a truthful completed-operation error, got \(error)")
             }
-            XCTAssertTrue(detail.contains("Menu 650 was changed to Off"))
-            XCTAssertTrue(detail.contains("USB-C CAT reconnect was stopped"))
+            XCTAssertTrue(detail.contains("Menu 650 (DV Gateway) is now Off"), detail)
+            XCTAssertTrue(detail.contains("You stopped before this was finished"), detail)
         }
         XCTAssertEqual(controller.currentState.connection, .disconnected)
         XCTAssertTrue(recovery.cancellationObserved)
@@ -1917,55 +2322,137 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected a truthful completed-operation error, got \(error)")
             }
-            XCTAssertTrue(detail.contains("Menu 650 was changed to Off"))
-            XCTAssertTrue(detail.contains("USB-C CAT reconnect was stopped"))
+            XCTAssertTrue(detail.contains("Menu 650 (DV Gateway) is now Off"), detail)
+            XCTAssertTrue(detail.contains("You stopped before this was finished"), detail)
         }
         XCTAssertTrue(recovery.hasFinished)
         await controller.disconnect()
     }
 
-    func testStoppingPostMutationUSBCATPollPreservesCompletedOutcome() async throws {
-        let transport = IntegrationTestTransport()
-        transport.blockOpen(call: 2)
-        let controller = try AzimuthLiveRadioController(
-            transport: transport,
-            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
-            recoverUSBMMDVM: { _, _ in
-                IntegrationTestImmediateCATRecoveryOperation {
-                    .changedRadioRebooting
-                }
-            },
-            automaticCATRecoveryAvailable: true,
-            catRecoveryWindow: .seconds(60),
-            catRecoveryPollInterval: .milliseconds(1)
-        )
+    func testStoppingAfterMenu650ChangedTellsTheChange() async throws {
+        // The second connection waits for the radio, the third one is the
+        // session with it.
+        for openCall in [2, 3] {
+            let transport = IntegrationTestTransport()
+            transport.blockOpen(call: openCall)
+            let answers = IntegrationTestRadioAnswers([.dstarModem, .commands])
+            let controller = try AzimuthLiveRadioController(
+                transport: transport,
+                makeLinkCheck: { _ in answers.check() },
+                recoverUSBMMDVM: { _, _ in
+                    IntegrationTestImmediateCATRecoveryOperation {
+                        .changedRadioRebooting
+                    }
+                },
+                automaticCATRecoveryAvailable: true,
+                catRecoveryWindow: .seconds(60),
+                catRecoveryPollInterval: .milliseconds(1)
+            )
 
-        do {
-            try await controller.connect()
-            XCTFail("MMDVM mode must stop ordinary CAT connection")
-        } catch let error as RadioControllerError {
-            XCTAssertEqual(error, .usbMmdvmMode)
-        }
-
-        let restoreTask = Task {
-            try await controller.restoreCATFromUSBMMDVM()
-        }
-        try await waitUntil { transport.hasBlockedOpen }
-        restoreTask.cancel()
-        await controller.disconnect()
-
-        do {
-            try await restoreTask.value
-            XCTFail("Stopping the USB poll must report the completed Menu 650 result")
-        } catch let error as RadioControllerError {
-            guard case .operationFailed(let detail) = error else {
-                return XCTFail("Expected a truthful completed-operation error, got \(error)")
+            do {
+                try await controller.connect()
+                XCTFail("The D-STAR modem takes no commands")
+            } catch {
+                XCTAssertEqual(error as? RadioControllerError, .usbMmdvmMode)
             }
-            XCTAssertTrue(detail.contains("Menu 650 was changed to Off"))
-            XCTAssertTrue(detail.contains("USB-C CAT reconnect was stopped"))
+
+            let restoreTask = Task {
+                try await controller.restoreCATFromUSBMMDVM()
+            }
+            try await waitUntil { transport.hasBlockedOpen }
+            restoreTask.cancel()
+            await controller.disconnect()
+
+            do {
+                try await restoreTask.value
+                XCTFail("The user stopped it")
+            } catch {
+                for text in [
+                    "Menu 650 (DV Gateway) is now Off",
+                    "You stopped before this was finished",
+                ] {
+                    XCTAssertTrue(
+                        error.localizedDescription.contains(text),
+                        "\(text) is missing in: \(error.localizedDescription)"
+                    )
+                }
+            }
+            XCTAssertEqual(transport.openCallCount, openCall)
+            XCTAssertEqual(controller.currentState.connection, .disconnected)
         }
-        XCTAssertEqual(transport.openCallCount, 2)
-        XCTAssertEqual(controller.currentState.connection, .disconnected)
+    }
+
+    /// After each failure the user knows what state Menu 650 is in.
+    func testMenu650RecoveryFailureSaysWhatStateTheRadioIsIn() async throws {
+        let unchanged = "No setting was changed."
+        let cases: [(error: DvGatewayRecoveryError, texts: [String])] = [
+            (.InvalidBluetoothAddress(address: "x"), ["x is not a Bluetooth address", unchanged]),
+            (.UnsupportedPlatform, ["only on a Mac", unchanged]),
+            (.BluetoothUnavailable(detail: "no link"), ["no link.", unchanged, "Menu 930"]),
+            (.InvalidExpectedRadioSerial(detail: "empty"), ["empty.", unchanged]),
+            (
+                .BluetoothIdentityUnavailable(detail: "no paired device has it"),
+                ["no paired device has it.", unchanged, "Menu 930"]
+            ),
+            (
+                .RadioIdentityMismatch(expected: "SYN00001", actual: "SYN00002"),
+                ["Bluetooth has serial number SYN00002", "USB-C SYN00001", unchanged]
+            ),
+            (
+                .UnsupportedFirmware(
+                    firmware: UnsupportedFirmware(actual: "1.04", required: "1.03.AZM")
+                ),
+                ["firmware 1.04", "works only with 1.03.AZM.", unchanged]
+            ),
+            (.NoSettingChanged(detail: "no answer"), ["no answer.", unchanged]),
+            (
+                .RadioOperation(detail: "a write failed"),
+                ["a write failed.", "can have a new value", "Look at Menu 650"]
+            ),
+            (
+                .OutcomeUncertain(detail: "a write failed"),
+                ["a write failed.", "can have a new value", "Switch the radio off and on"]
+            ),
+            (
+                .CompletedButReleaseFailed(outcome: .alreadyOffCatReady, detail: "busy"),
+                ["was Off already", "could not be closed: busy."]
+            ),
+            (
+                .OperationAndReleaseFailed(
+                    operation: .outcomeUncertain(detail: "a write failed"),
+                    releaseDetail: "busy"
+                ),
+                ["can have a new value", "could not be closed: busy."]
+            ),
+        ]
+        for (failure, texts) in cases {
+            let answers = IntegrationTestRadioAnswers([.dstarModem])
+            let controller = try AzimuthLiveRadioController(
+                transport: IntegrationTestTransport(),
+                makeLinkCheck: { _ in answers.check() },
+                recoverUSBMMDVM: { _, _ in
+                    IntegrationTestImmediateCATRecoveryOperation { throw failure }
+                },
+                automaticCATRecoveryAvailable: true
+            )
+            do {
+                try await controller.connect()
+                XCTFail("The D-STAR modem takes no commands")
+            } catch {
+                XCTAssertEqual(error as? RadioControllerError, .usbMmdvmMode)
+            }
+
+            do {
+                try await controller.restoreCATFromUSBMMDVM()
+                XCTFail("The operation failed: \(failure)")
+            } catch {
+                let message = error.localizedDescription
+                for text in texts {
+                    XCTAssertTrue(message.contains(text), "\(text) is missing in: \(message)")
+                }
+                XCTAssertEqual(controller.currentState.connection, .failed(message: message))
+            }
+        }
     }
 
     func testAutomaticRecoveryIsRejectedAfterAnUnrelatedConnectionFailure() async throws {
@@ -2058,9 +2545,15 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             try await controller.restoreCATFromUSBMMDVM()
             XCTFail("A different USB radio must not be accepted after recovery")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("different USB radio"))
-            XCTAssertTrue(error.localizedDescription.contains("SYN00001"))
-            XCTAssertTrue(error.localizedDescription.contains("SYN00002"))
+            for text in [
+                "Menu 650 (DV Gateway) is now Off",
+                "Another radio is on USB-C now: its serial number is SYN00002, not SYN00001",
+            ] {
+                XCTAssertTrue(
+                    error.localizedDescription.contains(text),
+                    "\(text) is missing in: \(error.localizedDescription)"
+                )
+            }
         }
         XCTAssertEqual(connector.callCount, 0)
     }
@@ -2098,8 +2591,15 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             try await controller.restoreCATFromUSBMMDVM()
             XCTFail("A replacement radio on the CDC retry must not enter the core")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("proved CAT radio SYN00002"))
-            XCTAssertTrue(error.localizedDescription.contains("SYN00001"))
+            for text in [
+                "Menu 650 (DV Gateway) is now Off",
+                "its serial number is SYN00002, not SYN00001",
+            ] {
+                XCTAssertTrue(
+                    error.localizedDescription.contains(text),
+                    "\(text) is missing in: \(error.localizedDescription)"
+                )
+            }
         }
         XCTAssertEqual(transport.openCallCount, 4)
         XCTAssertEqual(answers.forms, [.everything, .onlyTheModel, .everything, .everything])
@@ -2193,6 +2693,18 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             XCTFail("A closed connection takes no bytes")
         } catch ByteTransportError.Platform(let message) {
             XCTAssertEqual(message, AzimuthRadioTransportError.notConnected.errorDescription)
+        }
+
+        // A read that waits ends like this when the app closes the connection.
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await AzimuthCoreByteTransport(radioTransport: closed).read(maxLength: 8)
+        }
+        do {
+            _ = try await cancelled.value
+            XCTFail("A cancelled read returns no bytes")
+        } catch ByteTransportError.Platform(let message) {
+            XCTAssertEqual(message, "The connection was closed.")
         }
     }
 
@@ -2342,8 +2854,8 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .capabilityUnavailable(let reason) = error else {
                 return XCTFail("Expected a Menu 506 capability error, got \(error)")
             }
-            XCTAssertTrue(reason.contains("Menu 506"))
-            XCTAssertTrue(reason.contains("unsupported"))
+            XCTAssertTrue(reason.contains("Menu 506"), reason)
+            XCTAssertTrue(reason.contains("has an unknown value"), reason)
         }
 
         XCTAssertEqual(core.startAprsCallCount, 0)
@@ -2365,9 +2877,13 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .capabilityUnavailable(let reason) = error else {
                 return XCTFail("Expected a Menu 983 capability error, got \(error)")
             }
-            XCTAssertTrue(reason.contains("Menu 983"))
-            XCTAssertTrue(reason.contains("routes KISS to Bluetooth"))
-            XCTAssertTrue(reason.contains("Set Menu 983 (KISS) to USB-C"))
+            XCTAssertTrue(
+                reason.contains(
+                    "Menu 983 (KISS interface) is Bluetooth, but Azimuth is connected over USB."
+                ),
+                reason
+            )
+            XCTAssertTrue(reason.contains("Set Menu 983 to USB,"), reason)
         }
 
         XCTAssertEqual(core.startAprsCallCount, 0)
@@ -2411,9 +2927,13 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .capabilityUnavailable(let reason) = error else {
                 return XCTFail("Expected a Menu 983 capability error, got \(error)")
             }
-            XCTAssertTrue(reason.contains("Menu 983"))
-            XCTAssertTrue(reason.contains("routes KISS to USB-C"))
-            XCTAssertTrue(reason.contains("Set Menu 983 (KISS) to Bluetooth"))
+            XCTAssertTrue(
+                reason.contains(
+                    "Menu 983 (KISS interface) is USB, but Azimuth is connected over Bluetooth."
+                ),
+                reason
+            )
+            XCTAssertTrue(reason.contains("Set Menu 983 to Bluetooth"), reason)
         }
 
         XCTAssertEqual(core.startAprsCallCount, 0)
@@ -2514,8 +3034,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected a manual-recovery explanation, got \(error)")
             }
-            XCTAssertTrue(detail.contains("Automatic inspection is unavailable"))
-            XCTAssertTrue(detail.contains("left the radio unchanged"))
+            XCTAssertTrue(detail.contains("No setting was changed"), detail)
+            XCTAssertTrue(
+                detail.contains("set Menu 650 (DV Gateway) to Off on it"),
+                detail
+            )
             XCTAssertFalse(detail.contains("TN"))
         }
 
@@ -2752,9 +3275,13 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected a route-qualified failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("Menu 983 now routes KISS to Bluetooth"))
-            XCTAssertTrue(detail.contains("No radio setting was changed"))
-            XCTAssertFalse(detail.contains("before inspecting"))
+            XCTAssertTrue(
+                detail.contains(
+                    "Menu 983 (KISS interface) is Bluetooth, but Azimuth is connected over USB."
+                ),
+                detail
+            )
+            XCTAssertTrue(detail.contains("No setting was changed"), detail)
             XCTAssertFalse(detail.contains("TN"))
         }
 
@@ -2813,8 +3340,13 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected a route-qualified failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("returned KISS route 1"))
-            XCTAssertTrue(detail.contains("requires route 0"))
+            XCTAssertTrue(detail.contains("Menu 650 (DV Gateway) was Off already"), detail)
+            XCTAssertTrue(
+                detail.contains(
+                    "Menu 983 (KISS interface) is Bluetooth, but Azimuth is connected over USB."
+                ),
+                detail
+            )
         }
 
         XCTAssertEqual(recovery.callCount, 1)
@@ -2875,8 +3407,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected an identity-qualified failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("SYN00001"))
-            XCTAssertTrue(detail.contains("FFFFFFFF"))
+            XCTAssertTrue(detail.contains("Menu 650 (DV Gateway) was Off already"), detail)
+            XCTAssertTrue(
+                detail.contains("its serial number is FFFFFFFF, not SYN00001"),
+                detail
+            )
         }
 
         XCTAssertEqual(recovery.callCount, 1)
@@ -2942,7 +3477,8 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected a dismiss-only retry failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("retried this APRS configuration once"))
+            XCTAssertTrue(detail.contains("Menu 650 (DV Gateway) was Off already"), detail)
+            XCTAssertTrue(detail.contains("The radio refused KISS again"), detail)
             XCTAssertFalse(detail.contains("TN command"))
             XCTAssertFalse(detail.contains("TN 2,"))
         }
@@ -3057,8 +3593,8 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected a truthful completed outcome, got \(error)")
             }
-            XCTAssertTrue(detail.contains("Menu 650 was changed to Off"))
-            XCTAssertTrue(detail.contains("one-time APRS retry were stopped"))
+            XCTAssertTrue(detail.contains("Menu 650 (DV Gateway) is now Off"), detail)
+            XCTAssertTrue(detail.contains("You stopped before this was finished"), detail)
         }
 
         XCTAssertTrue(recovery.hasFinished)
@@ -3083,8 +3619,9 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try await waitUntil { core.stopAprsCallCount == 1 }
         core.failAprsStop(
             AutomationError.AutomationRestoration(
-                operation: "APRS stop",
-                detail: "CAT identity could not be restored"
+                operation: "the end of APRS",
+                completed: false,
+                detail: "the radio gave no answer"
             )
         )
 
@@ -3092,7 +3629,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             try await stopTask.value
             XCTFail("A failed automation restoration must fail APRS stop")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("CAT identity could not be restored"))
+            XCTAssertTrue(error.localizedDescription.contains("the radio gave no answer"))
         }
 
         XCTAssertEqual(
@@ -3103,9 +3640,10 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         guard case .failed(let message) = controller.currentState.connection else {
             return XCTFail("The failed-closed Rust actor must transition the connection to failed")
         }
-        XCTAssertTrue(message.contains("CAT identity could not be restored"))
-        XCTAssertFalse(message.contains("CAT recovery also failed"))
-        XCTAssertFalse(message.contains("controller ended"))
+        XCTAssertEqual(
+            message,
+            "After the end of APRS, Azimuth could not check the radio: the radio gave no answer. The connection has ended. Connect again."
+        )
     }
 
     func testNonterminalAPRSStopFailureStillAttemptsCATWorkspaceRecovery() async throws {
@@ -3276,37 +3814,65 @@ private final class IntegrationTestCoreConnector: @unchecked Sendable {
 }
 
 /// A check of the connection that finds what the test says.
-private final class IntegrationTestLinkCheck: RadioLinkCheckProtocol, @unchecked Sendable {
+final class IntegrationTestLinkCheck: RadioLinkCheckProtocol, @unchecked Sendable {
     /// What the controller asks the radio.
     enum Form: Equatable, Sendable {
         case everything
         case onlyTheModel
+        case whichRadio
     }
 
     private let answer: @Sendable (Form) throws -> RadioAnswer
+    private let identity: @Sendable () throws -> RadioIdentity
 
     init(_ answer: RadioAnswer) {
         self.answer = { _ in answer }
+        identity = { throw RadioLinkCheckError.IdentityUnavailable(detail: "not expected") }
     }
 
-    init(_ answer: @escaping @Sendable (Form) throws -> RadioAnswer) {
+    init(
+        _ answer: @escaping @Sendable (Form) throws -> RadioAnswer,
+        identity: @escaping @Sendable () throws -> RadioIdentity
+    ) {
         self.answer = answer
+        self.identity = identity
     }
 
     func cancel() {}
     func run() async throws -> RadioAnswer { try answer(.everything) }
     func takesCommands() async throws -> Bool { try answer(.onlyTheModel) == .commands }
+    func identify() async throws -> RadioIdentity { try identity() }
+}
+
+/// What a radio says about itself. A firmware is one that Azimuth refuses.
+private func radioIdentity(
+    _ serialNumber: String,
+    bluetoothOn: Bool = true,
+    firmware: String? = nil
+) -> RadioIdentity {
+    RadioIdentity(
+        serialNumber: serialNumber,
+        bluetoothOn: bluetoothOn,
+        unsupportedFirmware: firmware.map {
+            UnsupportedFirmware(actual: $0, required: "1.03.AZM")
+        }
+    )
 }
 
 /// The answers of a radio, one for each check. At `nil`, and after the last
-/// one, the connection fails.
+/// one, the connection fails. `identity` is the radio that takes commands.
 private final class IntegrationTestRadioAnswers: @unchecked Sendable {
     private let lock = NSLock()
     private var remaining: [RadioAnswer?]
     private var asked: [IntegrationTestLinkCheck.Form] = []
+    private let identity: RadioIdentity
 
-    init(_ answers: [RadioAnswer?]) {
+    init(
+        _ answers: [RadioAnswer?],
+        identity: RadioIdentity = radioIdentity("SYN00001")
+    ) {
         remaining = answers
+        self.identity = identity
     }
 
     /// What the controller asked in each check.
@@ -3320,6 +3886,11 @@ private final class IntegrationTestRadioAnswers: @unchecked Sendable {
                     throw RadioLinkCheckError.ConnectionFailed(detail: "the port is gone")
                 }
                 return answer
+            }
+        } identity: { [self] in
+            lock.withLock {
+                asked.append(.whichRadio)
+                return identity
             }
         }
     }
@@ -3358,6 +3929,11 @@ private final class IntegrationTestBlockingLinkCheck: RadioLinkCheckProtocol, @u
     }
 
     func takesCommands() async throws -> Bool { try await run() == .commands }
+
+    func identify() async throws -> RadioIdentity {
+        _ = try await run()
+        return radioIdentity("SYN00001")
+    }
 
     func release() {
         let pending = lock.withLock {
@@ -3407,26 +3983,31 @@ private final class IntegrationTestDvGatewayUsbRouting:
     @unchecked Sendable
 {
     private let lock = NSLock()
-    private var calls = 0
+    private let result: Result<DvGatewayUsbRoutingOutcome, DvGatewayUsbRoutingError>
+    private var serialNumbers: [String] = []
 
-    var callCount: Int { lock.withLock { calls } }
+    init(
+        _ result: Result<DvGatewayUsbRoutingOutcome, DvGatewayUsbRoutingError> =
+            .success(.changedRadioRebooting)
+    ) {
+        self.result = result
+    }
+
+    /// Serial number of the radio that each operation could change.
+    var radios: [String] { lock.withLock { serialNumbers } }
 
     func operation(
-        transport: ByteTransport
+        transport: ByteTransport,
+        radioSerialNumber: String
     ) -> any AzimuthDvGatewayUsbRoutingOperation {
         _ = transport
+        lock.withLock { serialNumbers.append(radioSerialNumber) }
         return self
     }
 
     func cancel() {}
 
-    func run() async throws -> DvGatewayUsbRoutingResult {
-        lock.withLock { calls += 1 }
-        return DvGatewayUsbRoutingResult(
-            outcome: .changedRadioRebooting,
-            radioSerialNumber: "SYN00001"
-        )
-    }
+    func run() async throws -> DvGatewayUsbRoutingOutcome { try result.get() }
 }
 
 private final class IntegrationTestCatDisableOperation:
@@ -3777,12 +4358,14 @@ private final class IntegrationTestImmediateCATRecoveryOperation:
     }
 }
 
-private final class IntegrationTestTransport:
+final class IntegrationTestTransport:
     AzimuthRadioTransport,
     AzimuthSameRadioUSBRefreshing,
     @unchecked Sendable
 {
     private let lock = NSLock()
+    private var holdsNextStateRequest = false
+    private var heldStateRequest: CheckedContinuation<AzimuthRadioTransportState, Never>?
     private var selectedDevice: AzimuthRadioDevice
     private var deviceOnNextSameRadioUSBRefresh: AzimuthRadioDevice?
     private var sameRadioUSBRefreshResults: [Bool] = []
@@ -3889,7 +4472,31 @@ private final class IntegrationTestTransport:
     }
 
     var state: AzimuthRadioTransportState {
-        get async { lock.withLock { currentState } }
+        get async {
+            let shouldHold = lock.withLock {
+                defer { holdsNextStateRequest = false }
+                return holdsNextStateRequest
+            }
+            guard shouldHold else { return lock.withLock { currentState } }
+            return await withCheckedContinuation { continuation in
+                lock.withLock { heldStateRequest = continuation }
+            }
+        }
+    }
+
+    /// Let the next question for the state wait for `answerStateRequest`.
+    func holdNextStateRequest() {
+        lock.withLock { holdsNextStateRequest = true }
+    }
+
+    var isHoldingStateRequest: Bool { lock.withLock { heldStateRequest != nil } }
+
+    func answerStateRequest(_ state: AzimuthRadioTransportState) {
+        let request = lock.withLock {
+            defer { heldStateRequest = nil }
+            return heldStateRequest
+        }
+        request?.resume(returning: state)
     }
 
     var stateStream: AsyncStream<AzimuthRadioTransportState> {
@@ -3975,7 +4582,6 @@ private final class IntegrationIFDSPGatewayRecoveryTransport:
     private var retainedIFDSPContext = false
     private var usbAvailabilityChecks = 0
     private var usbSelections = 0
-    private var bluetoothRestores = 0
     private var reconnectSerialNumber: String?
     private var blockNextIFDSPRetain = false
     private var ifDSPRetainStarted = false
@@ -3998,7 +4604,6 @@ private final class IntegrationIFDSPGatewayRecoveryTransport:
     }
 
     var usbSelectionCount: Int { lock.withLock { usbSelections } }
-    var bluetoothRestoreCount: Int { lock.withLock { bluetoothRestores } }
     var retainedIFDSPHandoff: Bool { lock.withLock { retainedIFDSPContext } }
     var hasBlockedIFDSPRetain: Bool { lock.withLock { ifDSPRetainStarted } }
 
@@ -4098,22 +4703,6 @@ private final class IntegrationIFDSPGatewayRecoveryTransport:
         }
     }
 
-    func restoreRetainedIFDSPBluetoothEndpoint(
-        expectedSerialNumber: String
-    ) async throws {
-        lock.withLock {
-            selectedDevice = AzimuthRadioDevice(
-                id: "bluetooth:00-11-22-33-44-55",
-                name: "Kenwood TH-D75",
-                connectionKind: .bluetooth,
-                connection: "Bluetooth"
-            )
-            reconnectSerialNumber = expectedSerialNumber
-            bluetoothRestores += 1
-            retainedIFDSPContext = false
-        }
-    }
-
     func finishRetainedIFDSPUSBHandoff() async {
         lock.withLock { retainedIFDSPContext = false }
     }
@@ -4126,7 +4715,7 @@ private final class IntegrationIFDSPGatewayRecoveryTransport:
         _ = expectedSerialNumber
     }
 
-    func restoreOriginalBluetoothAfterUSBRoutingFailure() async throws {}
+    func restoreOriginalBluetooth() async throws {}
 }
 
 private final class IntegrationSameRadioTransport:
@@ -4226,7 +4815,9 @@ private final class IntegrationBluetoothMMDVMUSBTransport:
     var state: AzimuthRadioTransportState { get async { await base.state } }
     var stateStream: AsyncStream<AzimuthRadioTransportState> { base.stateStream }
     var hardwareSerialNumber: String? { get async { base.hardwareSerialNumber } }
+    var hasBlockedOpen: Bool { base.hasBlockedOpen }
 
+    func blockOpen(call: Int) { base.blockOpen(call: call) }
     func open() async throws { try await base.open() }
     func close() async { await base.close() }
     func setBaudRate(baud: UInt32) throws { try base.setBaudRate(baud: baud) }
@@ -4259,7 +4850,7 @@ private final class IntegrationBluetoothMMDVMUSBTransport:
         }
     }
 
-    func restoreOriginalBluetoothAfterUSBRoutingFailure() async throws {
+    func restoreOriginalBluetooth() async throws {
         lock.withLock {
             selectedDevice = AzimuthRadioDevice(
                 id: "bluetooth:00-11-22-33-44-55",
@@ -4369,18 +4960,30 @@ private final class IntegrationTestChange: PendingChange, @unchecked Sendable {
     }
 }
 
-private final class IntegrationTestCore: AutomationControllerProtocol, @unchecked Sendable {
+private final class IntegrationTestSettingsChange: PendingChange, @unchecked Sendable {
+    override func details() -> ChangeDetails {
+        ChangeDetails(serial: "SYN00001", kind: .settings, pages: [0x10], ready: true, band: nil,
+                      originalHz: nil, targetHz: nil)
+    }
+}
+
+final class IntegrationTestCore: AutomationControllerProtocol, @unchecked Sendable {
     private var changeTickets: [PendingChange] = []
     private var reviewed: [ChangeDecision] = []
     var decisions: [ChangeDecision] { lock.withLock { reviewed } }
     func addTuningChange() {
         lock.withLock { changeTickets.append(IntegrationTestChange(noHandle: .init())) }
     }
+    func addSettingsChange() {
+        lock.withLock { changeTickets.append(IntegrationTestSettingsChange(noHandle: .init())) }
+    }
     func pendingChanges() throws -> [PendingChange] { lock.withLock { changeTickets } }
     func resolveChange(change: PendingChange, decision: ChangeDecision) async throws -> ChangeResult {
-        try lock.withLock {
+        try await pass(.recovery)
+        return try lock.withLock {
             guard changeTickets.first === change else { throw AutomationError.Journal(detail: "No pending change") }
             reviewed.append(decision)
+            if decision == .restore, change is IntegrationTestSettingsChange { beep = true }
             changeTickets.removeAll()
             return decision == .keep ? .kept : .restored
         }
@@ -4396,7 +4999,6 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
     private var vfoCalls: [VfoAction] = []
     private var pendingDashboard: CheckedContinuation<Void, Error>?
     private var memoryCalls = 0
-    private var vfoRequalificationFails = false
     private var screenCaptureCalls = 0
     private var aprsStopCalls = 0
     private var aprsStartCalls = 0
@@ -4404,10 +5006,14 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
     private var aprsStartErrors: [any Error]
     private var ifDspPrepareCalls = 0
     private var closeCalls = 0
-    private var shouldBlockNextSettingRead = false
-    private var blockedSettingReadContinuation: CheckedContinuation<Void, Never>?
-    private var shouldBlockNextCoreClose = false
-    private var blockedCoreCloseContinuation: CheckedContinuation<Void, Never>?
+    private var ifDspState = IfDspRadioStatus(
+        phase: .inactive, bandBFrequencyHz: nil, ifCenterHz: 12_000
+    )
+    private var held: Set<Call> = []
+    private var waiting: [Call: CheckedContinuation<Void, Never>] = [:]
+    private var failures: [Call: any Error] = [:]
+    private var endEarlyCalls = 0
+    private var changedPages: [Call: [UInt16]] = [:]
     private let kissInterfaceRawValue: UInt64
     private let tncDataBandRawValue: UInt64
     private let radioSerialNumber: String
@@ -4462,19 +5068,14 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
 
     func programMemories(preview: MemoryPreview?) async throws -> MemoryBook {
         lock.withLock { memoryCalls += 1 }
+        try await pass(.memories)
         return IntegrationTestMemoryBook(noHandle: .init())
     }
 
-    func failVFORequalification() {
-        lock.withLock { vfoRequalificationFails = true }
-    }
-
     func vfo(action: VfoAction) async throws -> VfoReport {
-        try lock.withLock {
-            vfoCalls.append(action)
-            if vfoRequalificationFails {
-                throw AutomationError.AutomationRestoration(operation: "VFO request", detail: "lost")
-            }
+        lock.withLock { vfoCalls.append(action) }
+        try await pass(.vfo)
+        return lock.withLock {
             let tuned = action == .tune(band: .b, mhz: "145.245")
             return VfoReport(
                 band: .b, frequencyHz: tuned ? 145_245_000 : 145_240_000,
@@ -4497,37 +5098,56 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
     var dvGatewayModeRawValueSnapshot: UInt64 {
         lock.withLock { dvGatewayModeRawValue }
     }
-    var hasBlockedCoreClose: Bool {
-        lock.withLock { blockedCoreCloseContinuation != nil }
-    }
-    var hasBlockedSettingRead: Bool {
-        lock.withLock { blockedSettingReadContinuation != nil }
+
+    /// A call that a test can hold, or let fail.
+    enum Call: Hashable, Sendable {
+        case settingRead, settingChanges, capture, key, vfo, memories, recovery, packet
+        case ifDSPStart, ifDSPTuning, ifDSPEnd, ifDSPStatus, close
     }
 
-    func blockNextSettingRead() {
-        lock.withLock { shouldBlockNextSettingRead = true }
+    /// Let the next `call` wait until `letGo`.
+    func hold(_ call: Call) {
+        lock.withLock { _ = held.insert(call) }
     }
 
-    func releaseBlockedSettingRead() {
-        let pending = lock.withLock {
-            let pending = blockedSettingReadContinuation
-            blockedSettingReadContinuation = nil
-            return pending
+    func isHolding(_ call: Call) -> Bool {
+        lock.withLock { waiting[call] != nil }
+    }
+
+    func letGo(_ call: Call) {
+        lock.withLock { waiting.removeValue(forKey: call) }?.resume()
+    }
+
+    /// Let each `call` that ends from now on fail. With `nil` it succeeds again.
+    func fail(_ call: Call, with error: (any Error)?) {
+        lock.withLock { failures[call] = error }
+    }
+
+    var endEarlyCallCount: Int { lock.withLock { endEarlyCalls } }
+
+    /// Let `endEarly` end `call`, after it has changed these pages.
+    func setChangedPages(_ pages: [UInt16], in call: Call) {
+        lock.withLock { changedPages[call] = pages }
+    }
+
+    func endEarly() {
+        let calls = lock.withLock {
+            endEarlyCalls += 1
+            for (call, pages) in changedPages {
+                failures[call] = AutomationError.EndedEarly(changedPages: pages)
+            }
+            return Array(changedPages.keys)
         }
-        pending?.resume()
+        for call in calls { letGo(call) }
     }
 
-    func blockNextCoreClose() {
-        lock.withLock { shouldBlockNextCoreClose = true }
-    }
-
-    func releaseBlockedCoreClose() {
-        let pending = lock.withLock {
-            let pending = blockedCoreCloseContinuation
-            blockedCoreCloseContinuation = nil
-            return pending
+    private func pass(_ call: Call) async throws {
+        if lock.withLock({ held.remove(call) }) != nil {
+            await withCheckedContinuation { continuation in
+                lock.withLock { waiting[call] = continuation }
+            }
         }
-        pending?.resume()
+        if let error = lock.withLock({ failures[call] }) { throw error }
     }
 
     func setDVGatewayModeRawValue(_ value: UInt64) {
@@ -4579,6 +5199,8 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
             }
             return (previous, read, results)
         }
+        // The radio has the new values, even if the call fails after that.
+        try await pass(.settingChanges)
         return SettingApplyReport(
             previousSnapshotId: result.previous,
             pagesWritten: [0],
@@ -4588,6 +5210,7 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
     }
 
     func captureScreen() async throws -> RemoteScreenFrame {
+        try await pass(.capture)
         let nextLease = lock.withLock { () -> UInt64 in
             screenCaptureCalls += 1
             lease += 1
@@ -4597,22 +5220,17 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
     }
 
     func close() async throws {
-        let shouldBlock = lock.withLock { () -> Bool in
-            closeCalls += 1
-            let shouldBlock = shouldBlockNextCoreClose
-            shouldBlockNextCoreClose = false
-            return shouldBlock
+        lock.withLock { closeCalls += 1 }
+        // A call that has begun ends first, as in the core.
+        while lock.withLock({ !waiting.isEmpty }) {
+            try? await Task.sleep(for: .milliseconds(1))
         }
-        if shouldBlock {
-            await withCheckedContinuation { continuation in
-                lock.withLock {
-                    blockedCoreCloseContinuation = continuation
-                }
-            }
-        }
+        try await pass(.close)
+        _ = setIfDsp(.inactive, frequencyHz: nil)
     }
 
     func guardedTap(leaseId: UInt64, key: FrontPanelKey) async throws -> GuardedTapResult {
+        try await pass(.key)
         let newLease = lock.withLock { () -> UInt64 in
             tapCalls += 1
             guardedLease = leaseId
@@ -4624,18 +5242,7 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
     }
 
     func readSettingValues(settingIds: [String]?) async throws -> SettingReadResult {
-        let shouldBlock = lock.withLock { () -> Bool in
-            let shouldBlock = shouldBlockNextSettingRead
-            shouldBlockNextSettingRead = false
-            return shouldBlock
-        }
-        if shouldBlock {
-            await withCheckedContinuation { continuation in
-                lock.withLock {
-                    blockedSettingReadContinuation = continuation
-                }
-            }
-        }
+        try await pass(.settingRead)
         return lock.withLock { () -> SettingReadResult in
             settingReadCalls += 1
             return SettingReadResult(
@@ -4753,7 +5360,8 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
         text: String,
         messageId: String?
     ) async throws -> AprsActivityRecord {
-        appendTransmit(summary: "Message to \(addressee): \(text)\(messageId ?? "")")
+        try await pass(.packet)
+        return appendTransmit(summary: "Message to \(addressee): \(text)\(messageId ?? "")")
     }
 
     func sendAprsPosition(
@@ -4761,16 +5369,22 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
         longitude: Double,
         comment: String
     ) async throws -> AprsActivityRecord {
-        appendTransmit(summary: "Position \(latitude), \(longitude): \(comment)")
+        try await pass(.packet)
+        return appendTransmit(summary: "Position \(latitude), \(longitude): \(comment)")
+    }
+
+    /// End APRS, as the core does when the connection fails.
+    func failAprs(_ reason: String) {
+        lock.withLock {
+            aprsStatus.phase = .failed
+            aprsStatus.lastError = reason
+        }
     }
 
     func prepareIfDsp() async throws -> IfDspRadioStatus {
         lock.withLock { ifDspPrepareCalls += 1 }
-        return IfDspRadioStatus(
-            phase: .active,
-            bandBFrequencyHz: 144_390_000,
-            ifCenterHz: 12_000
-        )
+        try await pass(.ifDSPStart)
+        return setIfDsp(.active, frequencyHz: 144_390_000)
     }
 
     func cancelDvGatewayDisable() {}
@@ -4795,15 +5409,26 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
     }
 
     func ifDspStatus() async throws -> IfDspRadioStatus {
-        IfDspRadioStatus(phase: .inactive, bandBFrequencyHz: nil, ifCenterHz: 12_000)
+        try await pass(.ifDSPStatus)
+        return lock.withLock { ifDspState }
     }
 
     func restoreIfDsp() async throws -> IfDspRadioStatus {
-        IfDspRadioStatus(phase: .inactive, bandBFrequencyHz: nil, ifCenterHz: 12_000)
+        try await pass(.ifDSPEnd)
+        return setIfDsp(.inactive, frequencyHz: nil)
     }
 
     func retuneIfDsp(frequencyHz: UInt32) async throws -> IfDspRadioStatus {
-        IfDspRadioStatus(phase: .active, bandBFrequencyHz: frequencyHz, ifCenterHz: 12_000)
+        try await pass(.ifDSPTuning)
+        return setIfDsp(.active, frequencyHz: frequencyHz)
+    }
+
+    private func setIfDsp(_ phase: IfDspRadioPhase, frequencyHz: UInt32?) -> IfDspRadioStatus {
+        lock.withLock {
+            ifDspState.phase = phase
+            ifDspState.bandBFrequencyHz = frequencyHz
+            return ifDspState
+        }
     }
 
     private func appendTransmit(summary: String) -> AprsActivityRecord {

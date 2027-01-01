@@ -119,7 +119,7 @@ struct RadioToolsPanel: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(frequency.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || model.radioState.pendingChanges.contains(where: \.isTuning)
+                || model.radioState.pendingChanges.contains { $0.kind == .tuning }
                 || model.radioState.recoveryError != nil)
         }
         .disabled(!model.canOperateRadioTools)

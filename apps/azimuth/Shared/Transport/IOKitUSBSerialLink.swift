@@ -386,15 +386,6 @@ public extension AzimuthUSBSerialTransport {
         AzimuthUSBSerialTransport(link: IOKitAzimuthUSBSerialLink())
         #endif
     }
-
-    nonisolated static func availableDevices() -> [AzimuthRadioDevice] {
-        #if targetEnvironment(simulator)
-        return []
-        #else
-        let link = IOKitAzimuthUSBSerialLink()
-        return link.servicePresent() && link.commServicePresent() == true ? [.thD75USBC] : []
-        #endif
-    }
 }
 
 #endif

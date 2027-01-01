@@ -83,7 +83,7 @@ struct RadioPendingChange: Identifiable, Equatable, Sendable {
     let label: String
     let pages: [UInt16]
     let ready: Bool
-    let isTuning: Bool
+    let kind: ChangeKind
     let serial: String
 
     init(_ ticket: PendingChange) {
@@ -92,11 +92,13 @@ struct RadioPendingChange: Identifiable, Equatable, Sendable {
         pages = change.pages
         ready = change.ready
         serial = change.serial
-        isTuning = change.kind == .tuning
+        kind = change.kind
         if let band = change.band, let original = change.originalHz, let target = change.targetHz {
             label = "Band \(band == .a ? "A" : "B") · \(radioMHz(original)) → \(radioMHz(target)) MHz"
         } else {
-            label = "Memories · \(change.pages.count) guarded pages"
+            let subject = change.kind == .settings ? "Settings" : "Memories"
+            let noun = change.pages.count == 1 ? "page" : "pages"
+            label = "\(subject) · \(change.pages.count) guarded \(noun)"
         }
     }
 

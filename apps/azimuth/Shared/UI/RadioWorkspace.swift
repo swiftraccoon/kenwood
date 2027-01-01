@@ -60,17 +60,6 @@ struct RadioWorkspace: View {
         .accessibilityIdentifier("azimuth.page.radio")
         .onDisappear { model.stopDashboard() }
         .toolbar { connectionToolbar }
-        .alert(
-            "Radio operation",
-            isPresented: Binding(
-                get: { model.operationError != nil },
-                set: { if !$0 { model.dismissOperationError() } }
-            )
-        ) {
-            Button("OK") { model.dismissOperationError() }
-        } message: {
-            Text(model.operationError ?? "Unknown radio error")
-        }
     }
 
     @ToolbarContentBuilder
@@ -238,7 +227,7 @@ struct RadioWorkspace: View {
                 } label: {
                     Label("Disconnect", systemImage: "cable.connector.slash")
                 }
-                .disabled(model.isRadioOperationInFlight)
+                .disabled(!model.canDisconnect)
                 .accessibilityIdentifier("azimuth.radio.disconnect")
             case .failed:
                 Button {
@@ -266,13 +255,13 @@ struct RadioWorkspace: View {
         case .usbHandoff:
             return "Connecting to the TH-D75 over USB-C"
         case .menu650Recovery:
-            return "Restoring USB-C CAT control"
+            return "Turning DV Gateway off and connecting over USB-C"
         case .gatewayRoutingRecovery:
-            return "Routing DV Gateway to USB-C and restoring Bluetooth CAT control"
+            return "Routing DV Gateway to USB-C and connecting over Bluetooth"
         case .ifDSPGatewayRecovery:
-            return "Turning DV Gateway off and restoring Bluetooth CAT for IF-DSP"
+            return "Turning DV Gateway off and connecting over USB-C for IF-DSP"
         case .aprsGatewayRecovery:
-            return "Inspecting APRS radio settings and restoring the selected CAT endpoint"
+            return "Turning DV Gateway off and connecting again for APRS"
         }
     }
 
@@ -280,13 +269,11 @@ struct RadioWorkspace: View {
         _ activity: RadioConnectionActivity
     ) -> String {
         switch activity {
-        case .connection: return "Stop Connecting"
-        case .bluetoothHandoff: return "Stop Bluetooth Handoff"
-        case .usbHandoff: return "Stop USB-C Handoff"
-        case .menu650Recovery: return "Stop CAT Recovery"
+        case .connection, .bluetoothHandoff, .usbHandoff: return "Stop Connecting"
+        case .menu650Recovery: return "Stop Turning DV Gateway Off"
         case .gatewayRoutingRecovery: return "Stop Gateway Routing"
-        case .ifDSPGatewayRecovery: return "Stop IF-DSP Recovery"
-        case .aprsGatewayRecovery: return "Stop APRS Recovery"
+        case .ifDSPGatewayRecovery: return "Stop Starting IF-DSP"
+        case .aprsGatewayRecovery: return "Stop Starting APRS"
         }
     }
 
@@ -294,20 +281,12 @@ struct RadioWorkspace: View {
         _ activity: RadioConnectionActivity
     ) -> String {
         switch activity {
-        case .connection:
-            return "Stops this connection attempt and waits for the selected transport to close safely."
-        case .bluetoothHandoff:
-            return "Stops the non-destructive Bluetooth handoff and leaves Menu 650 unchanged."
-        case .usbHandoff:
-            return "Stops the non-destructive USB-C handoff and leaves Menu 650 unchanged."
-        case .menu650Recovery:
-            return "Stops before Menu 650 when possible. If the approved radio operation has already started, Azimuth finishes it safely before disconnecting."
+        case .connection, .bluetoothHandoff, .usbHandoff:
+            return "Azimuth stops connecting. No setting of the radio changes."
+        case .menu650Recovery, .ifDSPGatewayRecovery, .aprsGatewayRecovery:
+            return "Azimuth stops before it changes Menu 650 (DV Gateway), if there is still time. If not, it finishes the change, disconnects and says what it changed."
         case .gatewayRoutingRecovery:
-            return "Stops before Menu 985 when possible. If the approved routing operation has already started, Azimuth finishes it safely before disconnecting."
-        case .ifDSPGatewayRecovery:
-            return "Stops before Menu 650 when possible. If the approved operation has already started, Azimuth finishes it safely and reports the result before disconnecting."
-        case .aprsGatewayRecovery:
-            return "Stops before Menu 650 when possible. If the approved APRS recovery has already started, Azimuth finishes it safely and reports the result before disconnecting."
+            return "Azimuth stops before it changes Menus 985 (DV Gateway interface) and 650 (DV Gateway), if there is still time. If not, it finishes the change, disconnects and says what it changed."
         }
     }
 
@@ -605,16 +584,16 @@ struct RadioWorkspace: View {
 
     private var capabilityStrip: some View {
         VStack(alignment: .leading, spacing: AzimuthLayout.cardSpacing) {
-            AzimuthEyebrow("Negotiated capabilities")
+            AzimuthEyebrow("What Azimuth can do now")
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 155), spacing: AzimuthLayout.cardSpacing)],
                 alignment: .leading,
                 spacing: AzimuthLayout.cardSpacing
             ) {
-                capability("Screen stream", model.radioState.capabilities.screenStreaming)
-                capability("25-key control", model.radioState.capabilities.frontPanelControl)
-                capability("Settings read", model.radioState.capabilities.settingRead)
-                capability("Settings write", model.radioState.capabilities.settingWrite)
+                capability("Show the screen", model.radioState.capabilities.screenStreaming)
+                capability("Press keys", model.radioState.capabilities.frontPanelControl)
+                capability("Read settings", model.radioState.capabilities.settingRead)
+                capability("Change settings", model.radioState.capabilities.settingWrite)
             }
         }
     }
@@ -683,10 +662,10 @@ private struct RadioScreenSurface: View {
                 VStack(spacing: 12) {
                     Image(systemName: error == nil ? "rectangle.slash" : "exclamationmark.triangle")
                         .font(.system(size: 34, weight: .light))
-                    Text(error == nil ? "NO LIVE RADIO FRAME" : "FRAME UNAVAILABLE")
+                    Text("NO PICTURE OF THE SCREEN")
                         .font(.caption.bold().monospaced())
                         .tracking(1.2)
-                    Text(error ?? "Azimuth will show the radio only after a validated 240 × 180 color frame arrives.")
+                    Text(error ?? "Azimuth shows the screen of the radio here as soon as the radio sends it.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

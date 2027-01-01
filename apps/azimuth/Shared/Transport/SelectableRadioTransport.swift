@@ -47,25 +47,27 @@ public enum AzimuthRadioSelectionError: LocalizedError, Sendable, Equatable {
         case .transportIsOpen:
             "Disconnect the current radio before changing connection methods."
         case .ambiguousQualifiedBluetoothSerial(let serialNumber):
-            "More than one retained Bluetooth address claims CAT serial \(serialNumber). Refresh paired devices before continuing."
+            "Two Bluetooth devices gave the serial number \(serialNumber). Refresh the connections, then try again."
         case .expectedUSBRadioUnavailable(let serialNumber):
-            "USB radio \(serialNumber) has not re-enumerated yet."
-        case .differentUSBRadioAtRetainedPath(let expected, let actual):
-            "A different USB radio appeared at the recovery path. Expected \(expected), found \(actual ?? "no stable serial number")."
+            "Radio \(serialNumber) is not on USB-C. Connect it to this Mac by USB-C, then connect again."
+        case .differentUSBRadioAtRetainedPath(let expected, let actual?):
+            "Another radio is on USB-C now: its serial number is \(actual), not \(expected). Connect radio \(expected) by USB-C, then connect again."
+        case .differentUSBRadioAtRetainedPath(let expected, nil):
+            "The USB-C port gives no serial number now, so Azimuth cannot tell whether radio \(expected) is there. Disconnect the USB-C cable, connect it again, then connect."
         case .resolvedBluetoothAddressUnavailable:
-            "The same-radio Bluetooth link opened without reporting its exact paired address. Azimuth closed it rather than retaining an ambiguous connection."
+            "The radio answered over Bluetooth, but Azimuth did not get its address and closed the connection. Refresh the connections, then connect again."
+        case .bluetoothMmdvmUSBFallbackUnavailable(attachedUSBCount: 0):
+            "No TH-D75 is on USB-C. Connect the radio to this Mac by USB-C, then try again."
         case .bluetoothMmdvmUSBFallbackUnavailable(let attachedUSBCount):
-            "Automatic USB-C handoff requires exactly one attached TH-D75; found \(attachedUSBCount). Choose the intended USB-C endpoint in the connection picker."
-        case .bluetoothMmdvmOriginalBluetoothUnavailable:
-            "DV Gateway USB-C routing requires the exact Bluetooth address which positively answered MMDVM. Refresh connections and select that Bluetooth endpoint again."
-        case .bluetoothMmdvmUSBRoutingContextUnavailable:
-            "The exact Bluetooth endpoint retained for DV Gateway USB-C routing is no longer available. Retry from the Bluetooth MMDVM prompt."
-        case .bluetoothReconnectContextUnavailable:
-            "The exact Bluetooth endpoint used before the radio restart is no longer selected. Reconnect that Bluetooth endpoint before retrying."
+            "\(attachedUSBCount) TH-D75 are on USB-C, so Azimuth cannot tell which one you mean. Connect only this radio to this Mac by USB-C, or choose its USB-C connection yourself."
+        case .bluetoothMmdvmOriginalBluetoothUnavailable,
+             .bluetoothMmdvmUSBRoutingContextUnavailable,
+             .bluetoothReconnectContextUnavailable:
+            "The Bluetooth connection to the radio was changed meanwhile. Choose it again, then connect."
         case .ifDSPOriginalBluetoothUnavailable:
-            "IF-DSP USB-C handoff requires the exact Bluetooth endpoint from the connected CAT session."
+            "Azimuth is not connected to the radio over Bluetooth."
         case .ifDSPUSBHandoffContextUnavailable:
-            "The retained IF-DSP USB-C handoff context is no longer available. Retry from the connected Bluetooth CAT session."
+            "The USB-C connection to the radio was changed meanwhile. Choose it, then connect."
         }
     }
 }
@@ -123,11 +125,6 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         let finalState: AzimuthRadioTransportState
     }
 
-    private struct IFDSPUSBHandoffContext: Sendable {
-        let bluetoothEndpoint: AzimuthBluetoothEndpoint
-        let usbEndpoint: AzimuthUSBEndpoint
-    }
-
     public nonisolated let stateStream: AsyncStream<AzimuthRadioTransportState>
 
     nonisolated let initialEndpoints: [RadioEndpoint]
@@ -142,7 +139,8 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
     private var retainedUSBEndpoint: AzimuthUSBEndpoint?
     private var retainedBluetoothMmdvmRoutingEndpoint: AzimuthBluetoothEndpoint?
     private var retainedBluetoothReconnectEndpoint: AzimuthBluetoothEndpoint?
-    private var retainedIFDSPUSBHandoff: IFDSPUSBHandoffContext?
+    /// The USB endpoint to which IF-DSP moves, while it does.
+    private var retainedIFDSPUSBEndpoint: AzimuthUSBEndpoint?
     private var lastBluetoothEndpoints: [AzimuthBluetoothEndpoint] = []
     private var endpointDiscoveryGeneration: UInt64 = 0
     private var activeTransport: (any AzimuthRadioTransport)?
@@ -155,12 +153,20 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
     private var cleanupSlot: CleanupSlot?
     private var nextCleanupID: UInt64 = 0
 
+    /// Select the first radio on USB-C, if there is one.
+    ///
+    /// If the list of these radios is not usable, start without one. The next
+    /// `availableEndpointSnapshot()` tells the user what is wrong with it.
     public init(
         usbFactory: any AzimuthUSBTransportFactory,
         bluetoothFactory: any AzimuthBluetoothLinkFactory
-    ) throws {
-        let usbEndpoints = usbFactory.availableEndpoints()
-        try Self.validateUSBEndpoints(usbEndpoints)
+    ) {
+        var usbEndpoints = usbFactory.availableEndpoints()
+        do {
+            try Self.validateUSBEndpoints(usbEndpoints)
+        } catch {
+            usbEndpoints = []
+        }
         self.usbFactory = usbFactory
         self.bluetoothFactory = bluetoothFactory
         let initialSelection = usbEndpoints.first.map(AzimuthTransportSelection.usb)
@@ -173,11 +179,6 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         var continuation: AsyncStream<AzimuthRadioTransportState>.Continuation!
         stateStream = AsyncStream { continuation = $0 }
         stateContinuation = continuation
-    }
-
-    /// Stable identifier prepared for the next connection.
-    var selectedEndpointID: String? {
-        selected?.device.id
     }
 
     func selectedRadioEndpoint() -> RadioEndpoint? {
@@ -253,7 +254,7 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
                 endpoints: usb.map(Self.radioEndpoint(for:)) + retainedQualified.map {
                     Self.radioEndpoint(for: $0)
                 },
-                warning: "Bluetooth connections unavailable: \(Self.describe(error))",
+                warning: "Azimuth could not look for radios over Bluetooth: \(azimuthConnectionProblem(error))",
                 pairedBluetoothDeviceCount: nil
             )
         }
@@ -284,6 +285,10 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
     /// snapshot fails as stale, while the later exact-address open revalidates
     /// that the paired endpoint is still available. Display names are never
     /// used as connection identity.
+    ///
+    /// The next open of a Bluetooth address asks for no serial number, also if
+    /// the radio there told one before: the radio can be in DV Gateway mode,
+    /// where only its D-STAR modem answers.
     func selectEndpoint(id: String) async throws {
         guard activeTransport == nil, cleanupSlot == nil else {
             throw AzimuthRadioSelectionError.transportIsOpen
@@ -291,7 +296,7 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         let usb = usbFactory.availableEndpoints()
         try Self.validateUSBEndpoints(usb)
         if let endpoint = usb.first(where: { $0.id == id }) {
-            retainedIFDSPUSBHandoff = nil
+            retainedIFDSPUSBEndpoint = nil
             retainedBluetoothMmdvmRoutingEndpoint = nil
             retainedBluetoothReconnectEndpoint = nil
             selected = .usb(endpoint)
@@ -303,17 +308,10 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         guard let endpoint = lastBluetoothEndpoints.first(where: { $0.id == id }) else {
             throw RadioEndpointSelectionError.invalidEndpoint(id: id)
         }
-        retainedIFDSPUSBHandoff = nil
+        retainedIFDSPUSBEndpoint = nil
         retainedBluetoothMmdvmRoutingEndpoint = nil
         retainedBluetoothReconnectEndpoint = nil
-        if let serialNumber = endpoint.verifiedCATSerialNumber {
-            selected = .qualifiedBluetooth(
-                endpoint,
-                expectedUSBSerial: serialNumber
-            )
-        } else {
-            selected = .bluetooth(endpoint)
-        }
+        selected = .bluetooth(endpoint)
         selectedDeviceSlot.replace(with: endpoint.device)
         updateState(.disconnected)
     }
@@ -337,7 +335,7 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
                 serialNumber: expectedSerialNumber
             )
         }
-        retainedIFDSPUSBHandoff = nil
+        retainedIFDSPUSBEndpoint = nil
         retainedBluetoothMmdvmRoutingEndpoint = nil
         retainedBluetoothReconnectEndpoint = nil
         if let retained = retainedMatches.first {
@@ -390,18 +388,11 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         guard selectedEndpoint.id == retained.id else {
             throw AzimuthRadioSelectionError.bluetoothReconnectContextUnavailable
         }
-        let qualified = retainQualifiedBluetoothEndpoint(
-            AzimuthBluetoothEndpoint(
-                address: retained.address,
-                displayName: retained.displayName,
-                verifiedCATSerialNumber: expectedSerialNumber
-            )
-        )
         selected = .qualifiedBluetooth(
-            qualified,
+            retained,
             expectedUSBSerial: expectedSerialNumber
         )
-        selectedDeviceSlot.replace(with: qualified.device)
+        selectedDeviceSlot.replace(with: retained.device)
         updateState(.disconnected)
     }
 
@@ -449,7 +440,7 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
                 serialNumber: expectedSerialNumber
             )
         }
-        retainedIFDSPUSBHandoff = nil
+        retainedIFDSPUSBEndpoint = nil
         retainedBluetoothMmdvmRoutingEndpoint = nil
         retainedBluetoothReconnectEndpoint = nil
         retainedUSBEndpoint = current
@@ -493,24 +484,19 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         guard cleanupSlot == nil else {
             throw AzimuthRadioSelectionError.transportIsOpen
         }
-        let bluetoothEndpoint: AzimuthBluetoothEndpoint
+        retainedIFDSPUSBEndpoint = nil
         switch selected {
-        case .bluetooth(let endpoint), .qualifiedBluetooth(let endpoint, _):
-            bluetoothEndpoint = endpoint
+        case .bluetooth, .qualifiedBluetooth:
+            break
         case .usb, .bluetoothMatchingUSBSerial, nil:
-            retainedIFDSPUSBHandoff = nil
             throw AzimuthRadioSelectionError.ifDSPOriginalBluetoothUnavailable
         }
         let refreshed = usbFactory.availableEndpoints()
         try Self.validateUSBEndpoints(refreshed)
         guard refreshed.count == 1, let endpoint = refreshed.first else {
-            retainedIFDSPUSBHandoff = nil
             return false
         }
-        retainedIFDSPUSBHandoff = IFDSPUSBHandoffContext(
-            bluetoothEndpoint: bluetoothEndpoint,
-            usbEndpoint: endpoint
-        )
+        retainedIFDSPUSBEndpoint = endpoint
         return true
     }
 
@@ -518,13 +504,13 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         guard activeTransport == nil, cleanupSlot == nil else {
             throw AzimuthRadioSelectionError.transportIsOpen
         }
-        guard let context = retainedIFDSPUSBHandoff else {
+        guard let retained = retainedIFDSPUSBEndpoint else {
             throw AzimuthRadioSelectionError.ifDSPUSBHandoffContextUnavailable
         }
         let refreshed = usbFactory.availableEndpoints()
         try Self.validateUSBEndpoints(refreshed)
         guard let endpoint = Self.refreshedRetainedUSBEndpoint(
-            retained: context.usbEndpoint,
+            retained: retained,
             available: refreshed
         ) else {
             return false
@@ -536,33 +522,8 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         return true
     }
 
-    func restoreRetainedIFDSPBluetoothEndpoint(
-        expectedSerialNumber: String
-    ) async throws {
-        guard activeTransport == nil, cleanupSlot == nil else {
-            throw AzimuthRadioSelectionError.transportIsOpen
-        }
-        guard let context = retainedIFDSPUSBHandoff else {
-            throw AzimuthRadioSelectionError.ifDSPUSBHandoffContextUnavailable
-        }
-        let qualified = retainQualifiedBluetoothEndpoint(
-            AzimuthBluetoothEndpoint(
-                address: context.bluetoothEndpoint.address,
-                displayName: context.bluetoothEndpoint.displayName,
-                verifiedCATSerialNumber: expectedSerialNumber
-            )
-        )
-        selected = .qualifiedBluetooth(
-            qualified,
-            expectedUSBSerial: expectedSerialNumber
-        )
-        selectedDeviceSlot.replace(with: qualified.device)
-        retainedIFDSPUSBHandoff = nil
-        updateState(.disconnected)
-    }
-
     func finishRetainedIFDSPUSBHandoff() async {
-        retainedIFDSPUSBHandoff = nil
+        retainedIFDSPUSBEndpoint = nil
     }
 
     /// Select the sole exact USB endpoint without opening or changing the
@@ -588,7 +549,7 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
                 attachedUSBCount: refreshed.count
             )
         }
-        retainedIFDSPUSBHandoff = nil
+        retainedIFDSPUSBEndpoint = nil
         retainedBluetoothMmdvmRoutingEndpoint = originalBluetoothEndpoint
         retainedUSBEndpoint = endpoint
         selected = .usb(endpoint)
@@ -596,13 +557,8 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         updateState(.disconnected)
     }
 
-    /// Select the exact Bluetooth address retained before USB routing and make
-    /// the next open prove its CAT serial equals the serial obtained from CAT
-    /// on the retained exact USB endpoint before routing.
-    ///
-    /// No paired-device scan or display-name matching is permitted here. A
-    /// different physical radio at the address fails inside the qualified exact
-    /// Bluetooth link before its byte stream reaches the controller.
+    /// Select the Bluetooth address again that `selectSoleUSBForBluetoothMMDVM`
+    /// left. The next open fails unless the radio there has this serial number.
     func selectOriginalBluetoothAfterUSBRouting(
         expectedSerialNumber: String
     ) async throws {
@@ -617,36 +573,27 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
             throw AzimuthRadioSelectionError.bluetoothMmdvmUSBRoutingContextUnavailable
         }
 
-        retainedIFDSPUSBHandoff = nil
-        let qualified = retainQualifiedBluetoothEndpoint(
-            AzimuthBluetoothEndpoint(
-                address: original.address,
-                displayName: original.displayName,
-                verifiedCATSerialNumber: expectedSerialNumber
-            )
-        )
+        retainedIFDSPUSBEndpoint = nil
         selected = .qualifiedBluetooth(
-            qualified,
+            original,
             expectedUSBSerial: expectedSerialNumber
         )
-        selectedDeviceSlot.replace(with: qualified.device)
+        selectedDeviceSlot.replace(with: original.device)
         retainedBluetoothMmdvmRoutingEndpoint = nil
         updateState(.disconnected)
     }
 
-    /// Restore the exact raw Bluetooth endpoint after a failure which is known
-    /// to precede the USB mutation gate.
-    ///
-    /// The MMDVM response did not contain a unit serial, so this deliberately
-    /// does not attach the USB descriptor serial as if it had been proved.
-    func restoreOriginalBluetoothAfterUSBRoutingFailure() async throws {
+    /// Select the Bluetooth address again that `selectSoleUSBForBluetoothMMDVM`
+    /// left. Any radio can be there, because the D-STAR modem that answered
+    /// tells no serial number.
+    func restoreOriginalBluetooth() async throws {
         guard activeTransport == nil, cleanupSlot == nil else {
             throw AzimuthRadioSelectionError.transportIsOpen
         }
         guard let original = retainedBluetoothMmdvmRoutingEndpoint else {
             throw AzimuthRadioSelectionError.bluetoothMmdvmUSBRoutingContextUnavailable
         }
-        retainedIFDSPUSBHandoff = nil
+        retainedIFDSPUSBEndpoint = nil
         selected = .bluetooth(original)
         selectedDeviceSlot.replace(with: original.device)
         retainedBluetoothMmdvmRoutingEndpoint = nil
@@ -699,7 +646,20 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         do {
             try await transport.open()
             try ensureCurrent(attempt, selection: selection)
-            if case .bluetoothMatchingUSBSerial(let expectedSerialNumber) = selection {
+            // The core has read the serial number over the open connection, so
+            // from now on it belongs to this address.
+            switch selection {
+            case .usb, .bluetooth:
+                break
+            case .qualifiedBluetooth(let endpoint, let serialNumber):
+                _ = retainQualifiedBluetoothEndpoint(
+                    AzimuthBluetoothEndpoint(
+                        address: endpoint.address,
+                        displayName: endpoint.displayName,
+                        verifiedCATSerialNumber: serialNumber
+                    )
+                )
+            case .bluetoothMatchingUSBSerial(let expectedSerialNumber):
                 guard let bluetooth = transport as? AzimuthBluetoothRadioTransport,
                       let resolved = await bluetooth.resolvedEndpoint else {
                     throw AzimuthRadioSelectionError.resolvedBluetoothAddressUnavailable
@@ -733,7 +693,7 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
             throw CancellationError()
         } catch {
             guard attempt == generation else { throw CancellationError() }
-            let reason = Self.describe(error)
+            let reason = azimuthConnectionProblem(error)
             await releaseActiveTransport(
                 transport,
                 finalState: .failed(message: reason)
@@ -802,7 +762,11 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
         let selection = activeSelection
         do {
             let bytes = try await transport.read(maxBytes: maxBytes)
-            try ensureCurrent(attempt, selection: selection)
+            // Bytes that the connection has given are returned to a cancelled
+            // task too. Nobody else gets them.
+            guard attempt == generation, selection == activeSelection else {
+                throw CancellationError()
+            }
             return bytes
         } catch is CancellationError {
             throw CancellationError()
@@ -903,14 +867,6 @@ public actor AzimuthSelectableRadioTransport: AzimuthRadioTransport,
     private func updateState(_ next: AzimuthRadioTransportState) {
         currentState = next
         stateContinuation.yield(next)
-    }
-
-    private static func describe(_ error: Error) -> String {
-        if let localized = error as? LocalizedError,
-           let description = localized.errorDescription {
-            return description
-        }
-        return String(describing: error)
     }
 
     private static func radioEndpoint(for endpoint: AzimuthUSBEndpoint) -> RadioEndpoint {

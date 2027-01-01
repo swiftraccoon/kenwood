@@ -104,6 +104,17 @@ connection. Stopping one checks the radio again before the next starts.
   Azimuth offers the same radio's other link, USB or Bluetooth, which changes
   nothing on the radio. Switching Menu 650 off is a separate step that asks
   first. An iPad has one link only, so Azimuth shows what to press on the radio.
+- **Quit** waits until a change of the radio is finished, APRS has ended and the
+  radio has the settings back that IF-DSP changed. The window says so meanwhile.
+  This takes seconds; a change of many memories over Bluetooth can take minutes.
+  Reading settings or memories ends early. If something went wrong, Azimuth
+  stays open and tells you.
+- **An iPad** ends the connection in the same way when you leave Azimuth, and
+  connects again when you come back. It allows about half a minute for that, and
+  about five seconds if you swipe Azimuth away. A change that needs longer ends
+  early: the radio works, but has only a part of it.
+  [Undo a change](#undo-a-change) shows the way back. Stay in Azimuth while it
+  changes the radio.
 
 ## Radio
 
@@ -139,14 +150,16 @@ downlink tone, call, location, county, state, modes, digital access.
   frequency. Choose input, tone or both for each.
 
 All affected pages are compared before the first write and read back after each.
-An interrupted write can leave a part of the changes: read the memories again.
-Review rollback shows the way back.
+Review rollback takes a finished change back. A change that was cut off can
+leave a part of it in the radio: see [Undo a change](#undo-a-change).
 
 ### Undo a change
 
-Azimuth keeps the state before a memory or tuning change in its Application
-Support folder, one record per radio. A pending record blocks the next change of
-its kind, also after a restart. Open Change recovery in Radio:
+Azimuth keeps the state before a change in its Application Support folder: one
+record each for the memories, the settings and the tuning of a radio. That of
+the settings stays only if the change was cut off or failed. A pending record
+blocks the next change of its kind, also after a restart. Open Change recovery
+in Radio:
 
 - **Review restore** compares the radio with the record and reverses the change.
   Leave the keys alone meanwhile.
@@ -221,21 +234,28 @@ keep the cable connected.
 Azimuth never changes Menu 650 (DV Gateway) while it connects. Four actions on a
 Mac can, each after its own confirmation. Three set it to Off:
 
-- **Turn Off DV Gateway and Restore USB-C**, when the radio is in DV Gateway
-  mode over USB and a Bluetooth device is paired.
-- **Inspect DV Gateway and Start IF-DSP**, when the radio's mode refuses the
-  audio stream while commands go over Bluetooth and USB is connected too.
-- **Inspect DV Gateway and Retry APRS**, when the radio refuses KISS mode. It
+- **Turn DV Gateway Off and Use USB-C**, when the radio is in DV Gateway mode
+  over USB and a Bluetooth device is paired.
+- **Turn DV Gateway Off and Start IF-DSP**, when you start IF-DSP while commands
+  go over Bluetooth and USB is connected too. IF-DSP needs USB.
+- **Turn DV Gateway Off and Start APRS**, when the radio refuses KISS mode. It
   checks Menus 983 and 506 as well.
 
 **Route Gateway to USB-C** sets it to Reflector Terminal and Menu 985 to USB,
 when the radio is in DV Gateway mode over Bluetooth and USB is connected too.
 Bluetooth then takes commands again.
 
+In DV Gateway mode a radio gives no serial number over Bluetooth, so the one on
+USB-C could be another radio. Azimuth asks you before it changes anything, and
+shows the serial number of the radio on USB-C. It asks no question if that radio
+took commands at the same Bluetooth address since the app started. It refuses a
+radio with another serial number than that, or with its Bluetooth switched off.
+
 ## Development
 
 ```bash
-xcodebuild test -project Azimuth.xcodeproj -scheme AzimuthMac -destination 'platform=macOS'
+xcodebuild test -project Azimuth.xcodeproj -scheme AzimuthMac \
+    -destination 'platform=macOS' -test-timeouts-enabled YES
 ```
 
 - The Simulator covers the interface, the assistant, the catalog and recorded

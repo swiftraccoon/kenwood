@@ -31,6 +31,7 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
         XCTAssertTrue(message.contains("If it is the same radio, use USB-C to control it"))
         XCTAssertTrue(message.contains("sets Menu 985 to USB and Menu 650 to Reflector Terminal"))
         XCTAssertTrue(message.contains("The radio restarts"))
+        XCTAssertTrue(message.contains("it asks you before it changes anything"))
 
         await model.connectViaUSBFromBluetoothMMDVM()
 
@@ -63,6 +64,87 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
             model.radioState.connection,
             .connected(device: "Kenwood TH-D75", transport: "Bluetooth")
         )
+    }
+
+    func testGatewayRoutingAsksTheUserForTheRadioWithItsSerialNumber() async throws {
+        let controller = CATRecoveryTestController(
+            connectionError: .bluetoothMmdvmMode,
+            usbFallbackAvailable: true,
+            automaticBluetoothCATRoutingAvailable: true,
+            serialNumberToConfirm: "SYN00001"
+        )
+        let model = makeModel(controller: controller)
+        model.selectRadioEndpoint(id: RadioEndpoint.catRecoveryBluetooth.id)
+        await model.connectRadio()
+
+        await model.routeDVGatewayToUSBCAndReconnectBluetooth()
+
+        let bluetoothName = RadioEndpoint.catRecoveryBluetooth.displayName
+        let alert = try XCTUnwrap(model.catRecoveryAlert)
+        XCTAssertEqual(
+            alert,
+            .confirmGatewayRouting(
+                radioSerialNumber: "SYN00001",
+                bluetoothConnection: bluetoothName
+            )
+        )
+        XCTAssertEqual(alert.title, "Is This the Same Radio?")
+        for text in [
+            "The TH-D75 on USB-C has serial number SYN00001",
+            "the radio that answered as \(bluetoothName)?",
+            "Menu 985 (DV Gateway interface) to USB",
+            "Menu 650 (DV Gateway) to Reflector Terminal on radio SYN00001",
+            "The radio restarts for that",
+            "If it is another radio, leave it unchanged",
+        ] {
+            XCTAssertTrue(alert.message.contains(text), "\(text) is missing in: \(alert.message)")
+        }
+        // The alert offers this change and nothing else.
+        XCTAssertTrue(alert.isRecoveryOffer)
+        XCTAssertFalse(alert.usbFallbackAvailable)
+        XCTAssertFalse(alert.automaticBluetoothCATRoutingAvailable)
+        XCTAssertFalse(alert.bluetoothFallbackAvailable)
+        XCTAssertFalse(alert.automaticRecoveryAvailable)
+        XCTAssertNil(model.operationError)
+        XCTAssertFalse(model.radioState.connection.isConnected)
+
+        model.dismissCATRecoveryAlert()
+        await model.routeDVGatewayToUSBCAndReconnectBluetooth(
+            confirmedRadioSerialNumber: alert.radioSerialNumberToConfirm
+        )
+
+        XCTAssertEqual(controller.confirmedSerialNumbers, [nil, "SYN00001"])
+        XCTAssertNil(model.catRecoveryAlert)
+        XCTAssertEqual(
+            model.radioState.connection,
+            .connected(device: "Kenwood TH-D75", transport: "Bluetooth")
+        )
+    }
+
+    func testGatewayRoutingThatTheUserStopsAsksForNoRadio() async {
+        let controller = CATRecoveryTestController(
+            blockRouting: true,
+            connectionError: .bluetoothMmdvmMode,
+            usbFallbackAvailable: true,
+            automaticBluetoothCATRoutingAvailable: true,
+            serialNumberToConfirm: "SYN00001"
+        )
+        let model = makeModel(controller: controller)
+        model.selectRadioEndpoint(id: RadioEndpoint.catRecoveryBluetooth.id)
+        await model.connectRadio()
+
+        let routingTask = Task { @MainActor in
+            await model.routeDVGatewayToUSBCAndReconnectBluetooth()
+        }
+        for _ in 0..<1_000 where !controller.bluetoothRoutingStarted {
+            await Task.yield()
+        }
+        await model.cancelRadioConnection()
+        await routingTask.value
+
+        XCTAssertEqual(controller.confirmedSerialNumbers, [nil])
+        XCTAssertNil(model.catRecoveryAlert)
+        XCTAssertEqual(model.radioState.connection, .disconnected)
     }
 
     func testBluetoothMMDVMWithoutUSBExplainsCableMustBeOnThisMac() async {
@@ -156,7 +238,7 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
         XCTAssertEqual(
             model.catRecoveryAlert,
             .recoveryFailed(
-                message: "Automatic DV Gateway routing needs exactly one verified TH-D75 USB-C endpoint connected to this Mac."
+                message: "The connections have changed, so Azimuth cannot do this any more. No setting was changed. Connect again."
             )
         )
     }
@@ -205,9 +287,8 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
         }
         XCTAssertTrue(controller.bluetoothRoutingStarted)
         XCTAssertEqual(model.radioConnectionActivity, .gatewayRoutingRecovery)
-        XCTAssertTrue(model.isCATRecoveryInFlight)
 
-        await model.cancelCATRecovery()
+        await model.cancelRadioConnection()
         await routingTask.value
 
         XCTAssertEqual(controller.disconnectCallCount, 1)
@@ -358,16 +439,16 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
             await Task.yield()
         }
         XCTAssertTrue(controller.recoveryStarted)
-        XCTAssertTrue(model.isCATRecoveryInFlight)
+        XCTAssertEqual(model.radioConnectionActivity, .menu650Recovery)
         XCTAssertTrue(model.isRadioOperationInFlight)
 
-        await model.cancelCATRecovery()
+        await model.cancelRadioConnection()
         await recoveryTask.value
 
         XCTAssertEqual(controller.disconnectCallCount, 1)
         XCTAssertTrue(controller.recoveryCancellationObserved)
         XCTAssertEqual(model.radioState.connection, .disconnected)
-        XCTAssertFalse(model.isCATRecoveryInFlight)
+        XCTAssertNil(model.radioConnectionActivity)
         XCTAssertFalse(model.isRadioOperationInFlight)
         XCTAssertNil(model.catRecoveryAlert)
         XCTAssertNil(model.operationError)
@@ -389,7 +470,7 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
         for _ in 0..<1_000 where !controller.recoveryStarted {
             await Task.yield()
         }
-        await model.cancelCATRecovery()
+        await model.cancelRadioConnection()
         await recoveryTask.value
 
         XCTAssertEqual(
@@ -397,6 +478,28 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
             .recoveryFailed(message: completedMessage)
         )
         XCTAssertEqual(model.radioState.connection, .disconnected)
+    }
+
+    /// The radio has changed already when the user quits.
+    func testQuitStopsARecoveryAndTellsWhatItHasDone() async throws {
+        let completedMessage =
+            "Menu 650 was changed to Off and the radio is rebooting. The USB-C CAT reconnect was stopped."
+        let controller = CATRecoveryTestController(
+            blockRecovery: true,
+            lateCancellationFailure: completedMessage
+        )
+        let model = makeModel(controller: controller)
+        await model.connectRadio()
+        let recovery = Task { await model.restoreCATFromUSBMMDVM() }
+        try await waitFor { controller.recoveryStarted }
+        XCTAssertTrue(model.needsTimeBeforeQuit)
+
+        let problem = try await Task { await model.prepareToQuit() }.value(within: .seconds(5))
+        XCTAssertEqual(problem, completedMessage, "Azimuth stays open")
+        XCTAssertEqual(model.catRecoveryAlert, .recoveryFailed(message: completedMessage))
+        XCTAssertNil(model.operationError, "One alert is enough")
+        try await recovery.value(within: .seconds(5))
+        XCTAssertFalse(model.needsTimeBeforeQuit, "The next Quit ends the app")
     }
 
     func testBluetoothHandoffHasDistinctNonDestructiveProgressAndStop() async {
@@ -416,8 +519,6 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
 
         XCTAssertTrue(controller.bluetoothFallbackStarted)
         XCTAssertEqual(model.radioConnectionActivity, .bluetoothHandoff)
-        XCTAssertTrue(model.isBluetoothHandoffInFlight)
-        XCTAssertFalse(model.isCATRecoveryInFlight)
 
         await model.cancelRadioConnection()
         await handoffTask.value
@@ -508,7 +609,7 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
         XCTAssertEqual(
             model.catRecoveryAlert,
             .recoveryFailed(
-                message: "Automatic CAT recovery is unavailable for this radio connection."
+                message: "The connections have changed, so Azimuth cannot do this any more. No setting was changed. Connect again."
             )
         )
         XCTAssertNil(model.operationError)
@@ -646,6 +747,7 @@ private final class CATRecoveryTestController: RadioControlling {
     private(set) var bluetoothFallbackCancellationObserved = false
     private(set) var bluetoothRoutingStarted = false
     private(set) var bluetoothRoutingCancellationObserved = false
+    private(set) var confirmedSerialNumbers: [String?] = []
     private let recoveryFailure: String?
     private let denyBluetoothAuthorization: Bool
     private let cancelRecovery: Bool
@@ -656,6 +758,8 @@ private final class CATRecoveryTestController: RadioControlling {
     private let routingFailure: String?
     private let lateCancellationFailure: String?
     private let connectionError: RadioControllerError
+    /// The routing asks for the radio with this serial number.
+    private let serialNumberToConfirm: String?
     private(set) var usbCATFallbackAvailable: Bool
     private(set) var automaticBluetoothCATRoutingAvailable: Bool
 
@@ -673,7 +777,8 @@ private final class CATRecoveryTestController: RadioControlling {
         automaticRecoveryAvailable: Bool = true,
         bluetoothFallbackAvailable: Bool = false,
         usbFallbackAvailable: Bool = false,
-        automaticBluetoothCATRoutingAvailable: Bool = false
+        automaticBluetoothCATRoutingAvailable: Bool = false,
+        serialNumberToConfirm: String? = nil
     ) {
         self.recoveryFailure = recoveryFailure
         self.denyBluetoothAuthorization = denyBluetoothAuthorization
@@ -685,6 +790,7 @@ private final class CATRecoveryTestController: RadioControlling {
         self.routingFailure = routingFailure
         self.lateCancellationFailure = lateCancellationFailure
         self.connectionError = connectionError
+        self.serialNumberToConfirm = serialNumberToConfirm
         automaticCATRecoveryAvailable = automaticRecoveryAvailable
         bluetoothCATFallbackAvailable = bluetoothFallbackAvailable
         usbCATFallbackAvailable = usbFallbackAvailable
@@ -794,16 +900,24 @@ private final class CATRecoveryTestController: RadioControlling {
         )
     }
 
-    func routeDVGatewayToUSBCAndReconnectBluetooth() async throws {
+    func routeDVGatewayToUSBCAndReconnectBluetooth(
+        confirmedRadioSerialNumber: String?
+    ) async throws {
         bluetoothRoutingCallCount += 1
         bluetoothRoutingStarted = true
+        confirmedSerialNumbers.append(confirmedRadioSerialNumber)
         if blockRouting {
             do {
                 try await Task.sleep(for: .seconds(60))
             } catch is CancellationError {
                 bluetoothRoutingCancellationObserved = true
-                throw CancellationError()
+                if serialNumberToConfirm == nil { throw CancellationError() }
             }
+        }
+        if let serialNumberToConfirm, serialNumberToConfirm != confirmedRadioSerialNumber {
+            throw RadioControllerError.gatewayRoutingNeedsConfirmation(
+                radioSerialNumber: serialNumberToConfirm
+            )
         }
         if let routingFailure {
             throw RadioControllerError.operationFailed(routingFailure)

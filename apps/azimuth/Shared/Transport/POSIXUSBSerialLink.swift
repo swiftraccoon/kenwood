@@ -415,14 +415,9 @@ public final class POSIXAzimuthUSBSerialLink: AzimuthUSBSerialLink, @unchecked S
         }
     }
 
-    public static func availableDevicePaths(
-        directory: String = deviceDirectory
-    ) -> [String] {
-        availableDeviceDescriptors(directory: directory).map(\.path)
-    }
-
     static func availableDeviceDescriptors(
-        directory: String = deviceDirectory
+        directory: String = deviceDirectory,
+        registeredDevice: (String) -> RegisteredUSBDevice? = registeredUSBDevice(for:)
     ) -> [AvailableDeviceDescriptor] {
         let names = (try? FileManager.default.contentsOfDirectory(
             atPath: directory
@@ -432,7 +427,7 @@ public final class POSIXAzimuthUSBSerialLink: AzimuthUSBSerialLink, @unchecked S
             .sorted()
             .map { (directory as NSString).appendingPathComponent($0) }
             .compactMap { path in
-                guard let registered = registeredUSBDevice(for: path),
+                guard let registered = registeredDevice(path),
                       registered.usbDeviceRegistryEntryID != 0,
                       isTHD75(registered.identity) else {
                     return nil
@@ -442,21 +437,6 @@ public final class POSIXAzimuthUSBSerialLink: AzimuthUSBSerialLink, @unchecked S
                     serialNumber: registered.identity.serialNumber,
                     usbDeviceRegistryEntryID: registered.usbDeviceRegistryEntryID
                 )
-            }
-    }
-
-    static func availableDevicePaths(
-        directory: String,
-        identityProvider: (String) -> USBIdentity?
-    ) -> [String] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
-        return names
-            .filter { $0.hasPrefix(calloutPrefix) }
-            .sorted()
-            .map { (directory as NSString).appendingPathComponent($0) }
-            .filter { path in
-                guard let identity = identityProvider(path) else { return false }
-                return isTHD75(identity)
             }
     }
 
@@ -545,10 +525,6 @@ public final class POSIXAzimuthUSBSerialLink: AzimuthUSBSerialLink, @unchecked S
     /// Resolve the tty's IORegistry ancestry before treating it as a radio.
     /// A `/dev/cu.usbmodem*` basename alone also describes development boards,
     /// phones, and unrelated CDC devices and is not safe identification.
-    private static func registeredUSBIdentity(for path: String) -> USBIdentity? {
-        registeredUSBDevice(for: path)?.identity
-    }
-
     private static func registeredUSBDevice(for path: String) -> RegisteredUSBDevice? {
         guard let matching = IOServiceMatching("IOSerialBSDClient") else {
             return nil
@@ -682,7 +658,7 @@ public final class POSIXAzimuthUSBSerialLink: AzimuthUSBSerialLink, @unchecked S
 
     private static var productionOpenSystemAccess: OpenSystemAccess {
         OpenSystemAccess(
-            availableDevicePaths: { availableDevicePaths() },
+            availableDevicePaths: { availableDeviceDescriptors().map(\.path) },
             registeredUSBDevice: { registeredUSBDevice(for: $0) },
             openFileDescriptor: { path in
                 let opened = Darwin.open(
@@ -859,20 +835,6 @@ public extension AzimuthUSBSerialTransport {
                 expectedSerialNumber: expectedSerialNumber
             )
         )
-    }
-
-    nonisolated static func availableDevices() -> [AzimuthRadioDevice] {
-        POSIXAzimuthUSBSerialLink.availableDeviceDescriptors().map { descriptor in
-            AzimuthRadioDevice(
-                id: AzimuthUSBEndpoint.stableID(
-                    devicePath: descriptor.path,
-                    usbSerialNumber: descriptor.serialNumber
-                ),
-                name: "Kenwood TH-D75",
-                connectionKind: .usb,
-                connection: "USB-C"
-            )
-        }
     }
 }
 

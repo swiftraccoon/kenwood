@@ -36,13 +36,7 @@ struct IFDSPConfiguration: Equatable, Sendable {
 
 /// Physical audio route currently supplying samples.
 struct IFDSPInputRoute: Equatable, Sendable {
-    enum Kind: Equatable, Sendable {
-        case usbAudio
-        case systemDefault
-    }
-
     let name: String
-    let kind: Kind
     let sourceSampleRate: Double
     let sourceChannelCount: Int
 }
@@ -54,12 +48,6 @@ struct IFDSPSpectrum: Equatable, Sendable {
     let levelsDBFS: [Float]
     let peakOffsetHz: Double
     let peakLevelDBFS: Double
-
-    var frequencyOffsetsHz: [Double] {
-        levelsDBFS.indices.map { index in
-            firstBinOffsetHz + Double(index) * binWidthHz
-        }
-    }
 }
 
 /// Latest measurements produced by the live PCM worker.
@@ -100,8 +88,6 @@ struct IFDSPPCMBlockBatcher: Sendable {
         pendingSamples.reserveCapacity(targetSampleCount * 2)
         self.pendingSamples = pendingSamples
     }
-
-    var bufferedSampleCount: Int { pendingSamples.count }
 
     mutating func append(_ samples: [Float]) {
         pendingSamples.append(contentsOf: samples)

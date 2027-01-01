@@ -42,7 +42,7 @@ final class AzimuthCATRecoveryHardwareTests: XCTestCase {
         }
 
         let records = try settingCatalog()
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: AzimuthPlatformUSBTransportFactory(),
             bluetoothFactory: AzimuthGeneratedBluetoothLinkFactory()
         )
@@ -109,7 +109,7 @@ final class AzimuthCATRecoveryHardwareTests: XCTestCase {
         }
 
         let records = try settingCatalog()
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: AzimuthPlatformUSBTransportFactory(),
             bluetoothFactory: AzimuthGeneratedBluetoothLinkFactory()
         )
@@ -196,7 +196,7 @@ final class AzimuthCATRecoveryHardwareTests: XCTestCase {
         }
 
         let records = try settingCatalog()
-        let router = try AzimuthSelectableRadioTransport(
+        let router = AzimuthSelectableRadioTransport(
             usbFactory: AzimuthPlatformUSBTransportFactory(),
             bluetoothFactory: AzimuthGeneratedBluetoothLinkFactory()
         )

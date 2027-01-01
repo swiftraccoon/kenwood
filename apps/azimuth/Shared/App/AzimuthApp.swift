@@ -3,6 +3,9 @@
 
 import SwiftUI
 import OSLog
+#if os(iOS)
+import UIKit
+#endif
 
 private let azimuthAppLog = Logger(
     subsystem: "org.swiftraccoon.azimuth",
@@ -13,6 +16,10 @@ private let azimuthAppLog = Logger(
 @MainActor
 struct AzimuthApp: App {
     @State private var model: AzimuthSceneModel
+
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor private var quitDelegate: QuitDelegate
+    #endif
 
     init() {
         let version = Bundle.main.object(
@@ -36,7 +43,7 @@ struct AzimuthApp: App {
             let transport: any AzimuthRadioTransport
             let endpointSelector: any RadioEndpointSelecting
             #if os(macOS)
-            let selectableTransport = try AzimuthSelectableRadioTransport(
+            let selectableTransport = AzimuthSelectableRadioTransport(
                 usbFactory: AzimuthPlatformUSBTransportFactory(),
                 bluetoothFactory: AzimuthGeneratedBluetoothLinkFactory()
             )
@@ -64,18 +71,27 @@ struct AzimuthApp: App {
                 authorizeBluetoothRecovery: authorizeBluetoothRecovery
             )
             let catalogProvider = try AzimuthCoreCatalogProvider(records: records)
-            _model = State(
-                initialValue: AzimuthSceneModel(
-                    radioController: radioController,
-                    catalogProvider: catalogProvider,
-                    assistantPlanner: OnDeviceAssistantPlanner(),
-                    aprsController: radioController,
-                    ifDSPStream: IFDSPAudioStreamService(),
-                    ifDSPModeController: radioController,
-                    radioEndpointSelector: endpointSelector,
-                    initialCatalog: catalogProvider.initialCatalog
-                )
+            let model = AzimuthSceneModel(
+                radioController: radioController,
+                catalogProvider: catalogProvider,
+                assistantPlanner: OnDeviceAssistantPlanner(),
+                aprsController: radioController,
+                ifDSPStream: IFDSPAudioStreamService(),
+                ifDSPModeController: radioController,
+                radioEndpointSelector: endpointSelector,
+                initialCatalog: catalogProvider.initialCatalog
             )
+            _model = State(initialValue: model)
+            #if os(macOS)
+            quitDelegate.needsTime = { model.needsTimeBeforeQuit }
+            quitDelegate.finish = { await model.prepareToQuit() }
+            #else
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.willTerminateNotification, object: nil, queue: nil
+            ) { _ in
+                MainActor.assumeIsolated { model.finishNow(within: 4) }
+            }
+            #endif
             azimuthAppLog.notice(
                 "[Azimuth App] composition ready settings=\(records.count, privacy: .public)"
             )

@@ -150,28 +150,26 @@ struct IFDSPMacAudioDevice: Sendable {
     var captureRejectionReasons: [String] {
         var reasons: [String] = []
         if transportType != kAudioDeviceTransportTypeUSB {
-            reasons.append("CoreAudio did not report USB transport")
+            reasons.append("it is not connected over USB")
         }
         if inputChannelCount <= 0 {
-            reasons.append("the device has no input channels")
+            reasons.append("it has no input channels")
         } else {
             if inputChannelCount != Int(streamFormat.channelsPerFrame) {
-                reasons.append(
-                    "the input channel count does not match its PCM stream format"
-                )
+                reasons.append("its number of channels does not fit its format")
             }
             if bufferFrameSize == 0 {
-                reasons.append("CoreAudio reported a zero frame-buffer size")
+                reasons.append("it reports a buffer without space")
             }
             if !sampleRate.isFinite || sampleRate <= 0 {
-                reasons.append("CoreAudio reported an invalid sample rate")
+                reasons.append("it reports a sample rate that is not valid")
             }
             if !IFDSPMacPCMDecoder.supports(streamFormat) {
-                reasons.append("the PCM stream format is unsupported")
+                reasons.append("Azimuth does not support its format")
             }
         }
         if !isAlive {
-            reasons.append("CoreAudio reported the device is not alive")
+            reasons.append("macOS reports that it is gone")
         }
         return reasons
     }
@@ -242,10 +240,9 @@ enum IFDSPMacAudioDeviceSelector {
                 return nil
             }
             if device.uid.hasPrefix("AppleUSBAudioEngine:") {
-                return "\(device.name): its Apple USB Audio UID did not resolve to "
-                    + "the current CAT-qualified TH-D75 USB device"
+                return "\(device.name), which it cannot match to a connected TH-D75"
             }
-            return "\(device.name): CoreAudio did not expose an Apple USB Audio UID"
+            return "\(device.name), for which macOS names no USB device"
         }
         guard !inputs.isEmpty else {
             throw IFDSPMacAudioError.noVerifiedTHD75Input(
@@ -311,49 +308,36 @@ enum IFDSPMacAudioError: LocalizedError, Equatable {
         }
     }
 
+    /// What the user can do if the audio input of the radio does not appear.
+    private static let reconnectCable =
+        "Azimuth used no other input. Disconnect the USB-C cable and connect it again, then connect to the radio and start IF-DSP."
+
     var errorDescription: String? {
         switch self {
         case .noVerifiedTHD75Input(_, let rejections):
-            let detail = rejections.isEmpty
+            let found = rejections.isEmpty
                 ? ""
-                : " CoreAudio candidates were rejected: \(rejections.joined(separator: "; "))."
-            return "No input-capable CoreAudio device could be proved as the connected "
-                + "TH-D75 by exact USB identity. Azimuth did not use the Mac's default input."
-                + detail
-        case .missingMacOSUSBDeviceRegistryEntryID:
-            return "The CAT-qualified USB-C connection did not retain its current macOS "
-                + "USB device identity. USB IF capture did not start."
-        case .invalidExpectedUSBDeviceRegistryEntryID:
-            return "The CAT-qualified USB-C connection reported an invalid macOS USB "
-                + "device identity. USB IF capture did not start."
-        case .expectedRadioAudioUnavailable(let serialNumber, _, let count):
-            return "Azimuth found \(count) verified TH-D75 USB audio input(s), but none "
-                + "belonged to the same physical USB device as CAT radio \(serialNumber). "
-                + "Capture did not start; no other input was used."
+                : " It found \(rejections.joined(separator: ", and "))."
+            return "Azimuth did not find the USB audio input of the radio.\(found) \(Self.reconnectCable)"
+        case .missingMacOSUSBDeviceRegistryEntryID, .invalidExpectedUSBDeviceRegistryEntryID:
+            return "Azimuth cannot tell which audio input belongs to the connected radio, because macOS names no USB device for the connection. \(Self.reconnectCable)"
+        case .expectedRadioAudioUnavailable(let serialNumber, _, _):
+            return "Azimuth found the USB audio input of another TH-D75, but not that of the connected radio with serial number \(serialNumber). \(Self.reconnectCable)"
         case .ambiguousExpectedRadioAudio(let serialNumber, let count):
-            return "Azimuth found \(count) CoreAudio inputs tied to the same physical "
-                + "USB device as CAT radio \(serialNumber). Capture did not start because "
-                + "the input was ambiguous."
+            return "The connected radio with serial number \(serialNumber) has \(count) USB audio inputs, and Azimuth cannot tell which one to use. \(Self.reconnectCable)"
         case .expectedRadioAudioNotReady(let name, let reasons):
-            return "The exact \(name) input belongs to the CAT-qualified TH-D75 but is not "
-                + "capture-ready: \(reasons.joined(separator: "; "))."
+            return "The USB audio input \(name) of the radio is not ready: \(reasons.joined(separator: "; ")). \(Self.reconnectCable)"
         case .audioDeviceInventoryIncomplete(let failures):
-            return "CoreAudio could not inspect every current audio device, so Azimuth "
-                + "could not safely prove the TH-D75 input: "
-                + failures.joined(separator: "; ")
+            return "Azimuth could not look at every audio input, so the one of the radio can be missing: \(failures.joined(separator: "; ")). \(Self.reconnectCable)"
         case .deviceIdentityChanged:
-            return "The verified TH-D75 CoreAudio device changed before capture could start. "
-                + "Azimuth did not fall back to another input."
+            return "The USB audio input of the radio changed before IF-DSP started. Start IF-DSP again."
         case .unsupportedInputFormat:
-            return "The verified TH-D75 USB audio input exposed a PCM format Azimuth cannot "
-                + "decode safely. Capture did not start."
+            return "Azimuth does not support the format of the USB audio input of the radio."
         case .coreAudio(let operation, let status):
-            return "CoreAudio failed while \(operation) (OSStatus \(status))."
+            return "macOS reported an error while Azimuth was \(operation) (OSStatus \(status))."
         case .usbDeviceInventoryUnavailable(let operation, let status):
-            let statusDescription = status.map { " (kernel status \($0))" } ?? ""
-            return "macOS could not inspect the current physical USB devices while "
-                + "\(operation)\(statusDescription). Azimuth could not prove which audio "
-                + "input belongs to the CAT-qualified TH-D75."
+            let code = status.map { " (kernel status \($0))" } ?? ""
+            return "macOS reported an error while Azimuth was \(operation)\(code), so Azimuth cannot tell which audio input belongs to the connected radio."
         }
     }
 }
@@ -428,9 +412,7 @@ private enum IFDSPMacAudioHardware {
                     devices.append(device)
                 }
             } catch {
-                failures.append(
-                    "CoreAudio device ID \(id): \(error.localizedDescription)"
-                )
+                failures.append("audio device \(id): \(error.localizedDescription)")
             }
         }
         return IFDSPMacAudioDeviceInventory(
@@ -601,7 +583,7 @@ private enum IFDSPMacAudioHardware {
         (try? stringProperty(
             objectID: id,
             selector: kAudioObjectPropertyName
-        )) ?? "CoreAudio device ID \(id)"
+        )) ?? "audio device \(id)"
     }
 
     private static func isAlive(deviceID: AudioDeviceID) throws -> Bool {
@@ -632,11 +614,11 @@ private enum IFDSPMacAudioHardware {
                 nil,
                 &byteCount
             ),
-            operation: "enumerating audio devices"
+            operation: "listing the audio devices"
         )
         guard byteCount.isMultiple(of: UInt32(MemoryLayout<AudioDeviceID>.stride)) else {
             throw IFDSPMacAudioError.coreAudio(
-                operation: "validating the audio-device list",
+                operation: "listing the audio devices",
                 status: kAudioHardwareUnspecifiedError
             )
         }
@@ -648,7 +630,7 @@ private enum IFDSPMacAudioHardware {
         try devices.withUnsafeMutableBytes { bytes in
             guard let baseAddress = bytes.baseAddress else {
                 throw IFDSPMacAudioError.coreAudio(
-                    operation: "allocating the audio-device list",
+                    operation: "listing the audio devices",
                     status: kAudioHardwareUnspecifiedError
                 )
             }
@@ -661,7 +643,7 @@ private enum IFDSPMacAudioHardware {
                     &byteCount,
                     baseAddress
                 ),
-                operation: "reading the audio-device list"
+                operation: "listing the audio devices"
             )
         }
         return devices.filter { $0 != kAudioObjectUnknown }
@@ -682,7 +664,7 @@ private enum IFDSPMacAudioHardware {
                 nil,
                 &byteCount
             ),
-            operation: "reading input stream configuration size"
+            operation: "reading the channels of an audio device"
         )
         let storage = UnsafeMutableRawPointer.allocate(
             byteCount: Int(byteCount),
@@ -698,7 +680,7 @@ private enum IFDSPMacAudioHardware {
                 &byteCount,
                 storage
             ),
-            operation: "reading input stream configuration"
+            operation: "reading the channels of an audio device"
         )
         let list = storage.bindMemory(to: AudioBufferList.self, capacity: 1)
         return UnsafeMutableAudioBufferListPointer(list).reduce(into: 0) {
@@ -728,11 +710,11 @@ private enum IFDSPMacAudioHardware {
                     pointer
                 )
             },
-            operation: "reading CoreAudio string property \(selector)"
+            operation: "reading the property \(selector) of an audio device"
         )
         guard let value else {
             throw IFDSPMacAudioError.coreAudio(
-                operation: "reading CoreAudio string property \(selector)",
+                operation: "reading the property \(selector) of an audio device",
                 status: kAudioHardwareUnspecifiedError
             )
         }
@@ -763,7 +745,7 @@ private enum IFDSPMacAudioHardware {
                     pointer
                 )
             },
-            operation: "reading CoreAudio property \(selector)"
+            operation: "reading the property \(selector) of an audio device"
         )
         return value
     }
@@ -785,7 +767,7 @@ private enum IFDSPMacAudioHardware {
         // uses this same class and ancestor resolver for its retained proof.
         guard let matching = IOServiceMatching("IOUSBHostDevice") else {
             throw IFDSPMacAudioError.usbDeviceInventoryUnavailable(
-                operation: "creating the USB-device query",
+                operation: "listing the USB devices",
                 status: nil
             )
         }
@@ -797,7 +779,7 @@ private enum IFDSPMacAudioHardware {
         )
         guard status == KERN_SUCCESS else {
             throw IFDSPMacAudioError.usbDeviceInventoryUnavailable(
-                operation: "enumerating USB devices",
+                operation: "listing the USB devices",
                 status: status
             )
         }
@@ -874,9 +856,9 @@ private enum IFDSPMacRawCaptureFailure: UInt8 {
     var message: String {
         switch self {
         case .invalidBufferLayout:
-            return "The verified TH-D75 audio device delivered an invalid PCM buffer layout. Capture stopped."
+            return "The USB audio input of the radio sent data that Azimuth cannot read. Start IF-DSP again."
         case .callbackExceededDeviceBufferSize:
-            return "The verified TH-D75 audio device exceeded its validated HAL buffer size. Capture stopped."
+            return "The USB audio input of the radio sent more data at once than it had announced. Start IF-DSP again."
         }
     }
 }
@@ -1187,11 +1169,11 @@ private final class IFDSPSystemMacAudioCaptureSession:
         }
         try IFDSPMacAudioHardware.requireNoError(
             status,
-            operation: "binding the verified TH-D75 input device"
+            operation: "opening the USB audio input of the radio"
         )
         guard let createdIOProcID else {
             throw IFDSPMacAudioError.coreAudio(
-                operation: "binding the verified TH-D75 input device",
+                operation: "opening the USB audio input of the radio",
                 status: kAudioHardwareUnspecifiedError
             )
         }
@@ -1205,7 +1187,7 @@ private final class IFDSPSystemMacAudioCaptureSession:
             startWorker()
             try IFDSPMacAudioHardware.requireNoError(
                 AudioDeviceStart(device.audioDeviceID, createdIOProcID),
-                operation: "starting the verified TH-D75 input device"
+                operation: "starting the USB audio input of the radio"
             )
             started = true
         } catch {
@@ -1374,7 +1356,7 @@ private final class IFDSPSystemMacAudioCaptureSession:
                 listenerQueue,
                 alive
             ),
-            operation: "observing the verified TH-D75 input"
+            operation: "watching the USB audio input of the radio"
         )
         aliveListener = alive
         do {
@@ -1385,7 +1367,7 @@ private final class IFDSPSystemMacAudioCaptureSession:
                     listenerQueue,
                     devices
                 ),
-                operation: "observing CoreAudio device changes"
+                operation: "watching the list of audio devices"
             )
             deviceListListener = devices
             try IFDSPMacAudioHardware.requireNoError(
@@ -1395,7 +1377,7 @@ private final class IFDSPSystemMacAudioCaptureSession:
                     listenerQueue,
                     streamFormat
                 ),
-                operation: "observing the verified TH-D75 input format"
+                operation: "watching the USB audio input of the radio"
             )
             streamFormatListener = streamFormat
             try IFDSPMacAudioHardware.requireNoError(
@@ -1405,7 +1387,7 @@ private final class IFDSPSystemMacAudioCaptureSession:
                     listenerQueue,
                     bufferFrameSize
                 ),
-                operation: "observing the verified TH-D75 input buffer size"
+                operation: "watching the USB audio input of the radio"
             )
             bufferFrameSizeListener = bufferFrameSize
         } catch {
@@ -1483,10 +1465,7 @@ private final class IFDSPSystemMacAudioCaptureSession:
             return
         }
         control.stopRequested.store(true, ordering: .releasing)
-        deviceLost(
-            "The verified TH-D75 USB audio input disconnected or changed identity. "
-                + "Azimuth stopped capture and did not select another input."
-        )
+        deviceLost("The USB audio input of the radio is gone or has changed.")
     }
 }
 
@@ -1645,10 +1624,6 @@ enum IFDSPMacPCMDecoder {
         }
         return nil
     }
-}
-
-private extension String {
-    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 #endif

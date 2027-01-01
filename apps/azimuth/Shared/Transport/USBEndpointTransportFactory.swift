@@ -65,35 +65,6 @@ public protocol AzimuthUSBTransportFactory: Sendable {
     ) throws -> any AzimuthRadioTransport
 }
 
-/// Closure-backed USB factory for deterministic endpoint-routing tests.
-public struct AzimuthUSBCoreBridge: AzimuthUSBTransportFactory, Sendable {
-    public typealias EndpointDiscovery = @Sendable () -> [AzimuthUSBEndpoint]
-    public typealias TransportBuilder = @Sendable (
-        AzimuthUSBEndpoint
-    ) throws -> any AzimuthRadioTransport
-
-    private let discover: EndpointDiscovery
-    private let buildTransport: TransportBuilder
-
-    public init(
-        discover: @escaping EndpointDiscovery,
-        buildTransport: @escaping TransportBuilder
-    ) {
-        self.discover = discover
-        self.buildTransport = buildTransport
-    }
-
-    public func availableEndpoints() -> [AzimuthUSBEndpoint] {
-        discover()
-    }
-
-    public func makeTransport(
-        endpoint: AzimuthUSBEndpoint
-    ) throws -> any AzimuthRadioTransport {
-        try buildTransport(endpoint)
-    }
-}
-
 #if os(macOS)
 
 /// Production macOS USB discovery and exact-path transport construction.

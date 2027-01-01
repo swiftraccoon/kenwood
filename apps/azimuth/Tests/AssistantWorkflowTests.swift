@@ -100,7 +100,21 @@ final class AssistantWorkflowTests: XCTestCase {
         guard case .failed(_, _, let message) = fixture.model.assistantWorkflow else {
             return XCTFail("Expected stale-plan failure")
         }
-        XCTAssertTrue(message.contains("changed on the radio"))
+        XCTAssertTrue(message.contains("has another value than in this proposal"), message)
+    }
+
+    func testASettingWithoutItsNewValueTellsTheReason() async throws {
+        let fixture = try makeFixture()
+        fixture.controller.applyOutcome = .failed(reason: "The radio has another value.")
+        let beep = try XCTUnwrap(fixture.model.catalog.definitions.first { $0.title == "Key Beep" })
+
+        await fixture.model.applyManualSetting(id: beep.id, targetValue: .boolean(false))
+
+        guard case .failed(_, let message) = fixture.model.manualSettingApplyState else {
+            return XCTFail("Expected a failure, got \(fixture.model.manualSettingApplyState)")
+        }
+        XCTAssertEqual(message, "The radio has another value.")
+        XCTAssertEqual(fixture.controller.applyCallCount, 1)
     }
 
     func testBackgroundDisconnectsAndActiveRestoresPreviouslyLiveRadio() async throws {
@@ -243,6 +257,8 @@ private final class AssistantMockRadioController: RadioControlling {
     private(set) var disconnectCallCount = 0
     private(set) var applyCallCount = 0
     private(set) var batches: [[ValidatedRadioSettingChange]] = []
+    /// What each change of a batch leads to.
+    var applyOutcome = RadioSettingApplyResult.Outcome.applied
     private let definition: RadioSettingDefinition
 
     init(definition: RadioSettingDefinition, connected: Bool) {
@@ -301,12 +317,14 @@ private final class AssistantMockRadioController: RadioControlling {
         batches.append(changes)
         progress(.init(completedCount: 0, totalCount: changes.count, currentSettingID: changes.first?.settingID))
         let results = changes.map { change in
-            currentState.settingValues[change.settingID] = change.targetValue
+            if applyOutcome == .applied {
+                currentState.settingValues[change.settingID] = change.targetValue
+            }
             return RadioSettingApplyResult(
                 settingID: change.settingID,
                 previousValue: change.previousValue,
                 targetValue: change.targetValue,
-                outcome: .applied
+                outcome: applyOutcome
             )
         }
         progress(.init(completedCount: changes.count, totalCount: changes.count, currentSettingID: nil))

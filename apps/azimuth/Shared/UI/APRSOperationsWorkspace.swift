@@ -19,7 +19,7 @@ struct APRSWorkspace: View {
             settingDefinitions: model.catalog.filtered(query: "", group: .aprs),
             settingValues: model.radioState.settingValues,
             controlConnectionName: controlConnectionName,
-            isExternalOperationInFlight: model.isAPRSOperationInFlight,
+            isExternalOperationInFlight: model.isBusyWithRadio,
             startSession: { configuration in
                 await model.startAPRS(configuration)
             },
@@ -42,7 +42,7 @@ struct APRSWorkspace: View {
             }
         )
         .alert(
-            model.aprsDVGatewayRecoveryAlert?.title ?? "Inspect DV Gateway?",
+            model.aprsDVGatewayRecoveryAlert?.title ?? "DV Gateway Mode",
             isPresented: Binding(
                 get: { model.aprsDVGatewayRecoveryAlert != nil },
                 set: {
@@ -53,7 +53,7 @@ struct APRSWorkspace: View {
             )
         ) {
             if model.aprsDVGatewayRecoveryAlert?.automaticRecoveryAvailable == true {
-                Button("Inspect DV Gateway and Retry APRS") {
+                Button("Turn DV Gateway Off and Start APRS") {
                     Task { await model.inspectDVGatewayAndRetryAPRS() }
                 }
             }
@@ -65,21 +65,7 @@ struct APRSWorkspace: View {
                 model.dismissAPRSDVGatewayRecoveryAlert()
             }
         } message: {
-            Text(
-                model.aprsDVGatewayRecoveryAlert?.message
-                    ?? "Azimuth needs your approval before inspecting Menu 983, Menu 506, and Menu 650 or changing Menu 650."
-            )
-        }
-        .alert(
-            "APRS operation",
-            isPresented: Binding(
-                get: { model.operationError != nil },
-                set: { if !$0 { model.dismissOperationError() } }
-            )
-        ) {
-            Button("OK") { model.dismissOperationError() }
-        } message: {
-            Text(model.operationError ?? "Unknown APRS error")
+            Text(model.aprsDVGatewayRecoveryAlert?.message ?? "APRS is not running.")
         }
     }
 
@@ -87,15 +73,14 @@ struct APRSWorkspace: View {
         if case .connected(_, let transport) = model.radioState.connection {
             return transport
         }
-        return model.selectedRadioEndpoint?.transport.title ?? "selected control link"
+        return model.selectedRadioEndpoint?.transport.title ?? "the selected connection"
     }
 }
 
-/// Operator surface for one host-owned APRS KISS session.
+/// The APRS page: the packets, the stations and the settings of APRS.
 ///
-/// The parent owns the radio lifecycle. This view never starts a session or
-/// transmits from `body`, `task`, or a state change: each side effect originates
-/// in a labelled button and transmission gets a second explicit confirmation.
+/// Only a button starts or stops APRS or sends a packet, and the user confirms
+/// each start and each packet.
 struct APRSOperationsWorkspace: View {
     let state: APRSOperationalState
     var radioTrack = RadioTrack()
@@ -166,13 +151,12 @@ struct APRSOperationsWorkspace: View {
         .sheet(isPresented: $showsStartConfirmation) {
             APRSConfirmationSheet(
                 title: configuration.isReceiveOnly
-                    ? "Start receive-only KISS?" : "Start APRS KISS?",
-                message: "Azimuth will give the \(controlConnectionName) control session to the KISS TNC. "
-                    + "The Radio screen, CAT controls, and persistent settings are paused "
-                    + "until you stop APRS and CAT is restored.",
+                    ? "Start APRS to receive only?" : "Start APRS?",
+                message: "The TNC of the radio then uses \(controlConnectionName) for its packets. "
+                    + "Until you stop APRS, you cannot use the screen, the keys and the settings of the radio here.",
                 symbol: "antenna.radiowaves.left.and.right",
                 confirmationTitle: configuration.isReceiveOnly
-                    ? "Start Receive-Only" : "Start KISS Session"
+                    ? "Start Receive-Only" : "Start APRS"
             ) {
                 Task { await performStart() }
             }
@@ -201,10 +185,10 @@ struct APRSOperationsWorkspace: View {
                 }
             }
         }
-        .alert("APRS operation failed", isPresented: operationErrorIsPresented) {
+        .alert("APRS", isPresented: operationErrorIsPresented) {
             Button("OK") { operationError = nil }
         } message: {
-            Text(operationError ?? "Unknown APRS error")
+            Text(operationError ?? "Something went wrong.")
         }
     }
 
@@ -236,12 +220,12 @@ struct APRSOperationsWorkspace: View {
                     AzimuthMetric(label: "Transmitted", value: String(status.transmittedPackets))
                     AzimuthMetric(label: "Stations", value: String(state.stations.count))
                     AzimuthMetric(
-                        label: "Decode failures",
+                        label: "Unreadable packets",
                         value: String(status.decodeFailures),
                         tint: status.decodeFailures == 0 ? .primary : AzimuthPalette.caution
                     )
                     AzimuthMetric(
-                        label: "Journal drops",
+                        label: "Entries lost",
                         value: String(status.droppedActivities),
                         tint: status.droppedActivities == 0 ? .primary : AzimuthPalette.caution
                     )
@@ -266,10 +250,10 @@ struct APRSOperationsWorkspace: View {
     private var sessionIdentity: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 9) {
-                AzimuthEyebrow("Host KISS TNC")
+                AzimuthEyebrow("TNC of the radio")
                 sessionStatusPill
             }
-            Text("APRS operations")
+            Text("APRS")
                 .font(.title2.bold())
             Text(sessionDetail)
                 .font(.callout)
@@ -291,25 +275,25 @@ struct APRSOperationsWorkspace: View {
             AzimuthStatusPill(title: "STOPPED", symbol: "stop.circle", color: .secondary)
         case .starting:
             AzimuthStatusPill(
-                title: "ENTERING KISS",
+                title: "STARTING",
                 symbol: "arrow.triangle.2.circlepath",
                 color: AzimuthPalette.caution
             )
         case .active:
             AzimuthStatusPill(
-                title: "KISS LIVE",
+                title: "RUNNING",
                 symbol: "dot.radiowaves.left.and.right",
                 color: AzimuthPalette.signal
             )
         case .restoring:
             AzimuthStatusPill(
-                title: "RESTORING CAT",
+                title: "STOPPING",
                 symbol: "arrow.triangle.2.circlepath",
                 color: AzimuthPalette.caution
             )
         case .failed:
             AzimuthStatusPill(
-                title: "SESSION FAILED",
+                title: "FAILED",
                 symbol: "exclamationmark.triangle.fill",
                 color: .red
             )
@@ -320,7 +304,7 @@ struct APRSOperationsWorkspace: View {
     private var sessionAction: some View {
         switch status.phase {
         case .unavailable:
-            Button("Start KISS") {}
+            Button("Start APRS") {}
                 .buttonStyle(.borderedProminent)
                 .disabled(true)
         case .inactive, .failed:
@@ -328,7 +312,7 @@ struct APRSOperationsWorkspace: View {
                 showsStartConfirmation = true
             } label: {
                 Label(
-                    configuration.isReceiveOnly ? "Start RX" : "Start KISS",
+                    configuration.isReceiveOnly ? "Start Receive-Only" : "Start APRS",
                     systemImage: "play.fill"
                 )
                 .frame(minWidth: 100)
@@ -349,7 +333,7 @@ struct APRSOperationsWorkspace: View {
             Button {
                 Task { await performStop() }
             } label: {
-                Label("Stop KISS", systemImage: "stop.fill")
+                Label("Stop APRS", systemImage: "stop.fill")
                     .frame(minWidth: 100)
             }
             .buttonStyle(.borderedProminent)
@@ -391,8 +375,8 @@ struct APRSOperationsWorkspace: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
-                        AzimuthEyebrow("Timestamped journal")
-                        Text("Live packet activity")
+                        AzimuthEyebrow("Received and sent")
+                        Text("Packets")
                             .font(.headline)
                     }
                     Spacer()
@@ -406,7 +390,7 @@ struct APRSOperationsWorkspace: View {
 
                 if state.historyTruncated {
                     Label(
-                        "Earlier activity has rolled out of the bounded journal.",
+                        "The list is full. Its oldest entries are no longer shown.",
                         systemImage: "clock.badge.exclamationmark"
                     )
                     .font(.caption)
@@ -463,7 +447,7 @@ struct APRSOperationsWorkspace: View {
                 Spacer()
 
                 if transmitIsUnavailable {
-                    Label("RX-only session", systemImage: "lock.fill")
+                    Label("To send, start APRS with your callsign.", systemImage: "lock.fill")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -475,41 +459,41 @@ struct APRSOperationsWorkspace: View {
     private var activityEmptyState: some View {
         if !searchText.isEmpty || activityFilter != .all {
             ContentUnavailableView(
-                "No matching activity",
+                "Nothing matches",
                 systemImage: "line.3.horizontal.decrease.circle",
-                description: Text("Change the activity filter or search text.")
+                description: Text("Change the filter or the search text.")
             )
         } else {
             switch status.phase {
             case .unavailable(let reason):
                 ContentUnavailableView(
-                    "APRS unavailable",
+                    "APRS cannot start",
                     systemImage: "cable.connector.slash",
                     description: Text(reason)
                 )
             case .active:
                 ContentUnavailableView(
-                    "Listening: no packets yet",
+                    "No packets yet",
                     systemImage: "dot.radiowaves.left.and.right",
-                    description: Text("The KISS receiver is active. This journal stays empty until real RF or session activity arrives.")
+                    description: Text("APRS is running. Packets appear here when the radio receives them.")
                 )
             case .starting:
                 ContentUnavailableView(
-                    "Entering KISS",
+                    "APRS is starting",
                     systemImage: "arrow.triangle.2.circlepath",
-                    description: Text("Waiting for the radio to hand the serial session to its TNC.")
+                    description: Text("Azimuth is waiting for the TNC of the radio.")
                 )
             case .restoring:
                 ContentUnavailableView(
-                    "Restoring CAT",
+                    "APRS is stopping",
                     systemImage: "arrow.triangle.2.circlepath",
-                    description: Text("Packet reception has stopped while regular radio control is restored.")
+                    description: Text("The radio sends no more packets. Azimuth is connecting to its screen, keys and settings again.")
                 )
             case .inactive, .failed:
                 ContentUnavailableView(
-                    "APRS session stopped",
+                    "APRS is not running",
                     systemImage: "stop.circle",
-                    description: Text("Configure the session, then explicitly start KISS to receive packets.")
+                    description: Text("Look at the configuration, then start APRS to receive packets.")
                 )
             }
         }
@@ -520,7 +504,7 @@ struct APRSOperationsWorkspace: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 3) {
-                        AzimuthEyebrow("Derived from received RF")
+                        AzimuthEyebrow("From received packets")
                         Text("Heard stations")
                             .font(.headline)
                     }
@@ -531,9 +515,9 @@ struct APRSOperationsWorkspace: View {
                 }
 
                 if let reference = radioTrack.history.last {
-                    Text("Distances and bearings from the TH-D75 fix at \(reference.received.formatted()).")
+                    Text("Distances and bearings are from the position of the radio at \(reference.received.formatted()).")
                         .font(.caption)
-                    Toggle("Show my last fix and track on the map", isOn: $showTrack)
+                    Toggle("Show the last position and the track of the radio on the map", isOn: $showTrack)
                 }
                 if !mappedStations.isEmpty || (showTrack && !radioTrack.history.isEmpty) {
                     APRSStationMap(stations: mappedStations, track: showTrack ? radioTrack.history : []) { station in
@@ -571,13 +555,13 @@ struct APRSOperationsWorkspace: View {
             ContentUnavailableView(
                 "No stations heard yet",
                 systemImage: "antenna.radiowaves.left.and.right",
-                description: Text("Stations appear only after a real received AX.25 packet identifies its source.")
+                description: Text("A station appears here when the radio receives a packet from it.")
             )
         } else {
             ContentUnavailableView(
-                "No retained stations",
+                "No stations",
                 systemImage: "person.2.slash",
-                description: Text("Start a KISS session to build the station list from received RF.")
+                description: Text("Start APRS to hear stations.")
             )
         }
     }
@@ -594,12 +578,12 @@ struct APRSOperationsWorkspace: View {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 3) {
-                        AzimuthEyebrow("Applied when KISS starts")
-                        Text("Host session configuration")
+                        AzimuthEyebrow("Used when APRS starts")
+                        Text("Configuration for Azimuth")
                             .font(.headline)
                     }
                     Spacer()
-                    Text(configuration.isReceiveOnly ? "RX ONLY" : "TX ARMED ON CONFIRMATION")
+                    Text(configuration.isReceiveOnly ? "RX ONLY" : "TX AFTER CONFIRMATION")
                         .font(.caption2.bold().monospaced())
                         .foregroundStyle(
                             configuration.isReceiveOnly ? Color.secondary : AzimuthPalette.caution
@@ -607,7 +591,7 @@ struct APRSOperationsWorkspace: View {
                 }
 
                 Text(
-                    "These values configure the host-owned KISS session. They do not silently rewrite the radio’s persistent APRS menus."
+                    "Azimuth uses these values while APRS runs here. The APRS menus of the radio keep theirs."
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -693,7 +677,7 @@ struct APRSOperationsWorkspace: View {
                         .foregroundStyle(AzimuthPalette.caution)
                 } else if configuration.isReceiveOnly {
                     Label(
-                        "Receive-only is deliberate: message and position transmit controls remain locked.",
+                        "Without a callsign, APRS only receives. Enter your callsign to send messages and positions.",
                         systemImage: "shield.checkered"
                     )
                     .font(.caption)
@@ -702,7 +686,7 @@ struct APRSOperationsWorkspace: View {
 
                 if configurationIsLocked {
                     Label(
-                        "Stop KISS and wait for CAT restoration before changing the next session’s configuration.",
+                        "Stop APRS to change these values.",
                         systemImage: "lock.fill"
                     )
                     .font(.caption)
@@ -717,8 +701,8 @@ struct APRSOperationsWorkspace: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 3) {
-                        AzimuthEyebrow("Complete radio configuration")
-                        Text("Every APRS setting")
+                        AzimuthEyebrow("Kept in the radio")
+                        Text("APRS settings of the radio")
                             .font(.headline)
                     }
                     Spacer()
@@ -729,7 +713,7 @@ struct APRSOperationsWorkspace: View {
 
                 if catIsPaused {
                     Label(
-                        "Persistent setting reads and writes are unavailable while KISS owns the \(controlConnectionName) control link. Stop the session to edit these menus.",
+                        "Azimuth cannot read or change these settings while APRS runs. Stop APRS first.",
                         systemImage: "pause.rectangle.fill"
                     )
                     .font(.caption)
@@ -739,9 +723,9 @@ struct APRSOperationsWorkspace: View {
                 if filteredSettings.isEmpty {
                     if searchText.isEmpty {
                         ContentUnavailableView(
-                            "APRS settings unavailable",
+                            "No APRS settings",
                             systemImage: "slider.horizontal.3",
-                            description: Text("The active radio catalog does not contain APRS definitions.")
+                            description: Text("The list of settings has none for APRS.")
                         )
                     } else {
                         ContentUnavailableView.search(text: searchText)
@@ -842,30 +826,30 @@ struct APRSOperationsWorkspace: View {
     private var sessionDetail: String {
         switch status.phase {
         case .unavailable(let reason): return reason
-        case .inactive: return "Stopped. No packet stream is active and normal radio control remains available."
-        case .starting: return "The radio is leaving CAT and entering host-controlled KISS mode."
+        case .inactive: return "APRS is not running. You can use the screen, the keys and the settings of the radio."
+        case .starting: return "APRS is starting. Azimuth is waiting for the TNC of the radio."
         case .active:
             if let startedAt = status.startedAt {
-                return "Receiving real KISS traffic since \(startedAt.formatted(date: .abbreviated, time: .standard))."
+                return "APRS has been running since \(startedAt.formatted(date: .abbreviated, time: .standard))."
             }
-            return "Receiving real KISS traffic from the radio."
-        case .restoring: return "KISS has stopped; Azimuth is requalifying regular CAT control."
-        case .failed: return "The last APRS lifecycle transition failed. Review the journal before retrying."
+            return "APRS is running."
+        case .restoring: return "APRS is stopping. Azimuth is connecting to the screen, the keys and the settings of the radio again."
+        case .failed: return "APRS has failed. Look at the last entries of the list before you start it again."
         }
     }
 
     private var modeOwnershipText: String {
         if catIsPaused {
-            return "KISS owns the \(controlConnectionName) control session. Radio screen streaming, front-panel CAT control, and persistent settings are paused; stopping APRS restores them."
+            return "The TNC of the radio uses \(controlConnectionName) for its packets. Stop APRS to use the screen, the keys and the settings of the radio again."
         }
-        return "KISS and CAT cannot own the TH-D75 \(controlConnectionName) control session at the same time. Starting APRS visibly pauses the Radio and Settings surfaces until restoration completes."
+        return "While APRS runs, the TNC of the radio uses \(controlConnectionName) for its packets, and you cannot use the screen, the keys and the settings of the radio here."
     }
 
     private var searchPrompt: String {
         switch section {
-        case .activity: return "Search source, summary, path, or raw packet"
-        case .stations: return "Search heard stations"
-        case .configuration: return "Search every APRS setting"
+        case .activity: return "Search callsigns, paths and packets"
+        case .stations: return "Search stations"
+        case .configuration: return "Search APRS settings"
         }
     }
 
@@ -915,7 +899,7 @@ enum APRSWorkspaceSection: String, CaseIterable, Identifiable, Equatable, Sendab
 
     var title: String {
         switch self {
-        case .activity: return "Activity"
+        case .activity: return "Packets"
         case .stations: return "Stations"
         case .configuration: return "Configuration"
         }
@@ -944,14 +928,14 @@ enum APRSActivityFilter: String, CaseIterable, Identifiable, Equatable, Sendable
 
     var title: String {
         switch self {
-        case .all: return "All activity"
+        case .all: return "Everything"
         case .received: return "Received"
         case .transmitted: return "Transmitted"
         case .messages: return "Messages"
         case .positions: return "Positions"
         case .weather: return "Weather"
         case .problems: return "Problems"
-        case .system: return "Session"
+        case .system: return "Start and stop"
         }
     }
 
@@ -1120,7 +1104,7 @@ struct APRSConfirmationSheet: View {
                         .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        AzimuthEyebrow("Confirm APRS action")
+                        AzimuthEyebrow("Please confirm")
                         Text(title)
                             .font(.title2.bold())
                             .fixedSize(horizontal: false, vertical: true)
@@ -1468,7 +1452,7 @@ private struct APRSActivityDetail: View {
 
             Section("Raw packet") {
                 if activity.rawPacket.isEmpty {
-                    Text("No raw packet for this session event.")
+                    Text("This entry is not a packet.")
                         .foregroundStyle(.secondary)
                 } else {
                     Text(activity.rawPacket)
@@ -1485,9 +1469,9 @@ private struct APRSActivityDetail: View {
                 }
             }
 
-            Section("Journal") {
-                LabeledContent("Sequence", value: String(activity.sequence))
-                LabeledContent("Session", value: String(activity.sessionID))
+            Section("Entry") {
+                LabeledContent("Number", value: String(activity.sequence))
+                LabeledContent("Start of APRS", value: String(activity.sessionID))
             }
         }
         .navigationTitle(activity.kind.label)
@@ -1597,7 +1581,7 @@ private struct APRSMessageTransmitView: View {
 
             Section {
                 Label(
-                    "Azimuth sends exactly one packet. It does not retry, wait for an acknowledgement, or claim delivery.",
+                    "Azimuth sends the message once. It does not repeat it and does not wait for an acknowledgement.",
                     systemImage: "exclamationmark.triangle.fill"
                 )
                 .foregroundStyle(AzimuthPalette.caution)
@@ -1618,7 +1602,7 @@ private struct APRSMessageTransmitView: View {
             APRSConfirmationSheet(
                 title: "Transmit one APRS message?",
                 message: "To \(normalizedAddressee): \(text). "
-                    + "This is an RF transmission with no automatic retry or delivery guarantee.",
+                    + "The radio transmits it once. Azimuth does not check whether it arrives.",
                 symbol: "message.badge.waveform.fill",
                 confirmationTitle: "Transmit Once",
                 confirmationRole: .destructive
@@ -1626,10 +1610,12 @@ private struct APRSMessageTransmitView: View {
                 Task { await performSend() }
             }
         }
-        .alert("Message not transmitted", isPresented: errorIsPresented) {
+        .interactiveDismissDisabled(isSending)
+        // The text says whether the radio transmitted the message.
+        .alert("APRS Message", isPresented: errorIsPresented) {
             Button("OK") { errorMessage = nil }
         } message: {
-            Text(errorMessage ?? "Unknown APRS error")
+            Text(errorMessage ?? "Something went wrong.")
         }
     }
 
@@ -1691,14 +1677,14 @@ private struct APRSPositionTransmitView: View {
                     if let selectedFix {
                         Text("TH-D75 · \(selectedFix.coordinates)").monospacedDigit()
                         if parsedPosition == nil {
-                            Text("This fix expired or was cleared. Acquire another fix or enter coordinates manually.")
+                            Text("This position is out of date. Read the position of the radio again, or enter coordinates.")
                                 .foregroundStyle(AzimuthPalette.caution)
                         }
                         Button("Use manual coordinates") { self.selectedFix = nil }
                     } else if let radioFix, radioFix.isFresh() {
                         Button("Use TH-D75 fix · \(radioFix.coordinates)") { selectedFix = radioFix }
                     } else {
-                        Text("For a radio position, acquire a fix in Live dashboard before starting KISS. A fix expires after 10 seconds.")
+                        Text("To send the position of the radio, start the Live dashboard on the Radio page, wait for a position, then start APRS. A position can be sent for 10 seconds.")
                             .font(.caption)
                     }
                 }
@@ -1717,7 +1703,7 @@ private struct APRSPositionTransmitView: View {
 
             Section {
                 Label(
-                    "Your coordinates will be public. Verify the position before sending.",
+                    "Your coordinates will be public. Check the position before you send it.",
                     systemImage: "location.fill"
                 )
                 Label(
@@ -1753,10 +1739,12 @@ private struct APRSPositionTransmitView: View {
                 Task { await performSend() }
             }
         }
-        .alert("Position not transmitted", isPresented: errorIsPresented) {
+        .interactiveDismissDisabled(isSending)
+        // The text says whether the radio transmitted the position.
+        .alert("APRS Position", isPresented: errorIsPresented) {
             Button("OK") { errorMessage = nil }
         } message: {
-            Text(errorMessage ?? "Unknown APRS error")
+            Text(errorMessage ?? "Something went wrong.")
         }
     }
 
@@ -1770,7 +1758,7 @@ private struct APRSPositionTransmitView: View {
     private var positionConfirmationText: String {
         guard let parsedPosition else { return "The coordinates are invalid." }
         return String(
-            format: "Transmit %.6f°, %.6f° once? Verify the coordinates before keying RF.",
+            format: "The radio transmits %.6f°, %.6f° once. Check the coordinates first.",
             parsedPosition.latitude,
             parsedPosition.longitude
         )
@@ -1786,7 +1774,7 @@ private struct APRSPositionTransmitView: View {
     @MainActor
     private func performSend() async {
         if selectedFix != nil && parsedPosition == nil {
-            errorMessage = "This GPS fix expired or was cleared. Acquire another fix before sending."
+            errorMessage = "This position is out of date, so it was not sent. Read the position of the radio again, or enter coordinates."
             return
         }
         guard !isSending,
@@ -1898,7 +1886,7 @@ private extension APRSActivityDirection {
 private extension APRSActivityKind {
     var label: String {
         switch self {
-        case .session: return "Session"
+        case .session: return "Start or stop"
         case .position: return "Position"
         case .message: return "Message"
         case .status: return "Status"

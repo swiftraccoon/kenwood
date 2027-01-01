@@ -13,7 +13,7 @@ Never run window-hosting GUI experiments unattended; the reason is in
    `macOS/Info.plist` are generated and tracked, and `./lint.sh` regenerates
    them with `--only-plists` and fails on a stale committed copy.
 3. Tests, from `apps/azimuth/`:
-   `xcodebuild test -project Azimuth.xcodeproj -scheme AzimuthMac -destination 'platform=macOS'`.
+   `xcodebuild test -project Azimuth.xcodeproj -scheme AzimuthMac -destination 'platform=macOS' -test-timeouts-enabled YES`.
    iPad build check:
    `xcodebuild build -project Azimuth.xcodeproj -scheme AzimuthIPad -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO`.
 4. A physical iPad build needs `Signing.local.xcconfig` (copy
@@ -49,6 +49,28 @@ Never run window-hosting GUI experiments unattended; the reason is in
 - One CAT/MCP owner is active at a time. Connecting never changes Menu 650: if
   the D-STAR modem answers, the user can choose the other interface or confirm a
   change of the menu.
+- The D-STAR modem tells no serial number. Before Menus 985 and 650 change over
+  USB for a radio that answered over Bluetooth, the serial number on USB has to
+  be the one that a session at this Bluetooth address told, or the user has to
+  confirm it.
+- Only `AzimuthLiveRadioController.disconnect()` ends a connection that works.
+  It lets a running change finish and tells what is left in the radio; a read of
+  the memory ends after a page. Quit, the background and a swipe on the iPad
+  reach it through `AzimuthSceneModel.finishWithRadio`. Any other end can leave
+  the radio in programming mode, in KISS mode or with the values of IF-DSP.
+- `endEarly()` cuts a change of the radio's memory off after a page. It is only
+  for the last moment before an iPad stops the app: when the background time is
+  over, and in the last second of `finishNow`. Quit and Disconnect wait for the
+  whole change.
+- What the radio has done is never denied. A call of the core that returns after
+  the connection has ended still counts. Only `ControllerClosed` means that
+  nothing was sent, and `EndedEarly` names the pages that were changed.
+- Call `NSApplication.terminate` and `finishNow` from the run loop, never from a
+  task: no other task runs in a run loop that a task started. A test of
+  `finishNow` is therefore not `async`, and a timer keeps the limit of Quit.
+- Tests of the controller and the model use `Tests/TestRadio.swift`: hold a call
+  of the core or let it fail, and give every wait a limit (`waitFor`,
+  `value(within:)`, `collect`).
 - The on-device model proposes catalog setting identifiers and typed values
   only, never raw CAT bytes or memory offsets, and nothing reaches the radio
   until the operator accepts the validated diff.

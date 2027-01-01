@@ -68,26 +68,6 @@ final class AssistantSpeechInput {
         }
     }
 
-    var isRecording: Bool {
-        if case .recording = phase { return true }
-        return false
-    }
-
-    var statusMessage: String? {
-        switch phase {
-        case .idle:
-            return nil
-        case .preparing(let message):
-            return message
-        case .recording:
-            return "Listening…"
-        case .finalizing:
-            return "Finishing transcription…"
-        case .unavailable(let message), .failed(let message):
-            return message
-        }
-    }
-
     @ObservationIgnored private var activeSessionID: UUID?
     @ObservationIgnored private var transcript = AssistantSpeechTranscript(originalText: "")
     @ObservationIgnored private var onTextChange: ((String) -> Void)?

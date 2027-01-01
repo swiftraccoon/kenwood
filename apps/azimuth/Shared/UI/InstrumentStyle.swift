@@ -8,14 +8,12 @@ enum AzimuthPalette {
     static let bearing = Color(red: 0.28, green: 0.68, blue: 1.00)
     static let caution = Color(red: 1.00, green: 0.67, blue: 0.20)
     static let instrumentBlack = Color(red: 0.035, green: 0.045, blue: 0.055)
-    static let screenGreen = Color(red: 0.56, green: 0.96, blue: 0.67)
 }
 
 enum AzimuthLayout {
     static let workspaceWidth: CGFloat = 1180
     static let browseWidth: CGFloat = 1000
     static let standardWidth: CGFloat = 900
-    static let readingWidth: CGFloat = 820
     static let pageGutter: CGFloat = 20
     static let pageSpacing: CGFloat = 16
     static let cardSpacing: CGFloat = 12

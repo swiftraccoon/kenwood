@@ -19,6 +19,28 @@ func resumeIFDSPStartupIfCurrent<Prepared>(
     return try prepare()
 }
 
+/// Say in a sentence for the user why IF-DSP cannot go on.
+private func ifDSPProblem(_ error: Error) -> String {
+    switch error {
+    case IfDspError.InvalidFilter(let filterHz):
+        "The filter has to be 100 to 5500 Hz wide, not \(filterHz) Hz."
+    case IfDspError.DspConfiguration(let reason):
+        "Azimuth could not set up the signal processing: \(reason)."
+    case is IfDspError:
+        "Azimuth could not process the audio of the radio. Start IF-DSP again."
+    default:
+        (error as? LocalizedError)?.errorDescription
+            ?? "Azimuth could not read the audio of the radio: \(error.localizedDescription)"
+    }
+}
+
+private extension IFDSPMonitoringState {
+    /// Azimuth does not play what it demodulates.
+    static let silent = unavailable(
+        reason: "Azimuth does not play the sound of IF-DSP, because it cannot tell whether the audio output belongs to the radio."
+    )
+}
+
 #if os(iOS)
 
 /// Captures the TH-D75 USB Audio Class input and feeds physical PCM to Rust.
@@ -32,10 +54,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
 
     private(set) var configuration: IFDSPConfiguration
 
-    let monitoringState: IFDSPMonitoringState = .unavailable(
-        reason: "Demodulated playback stays off until Azimuth can verify an output route "
-            + "that is not the radio's paired USB audio output."
-    )
+    let monitoringState = IFDSPMonitoringState.silent
 
     let updates: AsyncStream<IFDSPLiveStreamState>
 
@@ -49,6 +68,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
     private var workerTask: Task<Void, Never>?
     private var routeObserver: NSObjectProtocol?
     private var mediaResetObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
     private var activeSessionID: UUID?
     private var selectedInputUID: String?
     private var preparedAudioInput: (
@@ -70,11 +90,8 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             currentState = .idle
         } catch {
             processor = nil
-            processorStartupError = error.localizedDescription
-            currentState = .failed(
-                message: "The IF DSP engine could not start: \(error.localizedDescription)",
-                lastFrame: nil
-            )
+            processorStartupError = ifDSPProblem(error)
+            currentState = .failed(message: ifDSPProblem(error), lastFrame: nil)
         }
         stateContinuation.yield(currentState)
     }
@@ -85,7 +102,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
         guard !currentState.isStreaming, activeSessionID == nil else { return nil }
         guard let processor else {
             currentState = .failed(
-                message: "The IF DSP engine is unavailable: \(processorStartupError ?? "unknown error")",
+                message: processorStartupError ?? "Azimuth could not set up the signal processing.",
                 lastFrame: currentState.latestFrame
             )
             return nil
@@ -106,7 +123,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
         guard permissionGranted else {
             activeSessionID = nil
             currentState = .failed(
-                message: "Audio-input permission is off. Allow Azimuth in Settings to capture the radio's USB IF stream.",
+                message: "Azimuth is not allowed to use audio inputs. Open Settings > Privacy & Security > Microphone, allow Azimuth, then start IF-DSP again.",
                 lastFrame: currentState.latestFrame
             )
             return nil
@@ -151,7 +168,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             guard activeSessionID == token.id else { return nil }
             finishCapture(publishIdle: false)
             currentState = .failed(
-                message: "Live IF capture failed: \(error.localizedDescription)",
+                message: ifDSPProblem(error),
                 lastFrame: currentState.latestFrame
             )
             return nil
@@ -167,7 +184,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             if currentState.isStreaming { return }
             finishCapture(publishIdle: false)
             currentState = .failed(
-                message: "The prepared USB audio input expired before capture could start.",
+                message: "The USB audio input of the radio is no longer ready. Start IF-DSP again.",
                 lastFrame: currentState.latestFrame
             )
             return
@@ -197,7 +214,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             guard activeSessionID == token.id else { return }
             finishCapture(publishIdle: false)
             currentState = .failed(
-                message: "Live IF capture failed: \(error.localizedDescription)",
+                message: ifDSPProblem(error),
                 lastFrame: currentState.latestFrame
             )
         }
@@ -210,7 +227,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
     func setConfiguration(_ configuration: IFDSPConfiguration) async {
         guard let processor else {
             currentState = .failed(
-                message: "The IF DSP engine is unavailable: \(processorStartupError ?? "unknown error")",
+                message: processorStartupError ?? "Azimuth could not set up the signal processing.",
                 lastFrame: currentState.latestFrame
             )
             return
@@ -223,7 +240,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             self.configuration = configuration
         } catch {
             currentState = .failed(
-                message: "The IF DSP configuration was rejected: \(error.localizedDescription)",
+                message: ifDSPProblem(error),
                 lastFrame: currentState.latestFrame
             )
         }
@@ -337,7 +354,6 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
 
         let route = IFDSPInputRoute(
             name: selectedInput.portName,
-            kind: .usbAudio,
             sourceSampleRate: tapFormat.sampleRate,
             sourceChannelCount: Int(tapFormat.channelCount)
         )
@@ -447,7 +463,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
                     let lastFrame = self?.currentState.latestFrame
                     self?.finishCapture(publishIdle: false)
                     self?.currentState = .paused(
-                        reason: "The USB audio input stopped delivering PCM.",
+                        reason: "The radio sends no more audio over USB.",
                         lastFrame: lastFrame
                     )
                 }
@@ -457,7 +473,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
                     let lastFrame = self?.currentState.latestFrame
                     self?.finishCapture(publishIdle: false)
                     self?.currentState = .failed(
-                        message: "IF DSP processing stopped: \(error.localizedDescription)",
+                        message: ifDSPProblem(error),
                         lastFrame: lastFrame
                     )
                 }
@@ -481,12 +497,23 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard self?.activeSessionID == sessionID else { return }
-                let lastFrame = self?.currentState.latestFrame
-                self?.finishCapture(publishIdle: false)
-                self?.currentState = .paused(
-                    reason: "iPad audio services restarted. Start IF capture again.",
-                    lastFrame: lastFrame
+                self?.pauseCapture(
+                    sessionID: sessionID,
+                    reason: "The iPad restarted its audio. Start IF-DSP again."
+                )
+            }
+        }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard type == AVAudioSession.InterruptionType.began.rawValue else { return }
+            Task { @MainActor [weak self] in
+                self?.pauseCapture(
+                    sessionID: sessionID,
+                    reason: "The iPad stopped the audio input for something else, such as a call or Siri. Start IF-DSP again when that has ended."
                 )
             }
         }
@@ -501,14 +528,20 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             }
         } ?? false
         guard hasSelectedInput else {
-            let lastFrame = currentState.latestFrame
-            finishCapture(publishIdle: false)
-            currentState = .paused(
-                reason: "The TH-D75 USB audio input disconnected or the system route changed.",
-                lastFrame: lastFrame
+            pauseCapture(
+                sessionID: sessionID,
+                reason: "The USB audio input of the radio is gone, or the iPad uses another input."
             )
             return
         }
+    }
+
+    /// End the capture of `sessionID`, if it still runs, and keep its last frame.
+    private func pauseCapture(sessionID: UUID, reason: String) {
+        guard activeSessionID == sessionID else { return }
+        let lastFrame = currentState.latestFrame
+        finishCapture(publishIdle: false)
+        currentState = .paused(reason: reason, lastFrame: lastFrame)
     }
 
     private func finishCapture(publishIdle: Bool) {
@@ -533,6 +566,10 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
         if let mediaResetObserver {
             NotificationCenter.default.removeObserver(mediaResetObserver)
             self.mediaResetObserver = nil
+        }
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+            self.interruptionObserver = nil
         }
 
         if audioSessionIsActive {
@@ -801,16 +838,16 @@ private enum IFDSPAudioStreamError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noUSBAudioInput:
-            return "No TH-D75 USB audio input is available. Connect the radio with a data cable and keep USB Function on COM + AF/IF Output."
+            return "Azimuth did not find the USB audio input of the radio. Connect the radio with a USB cable that carries data, and set Menu 980 (USB Function) to COM + AF/IF Output."
         case .routeSelectionFailed(let selected, let currentInputs):
-            let current = currentInputs.isEmpty ? "none" : currentInputs.joined(separator: ", ")
-            return "iPadOS did not route audio to \(selected); the active input is \(current). Capture did not start."
+            let current = currentInputs.isEmpty ? "no input" : currentInputs.joined(separator: ", ")
+            return "The iPad uses \(current) for audio and not \(selected). Disconnect the USB-C cable and connect it again, then start IF-DSP."
         case .invalidInputFormat:
-            return "The selected USB audio input did not expose valid PCM."
+            return "The USB audio input of the radio does not tell a format that Azimuth can use."
         case .conversionUnavailable:
-            return "The USB audio format cannot be converted to the required 48 kHz mono IF stream."
+            return "Azimuth cannot convert the format of the USB audio input to 48 kHz mono."
         case .conversionFailed:
-            return "A USB audio block could not be converted to 48 kHz mono PCM."
+            return "Azimuth could not convert the audio of the radio to 48 kHz mono. Start IF-DSP again."
         }
     }
 }
@@ -825,7 +862,6 @@ struct IFDSPMacAudioReadinessPolicy: Sendable {
         maximumAttempts: 10,
         retryDelayNanoseconds: 100_000_000
     )
-    static let immediate = Self(maximumAttempts: 1, retryDelayNanoseconds: 0)
 }
 
 /// Captures only a HAL input whose CoreAudio UID is proven through IORegistry
@@ -837,10 +873,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
         didSet { stateContinuation.yield(currentState) }
     }
     private(set) var configuration: IFDSPConfiguration
-    let monitoringState: IFDSPMonitoringState = .unavailable(
-        reason: "Demodulated playback stays off until Azimuth can verify an output route "
-            + "that is not the radio's paired USB audio output."
-    )
+    let monitoringState = IFDSPMonitoringState.silent
     let updates: AsyncStream<IFDSPLiveStreamState>
 
     private let stateContinuation: AsyncStream<IFDSPLiveStreamState>.Continuation
@@ -882,11 +915,8 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             currentState = .idle
         } catch {
             processor = nil
-            processorStartupError = error.localizedDescription
-            currentState = .failed(
-                message: "The IF DSP engine could not start: \(error.localizedDescription)",
-                lastFrame: nil
-            )
+            processorStartupError = ifDSPProblem(error)
+            currentState = .failed(message: ifDSPProblem(error), lastFrame: nil)
         }
         stateContinuation.yield(currentState)
     }
@@ -897,7 +927,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
         guard !currentState.isStreaming, activeSessionID == nil else { return nil }
         guard let processor else {
             currentState = .failed(
-                message: "The IF DSP engine is unavailable: \(processorStartupError ?? "unknown error")",
+                message: processorStartupError ?? "Azimuth could not set up the signal processing.",
                 lastFrame: currentState.latestFrame
             )
             return nil
@@ -935,8 +965,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
         guard permissionGranted else {
             activeSessionID = nil
             currentState = .failed(
-                message: "Audio-input permission is off. Allow Azimuth in System Settings "
-                    + "to capture the radio's USB IF stream.",
+                message: "Azimuth is not allowed to use audio inputs. Open System Settings > Privacy & Security > Microphone, allow Azimuth, then start IF-DSP again.",
                 lastFrame: currentState.latestFrame
             )
             return nil
@@ -986,7 +1015,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             guard activeSessionID == token.id else { return nil }
             finishCapture(publishIdle: false)
             currentState = .failed(
-                message: "Live IF capture failed: \(error.localizedDescription)",
+                message: ifDSPProblem(error),
                 lastFrame: currentState.latestFrame
             )
             return nil
@@ -1001,7 +1030,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             if currentState.isStreaming { return }
             finishCapture(publishIdle: false)
             currentState = .failed(
-                message: "The prepared TH-D75 USB audio input expired before capture could start.",
+                message: "The USB audio input of the radio is no longer ready. Start IF-DSP again.",
                 lastFrame: currentState.latestFrame
             )
             return
@@ -1034,7 +1063,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             guard activeSessionID == token.id else { return }
             finishCapture(publishIdle: false)
             currentState = .failed(
-                message: error.localizedDescription,
+                message: ifDSPProblem(error),
                 lastFrame: currentState.latestFrame
             )
         }
@@ -1047,7 +1076,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
     func setConfiguration(_ configuration: IFDSPConfiguration) async {
         guard let processor else {
             currentState = .failed(
-                message: "The IF DSP engine is unavailable: \(processorStartupError ?? "unknown error")",
+                message: processorStartupError ?? "Azimuth could not set up the signal processing.",
                 lastFrame: currentState.latestFrame
             )
             return
@@ -1059,7 +1088,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
             self.configuration = configuration
         } catch {
             currentState = .failed(
-                message: "The IF DSP configuration was rejected: \(error.localizedDescription)",
+                message: ifDSPProblem(error),
                 lastFrame: currentState.latestFrame
             )
         }
@@ -1130,7 +1159,6 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
     ) throws {
         let route = IFDSPInputRoute(
             name: device.name,
-            kind: .usbAudio,
             sourceSampleRate: device.sampleRate,
             sourceChannelCount: device.inputChannelCount
         )
@@ -1247,7 +1275,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
                     let lastFrame = self?.currentState.latestFrame
                     self?.finishCapture(publishIdle: false)
                     self?.currentState = .paused(
-                        reason: "The TH-D75 USB audio input stopped delivering PCM.",
+                        reason: "The radio sends no more audio over USB.",
                         lastFrame: lastFrame
                     )
                 }
@@ -1257,7 +1285,7 @@ final class IFDSPAudioStreamService: IFDSPLiveStreaming {
                     let lastFrame = self?.currentState.latestFrame
                     self?.finishCapture(publishIdle: false)
                     self?.currentState = .failed(
-                        message: "IF DSP processing stopped: \(error.localizedDescription)",
+                        message: ifDSPProblem(error),
                         lastFrame: lastFrame
                     )
                 }

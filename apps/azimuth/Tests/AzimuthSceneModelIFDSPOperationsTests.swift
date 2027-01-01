@@ -18,10 +18,10 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         await model.startIFDSP()
 
         XCTAssertEqual(events.values, ["radio.prepare", "radio.restore"])
-        XCTAssertTrue(
-            model.operationError?.contains(
-                "could not prove that the USB-C CAT and audio interfaces belong"
-            ) == true
+        XCTAssertEqual(
+            model.operationError,
+            "IF-DSP did not start, because Azimuth did not find the USB audio input of the connected radio. "
+                + "The radio has its own settings again."
         )
         XCTAssertNil(stream.lastInputProof)
         XCTAssertEqual(model.ifDSPModeState, .inactive)
@@ -47,26 +47,12 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         XCTAssertNil(model.operationError)
         XCTAssertEqual(radio.disableDVGatewayCallCount, 0)
         XCTAssertNil(stream.lastInputProof)
-        XCTAssertTrue(
-            model.ifDSPDVGatewayRecoveryAlert?.message.contains(
-                "IF-DSP needs USB-C CAT and audio control"
-            ) == true
-        )
-        XCTAssertTrue(
-            model.ifDSPDVGatewayRecoveryAlert?.message.contains(
-                "set it to Off only if needed"
-            ) == true
-        )
-        XCTAssertFalse(
-            model.ifDSPDVGatewayRecoveryAlert?.message.contains(
-                "Menu 650 is set"
-            ) == true
-        )
-        XCTAssertTrue(
-            model.ifDSPDVGatewayRecoveryAlert?.message.contains(
-                "resets the radio’s CAT and USB interfaces even when no setting write is needed"
-            ) == true
-        )
+        let message = model.ifDSPDVGatewayRecoveryAlert?.message ?? ""
+        XCTAssertTrue(message.contains("IF-DSP needs the radio on USB-C"), message)
+        XCTAssertTrue(message.contains("Menu 650 (DV Gateway)"), message)
+        XCTAssertTrue(message.contains("set it to Off if it is on"), message)
+        XCTAssertFalse(message.contains("Menu 650 is set"), message)
+        XCTAssertTrue(message.contains("The radio restarts for that"), message)
     }
 
     func testProvedUSBAudioPreflightRunsBeforeRadioPreparation() async {
@@ -211,6 +197,27 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         XCTAssertEqual(radio.disableDVGatewayCallCount, 1)
     }
 
+    /// Stop came too late for the change of the menu, but not for IF-DSP.
+    func testIFDSPDoesNotStartAfterAStoppedChangeOfTheMenu() async throws {
+        let events = IFDSPTestEvents()
+        let radio = IFDSPTestRadioController(events: events, transport: "Bluetooth")
+        radio.automaticIFDSPDVGatewayRecoveryAvailable = true
+        radio.waitForDVGatewayRecoveryCancellation = true
+        radio.inputProofAfterDVGatewayRecovery = .testProof
+        radio.cancellationComesTooLate = true
+        let mode = IFDSPTestModeController(events: events)
+        let stream = IFDSPTestStream(events: events, startResult: .testStreaming)
+        let model = makeModel(radio: radio, mode: mode, stream: stream)
+
+        let recovery = Task { await model.inspectDVGatewayAndStartIFDSP() }
+        try await waitFor { radio.disableDVGatewayCallCount == 1 }
+        await model.cancelRadioConnection()
+        try await recovery.value(within: .seconds(5))
+
+        XCTAssertEqual(events.values, ["radio.disable-dv-gateway", "connection.disconnect"])
+        XCTAssertFalse(model.isRadioOperationInFlight)
+    }
+
     func testPostAttemptFailureRequiresAFreshIFDSPPreflightBeforeAnotherApproval() async {
         let events = IFDSPTestEvents()
         let radio = IFDSPTestRadioController(events: events, transport: "Bluetooth")
@@ -287,7 +294,12 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         )
         XCTAssertEqual(model.ifDSPModeState, .inactive)
         XCTAssertEqual(model.ifDSPState, .idle)
-        XCTAssertTrue(model.operationError?.contains("TH-D75 USB audio input was not available") == true)
+        XCTAssertEqual(
+            model.operationError,
+            "IF-DSP did not start, because Azimuth did not find the USB audio input of the radio. "
+                + "It found: iPad Microphone. "
+                + "Disconnect the USB-C cable and connect it again, then start IF-DSP."
+        )
     }
 
     func testCancellationAfterAudioPreflightCannotPrepareTheRadio() async {
@@ -391,7 +403,10 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
             model.ifDSPModeState == .inactive && model.ifDSPState == .idle
         }
         XCTAssertEqual(events.values, ["audio.stop", "radio.restore"])
-        XCTAssertTrue(model.operationError?.contains("USB audio input disconnected") == true)
+        XCTAssertEqual(
+            model.operationError,
+            "The TH-D75 USB audio input disconnected. The radio has its own settings again."
+        )
     }
 
     func testRetuneFailureStopsAudioAndRestoresSavedRadioState() async {
@@ -412,7 +427,7 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         )
         XCTAssertEqual(model.ifDSPModeState, .inactive)
         XCTAssertEqual(model.ifDSPState, .idle)
-        XCTAssertTrue(model.operationError?.contains("retune was rejected") == true)
+        XCTAssertEqual(model.operationError, "The retune was rejected.")
     }
 
     func testRetuneFailureWithDegradedReservationRetriesRestoration() async {
@@ -434,6 +449,10 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         )
         XCTAssertEqual(model.ifDSPModeState, .inactive)
         XCTAssertEqual(model.ifDSPState, .idle)
+        XCTAssertEqual(
+            model.operationError,
+            "Band B was not tuned, and IF-DSP has ended. The radio has its own settings again."
+        )
     }
 
     func testRouteLossDuringSuccessfulRetuneStopsIFAndRestoresRadio() async {
@@ -462,7 +481,10 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         )
         XCTAssertEqual(model.ifDSPModeState, .inactive)
         XCTAssertEqual(model.ifDSPState, .idle)
-        XCTAssertTrue(model.operationError?.contains("USB audio input disconnected") == true)
+        XCTAssertEqual(
+            model.operationError,
+            "The TH-D75 USB audio input disconnected. The radio has its own settings again."
+        )
     }
 
     func testFailedRestorationStaysReservedUntilExplicitRetrySucceeds() async {
@@ -479,7 +501,11 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
 
         XCTAssertEqual(events.values, ["audio.stop", "radio.restore"])
         XCTAssertTrue(model.ifDSPModeState.reservesRadioState)
-        XCTAssertTrue(model.operationError?.contains("not fully restored") == true)
+        XCTAssertEqual(
+            model.operationError,
+            "The settings of the radio were not put back. "
+                + "Show both bands in VFO mode on the radio, then choose Retry Restore."
+        )
 
         mode.restoreError = nil
         events.values.removeAll()
@@ -489,7 +515,7 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         XCTAssertEqual(model.ifDSPModeState, .inactive)
     }
 
-    func testPrepareFailureWithFailedRestorationReportsOneOutcomeAndKeepsRetryState() async throws {
+    func testPrepareFailureWithFailedRestorationReportsOneOutcomeAndKeepsRetryState() async {
         let events = IFDSPTestEvents()
         let radio = IFDSPTestRadioController(events: events)
         let mode = IFDSPTestModeController(events: events)
@@ -512,19 +538,14 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         XCTAssertTrue(restorationPending, "The workspace must continue to offer Retry Restore")
         XCTAssertTrue(model.ifDSPModeState.reservesRadioState)
 
-        let error = try XCTUnwrap(model.operationError)
         XCTAssertEqual(
-            error,
-            "IF-DSP couldn’t start, and Azimuth still could not verify the saved radio state. "
-                + "The saved radio state could not be restored. Return the radio to normal "
-                + "dual-band VFO operation, then choose Retry Restore before starting IF-DSP again."
+            model.operationError,
+            "IF-DSP did not start. The settings of the radio were not put back. "
+                + "Show both bands in VFO mode on the radio, then choose Retry Restore."
         )
-        XCTAssertFalse(error.contains("The IF tap could not be prepared."))
-        XCTAssertFalse(error.contains("Radio restoration also failed"))
-        XCTAssertTrue(error.contains("Retry Restore"))
     }
 
-    func testPrepareFailureWithSuccessfulRestorationReportsTheCompletedOutcome() async throws {
+    func testPrepareFailureWithSuccessfulRestorationReportsTheCompletedOutcome() async {
         let events = IFDSPTestEvents()
         let radio = IFDSPTestRadioController(events: events)
         let mode = IFDSPTestModeController(events: events)
@@ -543,14 +564,12 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         XCTAssertFalse(model.ifDSPModeState.reservesRadioState)
         XCTAssertEqual(
             model.operationError,
-            "IF-DSP couldn’t start, but Azimuth restored and verified the saved radio state. "
-                + "Correct the radio mode or connection problem, then try again."
+            "IF-DSP did not start. The radio has its own settings again. "
+                + "Show both bands in VFO mode on the radio, then start IF-DSP again."
         )
-        XCTAssertFalse(model.operationError?.contains("could not restore") == true)
-        XCTAssertFalse(model.operationError?.contains("Retry Restore") == true)
     }
 
-    func testPrepareFailureWithPostRestoreRefreshFailureDoesNotOfferRetryRestore() async throws {
+    func testPrepareFailureThenLostConnectionDoesNotOfferRetryRestore() async {
         let events = IFDSPTestEvents()
         let radio = IFDSPTestRadioController(events: events)
         let mode = IFDSPTestModeController(events: events)
@@ -558,8 +577,7 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         let model = makeModel(radio: radio, mode: mode, stream: stream)
         mode.prepareError = IFDSPTestError.prepareRejected
         mode.prepareRestorationPending = true
-        mode.restoreError = .restoreRejected
-        mode.restoreCompletesBeforeError = true
+        mode.restoreAction = { radio.loseConnection("The connection ended. Connect again.") }
 
         await model.startIFDSP()
 
@@ -569,15 +587,15 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         )
         XCTAssertEqual(model.ifDSPModeState, .inactive)
         XCTAssertFalse(model.ifDSPModeState.reservesRadioState)
-        let error = try XCTUnwrap(model.operationError)
-        XCTAssertTrue(error.contains("restored and verified the saved radio state"))
-        XCTAssertTrue(error.contains("settings/screen workspace could not be refreshed"))
-        XCTAssertTrue(error.contains("Reconnect before trying again"))
-        XCTAssertFalse(error.contains("still could not verify"))
-        XCTAssertFalse(error.contains("Retry Restore"))
+        XCTAssertEqual(
+            model.operationError,
+            "IF-DSP did not start. The radio has its own settings again. "
+                + "The connection ended. Connect again."
+        )
     }
 
-    func testBackgroundRestoresBeforeDisconnectAndDoesNotRestartIFMode() async {
+    /// The end of the connection puts the settings of the radio back.
+    func testBackgroundStopsAudioThenDisconnectsAndDoesNotRestartIFMode() async {
         let events = IFDSPTestEvents()
         let radio = IFDSPTestRadioController(events: events)
         let mode = IFDSPTestModeController(events: events)
@@ -589,11 +607,9 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
 
         await model.handleScenePhaseBackground().value
 
-        XCTAssertEqual(
-            events.values,
-            ["audio.stop", "radio.restore", "connection.disconnect"]
-        )
+        XCTAssertEqual(events.values, ["audio.stop", "connection.disconnect"])
         XCTAssertEqual(model.ifDSPModeState, .inactive)
+        XCTAssertNil(model.operationError)
 
         await model.handleScenePhaseActive().value
 
@@ -611,22 +627,20 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         let model = makeModel(radio: radio, mode: mode, stream: stream)
         model.activate()
         await model.startIFDSP()
-        mode.restoreError = .restoreRejected
+        let warning = "The radio does not have all its own settings again after IF-DSP."
+        radio.leftAfterDisconnect = warning
         events.values.removeAll()
 
         await model.handleScenePhaseBackground().value
 
-        XCTAssertEqual(
-            events.values,
-            ["audio.stop", "radio.restore", "connection.disconnect"]
-        )
-        XCTAssertTrue(model.operationError?.contains("not fully restored") == true)
+        XCTAssertEqual(events.values, ["audio.stop", "connection.disconnect"])
+        XCTAssertEqual(model.operationError, warning)
 
         await model.handleScenePhaseActive().value
 
         XCTAssertFalse(events.values.contains("connection.connect"))
-        XCTAssertEqual(model.radioState.connection, .disconnected)
-        XCTAssertTrue(model.operationError?.contains("not fully restored") == true)
+        XCTAssertEqual(model.radioState.connection, .failed(message: warning))
+        XCTAssertEqual(model.operationError, warning)
     }
 
     func testExplicitDisconnectAbortsWhenRadioRestorationIsStillPending() async {
@@ -644,27 +658,31 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         XCTAssertEqual(events.values, ["audio.stop", "radio.restore"])
         XCTAssertTrue(model.radioState.connection.isConnected)
         XCTAssertTrue(model.ifDSPModeState.reservesRadioState)
-        XCTAssertTrue(model.operationError?.contains("not fully restored") == true)
+        XCTAssertEqual(
+            model.operationError,
+            "The settings of the radio were not put back. "
+                + "Show both bands in VFO mode on the radio, then choose Retry Restore."
+        )
     }
 
-    func testRestoredRadioButWorkspaceRefreshFailureUsesAccurateMessage() async {
+    func testRestoredRadioThenLostConnectionTellsBoth() async {
         let events = IFDSPTestEvents()
         let radio = IFDSPTestRadioController(events: events)
         let mode = IFDSPTestModeController(events: events)
         let stream = IFDSPTestStream(events: events, startResult: .testStreaming)
         let model = makeModel(radio: radio, mode: mode, stream: stream)
         await model.startIFDSP()
-        mode.restoreError = .restoreRejected
-        mode.restoreCompletesBeforeError = true
+        mode.restoreAction = { radio.loseConnection("The connection ended. Connect again.") }
         events.values.removeAll()
 
         await model.stopIFDSP()
 
         XCTAssertEqual(events.values, ["audio.stop", "radio.restore"])
         XCTAssertEqual(model.ifDSPModeState, .inactive)
-        XCTAssertTrue(model.operationError?.contains("radio state was restored") == true)
-        XCTAssertTrue(model.operationError?.contains("workspace could not be refreshed") == true)
-        XCTAssertFalse(model.operationError?.contains("not fully restored") == true)
+        XCTAssertEqual(
+            model.operationError,
+            "The radio has its own settings again. The connection ended. Connect again."
+        )
     }
 
     private func makeModel(
@@ -672,7 +690,8 @@ final class AzimuthSceneModelIFDSPOperationsTests: XCTestCase {
         mode: IFDSPTestModeController,
         stream: IFDSPTestStream
     ) -> AzimuthSceneModel {
-        AzimuthSceneModel(
+        radio.onDisconnect = { mode.connectionEnded() }
+        return AzimuthSceneModel(
             radioController: radio,
             catalogProvider: PreviewRadioSettingCatalogProvider(),
             assistantPlanner: IFDSPTestPlanner(),
@@ -712,11 +731,15 @@ private final class IFDSPTestModeController: IFDSPModeControlling {
     var retuneRestorationPending = false
     var retuneDelayNanoseconds: UInt64 = 0
     var restoreError: IFDSPTestError?
-    var restoreCompletesBeforeError = false
+    /// What else happens when the settings are put back.
+    var restoreAction: (() -> Void)?
 
     init(events: IFDSPTestEvents) {
         self.events = events
     }
+
+    /// The end of the connection ends IF-DSP too.
+    func connectionEnded() { ifDSPModeState = .inactive }
 
     func prepareIFDSPMode() async throws -> IFDSPRadioModeStatus {
         prepareAction?()
@@ -754,12 +777,13 @@ private final class IFDSPTestModeController: IFDSPModeControlling {
     func restoreIFDSPMode() async throws {
         events.values.append("radio.restore")
         if let restoreError {
-            ifDSPModeState = restoreCompletesBeforeError
-                ? .inactive
-                : .failed(message: restoreError.localizedDescription, restorationPending: true)
+            ifDSPModeState = .failed(
+                message: restoreError.localizedDescription, restorationPending: true
+            )
             throw restoreError
         }
         ifDSPModeState = .inactive
+        restoreAction?()
     }
 }
 
@@ -868,7 +892,12 @@ private final class IFDSPTestRadioController: RadioControlling {
     var inputProofAfterDVGatewayRecovery: IFDSPUSBInputProof?
     var disableDVGatewayError: (any Error)?
     var waitForDVGatewayRecoveryCancellation = false
+    /// Whether a cancelled recovery has done everything already.
+    var cancellationComesTooLate = false
     private(set) var disableDVGatewayCallCount = 0
+    var onDisconnect: (() -> Void)?
+    /// What the user has to know about the radio after a disconnect.
+    var leftAfterDisconnect: String?
 
     init(events: IFDSPTestEvents, transport: String = "USB-C") {
         self.events = events
@@ -890,7 +919,15 @@ private final class IFDSPTestRadioController: RadioControlling {
 
     func disconnect() async {
         events.values.append("connection.disconnect")
+        onDisconnect?()
+        if let leftAfterDisconnect { return loseConnection(leftAfterDisconnect) }
         currentState = .disconnected
+        continuation.yield(currentState)
+    }
+
+    func loseConnection(_ message: String) {
+        currentState = .disconnected
+        currentState.connection = .failed(message: message)
         continuation.yield(currentState)
     }
 
@@ -906,7 +943,7 @@ private final class IFDSPTestRadioController: RadioControlling {
             do {
                 try await Task.sleep(for: .seconds(60))
             } catch {
-                throw CancellationError()
+                if !cancellationComesTooLate { throw CancellationError() }
             }
         }
         if let disableDVGatewayError { throw disableDVGatewayError }
@@ -970,7 +1007,7 @@ private enum IFDSPTestError: LocalizedError {
         case .retuneRejected:
             "The retune was rejected."
         case .restoreRejected:
-            "The saved radio state could not be restored."
+            "The settings of the radio were not put back."
         case .unexpectedAssistant:
             "The IF-DSP test invoked the Assistant unexpectedly."
         }
@@ -995,7 +1032,6 @@ private extension IFDSPLiveStreamState {
     static let testStreaming = IFDSPLiveStreamState.streaming(
         route: IFDSPInputRoute(
             name: "TH-D75 USB Audio",
-            kind: .usbAudio,
             sourceSampleRate: 48_000,
             sourceChannelCount: 1
         ),

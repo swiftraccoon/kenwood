@@ -35,6 +35,14 @@ private struct RadioSettingDetailView: View {
     }
 }
 
+/// What reading the settings does to the radio. Two pages say it.
+enum RadioSettingsText {
+    static let reading =
+        "Reads all settings of the radio. The radio goes into programming mode for that and restarts afterwards. Azimuth connects again by itself."
+    static let notReadAtConnection =
+        "Azimuth does not read the settings when it connects. Reading them puts the radio into programming mode, and it restarts afterwards. Azimuth connects again by itself."
+}
+
 struct SettingsCatalogView: View {
     @Environment(AzimuthSceneModel.self) private var model
     @State private var searchText = ""
@@ -117,10 +125,8 @@ struct SettingsCatalogView: View {
                 )
                 .help(
                     model.radioState.connection.isConnected
-                        ? "Reads the complete settings snapshot through MCP programming mode. "
-                            + "Exiting MCP restarts the TH-D75; Azimuth then reconnects. "
-                            + "The initial connection intentionally defers this read."
-                        : "Reloads the reviewed settings catalog without contacting the radio."
+                        ? RadioSettingsText.reading
+                        : "Loads the list of settings again. The radio is not needed for that."
                 )
             }
         }
@@ -157,11 +163,11 @@ struct SettingsCatalogView: View {
                 AzimuthMetric(label: "Visible", value: "\(resultCount)")
                 AzimuthMetric(label: "Catalog", value: "\(model.catalog.definitions.count)")
                 AzimuthMetric(
-                    label: "Live scalar",
+                    label: "Read",
                     value: "\(model.radioState.settingValues.count)"
                 )
                 AzimuthMetric(
-                    label: "Write path",
+                    label: "Changes",
                     value: model.radioState.capabilities.settingWrite.isAvailable ? "READY" : "OFFLINE",
                     tint: model.radioState.capabilities.settingWrite.isAvailable
                         ? AzimuthPalette.signal : .secondary
@@ -179,9 +185,7 @@ struct SettingsCatalogView: View {
 
             if model.radioState.connection.isConnected {
                 Label(
-                    "Azimuth intentionally defers the full settings snapshot on initial "
-                        + "connection. Reading it enters MCP programming mode; exiting MCP "
-                        + "restarts the TH-D75, and Azimuth reconnects automatically.",
+                    RadioSettingsText.notReadAtConnection,
                     systemImage: "arrow.trianglehead.2.clockwise.rotate.90"
                 )
                 .font(.caption)
@@ -198,8 +202,6 @@ struct SettingsCatalogView: View {
             AzimuthStatusPill(title: "DESIGN DATA", symbol: "hammer.fill", color: AzimuthPalette.caution)
         case .builtIn:
             AzimuthStatusPill(title: "BUILT-IN LIST", symbol: "checkmark.seal.fill", color: AzimuthPalette.bearing)
-        case .radioSnapshot:
-            AzimuthStatusPill(title: "LIVE SNAPSHOT", symbol: "bolt.horizontal.circle.fill", color: AzimuthPalette.signal)
         }
     }
 
@@ -355,7 +357,7 @@ private struct SettingEditorView: View {
                     Task { await model.applyManualSetting(id: definition.id, targetValue: draft) }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!isDirty || !canEdit || !draftIsValid)
+                .disabled(!isDirty || !canEdit || !draftIsValid || model.isBusyWithRadio)
             }
         }
     }
@@ -434,13 +436,13 @@ private struct SettingEditorView: View {
 
                 if definition.isSpecializedEditor {
                     Label(
-                        "This setting requires a specialized editor and remains read-only here.",
+                        "Azimuth cannot change this setting.",
                         systemImage: "wrench.and.screwdriver"
                     )
                     .foregroundStyle(AzimuthPalette.caution)
                 } else if currentValue == nil {
                     Label(
-                        "Connect and read the radio to load the live before value and unlock this editor.",
+                        "Connect to the radio and read its settings before you change this one.",
                         systemImage: "arrow.down.to.line.compact"
                     )
                     .foregroundStyle(.secondary)
@@ -570,7 +572,7 @@ private struct SettingEditorView: View {
             }
         case .applied:
             InstrumentPanel {
-                Label("Change applied and radio state refreshed.", systemImage: "checkmark.seal.fill")
+                Label("The radio has the new value.", systemImage: "checkmark.seal.fill")
                     .font(.headline)
                     .foregroundStyle(AzimuthPalette.signal)
             }
@@ -585,14 +587,14 @@ private struct SettingEditorView: View {
     private var schemaPanel: some View {
         InstrumentPanel {
             VStack(alignment: .leading, spacing: 10) {
-                AzimuthEyebrow("Accepted domain")
+                AzimuthEyebrow("Values")
                 LabeledContent("Type", value: definition.domain.kindTitle)
                 LabeledContent("Range", value: definition.domain.summary)
                 if let menuNumberLabel = definition.menuNumberLabel {
                     LabeledContent("TH-D75 menu", value: menuNumberLabel)
                 }
-                if let schemaReference = definition.schemaReference {
-                    LabeledContent("Schema location", value: schemaReference)
+                if let memoryAddress = definition.memoryAddress {
+                    LabeledContent("Memory address", value: memoryAddress)
                 }
                 LabeledContent("Restart required", value: definition.requiresRestart ? "Yes" : "No")
                 LabeledContent("Reconnect required", value: definition.requiresReconnect ? "Yes" : "No")

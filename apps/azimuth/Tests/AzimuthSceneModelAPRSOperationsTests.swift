@@ -94,10 +94,11 @@ final class AzimuthSceneModelAPRSOperationsTests: XCTestCase {
         XCTAssertEqual(connectionName, "USB-C")
         XCTAssertTrue(available)
         let message = model.aprsDVGatewayRecoveryAlert?.message ?? ""
-        XCTAssertTrue(message.contains("Menu 983"))
-        XCTAssertTrue(message.contains("Menu 506"))
-        XCTAssertTrue(message.contains("Menu 650"))
-        XCTAssertTrue(message.contains("freshly verified band"))
+        XCTAssertTrue(message.contains("650 (DV Gateway)"), message)
+        XCTAssertTrue(message.contains("983 (KISS interface)"), message)
+        XCTAssertTrue(message.contains("506 (TNC data band)"), message)
+        XCTAssertTrue(message.contains("set Menu 650 to Off if it is on"), message)
+        XCTAssertTrue(message.contains("The radio restarts for that"), message)
         XCTAssertFalse(message.contains("TN command"))
         XCTAssertFalse(message.contains("TN 2,"))
         XCTAssertEqual(aprs.recoveryCallCount, 0)
@@ -231,7 +232,8 @@ final class AzimuthSceneModelAPRSOperationsTests: XCTestCase {
         XCTAssertNil(model.operationError)
     }
 
-    func testSendFailureIsRethrownAndPublishedAsOperationError() async {
+    /// The sheet of the message shows it. An alert would tell it twice.
+    func testSendFailureIsOnlyThrown() async {
         let aprs = SceneModelAPRSFakeController(
             initialState: makeAPRSState(phase: .active, sessionID: 9)
         )
@@ -250,7 +252,7 @@ final class AzimuthSceneModelAPRSOperationsTests: XCTestCase {
         }
 
         XCTAssertEqual(aprs.messageRequests.count, 1)
-        XCTAssertEqual(model.operationError, "The packet transmitter rejected the frame.")
+        XCTAssertNil(model.operationError)
         XCTAssertFalse(model.isAPRSOperationInFlight)
     }
 

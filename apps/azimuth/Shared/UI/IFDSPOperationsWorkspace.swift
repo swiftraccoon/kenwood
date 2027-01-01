@@ -44,17 +44,6 @@ struct IFDSPWorkspace: View {
         .onChange(of: model.ifDSPModeState) { _, state in
             if case .active = state { synchronizeFrequencyEntry() }
         }
-        .alert(
-            "IF-DSP Couldn’t Continue",
-            isPresented: Binding(
-                get: { model.operationError != nil },
-                set: { if !$0 { model.dismissOperationError() } }
-            )
-        ) {
-            Button("OK") { model.dismissOperationError() }
-        } message: {
-            Text(model.operationError ?? "Unknown IF-DSP error")
-        }
     }
 
     private var captureStrip: some View {
@@ -79,14 +68,14 @@ struct IFDSPWorkspace: View {
             }
         }
         .alert(
-            model.ifDSPDVGatewayRecoveryAlert?.title ?? "Inspect DV Gateway?",
+            model.ifDSPDVGatewayRecoveryAlert?.title ?? "DV Gateway Mode",
             isPresented: Binding(
                 get: { model.ifDSPDVGatewayRecoveryAlert != nil },
                 set: { if !$0 { model.dismissIFDSPDVGatewayRecoveryAlert() } }
             )
         ) {
             if model.ifDSPDVGatewayRecoveryAlert?.automaticRecoveryAvailable == true {
-                Button("Inspect DV Gateway and Start IF-DSP") {
+                Button("Turn DV Gateway Off and Start IF-DSP") {
                     Task { await model.inspectDVGatewayAndStartIFDSP() }
                 }
             }
@@ -98,10 +87,7 @@ struct IFDSPWorkspace: View {
                 model.dismissIFDSPDVGatewayRecoveryAlert()
             }
         } message: {
-            Text(
-                model.ifDSPDVGatewayRecoveryAlert?.message
-                    ?? "Azimuth needs your approval before inspecting or changing Menu 650."
-            )
+            Text(model.ifDSPDVGatewayRecoveryAlert?.message ?? "IF-DSP is not running.")
         }
     }
 
@@ -377,7 +363,7 @@ struct IFDSPWorkspace: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         AzimuthEyebrow("Radio setup")
-                        Text("Saved setup and live IF override")
+                        Text("Settings that matter for IF-DSP")
                             .font(.headline)
                     }
                     Spacer()
@@ -393,17 +379,12 @@ struct IFDSPWorkspace: View {
                                 || model.ifDSPModeState.reservesRadioState
                                 || !model.radioState.capabilities.settingRead.isAvailable
                         )
-                        .help(
-                            "Reads the complete settings snapshot through MCP programming mode. "
-                                + "Exiting MCP restarts the TH-D75; Azimuth then reconnects."
-                        )
+                        .help(RadioSettingsText.reading)
                     }
                 }
 
                 Label(
-                    "The initial connection intentionally defers the full settings snapshot. "
-                        + "Read Radio enters MCP programming mode; exiting MCP restarts the "
-                        + "TH-D75, and Azimuth reconnects automatically.",
+                    RadioSettingsText.notReadAtConnection,
                     systemImage: "arrow.trianglehead.2.clockwise.rotate.90"
                 )
                 .font(.caption)
@@ -414,23 +395,23 @@ struct IFDSPWorkspace: View {
                     alignment: .leading,
                     spacing: 10
                 ) {
-                    ForEach(IFDSPSettingMap.setupItems) { item in
+                    ForEach(IFDSPSetting.all) { item in
                         setupLink(item)
                     }
                 }
 
                 Label(
-                    "Starting IF-DSP saves Band B, dual-band, squelch, mode, tuning step, "
-                        + "frequency, and USB output; configures and verifies live IF before "
-                        + "capture. Stopping restores and verifies every saved field.",
+                    "While IF-DSP runs, the radio shows only Band B. IF-DSP also changes the "
+                        + "frequency, mode, step and squelch of Band B and Menu 102 (USB output "
+                        + "select). When it ends, Azimuth gives the radio its own values again.",
                     systemImage: "info.circle"
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
                 Label(
-                    "Band B must be in VFO mode. APRS KISS and DV gateway modes must be "
-                        + "stopped before IF-DSP can reserve the radio.",
+                    "Before you start IF-DSP, set Band B to VFO mode, end APRS and set "
+                        + "Menu 650 (DV Gateway) to Off.",
                     systemImage: "exclamationmark.triangle"
                 )
                 .font(.caption)
@@ -439,10 +420,10 @@ struct IFDSPWorkspace: View {
         }
     }
 
-    private func setupLink(_ item: IFDSPSetupItem) -> some View {
+    private func setupLink(_ item: IFDSPSetting) -> some View {
         Group {
-            if let definition = model.catalog.definition(id: item.settingID) {
-                NavigationLink(value: RadioSettingDestination(id: item.settingID)) {
+            if let definition = model.catalog.definition(id: item.id) {
+                NavigationLink(value: RadioSettingDestination(id: item.id)) {
                     HStack(spacing: 12) {
                         if let menu = definition.menuNumberLabel {
                             THD75MenuBadge(menu)
@@ -557,24 +538,23 @@ struct IFDSPWorkspace: View {
 
     private var captureDetail: String {
         if model.radioConnectionActivity == .ifDSPGatewayRecovery {
-            return "Inspecting Menu 650, changing it only if needed, and proving the same TH-D75 over USB-C before IF-DSP begins."
+            return "Azimuth looks at Menu 650 (DV Gateway), sets it to Off if it is on, and connects to the same radio over USB-C. Then IF-DSP starts."
         }
         switch model.ifDSPModeState {
         case .preparing:
-            return "Proving the exact USB-C radio, saving its current state, and "
-                + "readback-verifying Band B USB IF output before audio capture."
+            return "Azimuth saves the settings of the radio that IF-DSP changes, then switches the IF output over USB on."
         case .active(let status):
-            return "Band B is reserved at \(formatFrequencyMHz(status.bandBFrequencyHz)); "
-                + "USB IF center is \(formatFrequencyKHz(status.ifCenterHz)). "
+            return "IF-DSP uses Band B at \(formatFrequencyMHz(status.bandBFrequencyHz)), "
+                + "and the IF output is at \(formatFrequencyKHz(status.ifCenterHz)). "
                 + audioCaptureDetail
         case .tuning(_, let requestedFrequencyHz):
-            return "Temporarily disabling IF output and tuning Band B to "
-                + "\(formatFrequencyMHz(requestedFrequencyHz)); IF output must pass readback again."
+            return "Azimuth tunes Band B to \(formatFrequencyMHz(requestedFrequencyHz)). "
+                + "The IF output is off until this is done."
         case .restoring:
-            return "Audio is stopped. Restoring and readback-verifying every radio field saved when IF-DSP began."
+            return "IF-DSP is ending. Azimuth gives the radio its own settings again."
         case .failed(let message, let restorationPending):
             return restorationPending
-                ? "The radio still owns a saved IF-DSP state. Retry Restore before using another radio mode. \(message)"
+                ? "The radio can still have settings of IF-DSP. Choose Retry Restore first. \(message)"
                 : message
         case .inactive:
             return audioCaptureDetail
@@ -584,19 +564,18 @@ struct IFDSPWorkspace: View {
     private var audioCaptureDetail: String {
         switch model.ifDSPState {
         case .idle:
-            return "Azimuth will select the TH-D75 USB audio input and convert its physical "
-                + "stream to 48 kHz mono for analysis."
+            return "Azimuth will use the USB audio input of the radio."
         case .requestingPermission:
-            return "Waiting for audio-input permission."
+            return "Azimuth is waiting until you allow it to use audio inputs."
         case .waitingForUSBAudio(let inputs):
             let found = inputs.isEmpty
-                ? "No audio inputs are currently visible."
-                : "Visible: \(inputs.joined(separator: ", "))."
-            return "The TH-D75 USB audio input is not available. \(found)"
+                ? "It found no audio input."
+                : "It found: \(inputs.joined(separator: ", "))."
+            return "Azimuth did not find the USB audio input of the radio. \(found)"
         case .starting(let routeName):
-            return "Preparing \(routeName) for 48 kHz mono analysis."
+            return "The audio input \(routeName) is starting."
         case .streaming:
-            return "Charts and meters below are derived from captured PCM, not generated display data."
+            return "The charts and meters below show the signal that the radio sends now."
         case .paused(let reason, _):
             return reason
         case .failed(let message, _):
@@ -666,6 +645,7 @@ struct IFDSPWorkspace: View {
 
     private var captureTransitioning: Bool {
         if model.isIFDSPOperationInFlight { return true }
+        if model.isBusyWithRadio, !captureCanStop { return true }
         switch model.ifDSPModeState {
         case .preparing, .tuning, .restoring: return true
         case .inactive, .active, .failed: break
@@ -770,18 +750,18 @@ struct IFDSPWorkspace: View {
     }
 
     private func settingValue(_ definition: RadioSettingDefinition) -> String {
-        if definition.id == IFDSPSettingMap.outputModeID {
+        if definition.id == IFDSPSetting.outputModeID {
             switch model.ifDSPModeState {
             case .preparing:
-                return "CONFIGURING LIVE OVERRIDE"
+                return "CHANGING TO IF"
             case .active:
-                return "IF · VERIFIED LIVE OVERRIDE"
+                return "IF · WHILE IF-DSP RUNS"
             case .tuning:
-                return "RETUNING · LIVE OVERRIDE"
+                return "AF · WHILE BAND B IS TUNED"
             case .restoring:
-                return "RESTORING SAVED VALUE"
+                return "CHANGING BACK"
             case .failed(_, let restorationPending) where restorationPending:
-                return "UNKNOWN · RESTORE REQUIRED"
+                return "UNKNOWN · CHOOSE RETRY RESTORE"
             case .inactive, .failed:
                 break
             }
@@ -825,6 +805,30 @@ struct IFDSPWorkspace: View {
             compactCount(frame.droppedSampleCount)
         )
     }
+}
+
+/// A radio setting that the IF-DSP page shows.
+struct IFDSPSetting: Identifiable, Sendable {
+    static let outputModeID = "radio.DetectOutput"
+
+    static let all = [
+        IFDSPSetting(id: "radio.UsbFunction", title: "USB function", tint: AzimuthPalette.signal),
+        IFDSPSetting(id: outputModeID, title: "USB output select", tint: AzimuthPalette.bearing),
+        IFDSPSetting(
+            id: "radio.SingleBandDisplay",
+            title: "Single-band display",
+            tint: AzimuthPalette.bearing
+        ),
+        IFDSPSetting(
+            id: "radio.UsbAudioOutLevel",
+            title: "USB audio level",
+            tint: AzimuthPalette.signal
+        ),
+    ]
+
+    let id: String
+    let title: String
+    let tint: Color
 }
 
 enum IFDSPFrequencyEntry {

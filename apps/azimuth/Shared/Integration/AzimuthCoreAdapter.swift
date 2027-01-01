@@ -67,7 +67,7 @@ final class AzimuthCoreByteTransport: ByteTransport, @unchecked Sendable {
             let bytes = try await radioTransport.read(maxBytes: maximum)
             azimuthCoreIOTrace(
                 "[Azimuth Core I/O] read#\(operation) completed bytes=\(bytes.count) "
-                    + "eofOrCancelled=\(bytes.isEmpty) "
+                    + "ended=\(bytes.isEmpty) "
                     + "elapsedMs=\(Self.elapsedMilliseconds(since: started))"
             )
             return Data(bytes)
@@ -130,6 +130,13 @@ final class AzimuthCoreByteTransport: ByteTransport, @unchecked Sendable {
         started: UInt64,
         error: Error
     ) {
+        if error is CancellationError {
+            azimuthCoreIOTrace(
+                "[Azimuth Core I/O] \(kind)#\(operation) cancelled "
+                    + "elapsedMs=\(elapsedMilliseconds(since: started))"
+            )
+            return
+        }
         let errorType = String(reflecting: type(of: error))
         azimuthCoreIOLog.error("[Azimuth Core I/O] \(kind, privacy: .public)#\(operation, privacy: .public) failed type=\(errorType, privacy: .public) elapsedMs=\(elapsedMilliseconds(since: started), privacy: .public) detail=\(error.localizedDescription, privacy: .private)")
     }
@@ -137,27 +144,30 @@ final class AzimuthCoreByteTransport: ByteTransport, @unchecked Sendable {
     /// The core puts this text into its own errors, which the user reads.
     private static func platformError(_ error: Error) -> ByteTransportError {
         if let transportError = error as? ByteTransportError { return transportError }
-        let description = (error as? LocalizedError)?.errorDescription
-        return .Platform(message: description ?? String(describing: error))
+        if error is CancellationError {
+            return .Platform(message: "The connection was closed.")
+        }
+        return .Platform(message: azimuthConnectionProblem(error))
     }
 }
 
 enum AzimuthCoreIntegrationError: LocalizedError, Equatable {
     case catalogCount(expected: Int, actual: Int)
     case duplicateSettingID(String)
+    /// The identifier of the setting, and what follows after "because".
     case unsupportedSetting(String, reason: String)
-    case invalidScreen(String)
+    case invalidScreen
 
     var errorDescription: String? {
         switch self {
         case .catalogCount(let expected, let actual):
-            return "AzimuthCore supplied \(actual) settings instead of \(expected)."
+            return "The list of settings has \(actual) entries instead of \(expected)."
         case .duplicateSettingID(let id):
-            return "AzimuthCore supplied duplicate setting ID \(id)."
+            return "The list of settings names \(id) twice."
         case .unsupportedSetting(let id, let reason):
-            return "Setting \(id) could not be represented safely: \(reason)"
-        case .invalidScreen(let reason):
-            return "AzimuthCore supplied an invalid screen frame: \(reason)"
+            return "Azimuth cannot show or change the setting \(id), because \(reason)."
+        case .invalidScreen:
+            return "Azimuth cannot show the screen of the radio, because the picture does not have 240 × 180 points."
         }
     }
 }
@@ -169,14 +179,6 @@ struct AzimuthCoreSettingSchema: Sendable {
     let records: [SettingRecord]
     let recordsByID: [String: SettingRecord]
     let productCatalog: RadioSettingCatalog
-
-    var deferredBlobCount: Int {
-        records.lazy.filter { $0.isBlob() }.count
-    }
-
-    var scalarSettingCount: Int {
-        records.count - deferredBlobCount
-    }
 
     init(records: [SettingRecord]? = nil) throws {
         let records = try records ?? settingCatalog()
@@ -216,10 +218,14 @@ struct AzimuthCoreSettingSchema: Sendable {
             id: identifier,
             group: group(for: record),
             title: record.displayName(),
-            summary: record.writeRestriction() ?? summary(for: record, specialized: specialized),
+            summary: record.writeRestriction() ?? (
+                specialized
+                    ? "Azimuth shows this setting, but cannot change it."
+                    : mapped.domain.summary
+            ),
             domain: mapped.domain,
             menuNumber: record.menuNumber(),
-            schemaReference: "MCP-D75 \(menuName(record.menu())) • 0x\(String(record.offset(), radix: 16, uppercase: true))",
+            memoryAddress: "0x\(String(record.offset(), radix: 16, uppercase: true))",
             requiresRestart: record.requiresRestart(),
             requiresReconnect: record.requiresReconnect(),
             isSpecializedEditor: specialized
@@ -234,7 +240,7 @@ struct AzimuthCoreSettingSchema: Sendable {
             guard record.valueKind() == .unsignedInteger else {
                 throw AzimuthCoreIntegrationError.unsupportedSetting(
                     identifier,
-                    reason: "a scaled field must use unsigned integer storage"
+                    reason: "its value is not a whole number"
                 )
             }
             guard let minimum = record.unsignedMin(),
@@ -244,13 +250,13 @@ struct AzimuthCoreSettingSchema: Sendable {
                   lower <= upper else {
                 throw AzimuthCoreIntegrationError.unsupportedSetting(
                     identifier,
-                    reason: "its scaled raw range cannot be represented on this platform"
+                    reason: "the range of its values is missing or too large"
                 )
             }
             guard let transform = record.storageTransform() else {
                 throw AzimuthCoreIntegrationError.unsupportedSetting(
                     identifier,
-                    reason: "scaled presentation is missing its storage transform"
+                    reason: "the unit of its value is missing"
                 )
             }
             let scaled = RadioScaledIntegerDomain(
@@ -263,7 +269,7 @@ struct AzimuthCoreSettingSchema: Sendable {
             guard scaled.isValid else {
                 throw AzimuthCoreIntegrationError.unsupportedSetting(
                     identifier,
-                    reason: "its generated display transform is invalid"
+                    reason: "its value cannot be converted into its unit"
                 )
             }
             return (.scaledInteger(scaled), false)
@@ -278,27 +284,21 @@ struct AzimuthCoreSettingSchema: Sendable {
             var seen: Set<UInt64> = []
             for option in record.options() where seen.insert(option.rawValue()).inserted {
                 guard let raw = Int(exactly: option.rawValue()) else {
-                    return (
-                        .data(description: "Choice values exceed this platform's integer range."),
-                        true
-                    )
+                    return (.data(description: "The values are too large for Azimuth."), true)
                 }
                 let label = option.label() ?? humanize(option.member())
                 choices.append(RadioSettingOption(rawValue: raw, label: label))
             }
             for allowed in record.allowedValues() where seen.insert(allowed).inserted {
                 guard let raw = Int(exactly: allowed) else {
-                    return (
-                        .data(description: "Choice values exceed this platform's integer range."),
-                        true
-                    )
+                    return (.data(description: "The values are too large for Azimuth."), true)
                 }
                 choices.append(RadioSettingOption(rawValue: raw, label: String(raw)))
             }
             guard !choices.isEmpty else {
                 throw AzimuthCoreIntegrationError.unsupportedSetting(
                     identifier,
-                    reason: "the schema declared a choice without any allowed values"
+                    reason: "it has no values to choose from"
                 )
             }
             return (.choice(choices), presentationNeedsSpecializedEditor)
@@ -308,10 +308,7 @@ struct AzimuthCoreSettingSchema: Sendable {
                   let lower = Int(exactly: minimum),
                   let upper = Int(exactly: maximum),
                   lower <= upper else {
-                return (
-                    .data(description: "Unsigned range requires a specialized numeric editor."),
-                    true
-                )
+                return (.data(description: "Azimuth does not know the range of the values."), true)
             }
             return (
                 .integer(range: lower...upper, step: 1, unit: nil),
@@ -323,10 +320,7 @@ struct AzimuthCoreSettingSchema: Sendable {
                   let lower = Int(exactly: minimum),
                   let upper = Int(exactly: maximum),
                   lower <= upper else {
-                return (
-                    .data(description: "Signed range requires a specialized numeric editor."),
-                    true
-                )
+                return (.data(description: "Azimuth does not know the range of the values."), true)
             }
             return (
                 .integer(range: lower...upper, step: 1, unit: nil),
@@ -336,13 +330,13 @@ struct AzimuthCoreSettingSchema: Sendable {
             guard let length = Int(exactly: record.byteLength()) else {
                 throw AzimuthCoreIntegrationError.unsupportedSetting(
                     identifier,
-                    reason: "text width exceeds this platform's integer range"
+                    reason: "its text is too long"
                 )
             }
             guard let textEncoding = record.textEncoding() else {
                 throw AzimuthCoreIntegrationError.unsupportedSetting(
                     identifier,
-                    reason: "a text field is missing its generated encoding constraint"
+                    reason: "it does not say which characters its text can have"
                 )
             }
             let encoding: RadioTextEncoding = switch textEncoding {
@@ -355,41 +349,9 @@ struct AzimuthCoreSettingSchema: Sendable {
             )
         case .bytes:
             return (
-                .data(description: "Exact \(record.byteLength())-byte radio data."),
+                .data(description: "\(record.byteLength()) bytes"),
                 true
             )
-        }
-    }
-
-    private static func summary(for record: SettingRecord, specialized: Bool) -> String {
-        switch record.presentation() {
-        case .scaledInteger:
-            if let transform = record.storageTransform() {
-                return "Set this \(menuName(record.menu())) coordinate component in \(transform.inputUnit()); Azimuth preserves the exact encoded D75 value."
-            }
-            return "Set this authoritative scaled MCP-D75 value in its declared display unit."
-        case .blob:
-            return "\(record.byteLength())-byte MCP-D75 content; use its specialized editor."
-        case .direct:
-            if specialized {
-                return "Authoritative MCP-D75 value requiring a format-specific editor."
-            }
-            switch record.valueKind() {
-            case .boolean: return "Enable or disable this authoritative MCP-D75 option."
-            case .choice: return "Select an authoritative MCP-D75 value."
-            case .unsignedInteger, .signedInteger: return "Set the authoritative MCP-D75 numeric value."
-            case .text: return "Set the authoritative MCP-D75 text value."
-            case .bytes: return "Edit this authoritative MCP-D75 data value."
-            }
-        }
-    }
-
-    private static func menuName(_ menu: SettingMenu) -> String {
-        switch menu {
-        case .radio: return "Radio"
-        case .gps: return "GPS"
-        case .aprs: return "APRS"
-        case .dv: return "D-STAR"
         }
     }
 
@@ -495,7 +457,7 @@ enum AzimuthCoreSettingValueBridge {
         default:
             throw AzimuthCoreIntegrationError.unsupportedSetting(
                 identifier,
-                reason: "the live value type does not match the generated schema"
+                reason: "the value on the radio is of another kind"
             )
         }
     }
@@ -526,10 +488,10 @@ enum AzimuthCoreSettingValueBridge {
     }
 
     private static func overflow(_ id: String) -> AzimuthCoreIntegrationError {
-        .unsupportedSetting(id, reason: "the radio value exceeds this platform's integer range")
+        .unsupportedSetting(id, reason: "the value on the radio is too large")
     }
 
     private static func typeMismatch(_ id: String) -> AzimuthCoreIntegrationError {
-        .unsupportedSetting(id, reason: "the proposed value type does not match the generated schema")
+        .unsupportedSetting(id, reason: "the new value is of another kind")
     }
 }

@@ -121,6 +121,11 @@ final class AzimuthSceneModel {
     private(set) var ifDSPMonitoringState: IFDSPMonitoringState
     private(set) var ifDSPModeState: IFDSPRadioModeState
     private(set) var isIFDSPOperationInFlight = false
+    /// Whether Azimuth ends the connection by itself: before it quits, or in the
+    /// background.
+    private(set) var isEndingConnection = false
+    /// Whether Azimuth quits as soon as it has finished with the radio.
+    private(set) var isQuitting = false
     private(set) var operationError: String?
     private(set) var catRecoveryAlert: RadioCATRecoveryAlert?
     private(set) var ifDSPDVGatewayRecoveryAlert: IFDSPDVGatewayRecoveryAlert?
@@ -147,6 +152,18 @@ final class AzimuthSceneModel {
     @ObservationIgnored private var sceneLifecycleSequence: UInt64 = 0
     @ObservationIgnored private var sceneIsBackgrounded = false
     @ObservationIgnored private var reconnectRadioAfterBackground = false
+    /// Asks the system for time in the background. The argument runs when this time
+    /// is over, and returns whether the radio needs a moment. The result gives the
+    /// time back.
+    @ObservationIgnored var requestBackgroundTime: @MainActor (
+        _ isOver: @escaping @MainActor @Sendable () -> Bool
+    ) -> @MainActor @Sendable () -> Void = BackgroundTime.request
+    /// Grows each time that Azimuth ends the connection by itself. A start or an
+    /// end of IF-DSP that this cuts off has nothing to tell the user.
+    @ObservationIgnored private var connectionEndings: UInt64 = 0
+    /// Why the last change of the radio failed. The user has to read it before
+    /// Azimuth quits.
+    @ObservationIgnored private var failedChange: String?
 
     /// Root integration point. Supply adapters that conform to the domain
     /// protocols; no UI file needs to import AzimuthCore or USB types.
@@ -206,14 +223,6 @@ final class AzimuthSceneModel {
         assistantPlanner.availability
     }
 
-    var isCATRecoveryInFlight: Bool {
-        radioConnectionActivity?.mayChangePersistentRadioConfiguration == true
-    }
-
-    var isBluetoothHandoffInFlight: Bool {
-        radioConnectionActivity == .bluetoothHandoff
-    }
-
     private var hasFreshPairedBluetoothDevice: Bool {
         radioEndpointRefreshState == .ready
             && (pairedBluetoothDeviceCount ?? 0) > 0
@@ -230,6 +239,13 @@ final class AzimuthSceneModel {
             && plan.isFullyValidated
             && radioState.connection.isConnected
             && radioState.capabilities.settingWrite.isAvailable
+            && !isBusyWithRadio
+    }
+
+    /// Whether something runs that no other use of the radio may interrupt.
+    var isBusyWithRadio: Bool {
+        isRadioOperationInFlight || isAPRSOperationInFlight || isIFDSPOperationInFlight
+            || isEndingConnection
     }
 
     func activate() {
@@ -243,8 +259,11 @@ final class AzimuthSceneModel {
                 // value roll the observable workspace backward.
                 guard update == radioController.currentState else { continue }
                 guard let self else { return }
+                let wasConnected = self.radioState.connection.isConnected
                 self.radioState = update
                 self.ifDSPModeState = self.ifDSPModeController.ifDSPModeState
+                // An operation that runs tells the user itself.
+                if wasConnected, !self.isBusyWithRadio { self.showConnectionProblem() }
             }
         }
         aprsState = aprsController.currentAPRSState
@@ -278,19 +297,28 @@ final class AzimuthSceneModel {
         reloadCatalog()
     }
 
-    /// DriverKit user-client connections are not kept logically live while an
-    /// iPad app is suspended. The shell calls this for `.background` on iOS;
-    /// `.inactive` deliberately does not tear down a radio for brief system UI.
+    /// Finish with the radio and end the connection, because an iPad soon
+    /// suspends an app that is in the background. A change of the radio's memory
+    /// that needs more time than the iPad gives ends early.
+    ///
+    /// The shell calls this for `.background` on iOS; `.inactive` deliberately
+    /// does not tear down a radio for brief system UI.
     @discardableResult
     func handleScenePhaseBackground() -> Task<Void, Never> {
-        enqueueSceneLifecycle { model in
+        let endBackgroundTime = requestBackgroundTime { [radioController] in
+            radioController.endEarly()
+        }
+        let suspension = enqueueSceneLifecycle { model in
             await model.suspendRadioForBackground()
+        }
+        return Task {
+            await suspension.value
+            endBackgroundTime()
         }
     }
 
-    /// Reopens only a previously live, idle connection after the matching
-    /// background teardown has completed. A failed/manual/in-flight session is
-    /// never turned into a surprise automatic connection.
+    /// Connect again after the background if there was a connection before it,
+    /// and if its end left nothing that the user has to look at first.
     @discardableResult
     func handleScenePhaseActive() -> Task<Void, Never> {
         activate()
@@ -353,6 +381,7 @@ final class AzimuthSceneModel {
     /// Discovery may enrich the picker later, but never delays USB control.
     var canConnectSelectedRadioEndpoint: Bool {
         guard !isRadioOperationInFlight,
+              !isEndingConnection,
               let selectedRadioEndpointID,
               let endpoint = radioEndpoints.first(
                 where: { $0.id == selectedRadioEndpointID }
@@ -439,10 +468,12 @@ final class AzimuthSceneModel {
         return task
     }
 
-    func connectRadio() async {
-        guard !isRadioOperationInFlight else { return }
+    /// Connect to the selected radio. `keepsMessage` leaves an error in view that
+    /// the user has not read yet.
+    func connectRadio(keepsMessage: Bool = false) async {
+        guard !isRadioOperationInFlight, !isEndingConnection else { return }
         isRadioOperationInFlight = true
-        operationError = nil
+        if !keepsMessage { operationError = nil }
         catRecoveryAlert = nil
         ifDSPDVGatewayRecoveryAlert = nil
         aprsDVGatewayRecoveryAlert = nil
@@ -508,12 +539,10 @@ final class AzimuthSceneModel {
                     && hasFreshUSBEndpoint
             )
         } catch is CancellationError {
-            operationError = nil
             catRecoveryAlert = nil
             radioState = radioController.currentState
         } catch {
-            operationError = error.localizedDescription
-            radioState = radioController.currentState
+            show(error)
         }
     }
 
@@ -524,7 +553,7 @@ final class AzimuthSceneModel {
         guard !isRadioOperationInFlight, !isIFDSPOperationInFlight else { return }
         guard radioController.automaticIFDSPDVGatewayRecoveryAvailable else {
             ifDSPDVGatewayRecoveryAlert = .failed(
-                message: "Automatic IF-DSP recovery needs the connected Bluetooth CAT radio and its verified TH-D75 USB-C endpoint on this Mac. No radio setting was changed."
+                message: Self.connectionsChanged
             )
             return
         }
@@ -551,6 +580,8 @@ final class AzimuthSceneModel {
             radioConnectionTask = nil
             radioConnectionActivity = nil
             isRadioOperationInFlight = false
+            // It can have been stopped after its last step.
+            guard radioConnectionCancellationGeneration == cancellationGeneration else { return }
             await startIFDSP()
         } catch is CancellationError {
             radioConnectionTask = nil
@@ -570,6 +601,10 @@ final class AzimuthSceneModel {
             }
         }
     }
+
+    /// Why a button of an alert does nothing any more.
+    private static let connectionsChanged =
+        "The connections have changed, so Azimuth cannot do this any more. No setting was changed. Connect again."
 
     private static func validInitialEndpoints(
         _ endpoints: [RadioEndpoint]
@@ -618,7 +653,7 @@ final class AzimuthSceneModel {
         guard radioController.automaticCATRecoveryAvailable,
               hasFreshPairedBluetoothDevice else {
             catRecoveryAlert = .recoveryFailed(
-                message: "Automatic CAT recovery is unavailable for this radio connection."
+                message: Self.connectionsChanged
             )
             return
         }
@@ -655,8 +690,7 @@ final class AzimuthSceneModel {
         } catch {
             catRecoveryAlert = usbMMDVMRecoveryFailureAlert(error: error)
             if error is AzimuthBluetoothAuthorizationError {
-                radioEndpointDiscoveryWarning =
-                    "Bluetooth connections unavailable: \(error.localizedDescription)"
+                radioEndpointDiscoveryWarning = error.localizedDescription
             }
             radioState = radioController.currentState
         }
@@ -667,7 +701,7 @@ final class AzimuthSceneModel {
         guard radioController.bluetoothCATFallbackAvailable,
               hasFreshPairedBluetoothDevice else {
             catRecoveryAlert = .recoveryFailed(
-                message: "A same-radio Bluetooth CAT connection is unavailable for this radio connection."
+                message: Self.connectionsChanged
             )
             return
         }
@@ -704,8 +738,7 @@ final class AzimuthSceneModel {
         } catch {
             catRecoveryAlert = usbMMDVMRecoveryFailureAlert(error: error)
             if error is AzimuthBluetoothAuthorizationError {
-                radioEndpointDiscoveryWarning =
-                    "Bluetooth connections unavailable: \(error.localizedDescription)"
+                radioEndpointDiscoveryWarning = error.localizedDescription
             }
             radioState = radioController.currentState
         }
@@ -716,7 +749,7 @@ final class AzimuthSceneModel {
         guard radioController.usbCATFallbackAvailable,
               hasFreshUSBEndpoint else {
             catRecoveryAlert = .recoveryFailed(
-                message: "An exact USB-C CAT connection is unavailable for this radio connection."
+                message: Self.connectionsChanged
             )
             return
         }
@@ -756,12 +789,20 @@ final class AzimuthSceneModel {
         }
     }
 
-    func routeDVGatewayToUSBCAndReconnectBluetooth() async {
+    /// Let DV Gateway mode use USB-C on the TH-D75 there, so that the radio
+    /// takes commands over Bluetooth again.
+    ///
+    /// If nothing tells that it is the radio that answered over Bluetooth, an
+    /// alert asks the user. The answer is a second call with the serial number
+    /// from that alert.
+    func routeDVGatewayToUSBCAndReconnectBluetooth(
+        confirmedRadioSerialNumber: String? = nil
+    ) async {
         guard !isRadioOperationInFlight else { return }
         guard radioController.automaticBluetoothCATRoutingAvailable,
               hasFreshUSBEndpoint else {
             catRecoveryAlert = .recoveryFailed(
-                message: "Automatic DV Gateway routing needs exactly one verified TH-D75 USB-C endpoint connected to this Mac."
+                message: Self.connectionsChanged
             )
             return
         }
@@ -772,7 +813,9 @@ final class AzimuthSceneModel {
         radioConnectionActivity = .gatewayRoutingRecovery
         let cancellationGeneration = radioConnectionCancellationGeneration
         let routingTask = Task { @MainActor [radioController] in
-            try await radioController.routeDVGatewayToUSBCAndReconnectBluetooth()
+            try await radioController.routeDVGatewayToUSBCAndReconnectBluetooth(
+                confirmedRadioSerialNumber: confirmedRadioSerialNumber
+            )
         }
         radioConnectionTask = routingTask
         defer {
@@ -789,6 +832,17 @@ final class AzimuthSceneModel {
             await synchronizeSelectedRadioEndpoint()
             radioState = radioController.currentState
             reloadCatalog()
+        } catch RadioControllerError.gatewayRoutingNeedsConfirmation(
+            let radioSerialNumber
+        ) {
+            catRecoveryAlert = radioConnectionCancellationGeneration
+                == cancellationGeneration
+                ? .confirmGatewayRouting(
+                    radioSerialNumber: radioSerialNumber,
+                    bluetoothConnection: selectedRadioEndpoint?.displayName ?? "TH-D75"
+                )
+                : nil
+            radioState = radioController.currentState
         } catch is CancellationError {
             catRecoveryAlert = radioConnectionCancellationGeneration
                 == cancellationGeneration
@@ -814,7 +868,8 @@ final class AzimuthSceneModel {
             try await connectionTask?.value
             catRecoveryAlert = nil
             aprsDVGatewayRecoveryAlert = nil
-        } catch is CancellationError {
+        } catch is CancellationError,
+                RadioControllerError.gatewayRoutingNeedsConfirmation {
             catRecoveryAlert = nil
             aprsDVGatewayRecoveryAlert = nil
         } catch {
@@ -832,15 +887,13 @@ final class AzimuthSceneModel {
                 // truthful outcome.
                 catRecoveryAlert = .recoveryFailed(message: error.localizedDescription)
             }
+            if activity.mayChangePersistentRadioConfiguration {
+                failedChange = error.localizedDescription
+            }
         }
         operationError = nil
-        radioState = radioController.currentState
         synchronizeIFDSPModeState()
-    }
-
-    func cancelCATRecovery() async {
-        guard isCATRecoveryInFlight else { return }
-        await cancelRadioConnection()
+        showConnectionProblem()
     }
 
     func dismissCATRecoveryAlert() {
@@ -879,7 +932,7 @@ final class AzimuthSceneModel {
                 usbFallbackAvailable: usb,
                 automaticBluetoothCATRoutingAvailable: bluetoothRouting
             )
-        case nil:
+        case .confirmGatewayRouting, nil:
             break
         }
     }
@@ -944,7 +997,15 @@ final class AzimuthSceneModel {
         )
     }
 
+    /// Whether Disconnect does something now. It does not cut off a change of the
+    /// radio; the dashboard ends for it.
+    var canDisconnect: Bool {
+        !isIFDSPOperationInFlight && !isEndingConnection
+            && (!isRadioOperationInFlight || dashboardPhase != .inactive)
+    }
+
     func disconnectRadio() async {
+        guard canDisconnect else { return }
         stopDashboard()
         await dashboardTask?.value
         guard !isRadioOperationInFlight, !isIFDSPOperationInFlight else { return }
@@ -954,13 +1015,36 @@ final class AzimuthSceneModel {
         aprsController.discardAPRSDVGatewayRecovery()
         isRadioOperationInFlight = true
         defer { isRadioOperationInFlight = false }
-        if let restorationError = await stopIFDSPStreamAndRestoreRadio() {
-            operationError = restorationError
+        let ending = connectionEndings
+        if let problem = await stopIFDSPStreamAndRestoreRadio().problem,
+           ending == connectionEndings {
+            operationError = problem
             if ifDSPModeState.reservesRadioState { return }
         }
-        await radioController.disconnect()
-        radioState = radioController.currentState
+        await endConnection()
         synchronizeIFDSPModeState()
+        showConnectionProblem()
+    }
+
+    /// End the connection, if there is one. If it has failed, its message stays.
+    private func endConnection() async {
+        switch radioController.currentState.connection {
+        case .connecting, .connected: await radioController.disconnect()
+        case .disconnected, .failed: break
+        }
+    }
+
+    /// Show why the connection has failed, or what its end has left in the
+    /// radio. Returns whether there is something.
+    ///
+    /// An operation can succeed and lose the connection after that. Its own
+    /// error, if it has one, names the lost connection too.
+    @discardableResult
+    private func showConnectionProblem() -> Bool {
+        radioState = radioController.currentState
+        guard case .failed(let message) = radioState.connection else { return false }
+        operationError = message
+        return true
     }
 
     private func synchronizeSelectedRadioEndpoint() async {
@@ -1016,9 +1100,8 @@ final class AzimuthSceneModel {
                     aprsController.automaticAPRSDVGatewayRecoveryAvailable
             )
         } catch {
-            operationError = error.localizedDescription
             aprsState = aprsController.currentAPRSState
-            radioState = radioController.currentState
+            show(error)
         }
     }
 
@@ -1030,7 +1113,7 @@ final class AzimuthSceneModel {
         guard !isRadioOperationInFlight, !isAPRSOperationInFlight else { return }
         guard aprsController.automaticAPRSDVGatewayRecoveryAvailable else {
             aprsDVGatewayRecoveryAlert = .failed(
-                message: "Automatic APRS recovery no longer has the original authenticated CAT owner, selected endpoint, radio identity, and KISS route proof. No radio setting was changed. Start APRS again from a current radio connection."
+                message: RadioControllerError.connectionChangedBeforeAPRS.localizedDescription
             )
             return
         }
@@ -1105,11 +1188,10 @@ final class AzimuthSceneModel {
         do {
             try await aprsController.stopAPRS()
             aprsState = aprsController.currentAPRSState
-            radioState = radioController.currentState
+            showConnectionProblem()
         } catch {
-            operationError = error.localizedDescription
             aprsState = aprsController.currentAPRSState
-            radioState = radioController.currentState
+            show(error)
         }
     }
 
@@ -1118,24 +1200,12 @@ final class AzimuthSceneModel {
         text: String,
         messageID: String?
     ) async throws -> APRSActivity {
-        guard !isAPRSOperationInFlight else {
-            throw RadioControllerError.operationFailed("Another APRS operation is still running.")
-        }
-        isAPRSOperationInFlight = true
-        operationError = nil
-        defer { isAPRSOperationInFlight = false }
-        do {
-            let activity = try await aprsController.sendAPRSMessage(
+        try await transmit {
+            try await aprsController.sendAPRSMessage(
                 addressee: addressee,
                 text: text,
                 messageID: messageID
             )
-            aprsState = aprsController.currentAPRSState
-            return activity
-        } catch {
-            operationError = error.localizedDescription
-            aprsState = aprsController.currentAPRSState
-            throw error
         }
     }
 
@@ -1144,38 +1214,50 @@ final class AzimuthSceneModel {
         longitude: Double,
         comment: String
     ) async throws -> APRSActivity {
-        guard !isAPRSOperationInFlight else {
-            throw RadioControllerError.operationFailed("Another APRS operation is still running.")
-        }
-        isAPRSOperationInFlight = true
-        operationError = nil
-        defer { isAPRSOperationInFlight = false }
-        do {
-            let activity = try await aprsController.sendAPRSPosition(
+        try await transmit {
+            try await aprsController.sendAPRSPosition(
                 latitude: latitude,
                 longitude: longitude,
                 comment: comment
             )
+        }
+    }
+
+    /// Send one packet. Whoever asked for it shows the error.
+    private func transmit(
+        _ send: @MainActor () async throws -> APRSActivity
+    ) async throws -> APRSActivity {
+        guard !isAPRSOperationInFlight else {
+            throw RadioControllerError.operationFailed(
+                "Azimuth is still busy with APRS. This packet was not sent. Wait until this has ended, then send it again."
+            )
+        }
+        isAPRSOperationInFlight = true
+        operationError = nil
+        defer {
             aprsState = aprsController.currentAPRSState
-            return activity
+            radioState = radioController.currentState
+            isAPRSOperationInFlight = false
+        }
+        do {
+            return try await send()
         } catch {
-            operationError = error.localizedDescription
-            aprsState = aprsController.currentAPRSState
+            failedChange = error.localizedDescription
             throw error
         }
     }
 
-    /// Enters one coherent IF operating mode: prove the exact USB-C CAT/audio
-    /// device, save and verify the radio, then accept samples only from it.
-    /// A capture which cannot actually start never leaves the radio in IF mode.
+    /// Start IF-DSP: find the USB audio input of the connected radio, set up
+    /// Band B, then take samples from this input only. If the audio does not
+    /// start, the radio gets its own settings back.
     func startIFDSP() async {
         guard !isIFDSPOperationInFlight, !isRadioOperationInFlight else { return }
         guard radioState.connection.isConnected else {
-            operationError = "Connect the TH-D75 over Bluetooth or USB-C before starting IF-DSP."
+            operationError = "Connect to the radio over Bluetooth or USB-C, then start IF-DSP."
             return
         }
         guard !ifDSPModeState.reservesRadioState else {
-            operationError = "Restore the current IF-DSP radio state before starting another session."
+            operationError = "IF-DSP has not ended yet. End it, then start it again."
             return
         }
         isIFDSPOperationInFlight = true
@@ -1183,6 +1265,12 @@ final class AzimuthSceneModel {
         defer {
             isIFDSPOperationInFlight = false
             radioState = radioController.currentState
+        }
+        // Azimuth itself can end the connection during every step.
+        let ending = connectionEndings
+        func requireSameConnection() throws {
+            try Task.checkCancellation()
+            guard ending == connectionEndings else { throw CancellationError() }
         }
 
         var audioPreflightCompleted = false
@@ -1196,60 +1284,44 @@ final class AzimuthSceneModel {
                     let audioFailure = ifDSPStartFailureDescription(ifDSPState)
                     ifDSPStream.stop()
                     synchronizeIFDSPStreamState()
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, ending == connectionEndings else { return }
                     operationError = audioFailure
                     return
                 }
                 preparedAudioInput = prepared
                 audioPreflightCompleted = true
                 synchronizeIFDSPStreamState()
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, ending == connectionEndings else {
                     ifDSPStream.stop()
                     synchronizeIFDSPStreamState()
                     return
                 }
             } else {
-                // A Bluetooth connection has no USB audio proof. The
-                // controller uses this call only to retain the exact USB
-                // endpoint and surface the typed, pre-mutation consent offer.
-                // It must not return successfully without a USB proof.
+                // Without USB-C there is no USB audio input to look for. Here
+                // the controller throws the offer to turn DV Gateway off
+                // before it changes anything. It does not return.
                 _ = try await ifDSPModeController.prepareIFDSPMode()
                 synchronizeIFDSPModeState()
-                let proofFailure = "Azimuth could not prove that the USB-C CAT and audio interfaces belong to the connected TH-D75, so audio capture was not started."
-                do {
-                    try await ifDSPModeController.restoreIFDSPMode()
-                    synchronizeIFDSPModeState()
-                    operationError = "\(proofFailure) Azimuth restored and verified the saved radio state."
-                } catch {
-                    synchronizeIFDSPModeState()
-                    operationError = ifDSPModeState.reservesRadioState
-                        ? "\(proofFailure) Azimuth still could not verify the saved radio state. \(error.localizedDescription) Return the radio to normal dual-band VFO operation, then choose Retry Restore before starting IF-DSP again."
-                        : "\(proofFailure) Azimuth restored and verified the saved radio state, but the CAT settings/screen workspace could not be refreshed: \(error.localizedDescription) Reconnect before trying again."
-                }
+                show(
+                    await restoreRadioAfterIFDSP(),
+                    after: "IF-DSP did not start, because Azimuth did not find the USB audio input of the connected radio.",
+                    since: ending
+                )
                 return
             }
 
             _ = try await ifDSPModeController.prepareIFDSPMode()
             synchronizeIFDSPModeState()
-            try Task.checkCancellation()
+            try requireSameConnection()
 
             await ifDSPStream.start(preparedInput: preparedAudioInput)
             synchronizeIFDSPStreamState()
-            try Task.checkCancellation()
+            try requireSameConnection()
             guard ifDSPState.isStreaming else {
                 let audioFailure = ifDSPStartFailureDescription(ifDSPState)
                 ifDSPStream.stop()
                 synchronizeIFDSPStreamState()
-                do {
-                    try await ifDSPModeController.restoreIFDSPMode()
-                    synchronizeIFDSPModeState()
-                    operationError = "\(audioFailure) Azimuth restored and verified the saved radio state."
-                } catch {
-                    synchronizeIFDSPModeState()
-                    operationError = ifDSPModeState.reservesRadioState
-                        ? "\(audioFailure) Azimuth still could not verify the saved radio state. \(error.localizedDescription) Return the radio to normal dual-band VFO operation, then choose Retry Restore before starting IF-DSP again."
-                        : "\(audioFailure) Azimuth restored and verified the saved radio state, but the CAT settings/screen workspace could not be refreshed: \(error.localizedDescription) Reconnect before trying again."
-                }
+                show(await restoreRadioAfterIFDSP(), after: audioFailure, since: ending)
                 return
             }
         } catch RadioControllerError.ifDspDVGatewayRecoveryRequired {
@@ -1264,32 +1336,27 @@ final class AzimuthSceneModel {
                     radioController.automaticIFDSPDVGatewayRecoveryAvailable
             )
         } catch {
-            let startFailure = error.localizedDescription
             ifDSPStream.stop()
             synchronizeIFDSPStreamState()
             synchronizeIFDSPModeState()
-            let restorationWasPending = ifDSPModeState.reservesRadioState
-            do {
-                // A partial prepare keeps its saved snapshot in the core. This
-                // second restoration attempt is intentional and safe when the
-                // failed prepare had already cleaned itself up.
-                try await ifDSPModeController.restoreIFDSPMode()
-                synchronizeIFDSPModeState()
-                operationError = restorationWasPending
-                    ? "IF-DSP couldn’t start, but Azimuth restored and verified the saved radio state. Correct the radio mode or connection problem, then try again."
-                    : startFailure
-            } catch {
-                synchronizeIFDSPModeState()
-                operationError = ifDSPModeState.reservesRadioState
-                    ? "IF-DSP couldn’t start, and Azimuth still could not verify the saved radio state. \(error.localizedDescription) Return the radio to normal dual-band VFO operation, then choose Retry Restore before starting IF-DSP again."
-                    : "IF-DSP couldn’t start, but Azimuth restored and verified the saved radio state. The CAT settings/screen workspace could not be refreshed: \(error.localizedDescription) Reconnect before trying again."
+            guard ending == connectionEndings else { return }
+            // If the start left settings changed, its error says so. That is
+            // out of date once the radio has them back, so it is not shown.
+            let failure = ifDSPModeState.reservesRadioState
+                ? "IF-DSP did not start."
+                : Self.describe(error)
+            let end = await restoreRadioAfterIFDSP()
+            guard ending == connectionEndings else { return }
+            operationError = end.description(after: failure)
+            if case .restored = end {
+                operationError?.append(
+                    " Show both bands in VFO mode on the radio, then start IF-DSP again."
+                )
             }
         }
     }
 
-    /// Stops physical capture before restoring every radio field saved by the
-    /// IF session. This ordering prevents the audio engine from presenting a
-    /// stale stream while the radio returns to its previous mode.
+    /// Stop the audio, then put the settings of the radio back.
     func stopIFDSP() async {
         guard !isIFDSPOperationInFlight else { return }
         isIFDSPOperationInFlight = true
@@ -1298,15 +1365,17 @@ final class AzimuthSceneModel {
             isIFDSPOperationInFlight = false
             radioState = radioController.currentState
         }
-        if let restorationError = await stopIFDSPStreamAndRestoreRadio() {
-            operationError = restorationError
+        let ending = connectionEndings
+        if let problem = await stopIFDSPStreamAndRestoreRadio().problem,
+           ending == connectionEndings {
+            operationError = problem
         }
     }
 
     func retuneIFDSP(to frequencyHz: UInt32) async {
         guard !isIFDSPOperationInFlight else { return }
         guard case .active = ifDSPModeState else {
-            operationError = "Start IF-DSP before changing the Band B center frequency."
+            operationError = "IF-DSP is not running. Start it before you tune Band B."
             return
         }
 
@@ -1316,26 +1385,23 @@ final class AzimuthSceneModel {
             isIFDSPOperationInFlight = false
             radioState = radioController.currentState
         }
+        let ending = connectionEndings
         do {
             _ = try await ifDSPModeController.retuneIFDSP(to: frequencyHz)
             synchronizeIFDSPModeState()
             synchronizeIFDSPStreamState()
-            if !ifDSPState.isStreaming {
+            if !ifDSPState.isStreaming, ending == connectionEndings {
                 let interruption = ifDSPStreamInterruptionDescription(ifDSPState)
-                if let restorationError = await stopIFDSPStreamAndRestoreRadio() {
-                    operationError = "\(interruption) \(restorationError)"
-                } else {
-                    operationError = "\(interruption) IF-DSP was stopped and the saved radio state was restored."
-                }
+                show(await stopIFDSPStreamAndRestoreRadio(), after: interruption, since: ending)
             }
         } catch {
-            let tuneFailure = error.localizedDescription
             synchronizeIFDSPModeState()
-            if let restorationError = await stopIFDSPStreamAndRestoreRadio() {
-                operationError = "\(tuneFailure) \(restorationError)"
-            } else {
-                operationError = "\(tuneFailure) IF-DSP was stopped and the saved radio state was restored."
-            }
+            guard ending == connectionEndings else { return }
+            // As after a failed start: the error can be out of date.
+            let failure = ifDSPModeState.reservesRadioState
+                ? "Band B was not tuned, and IF-DSP has ended."
+                : Self.describe(error)
+            show(await stopIFDSPStreamAndRestoreRadio(), after: failure, since: ending)
         }
     }
 
@@ -1356,7 +1422,7 @@ final class AzimuthSceneModel {
             try await radioController.refreshScreen()
             radioState = radioController.currentState
         } catch {
-            operationError = error.localizedDescription
+            show(error)
         }
     }
 
@@ -1367,16 +1433,15 @@ final class AzimuthSceneModel {
         defer { isRadioOperationInFlight = false }
         do {
             try await radioController.refreshSettings()
-            radioState = radioController.currentState
+            showConnectionProblem()
         } catch {
-            operationError = error.localizedDescription
-            radioState = radioController.currentState
+            show(error)
         }
     }
 
     var canOperateRadioTools: Bool {
         !sceneIsBackgrounded && radioState.connection.isConnected && radioState.capabilities.frontPanelControl.isAvailable
-            && !isRadioOperationInFlight && !isIFDSPOperationInFlight && !isAPRSOperationInFlight
+            && !isBusyWithRadio
             && !ifDSPModeState.reservesRadioState && !aprsState.status.phase.ownsSerialLink
     }
 
@@ -1396,10 +1461,9 @@ final class AzimuthSceneModel {
                     radioTrack.observe(reading.position)
                     dashboardPhase = .monitoring
                 }
-            } catch is CancellationError {
-                return
+                self?.showConnectionProblem()
             } catch {
-                self?.operationError = error.localizedDescription
+                self?.show(error)
             }
         }
     }
@@ -1431,7 +1495,13 @@ final class AzimuthSceneModel {
             radioState = radioController.currentState
             isRadioOperationInFlight = false
         }
-        try await radioController.programMemories(review)
+        do {
+            try await radioController.programMemories(review)
+            showConnectionProblem()
+        } catch {
+            if review != nil { failedChange = error.localizedDescription }
+            throw error
+        }
     }
 
     func resolve(_ change: RadioPendingChange, decision: RadioChangeDecision) async throws -> String {
@@ -1443,7 +1513,14 @@ final class AzimuthSceneModel {
             radioState = radioController.currentState
             isRadioOperationInFlight = false
         }
-        return try await radioController.resolve(change, decision: decision)
+        do {
+            let result = try await radioController.resolve(change, decision: decision)
+            showConnectionProblem()
+            return result
+        } catch {
+            failedChange = error.localizedDescription
+            throw error
+        }
     }
 
     func performVFO(_ request: RadioVFORequest) async {
@@ -1456,8 +1533,10 @@ final class AzimuthSceneModel {
         }
         do {
             try await radioController.performVFO(request)
+            showConnectionProblem()
         } catch {
-            operationError = error.localizedDescription
+            if request != .read { failedChange = error.localizedDescription }
+            show(error)
         }
     }
 
@@ -1468,10 +1547,17 @@ final class AzimuthSceneModel {
         defer { isRadioOperationInFlight = false }
         do {
             try await radioController.press(key)
-            radioState = radioController.currentState
+            showConnectionProblem()
         } catch {
-            operationError = error.localizedDescription
+            show(error)
         }
+    }
+
+    /// Show why an operation failed. One that was ended on purpose has nothing to
+    /// tell.
+    private func show(_ error: Error) {
+        radioState = radioController.currentState
+        if !(error is CancellationError) { operationError = error.localizedDescription }
     }
 
     func proposeAssistantPlan(request: String) async {
@@ -1498,7 +1584,7 @@ final class AzimuthSceneModel {
             assistantWorkflow = .failed(
                 plan: plan,
                 report: nil,
-                message: "The proposal contains changes that did not pass catalog validation."
+                message: "Some changes of this proposal are not allowed. No setting was changed. Ask for a new proposal."
             )
             return
         }
@@ -1506,7 +1592,7 @@ final class AzimuthSceneModel {
             assistantWorkflow = .failed(
                 plan: plan,
                 report: nil,
-                message: "Connect the TH-D75 before accepting this proposal."
+                message: "Azimuth is not connected to a radio. No setting was changed. Connect, then ask for a new proposal."
             )
             return
         }
@@ -1515,7 +1601,7 @@ final class AzimuthSceneModel {
             if case .unavailable(let detail) = radioState.capabilities.settingWrite {
                 reason = detail
             } else {
-                reason = "Radio setting writes are not ready."
+                reason = "The radio is not ready yet. No setting was changed. Wait a moment, then try again."
             }
             assistantWorkflow = .failed(plan: plan, report: nil, message: reason)
             return
@@ -1540,8 +1626,7 @@ final class AzimuthSceneModel {
             assistantWorkflow = .failed(
                 plan: plan,
                 report: nil,
-                message: "\(stale.settingID) changed on the radio after this proposal was built. "
-                    + "Generate a fresh proposal before applying."
+                message: "The setting \(stale.settingID) has another value than in this proposal. No setting was changed. Ask for a new proposal."
             )
             return
         }
@@ -1553,28 +1638,52 @@ final class AzimuthSceneModel {
         assistantWorkflow = .applying(plan: plan, progress: initialProgress)
 
         do {
-            let report = try await radioController.applySettings(changes) { [weak self] progress in
+            let report = try await apply(changes) { [weak self] progress in
                 self?.assistantWorkflow = .applying(plan: plan, progress: progress)
             }
-            radioState = radioController.currentState
-            reloadCatalog()
             if report.succeeded {
                 assistantWorkflow = .applied(plan: plan, report: report)
             } else {
                 assistantWorkflow = .failed(
                     plan: plan,
                     report: report,
-                    message: "\(report.appliedCount) of \(report.results.count) changes applied. "
-                        + "Review the failures below."
+                    message: "\(report.appliedCount) of \(report.results.count) settings have their new value. Look at the others below."
                 )
             }
         } catch {
-            radioState = radioController.currentState
             assistantWorkflow = .failed(
                 plan: plan,
                 report: nil,
                 message: error.localizedDescription
             )
+        }
+    }
+
+    /// Change settings of the radio. Nothing else may use it meanwhile, and
+    /// Disconnect waits.
+    private func apply(
+        _ changes: [ValidatedRadioSettingChange],
+        progress: @escaping @MainActor @Sendable (RadioSettingApplyProgress) -> Void
+    ) async throws -> RadioSettingApplyReport {
+        guard !isBusyWithRadio else {
+            throw RadioControllerError.operationFailed(
+                "Azimuth is busy with the radio. No setting was changed. Wait until this has ended, then try again."
+            )
+        }
+        isRadioOperationInFlight = true
+        defer {
+            radioState = radioController.currentState
+            isRadioOperationInFlight = false
+        }
+        do {
+            let report = try await radioController.applySettings(changes, progress: progress)
+            if !report.succeeded { failedChange = report.firstFailureReason }
+            showConnectionProblem()
+            reloadCatalog()
+            return report
+        } catch {
+            failedChange = error.localizedDescription
+            throw error
         }
     }
 
@@ -1596,14 +1705,14 @@ final class AzimuthSceneModel {
         guard let definition = catalog.definition(id: id) else {
             manualSettingApplyState = .failed(
                 report: nil,
-                message: "The setting is no longer present in the loaded catalog."
+                message: "Azimuth does not know this setting."
             )
             return
         }
         guard !definition.isSpecializedEditor, definition.domain.accepts(targetValue) else {
             manualSettingApplyState = .failed(
                 report: nil,
-                message: "The staged value does not match \(definition.domain.summary)."
+                message: "The new value is not allowed. This setting takes: \(definition.domain.summary)."
             )
             return
         }
@@ -1611,21 +1720,21 @@ final class AzimuthSceneModel {
               radioState.capabilities.settingWrite.isAvailable else {
             manualSettingApplyState = .failed(
                 report: nil,
-                message: "Connect and read the TH-D75 before applying this setting."
+                message: "Connect to the radio and read its settings before you change this one."
             )
             return
         }
         guard let previous = radioState.settingValues[id] else {
             manualSettingApplyState = .failed(
                 report: nil,
-                message: "Azimuth has not read a live value for this setting. Refresh the radio snapshot first."
+                message: "Azimuth has not read this setting from the radio. Refresh the settings first."
             )
             return
         }
         guard previous != targetValue else {
             manualSettingApplyState = .failed(
                 report: nil,
-                message: "The staged value already matches the radio."
+                message: "The radio has this value already."
             )
             return
         }
@@ -1643,16 +1752,17 @@ final class AzimuthSceneModel {
             )
         )
         do {
-            let report = try await radioController.applySettings([change]) { [weak self] progress in
+            let report = try await apply([change]) { [weak self] progress in
                 self?.manualSettingApplyState = .applying(progress: progress)
             }
-            radioState = radioController.currentState
-            reloadCatalog()
             manualSettingApplyState = report.succeeded
                 ? .applied(report)
-                : .failed(report: report, message: "The radio rejected this setting change.")
+                : .failed(
+                    report: report,
+                    message: report.firstFailureReason
+                        ?? "Azimuth does not know whether the radio has the new value. Refresh the settings to see it."
+                )
         } catch {
-            radioState = radioController.currentState
             manualSettingApplyState = .failed(report: nil, message: error.localizedDescription)
         }
     }
@@ -1679,30 +1789,78 @@ final class AzimuthSceneModel {
         radioState = radioController.currentState
     }
 
-    private func stopIFDSPStreamAndRestoreRadio() async -> String? {
+    /// What became of the settings of the radio at the end of IF-DSP.
+    private enum IFDSPEnd {
+        /// There was nothing to put back.
+        case unchanged
+        case restored
+        /// `problem` says what is wrong and what the user can do.
+        case failed(problem: String)
+
+        var problem: String? {
+            if case .failed(let problem) = self { problem } else { nil }
+        }
+
+        /// Say after `event` what became of the settings.
+        func description(after event: String) -> String {
+            switch self {
+            case .unchanged: event
+            case .restored: "\(event) The radio has its own settings again."
+            case .failed(let problem): "\(event) \(problem)"
+            }
+        }
+    }
+
+    /// Stop the audio before the radio leaves the settings of IF-DSP, then put
+    /// its own settings back.
+    private func stopIFDSPStreamAndRestoreRadio() async -> IFDSPEnd {
         ifDSPStream.stop()
         synchronizeIFDSPStreamState()
         synchronizeIFDSPModeState()
-        guard ifDSPModeState.reservesRadioState else { return nil }
+        guard ifDSPModeState.reservesRadioState else { return .unchanged }
+        return await restoreRadioAfterIFDSP()
+    }
 
+    private func restoreRadioAfterIFDSP() async -> IFDSPEnd {
+        let settingsAreChanged = ifDSPModeState.reservesRadioState
         do {
             try await ifDSPModeController.restoreIFDSPMode()
             synchronizeIFDSPModeState()
-            return nil
+            guard settingsAreChanged else { return .unchanged }
+            // The connection can still fail after that.
+            if case .failed(let message) = radioState.connection {
+                return .failed(problem: "The radio has its own settings again. \(message)")
+            }
+            return .restored
         } catch {
             synchronizeIFDSPModeState()
-            if ifDSPModeState.reservesRadioState {
-                return "The USB IF stream stopped, but the saved radio state was not fully "
-                    + "restored: \(error.localizedDescription)"
-            }
-            return "The saved radio state was restored, but the CAT settings/screen workspace "
-                + "could not be refreshed: \(error.localizedDescription)"
+            let problem = Self.describe(error)
+            // Without a connection, that says already what is left in the radio.
+            guard radioState.connection.isConnected else { return .failed(problem: problem) }
+            return .failed(
+                problem: "\(problem) Show both bands in VFO mode on the radio, then choose Retry Restore."
+            )
         }
+    }
+
+    /// Show how IF-DSP ended after `event`. If Azimuth has ended the connection
+    /// itself since `ending`, that has told what is left in the radio.
+    private func show(_ end: IFDSPEnd, after event: String, since ending: UInt64) {
+        guard ending == connectionEndings else { return }
+        operationError = end.description(after: event)
+    }
+
+    /// Return the text of `error`. A stopped operation has none for a user.
+    private static func describe(_ error: Error) -> String {
+        error is CancellationError
+            ? "This was stopped before it finished."
+            : error.localizedDescription
     }
 
     private func shouldRestoreIFDSP(after state: IFDSPLiveStreamState) -> Bool {
         guard !isIFDSPOperationInFlight,
               !sceneIsBackgrounded,
+              !isEndingConnection,
               ifDSPModeState.reservesRadioState else { return false }
         switch state {
         case .paused, .failed:
@@ -1718,6 +1876,7 @@ final class AzimuthSceneModel {
         guard shouldRestoreIFDSP(after: state) else { return }
         isIFDSPOperationInFlight = true
         defer { isIFDSPOperationInFlight = false }
+        let ending = connectionEndings
 
         let streamFailure: String
         switch state {
@@ -1728,11 +1887,7 @@ final class AzimuthSceneModel {
         default:
             return
         }
-        if let restorationError = await stopIFDSPStreamAndRestoreRadio() {
-            operationError = "\(streamFailure) \(restorationError)"
-        } else {
-            operationError = "\(streamFailure) Azimuth stopped IF-DSP and restored the saved radio state."
-        }
+        show(await stopIFDSPStreamAndRestoreRadio(), after: streamFailure, since: ending)
     }
 
     private func ifDSPStartFailureDescription(
@@ -1740,20 +1895,20 @@ final class AzimuthSceneModel {
     ) -> String {
         switch state {
         case .waitingForUSBAudio(let inputs):
-            let visible = inputs.isEmpty
-                ? "No audio inputs were visible."
-                : "Visible inputs: \(inputs.joined(separator: ", "))."
-            return "The TH-D75 USB audio input was not available. \(visible)"
+            let found = inputs.isEmpty
+                ? "It found no audio input."
+                : "It found: \(inputs.joined(separator: ", "))."
+            return "IF-DSP did not start, because Azimuth did not find the USB audio input of the radio. \(found) Disconnect the USB-C cable and connect it again, then start IF-DSP."
         case .paused(let reason, _):
-            return "IF audio stopped during startup: \(reason)"
+            return "IF-DSP did not start, because the audio of the radio stopped: \(reason)"
         case .failed(let message, _):
-            return "IF audio could not start: \(message)"
+            return "IF-DSP did not start: \(message)"
         case .idle:
-            return "IF audio did not start."
+            return "IF-DSP did not start, because the radio sent no audio."
         case .requestingPermission:
-            return "Audio-input permission did not complete."
+            return "IF-DSP did not start, because Azimuth is not allowed to use audio inputs yet. Allow it when the system asks, then start IF-DSP again."
         case .starting(let routeName):
-            return "The \(routeName) audio route did not begin streaming."
+            return "IF-DSP did not start, because the audio input \(routeName) did not start."
         case .streaming:
             return ""
         }
@@ -1768,11 +1923,9 @@ final class AzimuthSceneModel {
         case .failed(let message, _):
             return message
         case .waitingForUSBAudio:
-            return "The TH-D75 USB audio input is no longer available."
-        case .idle:
-            return "The USB IF audio stream stopped during the radio operation."
-        case .requestingPermission, .starting:
-            return "The USB IF audio stream was no longer live when the radio operation completed."
+            return "IF-DSP has ended, because the USB audio input of the radio is gone."
+        case .idle, .requestingPermission, .starting:
+            return "IF-DSP has ended, because the audio of the radio stopped while Band B was tuned."
         case .streaming:
             return ""
         }
@@ -1799,24 +1952,9 @@ final class AzimuthSceneModel {
     private func suspendRadioForBackground() async {
         guard !sceneIsBackgrounded else { return }
         sceneIsBackgrounded = true
-        let stateBeforeSuspension = radioController.currentState
-        reconnectRadioAfterBackground = stateBeforeSuspension.connection.isConnected
-            && !hasUserRadioOperationInFlight
-        stopDashboard()
-        await dashboardTask?.value
-
-        if let restorationError = await stopIFDSPStreamAndRestoreRadio() {
-            operationError = restorationError
-            reconnectRadioAfterBackground = false
-        }
-
-        guard stateBeforeSuspension.connection != .disconnected else {
-            radioState = stateBeforeSuspension
-            return
-        }
-        await radioController.disconnect()
-        radioState = radioController.currentState
-        synchronizeIFDSPModeState()
+        let wasConnected = radioController.currentState.connection.isConnected
+        let hasProblem = await finishWithRadio()
+        reconnectRadioAfterBackground = wasConnected && !hasProblem
     }
 
     private func restoreRadioAfterBackground() async {
@@ -1824,16 +1962,90 @@ final class AzimuthSceneModel {
         sceneIsBackgrounded = false
         guard reconnectRadioAfterBackground else { return }
         reconnectRadioAfterBackground = false
-        guard !hasUserRadioOperationInFlight else { return }
-        await connectRadio()
+        guard !radioController.currentState.connection.isConnected else { return }
+        await connectRadio(keepsMessage: true)
     }
 
-    private var hasUserRadioOperationInFlight: Bool {
-        if isRadioOperationInFlight { return true }
-        if isAPRSOperationInFlight { return true }
-        if isIFDSPOperationInFlight { return true }
-        if case .applying = assistantWorkflow { return true }
-        if case .applying = manualSettingApplyState { return true }
-        return false
+    /// Whether the radio needs time before Azimuth may quit.
+    var needsTimeBeforeQuit: Bool {
+        switch radioController.currentState.connection {
+        case .connecting, .connected: true
+        case .disconnected, .failed: isRadioOperationInFlight || isAPRSOperationInFlight
+        }
+    }
+
+    /// Finish with the radio before Azimuth quits. Returns what the user has to
+    /// read first, or `nil`. The windows show it too.
+    func prepareToQuit() async -> String? {
+        isQuitting = true
+        defer { isQuitting = false }
+        failedChange = nil
+        let hasProblem = await finishWithRadio()
+        guard let failedChange else { return hasProblem ? operationError : nil }
+        // The page that shows it can be hidden.
+        let isShown = operationError != nil || catRecoveryAlert != nil
+            || ifDSPDVGatewayRecoveryAlert != nil || aprsDVGatewayRecoveryAlert != nil
+        if !isShown { operationError = failedChange }
+        return failedChange
+    }
+
+    /// Finish with the radio before an iPad ends the app, because the user has
+    /// swiped it away. Returns when that is done, or after `limit` seconds: the
+    /// system waits for about five. In the last second, a change of the radio's
+    /// memory ends early.
+    func finishNow(within limit: TimeInterval) {
+        let end = Date(timeIntervalSinceNow: limit)
+        handleScenePhaseBackground()
+        runLoop(until: end.addingTimeInterval(-1))
+        radioController.endEarly()
+        runLoop(until: end)
+    }
+
+    /// Let the tasks go on in the run loop until Azimuth has finished with the
+    /// radio, or until `end`.
+    private func runLoop(until end: Date) {
+        while needsTimeBeforeQuit, Date() < end {
+            RunLoop.main.run(mode: .default, before: end)
+        }
+    }
+
+    /// Finish with the radio and end the connection, before the app quits or is
+    /// suspended.
+    ///
+    /// A change of the radio that has begun runs to its end. APRS ends, and the
+    /// radio gets back what IF-DSP has changed. Returns whether the user has to
+    /// read what went wrong with this.
+    private func finishWithRadio() async -> Bool {
+        connectionEndings &+= 1
+        isEndingConnection = true
+        defer { isEndingConnection = false }
+        let connectionBefore = radioController.currentState.connection
+        stopDashboard()
+        await dashboardTask?.value
+        ifDSPStream.stop()
+        synchronizeIFDSPStreamState()
+        if radioConnectionActivity == nil {
+            await endConnection()
+        } else {
+            await cancelRadioConnection()
+        }
+        await radioOperationsEnd()
+        synchronizeIFDSPModeState()
+        return radioState.connection != connectionBefore && showConnectionProblem()
+    }
+
+    /// Return when no operation uses the radio any more. IF-DSP does not count:
+    /// its start can wait until the user allows audio inputs.
+    private func radioOperationsEnd() async {
+        while isRadioOperationInFlight || isAPRSOperationInFlight {
+            await withCheckedContinuation { continuation in
+                withObservationTracking {
+                    _ = isRadioOperationInFlight
+                    _ = isAPRSOperationInFlight
+                } onChange: {
+                    continuation.resume()
+                }
+            }
+        }
     }
 }

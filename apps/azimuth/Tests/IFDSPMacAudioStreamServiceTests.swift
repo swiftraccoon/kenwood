@@ -135,7 +135,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
                 error as? IFDSPMacAudioError,
                 .expectedRadioAudioNotReady(
                     name: "TH-D75",
-                    reasons: ["CoreAudio did not report USB transport"]
+                    reasons: ["it is not connected over USB"]
                 )
             )
         }
@@ -276,7 +276,13 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
         guard case .failed(let message, _) = service.currentState else {
             return XCTFail("expected missing identity failure, got \(service.currentState)")
         }
-        XCTAssertTrue(message.contains("did not retain its current macOS USB device identity"))
+        XCTAssertEqual(
+            message,
+            "Azimuth cannot tell which audio input belongs to the connected radio, "
+                + "because macOS names no USB device for the connection. "
+                + "Azimuth used no other input. Disconnect the USB-C cable and connect it again, "
+                + "then connect to the radio and start IF-DSP."
+        )
         XCTAssertEqual(backend.availableDevicesCallCount, 0)
     }
 
@@ -294,7 +300,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
         guard case .failed(let message, _) = service.currentState else {
             return XCTFail("expected permission failure, got \(service.currentState)")
         }
-        XCTAssertTrue(message.contains("Audio-input permission"))
+        XCTAssertTrue(message.contains("not allowed to use audio inputs"), message)
         XCTAssertEqual(backend.availableDevicesCallCount, 0)
         XCTAssertEqual(backend.revalidatedDeviceIDs, [])
         XCTAssertEqual(backend.startedDeviceIDs, [])
@@ -341,7 +347,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
                 error as? IFDSPMacAudioError,
                 .expectedRadioAudioNotReady(
                     name: "TH-D75 USB Audio",
-                    reasons: ["the device has no input channels"]
+                    reasons: ["it has no input channels"]
                 )
             )
         }
@@ -382,7 +388,6 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
             return XCTFail("expected streaming state, got \(service.currentState)")
         }
         XCTAssertEqual(route.name, "Revalidated TH-D75")
-        XCTAssertEqual(route.kind, .usbAudio)
 
         await service.start(preparedInput: token)
         XCTAssertEqual(backend.startedDeviceIDs, [42])
@@ -414,7 +419,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
         guard case .failed(let message, _) = service.currentState else {
             return XCTFail("expected identity failure, got \(service.currentState)")
         }
-        XCTAssertTrue(message.contains("changed before capture"))
+        XCTAssertEqual(message, IFDSPMacAudioError.deviceIdentityChanged.localizedDescription)
     }
 
     func testIdentityChangeAfterPreflightPreventsCaptureStart() async throws {
@@ -441,7 +446,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
         guard case .failed(let message, _) = service.currentState else {
             return XCTFail("expected identity failure, got \(service.currentState)")
         }
-        XCTAssertTrue(message.contains("changed before capture"))
+        XCTAssertEqual(message, IFDSPMacAudioError.deviceIdentityChanged.localizedDescription)
     }
 
     func testSafeBufferSizeChangeAfterPreflightUsesRevalidatedCaptureContract()
@@ -524,7 +529,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
     func testAudioInventoryQueryFailureIsNotReportedAsMissingRadio() async throws {
         let backend = FakeIFDSPMacAudioBackend(devices: [])
         backend.queryFailures = [
-            "CoreAudio device ID 3141: failed reading the device UID"
+            "audio device 3141: no answer"
         ]
         let service = IFDSPAudioStreamService(
             audioBackend: backend,
@@ -538,8 +543,8 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
         guard case .failed(let message, _) = service.currentState else {
             return XCTFail("expected incomplete inventory failure")
         }
-        XCTAssertTrue(message.contains("could not inspect every current audio device"))
-        XCTAssertTrue(message.contains("CoreAudio device ID 3141"))
+        XCTAssertTrue(message.contains("could not look at every audio input"), message)
+        XCTAssertTrue(message.contains("audio device 3141: no answer."), message)
         XCTAssertEqual(backend.startedDeviceIDs, [])
     }
 
@@ -547,7 +552,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
         async throws {
         let backend = FakeIFDSPMacAudioBackend(devices: [makeDevice(id: 42)])
         backend.queryFailures = [
-            "CoreAudio device ID 3142: failed reading its input configuration"
+            "audio device 3142: no answer"
         ]
         let service = IFDSPAudioStreamService(
             audioBackend: backend,
@@ -561,7 +566,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
         guard case .failed(let message, _) = service.currentState else {
             return XCTFail("expected incomplete inventory failure")
         }
-        XCTAssertTrue(message.contains("could not inspect every current audio device"))
+        XCTAssertTrue(message.contains("could not look at every audio input"), message)
         XCTAssertEqual(backend.revalidatedDeviceIDs, [])
         XCTAssertEqual(backend.startedDeviceIDs, [])
     }
@@ -587,8 +592,10 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
         guard case .failed(let message, _) = service.currentState else {
             return XCTFail("expected exact identity diagnostic, got \(service.currentState)")
         }
-        XCTAssertTrue(message.contains("ADC stream IN"))
-        XCTAssertTrue(message.contains("UID did not resolve"))
+        XCTAssertTrue(
+            message.contains("ADC stream IN, which it cannot match to a connected TH-D75"),
+            message
+        )
         XCTAssertEqual(backend.startedDeviceIDs, [])
     }
 
@@ -858,6 +865,11 @@ private final class FakeIFDSPMacAudioBackend:
     func reportDeviceLoss(_ reason: String) {
         deviceLost?(reason)
     }
+}
+
+private extension IFDSPMacAudioReadinessPolicy {
+    /// One attempt, so that a test does not wait.
+    static let immediate = Self(maximumAttempts: 1, retryDelayNanoseconds: 0)
 }
 
 @MainActor

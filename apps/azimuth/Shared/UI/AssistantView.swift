@@ -347,12 +347,16 @@ struct AssistantView: View {
                             systemImage: "cable.connector"
                         )
                         .foregroundStyle(AzimuthPalette.caution)
-                    } else if !model.radioState.capabilities.settingWrite.isAvailable {
+                    } else if model.isBusyWithRadio {
                         Label(
-                            "The connected radio has not enabled verified setting writes.",
-                            systemImage: "lock.fill"
+                            "Azimuth is busy with the radio. Wait until this has ended, then accept.",
+                            systemImage: "hourglass"
                         )
                         .foregroundStyle(AzimuthPalette.caution)
+                    } else if case .unavailable(let reason) =
+                        model.radioState.capabilities.settingWrite {
+                        Label(reason, systemImage: "lock.fill")
+                            .foregroundStyle(AzimuthPalette.caution)
                     }
                 }
             }
@@ -500,7 +504,7 @@ struct AssistantView: View {
                         .foregroundStyle(.secondary)
                 }
                 Label(
-                    "Keep the radio powered and USB connected until the transaction finishes.",
+                    "Leave the radio on and connected until this has ended.",
                     systemImage: "bolt.shield.fill"
                 )
                 .font(.callout)
@@ -601,7 +605,6 @@ struct AssistantView: View {
         switch outcome {
         case .applied: return "checkmark.circle.fill"
         case .failed: return "xmark.circle.fill"
-        case .rolledBack: return "arrow.uturn.backward.circle.fill"
         }
     }
 
@@ -609,7 +612,6 @@ struct AssistantView: View {
         switch outcome {
         case .applied: return AzimuthPalette.signal
         case .failed: return .red
-        case .rolledBack: return AzimuthPalette.caution
         }
     }
 
@@ -617,7 +619,6 @@ struct AssistantView: View {
         switch outcome {
         case .applied: return "APPLIED"
         case .failed(let reason): return "FAILED · \(reason)"
-        case .rolledBack(let reason): return "ROLLED BACK · \(reason)"
         }
     }
 

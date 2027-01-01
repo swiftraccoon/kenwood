@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 struct AzimuthShell: View {
     @Environment(AzimuthSceneModel.self) private var model
@@ -11,6 +14,8 @@ struct AzimuthShell: View {
         Group {
             #if os(macOS)
             macShell
+                .disabled(model.isQuitting)
+                .overlay { if model.isQuitting { QuitNotice() } }
             #else
             ipadShell
             #endif
@@ -36,6 +41,24 @@ struct AzimuthShell: View {
                 break
             }
         }
+        #if os(iOS)
+        // An iPad that locks its screen soon suspends the app.
+        .onChange(of: model.isBusyWithRadio && model.dashboardPhase == .inactive) { _, isBusy in
+            UIApplication.shared.isIdleTimerDisabled = isBusy
+        }
+        #endif
+        // For every page: the one that began the operation can be hidden.
+        .alert(
+            "Radio Problem",
+            isPresented: Binding(
+                get: { model.operationError != nil },
+                set: { if !$0 { model.dismissOperationError() } }
+            )
+        ) {
+            Button("OK") { model.dismissOperationError() }
+        } message: {
+            Text(model.operationError ?? "")
+        }
         .alert(
             model.catRecoveryAlert?.title ?? "DV Gateway Mode",
             isPresented: Binding(
@@ -53,13 +76,22 @@ struct AzimuthShell: View {
                     Task { await model.routeDVGatewayToUSBCAndReconnectBluetooth() }
                 }
             }
+            if let radioSerialNumber = model.catRecoveryAlert?.radioSerialNumberToConfirm {
+                Button("Change Radio \(radioSerialNumber)") {
+                    Task {
+                        await model.routeDVGatewayToUSBCAndReconnectBluetooth(
+                            confirmedRadioSerialNumber: radioSerialNumber
+                        )
+                    }
+                }
+            }
             if model.catRecoveryAlert?.bluetoothFallbackAvailable == true {
                 Button("Use Bluetooth") {
                     Task { await model.connectViaBluetoothFromUSBMMDVM() }
                 }
             }
             if model.catRecoveryAlert?.automaticRecoveryAvailable == true {
-                Button("Turn Off DV Gateway and Restore USB-C") {
+                Button("Turn DV Gateway Off and Use USB-C") {
                     Task { await model.restoreCATFromUSBMMDVM() }
                 }
             }
@@ -144,20 +176,18 @@ struct AzimuthShell: View {
         case .connecting:
             switch model.radioConnectionActivity {
             case .bluetoothHandoff:
-                return "BLUETOOTH HANDOFF"
+                return "BLUETOOTH CONTROL"
             case .usbHandoff:
-                return "USB-C HANDOFF"
+                return "USB-C CONTROL"
             case .menu650Recovery:
-                return "USB-C CAT RECOVERY"
+                return "DV GATEWAY OFF"
             case .gatewayRoutingRecovery:
                 return "GATEWAY ROUTING"
             case .ifDSPGatewayRecovery:
-                return "IF-DSP RECOVERY"
+                return "IF-DSP START"
             case .aprsGatewayRecovery:
-                return "APRS RECOVERY"
-            case .connection:
-                return selectedConnectionLabel(suffix: "CONTROL")
-            case nil:
+                return "APRS START"
+            case .connection, nil:
                 return selectedConnectionLabel(suffix: "CONTROL")
             }
         case .failed:
@@ -244,3 +274,36 @@ struct AzimuthShell: View {
         }
     }
 }
+
+#if os(macOS)
+/// Tells why the app is still open after Quit. A short wait shows nothing.
+private struct QuitNotice: View {
+    @State private var isShown = false
+
+    var body: some View {
+        ZStack {
+            if isShown {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Azimuth is finishing with the radio")
+                        .font(.headline)
+                    Text("Azimuth quits when this has ended. Leave the radio on and connected. This can take a few minutes.")
+                    Text("Do not force Azimuth to quit. The radio could stay in programming mode.")
+                        .foregroundStyle(.secondary)
+                }
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 400)
+                .padding(24)
+                .background(
+                    .regularMaterial,
+                    in: RoundedRectangle(cornerRadius: AzimuthLayout.panelRadius, style: .continuous)
+                )
+            }
+        }
+        .task {
+            try? await Task.sleep(for: .milliseconds(400))
+            isShown = true
+        }
+    }
+}
+#endif

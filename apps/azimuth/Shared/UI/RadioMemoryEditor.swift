@@ -28,6 +28,12 @@ struct RadioMemoryEditor: View {
                 if working {
                     ProgressView("Waiting for the radio or file…")
                         .padding()
+                    #if os(iOS)
+                    Text("Stay in Azimuth until this has ended. An iPad stops an app half a minute after you leave it, and a change then ends early.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal)
+                    #endif
                 }
                 if let message {
                     Label(message, systemImage: "checkmark.circle")
@@ -297,7 +303,7 @@ private struct RadioMemoryReviewView: View {
                 Section {
                     Text("\(review.changes.count) memories · \(review.groupChanges.count) group labels · \(review.writeCount) page writes")
                         .font(.headline.monospacedDigit())
-                    Text("Azimuth checks all affected pages before writing and verifies each write. An interruption can leave a partial change.")
+                    Text("Azimuth checks all affected pages before writing and verifies each write. A change that is cut off can leave a part of it in the radio. Change recovery in Radio then shows the way back.")
                         .foregroundStyle(.secondary)
                     if !canApply {
                         Text("Close the editor and resolve the pending memory change in Radio first.")
@@ -344,6 +350,6 @@ private struct RadioMemoryReviewView: View {
 
     private var canApply: Bool {
         model.radioState.recoveryError == nil &&
-            (review.isRollback || !model.radioState.pendingChanges.contains { !$0.isTuning })
+            (review.isRollback || !model.radioState.pendingChanges.contains { $0.kind == .memories })
     }
 }

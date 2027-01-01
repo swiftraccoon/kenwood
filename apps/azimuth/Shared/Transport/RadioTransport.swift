@@ -71,8 +71,13 @@ public protocol AzimuthRadioTransport: Sendable {
     func setBaudRate(baud: UInt32) throws
     func write(_ bytes: [UInt8]) async throws
 
-    /// Suspends until at least one byte is available. An empty result means
-    /// the connection closed (or this individual read was cancelled).
+    /// Wait for bytes and return at most `maxBytes` of them. `maxBytes` has to
+    /// be 1 or more. An empty result means only that the connection has ended.
+    /// A `write` can come while a read waits.
+    ///
+    /// No byte gets lost if the task is cancelled. The read then throws
+    /// `CancellationError` and takes no bytes, so that the next one returns
+    /// them; or it still returns the bytes that it had taken before.
     func read(maxBytes: Int) async throws -> [UInt8]
 }
 
@@ -114,29 +119,24 @@ protocol AzimuthSameRadioUSBRefreshing: Sendable {
     func refreshSelectedUSBForSameRadioRecovery() async throws -> Bool
 }
 
-/// Optional non-destructive handoff from a Bluetooth interface that answered
-/// MMDVM to the sole attached, verified TH-D75 USB-C endpoint.
+/// Changes between the Bluetooth address where the D-STAR modem of a radio
+/// answered and the only TH-D75 on USB-C.
 ///
-/// Availability never changes selection. Selection occurs only after the user
-/// accepts the recovery prompt. USB descriptors are not treated as radio
-/// identity because a conforming TH-D75 may expose no USB serial string; the
-/// subsequent CAT operation obtains the authoritative unit serial with `AE`.
+/// Selecting opens nothing. Which radio is on USB-C, its answer to `AE` tells;
+/// the USB descriptor can lack a serial number.
 protocol AzimuthBluetoothMMDVMUSBSelecting: Sendable {
     func hasSoleVerifiedUSBEndpoint() async throws -> Bool
     func selectSoleUSBForBluetoothMMDVM() async throws
 
-    /// Restore the exact Bluetooth address retained before the USB routing
-    /// operation, requiring its CAT serial to match the serial proved over CAT
-    /// on the selected USB endpoint. This never scans or selects by display
-    /// name.
+    /// Select the Bluetooth address again, for the radio with this serial
+    /// number: the next open fails if another one is there.
     func selectOriginalBluetoothAfterUSBRouting(
         expectedSerialNumber: String
     ) async throws
 
-    /// Restore the exact raw Bluetooth selection after a pre-mutation failure.
-    /// No serial qualification is attached because the MMDVM link could not
-    /// prove one before the failed USB operation.
-    func restoreOriginalBluetoothAfterUSBRoutingFailure() async throws
+    /// Select the Bluetooth address again, for any radio: the D-STAR modem that
+    /// answered there tells no serial number.
+    func restoreOriginalBluetooth() async throws
 }
 
 /// Retained host-side routing context for IF-DSP handoff from one exact
@@ -154,12 +154,6 @@ protocol AzimuthIFDSPUSBSelecting: Sendable {
     /// Refresh discovery and select the retained USB candidate if it is
     /// currently present. Returns false while it is absent or ambiguous.
     func selectRetainedIFDSPUSBEndpoint() async throws -> Bool
-
-    /// Restore the exact Bluetooth address retained by the pre-handoff check,
-    /// binding its next open to the approved CAT `AE` serial.
-    func restoreRetainedIFDSPBluetoothEndpoint(
-        expectedSerialNumber: String
-    ) async throws
 
     /// Discard completed or failed handoff authority without changing the
     /// selected endpoint.
@@ -180,10 +174,41 @@ public enum AzimuthRadioTransportError: LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .notConnected:
-            return "The TH-D75 radio connection is not open."
+            return "The connection to the radio is not open."
         case .openFailed(let reason), .writeFailed(let reason), .readFailed(let reason):
             return reason
         }
+    }
+}
+
+/// Say for the user why a connection failed.
+///
+/// The Bluetooth errors of the core get their sentences here, because their own
+/// description is Swift source text.
+func azimuthConnectionProblem(_ error: Error) -> String {
+    switch error {
+    case BluetoothLinkError.UnsupportedPlatform:
+        "Bluetooth to the radio works only on a Mac."
+    case BluetoothLinkError.InvalidAddress(let address):
+        "\(address) is not a Bluetooth address."
+    case BluetoothLinkError.InvalidExpectedUsbSerial(let detail):
+        "The serial number of the radio is not valid: \(detail)."
+    case BluetoothLinkError.BluetoothUnavailable(let detail):
+        "\(detail.prefix(1).uppercased())\(detail.dropFirst())."
+    case BluetoothLinkError.CatIdentityUnavailable(let detail):
+        "Azimuth could not read the serial number of the radio over Bluetooth: \(detail)."
+    case BluetoothLinkError.SerialMismatch(let expected, let actual):
+        "The radio on Bluetooth has serial number \(actual), not \(expected)."
+    case BluetoothLinkError.NotOpen:
+        "The Bluetooth connection is not open."
+    case BluetoothLinkError.ReadInterrupted, BluetoothLinkError.OpenInterrupted:
+        "The Bluetooth connection was stopped."
+    case BluetoothLinkError.InvalidTransferLength(let requested, _):
+        "\(requested) bytes cannot be sent or read over Bluetooth at once."
+    case BluetoothLinkError.StateUnavailable(let detail):
+        "The Bluetooth connection cannot be used any more: \(detail). Connect again."
+    default:
+        (error as? LocalizedError)?.errorDescription ?? String(describing: error)
     }
 }
 

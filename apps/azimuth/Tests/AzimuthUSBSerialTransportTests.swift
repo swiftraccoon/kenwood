@@ -31,6 +31,7 @@ private final class AzimuthMockUSBLink: AzimuthUSBSerialLink, @unchecked Sendabl
     private var scriptedArmFailures: [AzimuthUSBLinkError] = []
     private var immediateDoorbellCallbacks = 0
     private var afterEmptyDrainInjection: [UInt8]?
+    private var duringNextDrain: (@Sendable () -> Void)?
     private var savedCloseDoorbells: [@Sendable (Bool) -> Void] = []
     private var remainingBackpressureResponses = 0
 
@@ -121,6 +122,11 @@ private final class AzimuthMockUSBLink: AzimuthUSBSerialLink, @unchecked Sendabl
         lock.withLock { afterEmptyDrainInjection = bytes }
     }
 
+    /// Run `action` when the transport takes the next bytes from the link.
+    func duringNextDrain(_ action: @escaping @Sendable () -> Void) {
+        lock.withLock { duringNextDrain = action }
+    }
+
     func failNextOpen(with error: AzimuthUSBLinkError) {
         lock.withLock { scriptedOpenFailures.append(error) }
     }
@@ -203,7 +209,12 @@ private final class AzimuthMockUSBLink: AzimuthUSBSerialLink, @unchecked Sendabl
     }
 
     func drain(maxBytes: Int) throws -> [UInt8] {
-        try lock.withLock {
+        let action = lock.withLock {
+            defer { duringNextDrain = nil }
+            return duringNextDrain
+        }
+        action?()
+        return try lock.withLock {
             guard opened else { throw AzimuthUSBLinkError.notOpen }
             drainCalls += 1
             let count = min(maxBytes, buffered.count)
@@ -279,6 +290,37 @@ private final class AzimuthMockUSBLink: AzimuthUSBSerialLink, @unchecked Sendabl
     }
 }
 
+private extension AzimuthUSBSerialTransport {
+    /// Close and open the connection in one step of the actor, so that a
+    /// waiting read runs only afterwards.
+    func replaceConnection(whileClosed action: @Sendable () -> Void) async throws {
+        await close()
+        action()
+        try await open()
+    }
+
+    /// Read `count` bytes, however many reads that takes. Returns fewer if the
+    /// connection ends or two seconds pass, so that a missing byte fails a test
+    /// and does not stop it.
+    nonisolated func collect(_ count: Int) async -> [UInt8] {
+        let reading = Task {
+            var bytes: [UInt8] = []
+            while bytes.count < count,
+                  let more = try? await self.read(maxBytes: count - bytes.count),
+                  !more.isEmpty {
+                bytes += more
+            }
+            return bytes
+        }
+        let limit = Task {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            reading.cancel()
+        }
+        defer { limit.cancel() }
+        return await reading.value
+    }
+}
+
 /// Keep a rejected USB operation suspended until the replacement link is open.
 private struct USBRetryPause: Sendable {
     let entered = XCTestExpectation(description: "USB operation waiting to retry")
@@ -329,7 +371,7 @@ final class AzimuthUSBSerialTransportTests: XCTestCase {
             guard case .openFailed(let reason) = error else {
                 return XCTFail("unexpected transport error: \(error)")
             }
-            XCTAssertTrue(reason.contains("USB serial"))
+            XCTAssertTrue(reason.contains("found no TH-D75 on USB"), reason)
         } catch {
             XCTFail("unexpected error: \(error)")
         }
@@ -528,7 +570,7 @@ final class AzimuthUSBSerialTransportTests: XCTestCase {
             guard case .openFailed(let reason) = error else {
                 return XCTFail("unexpected transport error: \(error)")
             }
-            XCTAssertTrue(reason.contains("control interface"))
+            XCTAssertTrue(reason.contains("found the TH-D75 on USB-C, but cannot use it yet"), reason)
         } catch {
             XCTFail("unexpected error: \(error)")
         }
@@ -664,14 +706,13 @@ final class AzimuthUSBSerialTransportTests: XCTestCase {
         let initialArms = link.doorbellArmCallCount
         link.injectAfterNextEmptyDrain([0x22])
 
-        async let firstRead = transport.read(maxBytes: 64)
+        // The first read returns one byte or both.
+        async let received = transport.collect(2)
         try await Task.sleep(nanoseconds: 20_000_000)
         link.sendFromRadio([0x11])
 
-        let firstBytes = try await firstRead
-        let secondBytes = try await transport.read(maxBytes: 64)
-        XCTAssertEqual(firstBytes, [0x11])
-        XCTAssertEqual(secondBytes, [0x22])
+        let bytes = await received
+        XCTAssertEqual(bytes, [0x11, 0x22])
         try await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(link.drainCallCount - initialDrains, 4)
         XCTAssertEqual(link.doorbellArmCallCount - initialArms, 2)
@@ -775,11 +816,110 @@ final class AzimuthUSBSerialTransportTests: XCTestCase {
         async let survivor = transport.read(maxBytes: 8)
         try await Task.sleep(nanoseconds: 20_000_000)
         cancelled.cancel()
-        let cancelledBytes = try await cancelled.value
-        XCTAssertEqual(cancelledBytes, [])
+        // An empty result would mean that the connection has ended.
+        await assertThrowsCancellation(cancelled)
         link.sendFromRadio([0x42])
         let survivingBytes = try await survivor
         XCTAssertEqual(survivingBytes, [0x42])
+    }
+
+    func testBytesThatComeJustAfterACancellationGoToTheNextRead() async throws {
+        let link = AzimuthMockUSBLink()
+        let transport = AzimuthUSBSerialTransport(link: link)
+        try await transport.open()
+        let cancelled = Task { try await transport.read(maxBytes: 8) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        // The read still waits when the transport takes the bytes.
+        link.duringNextDrain { cancelled.cancel() }
+        link.sendFromRadio([0x42, 0x43])
+        await assertThrowsCancellation(cancelled)
+
+        link.sendFromRadio([0x44])
+        let bytes = await transport.collect(3)
+        XCTAssertEqual(bytes, [0x42, 0x43, 0x44])
+        await transport.close()
+    }
+
+    func testCancelledReadLeavesBufferedBytesToTheNextRead() async throws {
+        let link = AzimuthMockUSBLink()
+        let transport = AzimuthUSBSerialTransport(link: link)
+        link.sendFromRadio([0x42])
+        try await transport.open()
+
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await transport.read(maxBytes: 8)
+        }
+        await assertThrowsCancellation(cancelled)
+
+        let bytes = await transport.collect(1)
+        XCTAssertEqual(bytes, [0x42])
+        await transport.close()
+    }
+
+    func testBytesThatCameBeforeTheLinkWentDownAreStillRead() async throws {
+        let link = AzimuthMockUSBLink()
+        let transport = AzimuthUSBSerialTransport(link: link)
+        try await transport.open()
+        async let read = transport.read(maxBytes: 1)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        // The link goes down in the step that takes the bytes.
+        link.failNextArm(with: .callFailed(code: -1))
+        link.sendFromRadio([0x42, 0x43])
+        let first = try await read
+        XCTAssertEqual(first, [0x42])
+        let state = await transport.state
+        XCTAssertEqual(state, .disconnected)
+        let second = try await transport.read(maxBytes: 8)
+        XCTAssertEqual(second, [0x43])
+        let end = try await transport.read(maxBytes: 8)
+        XCTAssertEqual(end, [])
+    }
+
+    func testCloseForgetsBytesOfALinkThatWentDown() async throws {
+        let link = AzimuthMockUSBLink()
+        let transport = AzimuthUSBSerialTransport(link: link)
+        try await transport.open()
+        link.failNextArm(with: .callFailed(code: -1))
+        link.sendFromRadio([0x42])
+        for _ in 0..<1_000 {
+            if await transport.state == .disconnected { break }
+            await Task.yield()
+        }
+
+        await transport.close()
+        let bytes = try await transport.read(maxBytes: 8)
+        XCTAssertEqual(bytes, [])
+    }
+
+    func testReadOfAReplacedConnectionEndsAndTakesNoBytesOfTheNewOne() async throws {
+        let link = AzimuthMockUSBLink()
+        let transport = AzimuthUSBSerialTransport(link: link)
+        try await transport.open()
+        async let old = transport.read(maxBytes: 8)
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        try await transport.replaceConnection { link.sendFromRadio([0x42]) }
+
+        let oldBytes = try await old
+        XCTAssertEqual(oldBytes, [])
+        let newBytes = await transport.collect(1)
+        XCTAssertEqual(newBytes, [0x42])
+        await transport.close()
+    }
+
+    private func assertThrowsCancellation(
+        _ read: Task<[UInt8], Error>,
+        line: UInt = #line
+    ) async {
+        do {
+            let bytes = try await read.value
+            XCTFail("a cancelled read returned \(bytes)", line: line)
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)", line: line)
+        }
     }
 
     func testArmFailureClosesHalfOpenLink() async {

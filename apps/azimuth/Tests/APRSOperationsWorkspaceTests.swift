@@ -176,7 +176,7 @@ final class APRSOperationsWorkspaceTests: XCTestCase {
             summary: "Summary for \(title)",
             domain: .boolean,
             menuNumber: menu,
-            schemaReference: nil,
+            memoryAddress: nil,
             requiresRestart: false,
             requiresReconnect: false,
             isSpecializedEditor: false

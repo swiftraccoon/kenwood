@@ -64,8 +64,10 @@ private final class AzimuthUSBConnectionGeneration: @unchecked Sendable {
 }
 
 /// Direct TH-D75 transport shared by the iPad DriverKit and native macOS CDC
-/// implementations. The link protocol deliberately hides their different OS
-/// plumbing while retaining the same lossless doorbell/drain behavior.
+/// implementations. The link protocol hides their different OS plumbing.
+///
+/// Received bytes wait in one buffer until a read takes them, also after the
+/// link has gone down. `close` and `open` empty it.
 public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
     public let device: AzimuthRadioDevice
     private let link: any AzimuthUSBSerialLink
@@ -76,9 +78,12 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
     public nonisolated let stateStream: AsyncStream<AzimuthRadioTransportState>
 
     private var receiveBuffer: [UInt8] = []
-    private var readers:
-        [(id: UInt64, limit: Int, continuation: CheckedContinuation<[UInt8], Error>)] = []
-    private var nextReaderID: UInt64 = 0
+    /// Reads that wait for bytes, the oldest first.
+    private var waitingReads: [(id: UInt64, continuation: CheckedContinuation<Void, Never>)] = []
+    private var nextReadID: UInt64 = 0
+    /// How often `open` began. A read that waited meanwhile belongs to a
+    /// connection that has ended.
+    private var openings: UInt64 = 0
     private var linkDown = true
     private nonisolated let connectionGeneration = AzimuthUSBConnectionGeneration()
     /// The dext returns a rolling snapshot. Remember the last event already
@@ -129,6 +134,8 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
     public func open() async throws {
         guard currentState != .connected else { return }
         var generation = connectionGeneration.advance()
+        openings &+= 1
+        receiveBuffer.removeAll(keepingCapacity: false)
         updateState(.connecting)
 
         let registrationWaitNanoseconds = link.serviceRegistrationWaitNanoseconds
@@ -240,7 +247,7 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
                     linkDown = true
                     link.close()
                     receiveBuffer.removeAll(keepingCapacity: false)
-                    resumeAllReaders(with: [])
+                    wakeReads()
                     azimuthUSBNotice(
                         "[Azimuth USB] transient DriverKit session failure: "
                             + "attempt=\(openAttempt) "
@@ -286,6 +293,7 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
     }
 
     public func close() async {
+        receiveBuffer.removeAll(keepingCapacity: false)
         guard currentState != .disconnected || !linkDown else { return }
         azimuthUSBNotice("[Azimuth USB] close requested: state=\(currentState)")
         if !linkDown {
@@ -297,8 +305,7 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
         linkDown = true
         _ = connectionGeneration.advance()
         link.close()
-        receiveBuffer.removeAll(keepingCapacity: false)
-        resumeAllReaders(with: [])
+        wakeReads()
         updateState(.disconnected)
         azimuthUSBNotice("[Azimuth USB] close complete")
     }
@@ -345,60 +352,39 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
         guard maxBytes > 0 else {
             throw AzimuthRadioTransportError.readFailed(reason: "maxBytes must be positive")
         }
-        if !receiveBuffer.isEmpty {
-            let bytes = takeBuffered(maxBytes: maxBytes)
-            azimuthUSBTrace(
-                "[Azimuth USB] read returned immediately: bytes=\(bytes.count) "
-                    + "bufferedRemaining=\(receiveBuffer.count)"
-            )
-            return bytes
-        }
-        if linkDown {
-            azimuthUSBNotice("[Azimuth USB] read returned EOF: link is down")
-            return []
-        }
-
-        let id = nextReaderID
-        nextReaderID &+= 1
-        azimuthUSBTrace("[Azimuth USB] read parked: id=\(id) maxBytes=\(maxBytes)")
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                readers.append((id: id, limit: maxBytes, continuation: continuation))
+        let opening = openings
+        while opening == openings {
+            // The bytes are taken in the same step as this check. A cancelled
+            // read therefore leaves them to the next one.
+            try Task.checkCancellation()
+            if !receiveBuffer.isEmpty {
+                let bytes = takeBuffered(maxBytes: maxBytes)
+                azimuthUSBTrace(
+                    "[Azimuth USB] read returned: bytes=\(bytes.count) "
+                        + "bufferedRemaining=\(receiveBuffer.count)"
+                )
+                return bytes
             }
-        } onCancel: {
-            Task { await self.cancelReader(id: id) }
+            if linkDown { break }
+            await waitForBytes()
         }
+        azimuthUSBNotice("[Azimuth USB] read returned EOF: the connection has ended")
+        return []
     }
 
-    public func diagnosticsReport() -> String {
-        var lines = [
-            "transport: state=\(currentState) path=\(link.connectionDescription) "
-                + "buffered=\(receiveBuffer.count) parkedReads=\(readers.count)",
-            "DriverKit services: data=\(link.servicePresent()) "
-                + "control=\(Self.presenceText(link.commServicePresent()))"
-        ]
-        do {
-            if let status = try link.status() {
-                lines.append(status.text)
-            } else {
-                lines.append("dext status: not applicable")
+    /// Return when bytes have come, the link has gone down or the task is
+    /// cancelled.
+    private func waitForBytes() async {
+        let id = nextReadID
+        nextReadID &+= 1
+        azimuthUSBTrace("[Azimuth USB] read waits: id=\(id)")
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                waitingReads.append((id: id, continuation: continuation))
             }
-        } catch {
-            lines.append("dext status failed: \(Self.describe(error))")
+        } onCancel: {
+            Task { await self.wakeRead(id: id) }
         }
-        if let comm = link.commServicePresent() {
-            lines.append("CDC control-interface driver registered: \(comm)")
-        }
-        do {
-            let entries = try link.dextLog()
-            if !entries.isEmpty {
-                lines.append("dext log (\(entries.count) events):")
-                lines.append(contentsOf: entries.map { "  " + $0.text })
-            }
-        } catch {
-            lines.append("dext log failed: \(Self.describe(error))")
-        }
-        return lines.joined(separator: "\n")
     }
 
     private func writeChunk(_ bytes: [UInt8], generation: UInt64) async throws {
@@ -462,7 +448,7 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
         linkDown = true
         if closeAttemptedLink { link.close() }
         receiveBuffer.removeAll(keepingCapacity: false)
-        resumeAllReaders(with: [])
+        wakeReads()
         updateState(.disconnected)
     }
 
@@ -519,19 +505,7 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
             "[Azimuth USB] drain complete: source=\(source) "
                 + "chunks=\(chunks) bytes=\(totalBytes) buffered=\(receiveBuffer.count)"
         )
-        deliverBufferedBytes()
-    }
-
-    private func deliverBufferedBytes() {
-        while !receiveBuffer.isEmpty, !readers.isEmpty {
-            let reader = readers.removeFirst()
-            let bytes = takeBuffered(maxBytes: reader.limit)
-            azimuthUSBTrace(
-                "[Azimuth USB] parked read delivered: id=\(reader.id) bytes=\(bytes.count) "
-                    + "bufferedRemaining=\(receiveBuffer.count)"
-            )
-            reader.continuation.resume(returning: bytes)
-        }
+        if !receiveBuffer.isEmpty { wakeReads() }
     }
 
     private func takeBuffered(maxBytes: Int) -> [UInt8] {
@@ -541,10 +515,15 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
         return result
     }
 
-    private func cancelReader(id: UInt64) {
-        guard let index = readers.firstIndex(where: { $0.id == id }) else { return }
-        azimuthUSBTrace("[Azimuth USB] parked read cancelled: id=\(id)")
-        readers.remove(at: index).continuation.resume(returning: [])
+    private func wakeRead(id: UInt64) {
+        guard let index = waitingReads.firstIndex(where: { $0.id == id }) else { return }
+        waitingReads.remove(at: index).continuation.resume()
+    }
+
+    /// Let every waiting read look at the buffer and the link again.
+    private func wakeReads() {
+        for waiting in waitingReads { waiting.continuation.resume() }
+        waitingReads.removeAll()
     }
 
     private func handleLinkDrop(reason: String = "link dropped") {
@@ -554,14 +533,12 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
         linkDown = true
         _ = connectionGeneration.advance()
         link.close()
-        receiveBuffer.removeAll(keepingCapacity: false)
-        resumeAllReaders(with: [])
+        wakeReads()
         updateState(.disconnected)
     }
 
-    /// Emits the `diagnosticsReport()` diagnostics into unified logging,
-    /// where an attached Xcode can display them during a real iPad
-    /// connection attempt.
+    /// Write what the driver says into the system log, where Xcode shows it
+    /// while an iPad connects.
     private func emitDiagnosticSnapshot(context: String, includeDriverDetails: Bool) {
         let dataPresent = link.servicePresent()
         let controlPresent = link.commServicePresent()
@@ -622,11 +599,6 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
         }
     }
 
-    private func resumeAllReaders(with bytes: [UInt8]) {
-        readers.forEach { $0.continuation.resume(returning: bytes) }
-        readers.removeAll()
-    }
-
     private func updateState(_ state: AzimuthRadioTransportState) {
         currentState = state
         stateContinuation.yield(state)
@@ -637,35 +609,35 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
         case AzimuthUSBLinkError.unsupportedEnvironment(let reason):
             return reason
         case AzimuthUSBLinkError.serviceNotFound:
-            return "TH-D75 USB service not found"
+            return "Azimuth found no TH-D75 on USB."
         case AzimuthUSBLinkError.ambiguousDevices(let paths):
             let names = paths.map { ($0 as NSString).lastPathComponent }
                 .joined(separator: ", ")
-            return "Multiple TH-D75 USB serial devices are attached (\(names)). "
-                + "Choose an exact device path or disconnect all but one radio."
+            return "More than one TH-D75 is connected over USB (\(names)). "
+                + "Choose one of them, or disconnect the others."
         case AzimuthUSBLinkError.openedDeviceIdentityUnstable(let path):
-            return "The USB identity for \((path as NSString).lastPathComponent) changed while "
-                + "Azimuth opened it. No radio operation was attempted; reconnect USB-C and retry."
+            return "The USB device \((path as NSString).lastPathComponent) changed while Azimuth opened it. "
+                + "Azimuth sent nothing to it. Disconnect the USB-C cable, connect it again, then try again."
         case AzimuthUSBLinkError.openedDeviceSerialMismatch(
             let path,
             let expected,
             let actual
         ):
-            return "The USB path \((path as NSString).lastPathComponent) now belongs to a different radio. "
-                + "Expected serial \(expected), found \(actual ?? "no stable serial number"). "
-                + "No radio operation was attempted; refresh connections and choose the intended TH-D75."
+            return "The USB device \((path as NSString).lastPathComponent) belongs to another radio now: "
+                + "its USB serial number is \(actual ?? "unknown") and not \(expected). "
+                + "Azimuth sent nothing to it. Refresh the connections, then choose the radio again."
         case AzimuthUSBLinkError.openFailed(let code):
-            return "USB open failed: \(azimuthKernReturnString(code))"
+            return "The USB connection could not be opened: \(azimuthKernReturnString(code))"
         case AzimuthUSBLinkError.notOpen:
-            return "USB link is not open"
+            return "The USB connection is not open."
         case AzimuthUSBLinkError.invalidTransferLength(let length):
-            return "Invalid USB transfer length: \(length)"
+            return "\(length) bytes cannot be sent over USB at once."
         case AzimuthUSBLinkError.unsupportedBaudRate(let baud):
-            return "Unsupported USB serial baud rate: \(baud)"
+            return "The USB connection has no speed of \(baud) baud."
         case AzimuthUSBLinkError.backpressure:
-            return "USB transmit queue is full"
+            return "The radio takes no more data over USB."
         case AzimuthUSBLinkError.callFailed(let code):
-            return "Driver call failed: \(azimuthKernReturnString(code))"
+            return "The USB driver reported an error: \(azimuthKernReturnString(code))"
         case AzimuthUSBLinkError.systemCall(let operation, let code):
             return "\(operation) failed (errno \(code))"
         default:
@@ -713,15 +685,15 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
 
     private static var missingServiceDescription: String {
         #if targetEnvironment(simulator)
-        return "USBDriverKit does not run in Simulator. Run Azimuth on a physical M-series iPad."
+        return "USB does not work in the Simulator. Use an iPad with an M-series chip."
         #elseif os(iOS)
-        return "Azimuth cannot currently see a TH-D75 USB connection. Power on the radio, set Menu 980 to COM + AF/IF Output, and connect it with a data-capable USB-C cable. If those are already correct, open Azimuth Settings to verify that the TH-D75 Driver is enabled and no competing TH-D75 driver is active."
+        return "Azimuth found no TH-D75 on USB-C. Switch the radio on, set Menu 980 (USB Function) to COM + AF/IF Output, and connect it with a USB-C cable that carries data. If it is still not found, open the page of Azimuth in the Settings app: the TH-D75 driver of Azimuth has to be on, and that of any other app off."
         #else
-        return "No TH-D75 USB serial device was found. Set USB Function to COM + AF/IF Output, power the radio on, and connect it with a data-capable USB cable."
+        return "Azimuth found no TH-D75 on USB. Switch the radio on, set Menu 980 (USB Function) to COM + AF/IF Output, and connect it with a USB cable that carries data."
         #endif
     }
 
     private static var missingControlServiceDescription: String {
-        "Azimuth found the TH-D75 data interface, but its CDC control interface did not become ready. Unplug and reconnect USB-C, then try again."
+        "Azimuth found the TH-D75 on USB-C, but cannot use it yet. Disconnect the USB-C cable, connect it again, then try again."
     }
 }

@@ -266,6 +266,9 @@ enum RadioControllerError: LocalizedError, Equatable, Sendable {
     case capabilityUnavailable(String)
     case usbMmdvmMode
     case bluetoothMmdvmMode
+    /// The TH-D75 on USB-C can be another radio than the one that answered over
+    /// Bluetooth. Only the user can tell.
+    case gatewayRoutingNeedsConfirmation(radioSerialNumber: String)
     case aprsDVGatewayRecoveryRequired
     case ifDspDVGatewayRecoveryRequired
     case ifDspCurrentModeUnavailable
@@ -274,21 +277,28 @@ enum RadioControllerError: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .adapterUnavailable:
-            return "No TH-D75 control adapter is installed in this build."
+            return "This copy of Azimuth cannot connect to a radio."
         case .usbMmdvmMode:
             return "The radio is in DV Gateway mode (Menu 650) and takes no commands over USB-C. Set Menu 650 to Off on the radio, or, on a Mac, connect over Bluetooth."
         case .bluetoothMmdvmMode:
             return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. Set Menu 650 to Off on the radio, or connect over USB-C."
+        case .gatewayRoutingNeedsConfirmation(let radioSerialNumber):
+            return "The TH-D75 on USB-C has serial number \(radioSerialNumber). Azimuth cannot tell whether it is the radio that answered over Bluetooth, and changed no setting."
         case .aprsDVGatewayRecoveryRequired:
-            return "The TH-D75 refused KISS in its current mode. With approval, Azimuth can inspect Menu 983 (KISS interface), Menu 506 (TNC data band), and Menu 650 (DV Gateway) together. It will set Menu 650 to Off only if needed, reconnect the same endpoint and radio identity, and retry this APRS configuration once with the freshly verified TNC band."
+            return "The radio refused KISS in its present mode. No setting was changed. It can be in DV Gateway mode: set Menu 650 (DV Gateway) to Off, then start APRS again."
         case .ifDspDVGatewayRecoveryRequired:
-            return "IF-DSP needs USB-C CAT and audio control. Before leaving the current Bluetooth CAT session, Azimuth must inspect Menu 650 (DV Gateway), set it to Off only if needed, and prove the same radio over USB-C. Exiting MCP resets the radio’s CAT and USB interfaces even when no setting write is needed."
+            return "IF-DSP needs the radio on USB-C. No setting was changed. Set Menu 650 (DV Gateway) to Off, connect over USB-C, then start IF-DSP again."
         case .ifDspCurrentModeUnavailable:
-            return "IF-DSP couldn’t start because the radio would not allow Band B control in its current mode. Return the radio to normal dual-band VFO operation and stop DV Gateway or any other special operating mode, then try again. Azimuth restored and verified the complete pre-session radio state."
+            return "IF-DSP did not start, because the radio does not let Azimuth control Band B in its present mode. The radio has its own settings again. Show both bands in VFO mode, end DV Gateway (Menu 650) and every other special mode, then start IF-DSP again."
         case .capabilityUnavailable(let reason), .operationFailed(let reason):
             return reason
         }
     }
+
+    /// The radio refused KISS on another connection than the present one.
+    static let connectionChangedBeforeAPRS = capabilityUnavailable(
+        "The connection to the radio has changed since it refused KISS. No setting was changed. Start APRS again."
+    )
 }
 
 enum APRSDVGatewayRecoveryAlert: Equatable, Sendable {
@@ -298,18 +308,18 @@ enum APRSDVGatewayRecoveryAlert: Equatable, Sendable {
     var title: String {
         switch self {
         case .offer:
-            "Inspect DV Gateway?"
+            "Turn DV Gateway Off?"
         case .failed:
-            "APRS Recovery Failed"
+            "APRS Did Not Start"
         }
     }
 
     var message: String {
         switch self {
         case .offer(let connectionName, true):
-            "The TH-D75 refused KISS in its current mode. With your approval, Azimuth will read Menu 983 (KISS interface), Menu 506 (TNC data band), and Menu 650 (DV Gateway) together. A mismatched KISS route or invalid TNC band stops recovery without changing a setting. Azimuth will set Menu 650 to Off only if needed, reconnect only the same selected \(connectionName) endpoint, prove the same radio, and retry once with the freshly verified band. Exiting MCP resets CAT even when Menu 650 is already Off. No radio setting will change unless you approve."
+            "The radio refused KISS in its present mode. It can be in DV Gateway mode. Azimuth can look at Menus 650 (DV Gateway), 983 (KISS interface) and 506 (TNC data band), set Menu 650 to Off if it is on, connect over \(connectionName) again and start APRS once more. The radio restarts for that, which can take more than a minute. If Menu 983 or 506 does not fit, Azimuth stops and changes nothing."
         case .offer(let connectionName, false):
-            "The TH-D75 refused KISS in its current mode, but Azimuth cannot safely inspect the selected \(connectionName) endpoint automatically. Leave the radio unchanged, or inspect Menu 983, Menu 506, Menu 650, and the current operating mode on the radio before reconnecting and trying APRS again."
+            "The radio refused KISS in its present mode. It can be in DV Gateway mode, but Azimuth cannot change that over \(connectionName). No setting was changed. Set Menu 650 (DV Gateway) to Off on the radio, connect again, then start APRS."
         case .failed(let message):
             message
         }
@@ -339,18 +349,18 @@ enum IFDSPDVGatewayRecoveryAlert: Equatable, Sendable {
     var title: String {
         switch self {
         case .offer:
-            "Inspect DV Gateway?"
+            "Turn DV Gateway Off?"
         case .failed:
-            "IF-DSP Recovery Failed"
+            "IF-DSP Did Not Start"
         }
     }
 
     var message: String {
         switch self {
         case .offer(true):
-            "IF-DSP needs USB-C CAT and audio control. With your approval, Azimuth will inspect Menu 650 (DV Gateway) on the current Bluetooth CAT session and set it to Off only if needed. Exiting MCP resets the radio’s CAT and USB interfaces even when no setting write is needed. Azimuth will then switch to the attached USB-C endpoint, prove that it is the same TH-D75, verify its exact audio input, and start IF-DSP."
+            "IF-DSP needs the radio on USB-C. Azimuth can look at Menu 650 (DV Gateway) over Bluetooth, set it to Off if it is on, connect to the same radio over USB-C and start IF-DSP. The radio restarts for that, which can take more than a minute."
         case .offer(false):
-            "IF-DSP needs USB-C CAT and audio control, but Azimuth cannot safely inspect Menu 650 and prove a same-radio USB-C endpoint for this connection. Leave the radio unchanged, or set Menu 650 to Off on the radio and reconnect over USB-C before starting IF-DSP."
+            "IF-DSP needs the radio on USB-C, and Azimuth cannot look at Menu 650 (DV Gateway) over this connection. No setting was changed. Set Menu 650 to Off on the radio, connect over USB-C, then start IF-DSP."
         case .failed(let message):
             message
         }
@@ -382,6 +392,12 @@ enum RadioCATRecoveryAlert: Equatable, Sendable {
         usbFallbackAvailable: Bool,
         automaticBluetoothCATRoutingAvailable: Bool
     )
+    /// Ask whether the TH-D75 on USB-C is the radio that answered over
+    /// Bluetooth, before Menus 985 and 650 change on it.
+    case confirmGatewayRouting(
+        radioSerialNumber: String,
+        bluetoothConnection: String
+    )
     case recoveryFailed(
         message: String,
         automaticRecoveryAvailable: Bool = false,
@@ -396,8 +412,10 @@ enum RadioCATRecoveryAlert: Equatable, Sendable {
             return "DV Gateway Mode Uses USB-C"
         case .bluetoothMmdvmMode:
             return "DV Gateway Mode Uses Bluetooth"
+        case .confirmGatewayRouting:
+            return "Is This the Same Radio?"
         case .recoveryFailed:
-            return "CAT Recovery Failed"
+            return "Radio Not Connected"
         }
     }
 
@@ -416,13 +434,21 @@ enum RadioCATRecoveryAlert: Equatable, Sendable {
             return "The radio is in DV Gateway mode (Menu 650) and takes no commands over USB-C. It takes them over Bluetooth: pair it with this Mac, refresh the connections and connect again. Or, if no program uses the gateway, set Menu 650 to Off on the radio, switch it off and on, and connect again."
             #endif
         case .bluetoothMmdvmMode(true, true):
-            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. A TH-D75 is also connected to this Mac by USB-C. If it is the same radio, use USB-C to control it and change nothing on it. Or route the gateway to USB-C: Azimuth sets Menu 985 to USB and Menu 650 to Reflector Terminal, and connects over Bluetooth again. The radio restarts for that, which can take more than a minute."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. A TH-D75 is also connected to this Mac by USB-C. If it is the same radio, use USB-C to control it and change nothing on it. Or route the gateway to USB-C: Azimuth sets Menu 985 to USB and Menu 650 to Reflector Terminal, and connects over Bluetooth again. The radio restarts for that, which can take more than a minute. If Azimuth cannot tell that it is the same radio, it asks you before it changes anything."
         case .bluetoothMmdvmMode(true, false):
             return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. A TH-D75 is also connected to this Mac by USB-C. If it is the same radio, use USB-C to control it. This changes nothing on it."
         case .bluetoothMmdvmMode(false, true):
-            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. A TH-D75 is also connected to this Mac by USB-C. If it is the same radio, Azimuth can set its Menu 985 to USB and its Menu 650 to Reflector Terminal, and connect over Bluetooth again. The radio restarts for that, which can take more than a minute."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. A TH-D75 is also connected to this Mac by USB-C. If it is the same radio, Azimuth can set its Menu 985 to USB and its Menu 650 to Reflector Terminal, and connect over Bluetooth again. The radio restarts for that, which can take more than a minute. If Azimuth cannot tell that it is the same radio, it asks you before it changes anything."
         case .bluetoothMmdvmMode(false, false):
             return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. It takes them over USB-C: connect it to this Mac, as the only TH-D75, refresh the connections and connect again. A cable to your iPad does not help. Or set Menu 650 to Off on the radio. Azimuth changed no setting."
+        case .confirmGatewayRouting(let radioSerialNumber, let bluetoothConnection):
+            return """
+                The TH-D75 on USB-C has serial number \(radioSerialNumber). Is it the radio that answered as \(bluetoothConnection)? Azimuth cannot tell, because a radio in DV Gateway mode gives no serial number over Bluetooth. If you have only one TH-D75, it is.
+
+                If it is the same, Azimuth sets Menu 985 (DV Gateway interface) to USB and Menu 650 (DV Gateway) to Reflector Terminal on radio \(radioSerialNumber), and connects over Bluetooth again. The radio restarts for that, which can take more than a minute.
+
+                If it is another radio, leave it unchanged, connect the right one by USB-C and try again. Azimuth has changed no setting so far.
+                """
         case .recoveryFailed(let message, _, _, _, _):
             return message
         }
@@ -431,7 +457,7 @@ enum RadioCATRecoveryAlert: Equatable, Sendable {
     var automaticRecoveryAvailable: Bool {
         switch self {
         case .usbMmdvmMode(let available, _): return available
-        case .bluetoothMmdvmMode: return false
+        case .bluetoothMmdvmMode, .confirmGatewayRouting: return false
         case .recoveryFailed(_, let available, _, _, _): return available
         }
     }
@@ -439,7 +465,7 @@ enum RadioCATRecoveryAlert: Equatable, Sendable {
     var bluetoothFallbackAvailable: Bool {
         switch self {
         case .usbMmdvmMode(_, let available): return available
-        case .bluetoothMmdvmMode: return false
+        case .bluetoothMmdvmMode, .confirmGatewayRouting: return false
         case .recoveryFailed(_, _, let available, _, _): return available
         }
     }
@@ -448,7 +474,7 @@ enum RadioCATRecoveryAlert: Equatable, Sendable {
         switch self {
         case .bluetoothMmdvmMode(let available, _): return available
         case .recoveryFailed(_, _, _, let available, _): return available
-        case .usbMmdvmMode: return false
+        case .usbMmdvmMode, .confirmGatewayRouting: return false
         }
     }
 
@@ -456,13 +482,21 @@ enum RadioCATRecoveryAlert: Equatable, Sendable {
         switch self {
         case .bluetoothMmdvmMode(_, let available): return available
         case .recoveryFailed(_, _, _, _, let available): return available
-        case .usbMmdvmMode: return false
+        case .usbMmdvmMode, .confirmGatewayRouting: return false
         }
+    }
+
+    /// Serial number of the radio on USB-C that the user is asked about.
+    var radioSerialNumberToConfirm: String? {
+        guard case .confirmGatewayRouting(let radioSerialNumber, _) = self else {
+            return nil
+        }
+        return radioSerialNumber
     }
 
     var isRecoveryOffer: Bool {
         switch self {
-        case .usbMmdvmMode:
+        case .usbMmdvmMode, .confirmGatewayRouting:
             true
         case .bluetoothMmdvmMode(let usb, let routing):
             usb || routing
@@ -502,7 +536,6 @@ struct RadioSettingApplyResult: Identifiable, Equatable, Sendable {
     enum Outcome: Equatable, Sendable {
         case applied
         case failed(reason: String)
-        case rolledBack(reason: String)
     }
 }
 
@@ -515,6 +548,13 @@ struct RadioSettingApplyReport: Equatable, Sendable {
 
     var failedCount: Int { results.count - appliedCount }
     var succeeded: Bool { !results.isEmpty && failedCount == 0 }
+
+    /// Why the first setting without its new value does not have it.
+    var firstFailureReason: String? {
+        results.lazy.compactMap { result in
+            if case .failed(let reason) = result.outcome { reason } else { nil }
+        }.first
+    }
 }
 
 /// Integration boundary between the independent SwiftUI product and the
@@ -539,9 +579,33 @@ protocol RadioControlling: AnyObject {
     func restoreCATFromUSBMMDVM() async throws
     func connectViaBluetoothFromUSBMMDVM() async throws
     func connectViaUSBFromBluetoothMMDVM() async throws
-    func routeDVGatewayToUSBCAndReconnectBluetooth() async throws
+    /// Set Menu 985 to USB and Menu 650 to Reflector Terminal on the TH-D75 on
+    /// USB-C, and connect over Bluetooth again.
+    ///
+    /// Throws `RadioControllerError.gatewayRoutingNeedsConfirmation`, before
+    /// anything changes, if nothing tells that it is the radio that answered
+    /// over Bluetooth. Call it again with that serial number if the user says
+    /// so.
+    func routeDVGatewayToUSBCAndReconnectBluetooth(
+        confirmedRadioSerialNumber: String?
+    ) async throws
     func disableDVGatewayAndReconnectForIFDSP() async throws
+    /// End the connection. A change that the radio has begun runs to its end
+    /// first; reading its memory ends after a page. Then the radio leaves APRS and
+    /// gets back what IF-DSP has changed.
+    ///
+    /// When this returns, no operation uses the radio, and the state is
+    /// `.disconnected`. It is `.failed` if something is left in the radio, or if
+    /// the connection was lost already; the message says what to do. A second
+    /// call waits for the first one.
     func disconnect() async
+    /// Let a change of the radio's memory end after a page too, because the app
+    /// has to stop now. The change then tells how far it came.
+    ///
+    /// Returns at once: whether a connection is open, so that the radio needs a
+    /// moment to leave programming mode. `disconnect()` still has to end it.
+    @discardableResult
+    func endEarly() -> Bool
     func refreshScreen() async throws
     func refreshSettings() async throws
     /// Cancel the task to request a stop. Await it before resuming control.
@@ -567,6 +631,9 @@ extension RadioControlling {
     var currentRadioSerialNumber: String? { nil }
     var currentIFDSPUSBInputProof: IFDSPUSBInputProof? { nil }
 
+    @discardableResult
+    func endEarly() -> Bool { false }
+
     func monitorDashboard(
         onUpdate: @escaping @MainActor @Sendable (RadioDashboardReading) -> Void
     ) async throws {
@@ -587,31 +654,33 @@ extension RadioControlling {
 
     func restoreCATFromUSBMMDVM() async throws {
         throw RadioControllerError.capabilityUnavailable(
-            "Automatic USB MMDVM-to-CAT recovery is unavailable in this build."
+            "This build of Azimuth cannot turn DV Gateway (Menu 650) off."
         )
     }
 
     func connectViaBluetoothFromUSBMMDVM() async throws {
         throw RadioControllerError.capabilityUnavailable(
-            "A same-radio Bluetooth CAT handoff is unavailable in this build."
+            "This build of Azimuth cannot switch from USB-C to Bluetooth."
         )
     }
 
     func connectViaUSBFromBluetoothMMDVM() async throws {
         throw RadioControllerError.capabilityUnavailable(
-            "A USB-C CAT handoff from Bluetooth MMDVM mode is unavailable in this build."
+            "This build of Azimuth cannot switch from Bluetooth to USB-C."
         )
     }
 
-    func routeDVGatewayToUSBCAndReconnectBluetooth() async throws {
+    func routeDVGatewayToUSBCAndReconnectBluetooth(
+        confirmedRadioSerialNumber: String?
+    ) async throws {
         throw RadioControllerError.capabilityUnavailable(
-            "Automatic DV Gateway routing to USB-C is unavailable in this build."
+            "This build of Azimuth cannot change Menus 985 (DV Gateway interface) and 650 (DV Gateway)."
         )
     }
 
     func disableDVGatewayAndReconnectForIFDSP() async throws {
         throw RadioControllerError.capabilityUnavailable(
-            "Automatic IF-DSP DV Gateway recovery is unavailable in this build."
+            "This build of Azimuth cannot turn DV Gateway (Menu 650) off for IF-DSP."
         )
     }
 }

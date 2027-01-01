@@ -15,7 +15,8 @@ final class IFDSPWorkspaceTests: XCTestCase {
         XCTAssertEqual(batcher.nextBatch(), [1, 2, 3, 4])
         XCTAssertEqual(batcher.nextBatch(), [5, 6, 7, 8])
         XCTAssertNil(batcher.nextBatch())
-        XCTAssertEqual(batcher.bufferedSampleCount, 1)
+        batcher.append([10, 11, 12])
+        XCTAssertEqual(batcher.nextBatch(), [9, 10, 11, 12])
     }
 
     func testCaptureStatisticsDistinguishSourceBlocksFromDroppedSamples() {
@@ -80,15 +81,6 @@ final class IFDSPWorkspaceTests: XCTestCase {
         XCTAssertNil(IFDSPFrequencyEntry.frequencyHz(fromMHz: "not a frequency"))
     }
 
-    func testEveryIFDSPControlResolvesToAnAuthoritativeCatalogSetting() async throws {
-        let catalog = try await AzimuthCoreCatalogProvider().catalog()
-
-        XCTAssertEqual(Set(IFDSPSettingMap.allSettingIDs).count, IFDSPSettingMap.allSettingIDs.count)
-        for settingID in IFDSPSettingMap.allSettingIDs {
-            XCTAssertNotNil(catalog.definition(id: settingID), settingID)
-        }
-    }
-
     func testSetupCardsUseTheFourDocumentedRadioMenus() async throws {
         let catalog = try await AzimuthCoreCatalogProvider().catalog()
         let expectedMenus = [
@@ -98,34 +90,9 @@ final class IFDSPWorkspaceTests: XCTestCase {
             "radio.UsbAudioOutLevel": "91A",
         ]
 
-        XCTAssertEqual(Set(IFDSPSettingMap.setupSettingIDs), Set(expectedMenus.keys))
+        XCTAssertEqual(IFDSPSetting.all.map(\.id).sorted(), expectedMenus.keys.sorted())
         for (settingID, menuNumber) in expectedMenus {
             XCTAssertEqual(catalog.definition(id: settingID)?.menuNumber, menuNumber)
         }
-    }
-
-    func testEqualizerRawLevelsDecodeToDocumentedDecibelDomains() {
-        XCTAssertEqual(
-            IFDSPValueFormatter.equalizerDecibels(.integer(0), kind: .receive),
-            -9
-        )
-        XCTAssertEqual(
-            IFDSPValueFormatter.equalizerDecibels(.integer(9), kind: .receive),
-            0
-        )
-        XCTAssertEqual(
-            IFDSPValueFormatter.equalizerDecibels(.integer(18), kind: .receive),
-            9
-        )
-        XCTAssertEqual(
-            IFDSPValueFormatter.equalizerDecibels(.integer(12), kind: .transmit),
-            3
-        )
-        XCTAssertNil(IFDSPValueFormatter.equalizerDecibels(.integer(13), kind: .transmit))
-        XCTAssertNil(IFDSPValueFormatter.equalizerDecibels(.boolean(true), kind: .receive))
-
-        XCTAssertEqual(IFDSPValueFormatter.decibelLabel(-9), "-9 dB")
-        XCTAssertEqual(IFDSPValueFormatter.decibelLabel(0), "0 dB")
-        XCTAssertEqual(IFDSPValueFormatter.decibelLabel(3), "+3 dB")
     }
 }
