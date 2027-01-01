@@ -14,16 +14,16 @@ use kenwood_tmd750::{Channels, Error, Radio, Setting};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 use tokio::time::sleep;
 
+use super::lists::write;
+use super::support::{
+    Failure, Findings, TestResult, change_settings, connect, new_radio, read_memory, run_on,
+    switch_on, write_memory,
+};
 use crate::checks::commands::BANDS;
 use crate::checks::lists::set_repeaters;
 use crate::checks::records::plain;
 use crate::checks::steps::{self, PRIORITY, REPEATERS, on, step};
 use crate::checks::tuning::{self, check_tune, fm};
-use crate::lists::write;
-use crate::support::{
-    Failure, Findings, TestResult, change_settings, connect, new_radio, read_memory, run_on,
-    switch_on, write_memory,
-};
 
 run_on!(new_radio() => tuning::{
     a_tuned_band_keeps_a_step_that_fits,

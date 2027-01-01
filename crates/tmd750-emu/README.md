@@ -62,10 +62,10 @@ works without this feature.
 | Part | In the emulator |
 | --- | --- |
 | Main unit | its own program, unchanged, on an emulated processor with timers, interrupts, serial ports and flash memory |
-| Operation panel | a stand-in with a clock, start-up pictures, a tuning dial, volume and squelch knobs, three keys, a GPS receiver, a USB port and Bluetooth |
-| Radio-frequency board | a stand-in that reports every transmit frequency as locked |
-| Signal processor | a stand-in that takes every command, carries packets, gives silence as the voice of a D-STAR call, and plays one from a computer without a sound |
-| Sound, display, microSD card, USB port of the main unit, other signals | nothing |
+| Operation panel | a stand-in with a clock, start-up pictures, a tuning dial, volume and squelch knobs, some of the keys, a slot for a memory card, a GPS receiver, a USB port and Bluetooth |
+| Radio-frequency board | a stand-in that reports every transmit frequency as locked, keeps on which band and frequency the radio transmits, and gives a received D-STAR call a strong signal without noise |
+| Signal processor | a stand-in that takes every command, carries packets and D-STAR calls with data, gives silence as the voice of a D-STAR call, and plays one from a computer without a sound |
+| Sound, display, USB port and card slot of the main unit, other signals | nothing |
 
 An answer therefore shows what the program of the main unit does, not what a
 radio does with its other parts.
@@ -78,8 +78,14 @@ radio does with its other parts.
 - `host` is a computer with this radio, for the calls of `TmD750`.
   `TmD750::find_with` finds the USB port, and `TmD750::with_host` takes an
   `Endpoint::Bluetooth`.
-- `receive_packet` and `receive_gps_sentence` give the radio something to
-  receive, and `take_sent_packets` returns the packets that it has sent.
+- `receive_packet`, `receive_data_call` and `receive_gps_sentence` give the
+  radio something to receive. `take_sent_packets` and `take_sent_calls` return
+  what it has sent, and `take_transmissions` on which band and frequency. The
+  radio forgets all three when it starts again. `is_transmitting` says whether
+  it transmits now.
+- `insert_card` puts a `MemoryCard` with files into the slot of the panel, and
+  `card` shows what the radio has written there. With `hold_key` a program opens
+  the menu, and imports and exports files as a user does.
 - `add_fault` loses, damages or delays a message between a computer and the
   main unit, and `set_erase_time` slows the flash memory down, to try what a
   program does then.
@@ -154,16 +160,16 @@ The plan keeps the original Linux device names.
 
 ## Test a deck image
 
-Set one variable per run. The tests check the firmware version in the image
-header before starting the emulated radio. Both inputs can be raw or
-gzip-compressed.
+Name a file for each firmware. Both can be raw or gzip-compressed, and the tests
+check the version in the header before they start the emulated radio.
 
 ```sh
-TMD750_V102_RELEASE=release.bin cargo test --release -p tmd750-emu \
-    --features unicorn --test radio_firmware -- --ignored
-TMD750_V103_DECK=deck.bin cargo test --release -p tmd750-emu \
-    --features unicorn --test radio_firmware -- --ignored
+export TMD750_V102_RELEASE=release.bin TMD750_V103_DECK=deck.bin
+cargo test --release -p tmd750-emu --features unicorn \
+    --test 'radio_firmware_*' --no-fail-fast -- --ignored
 ```
+
+For one version, name `radio_firmware_v102` or `radio_firmware_v103`.
 
 The ports appear after at least four simulated seconds, once the panel
 has sent any pending startup reports. The tests read the initial volume
@@ -173,8 +179,9 @@ and squelch as soon as the port appears.
 
 - The deck tests compare `kenwood-tmd750` with firmware 1.02 and 1.03 for
   commands, every setting in every profile, memory channels, lists, start-up
-  pictures, packets, GPS sentences, resets and programming mode. They pass calls
-  on between the radio and a reflector on the same computer with
+  pictures, packets, D-STAR data, GPS sentences, resets, programming mode, and
+  the files that the radio imports from a memory card and exports to it. They
+  pass calls on between the radio and a reflector on the same computer with
   `dstar-station`.
 - One test installs firmware 1.03 with the panel's program, boots v1.03 with
   pristine `/etc`, applies the p19 upper tree after systemd starts, and checks

@@ -12,8 +12,10 @@ use super::flash::Flash;
 use super::interrupts::{Interrupt, InterruptController};
 use super::pins::{Pin, Pins};
 use super::serial::{self, SerialPort};
-use super::signal_processor::{CHANNEL_COUNTS, FRAME_COUNTS, Playback, SignalProcessor};
-use super::stand_ins::{RadioBoard, converter_answer};
+use super::signal_processor::{
+    CHANNEL_COUNTS, DataBlock, DataCall, FRAME_COUNTS, Playback, SignalProcessor,
+};
+use super::stand_ins::{RadioBoard, Transmission, converter_answer};
 use super::time::COUNTS_PER_MILLISECOND;
 use super::timer::{CompareTimer, LongTimer};
 use crate::link::{Message, Receiver};
@@ -75,11 +77,14 @@ const SPI_0_RECEIVE: usize = 14;
 
 /// The supply of the unit is present while this pin is high.
 const SUPPLY: Pin = Pin::new(1, 11);
-/// Inputs that are high in a TM-D750 for the North American market: the
-/// supply, the locked synthesizers of both receivers, a pulled-up input and
-/// the three that code the type `K,2,1`.
-const HIGH_INPUTS: [Pin; 6] = [
+/// `[PTT]` on the microphone pulls this pin low.
+const PTT: Pin = Pin::new(0, 7);
+/// Inputs that are high in a TM-D750 for the North American market while no
+/// `[PTT]` is held: the supply, `[PTT]`, the locked synthesizers of both
+/// receivers, a pulled-up input and the three that code the type `K,2,1`.
+const HIGH_INPUTS: [Pin; 7] = [
     SUPPLY,
+    PTT,
     Pin::new(0, 13),
     Pin::new(0, 15),
     Pin::new(2, 0),
@@ -102,6 +107,8 @@ pub(super) enum Event {
     PacketSent,
     /// The next part of the radio's D-STAR call is there.
     CallPart,
+    /// The next part of a D-STAR call that a band receives is there.
+    HeardPart,
     /// A part of a D-STAR call from a computer has been played.
     Played,
     /// The converter has exchanged its words.
@@ -133,7 +140,8 @@ pub(super) struct Devices {
     to_panel: Receiver,
     /// The unit has sent something to the panel since this was cleared.
     pub(super) spoke: bool,
-    /// Why the program cannot go on.
+    /// Why the radio cannot go on: its program failed, or it transmits in a place
+    /// that nobody can tell.
     pub(super) failure: Option<String>,
     events: Vec<(u64, Event)>,
     /// Registers without a model: each holds what was written last.
@@ -220,6 +228,13 @@ impl Devices {
         Some(self.events.remove(index).1)
     }
 
+    /// Hold the signal processor in reset. Everything that it does ends.
+    fn reset_signal_processor(&mut self) {
+        self.signal_processor.reset();
+        self.events
+            .retain(|(_at, event)| *event == Event::Converted);
+    }
+
     /// Let the signal processor do something, and report what came of it.
     pub(super) fn signal_processor<R>(&mut self, act: impl FnOnce(&mut SignalProcessor) -> R) -> R {
         let result = act(&mut self.signal_processor);
@@ -256,18 +271,53 @@ impl Devices {
         }
     }
 
-    /// Let the signal processor begin a D-STAR call of the radio.
-    pub(super) fn begin_call(&mut self, header: DstarHeader) {
-        self.signal_processor.begin_call(header);
-        self.schedule_once(FRAME_COUNTS, Event::CallPart);
+    /// Let the signal processor begin a D-STAR call of the radio, with voice or
+    /// with these data. Its header is out after `header_counts`. A call that has
+    /// not ended goes on no more.
+    pub(super) fn begin_call(
+        &mut self,
+        header: DstarHeader,
+        data: Option<&DataBlock>,
+        header_counts: u64,
+    ) {
+        self.signal_processor.begin_call(header, data);
+        self.events.retain(|(_at, event)| *event != Event::CallPart);
+        self.schedule(header_counts, Event::CallPart);
     }
 
     /// Let the signal processor report the next part of the D-STAR call. Gives
     /// the bytes that go into the shared memory with it, and their address.
     pub(super) fn continue_call(&mut self) -> Option<(u32, Vec<u8>)> {
-        let part = self.signal_processor(SignalProcessor::continue_call);
+        let transmits = self.is_transmitting();
+        let part = self.signal_processor(|processor| processor.continue_call(transmits));
         if self.signal_processor.has_call() {
             self.schedule(FRAME_COUNTS, Event::CallPart);
+        }
+        part
+    }
+
+    /// Let a band receive a D-STAR call with data.
+    pub(super) fn receive_call(&mut self, band: Band, call: &DataCall) {
+        if let Some(counts) = self.signal_processor.receive_call(band, call) {
+            self.schedule(counts, Event::HeardPart);
+        }
+    }
+
+    /// The band that receives a D-STAR call now, if one does. A band that transmits
+    /// itself receives none.
+    fn receiving_band(&self) -> Option<Band> {
+        let band = self.signal_processor.called_band()?;
+        (self.radio_board.transmitting_band() != Some(band)).then_some(band)
+    }
+
+    /// Let the signal processor report the next part of the D-STAR calls that the
+    /// bands receive. Gives the bytes that go into the shared memory with it, and
+    /// their address.
+    pub(super) fn hear(&mut self) -> Option<(u32, Vec<u8>)> {
+        let listens = self.receiving_band().is_some();
+        let part = self.signal_processor(|processor| processor.hear(listens));
+        if let Some(counts) = self.signal_processor.next_heard() {
+            self.schedule(counts, Event::HeardPart);
         }
         part
     }
@@ -309,6 +359,23 @@ impl Devices {
         }
     }
 
+    /// Press `[PTT]` on the microphone, or let it go.
+    pub(super) fn set_ptt(&mut self, is_down: bool) {
+        if let Some(interrupt) = self.pins.set_level(PTT, !is_down) {
+            self.raise(interrupt);
+        }
+    }
+
+    /// Whether the unit has a transmitter on.
+    pub(super) const fn is_transmitting(&self) -> bool {
+        self.radio_board.is_transmitting()
+    }
+
+    /// Take the transmissions that have begun since the last call.
+    pub(super) fn take_transmissions(&mut self) -> Vec<Transmission> {
+        self.radio_board.take_transmissions()
+    }
+
     /// Bytes for the unit from the operation panel.
     pub(super) fn receive_from_panel(&mut self, bytes: Vec<u8>) {
         self.panel_port.deliver(bytes);
@@ -320,9 +387,10 @@ impl Devices {
         self.to_panel.next_message()
     }
 
-    /// The next message that the unit has sent, with its bytes on the line.
-    pub(super) fn next_message_and_bytes(&mut self) -> Option<(Message, Vec<u8>)> {
-        self.to_panel.next_message_and_bytes()
+    /// How long a byte takes on the line to the operation panel, in timer counts,
+    /// with the speed that the unit has set.
+    pub(super) fn panel_byte_counts(&self) -> u64 {
+        serial::byte_counts(|offset| self.plain_register(base::UART_1 + offset))
     }
 
     /// Read from a device.
@@ -408,11 +476,12 @@ impl Devices {
                     self.tell_radio_board(&[byte]);
                 }
             }
-            base::POWER_0
-                if offset == register::SIGNAL_PROCESSOR_CONTROL
-                    && value & !before & RELEASED != 0 =>
-            {
-                self.schedule(COUNTS_PER_MILLISECOND, Event::SignalProcessorStarted);
+            base::POWER_0 if offset == register::SIGNAL_PROCESSOR_CONTROL => {
+                if value & RELEASED == 0 {
+                    self.reset_signal_processor();
+                } else if before & RELEASED == 0 {
+                    self.schedule(COUNTS_PER_MILLISECOND, Event::SignalProcessorStarted);
+                }
             }
             base::SYSTEM if offset == register::CHIP_SIGNAL && value & COMMAND_SIGNAL != 0 => {
                 self.schedule(COUNTS_PER_MILLISECOND / 10, Event::CommandTaken);
@@ -423,9 +492,16 @@ impl Devices {
 
     fn tell_radio_board(&mut self, bytes: &[u8]) {
         for byte in bytes {
-            if let Some(answer) = self.radio_board.take(*byte) {
-                self.radio_board_port.deliver(answer);
-                self.clock.stop_soon();
+            match self.radio_board.take(*byte) {
+                Ok(None) => {}
+                Ok(Some(answer)) => {
+                    self.radio_board_port.deliver(answer);
+                    self.clock.stop_soon();
+                }
+                Err(reason) => {
+                    let _first = self.failure.get_or_insert(reason);
+                    self.clock.stop_soon();
+                }
             }
         }
     }
@@ -455,7 +531,7 @@ impl Devices {
                     .transfer(SPI_0_RECEIVE)
                     .map(|receive| receive.destinations())
                     .unwrap_or_default();
-                let words = converter_answer(back.len());
+                let words = converter_answer(back.len(), self.receiving_band());
                 return Ok(back
                     .into_iter()
                     .zip(words.into_iter().map(u16::to_le_bytes))
@@ -602,6 +678,27 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_ends_what_the_signal_processor_does() -> TestResult {
+        let mut devices = devices();
+        let control = base::POWER_0 + register::SIGNAL_PROCESSOR_CONTROL;
+        let _starts = devices.write(control, 4, 0x103);
+        let _starts = devices.write(control, 4, 0x003);
+        assert_eq!(devices.next_event(), None, "it does not start");
+        let _starts = devices.write(control, 4, 0x103);
+        assert!(devices.next_event().is_some(), "it starts again");
+        devices.signal_processor(SignalProcessor::start);
+        devices.send_packet(vec![0; 11]);
+        devices.schedule(1, Event::Converted);
+        let _starts = devices.write(control, 4, 0x003);
+        let left = next(&mut devices).ok_or("the converter has not finished")?;
+        assert_eq!(left.1, Event::Converted, "another device goes on");
+        assert_eq!(devices.next_event(), None, "nothing else does");
+        let report = devices.signal_processor(SignalProcessor::next_report);
+        assert_eq!(report, None, "nothing to report");
+        Ok(())
+    }
+
+    #[test]
     fn a_command_is_taken_after_its_signal() -> TestResult {
         let mut devices = devices();
         let _starts = devices.write(base::SYSTEM + register::CHIP_SIGNAL, 4, 1 << 2);
@@ -658,13 +755,17 @@ mod tests {
         assert_eq!(next(&mut devices), free, "once for both");
         devices.begin_transmission();
         assert_eq!(next(&mut devices), taken, "the transmission begins");
-        for packet in ["first", "second"] {
+        let ring = SignalProcessor::default().room();
+        for (packet, waiting) in [("first", 22), ("second", 11)] {
+            let room = devices.signal_processor.room();
+            assert_eq!(room, ring - waiting, "until the {packet} is out");
             let sent = Some((PACKET_COUNTS, Event::PacketSent));
             assert_eq!(next(&mut devices), sent, "the {packet}");
             // Take away the reports that nobody has asked for.
             while devices.signal_processor.next_report().is_some() {}
             devices.finish_packet();
         }
+        assert_eq!(devices.signal_processor.room(), ring, "a whole ring again");
         assert_eq!(next(&mut devices), taken, "the transmission ends");
         assert_eq!(devices.next_event(), None, "nothing is left");
     }
@@ -673,13 +774,19 @@ mod tests {
     fn a_call_goes_on_until_its_end() {
         let part = Some((FRAME_COUNTS, Event::CallPart));
         let report = Some((0, Event::ReportDue));
+        let header_counts = 7 * FRAME_COUNTS;
         let mut devices = devices();
         // The second call takes the place of the first.
         for _call in 0..2 {
-            devices.begin_call(DstarHeader::decode(&[0; 41]));
+            devices.begin_call(DstarHeader::decode(&[0; 41]), None, header_counts);
         }
-        for expected in ["the header", "a frame", "another frame"] {
-            assert_eq!(next(&mut devices), part, "20 ms later");
+        for (expected, counts) in [
+            ("the header", header_counts),
+            ("a frame", FRAME_COUNTS),
+            ("another frame", FRAME_COUNTS),
+        ] {
+            let due = Some((counts, Event::CallPart));
+            assert_eq!(next(&mut devices), due, "{expected} takes its time");
             assert!(devices.continue_call().is_some(), "{expected}");
             assert_eq!(next(&mut devices), report, "{expected}");
             assert!(devices.signal_processor.next_report().is_some(), "taken");
@@ -690,6 +797,61 @@ mod tests {
         assert_eq!(next(&mut devices), report, "the end");
         assert!(devices.signal_processor.next_report().is_some(), "taken");
         assert_eq!(devices.next_event(), None, "nothing is left");
+    }
+
+    #[test]
+    fn a_band_hears_one_call_after_the_other() {
+        let report = Some((0, Event::ReportDue));
+        let call = DataCall {
+            header: DstarHeader::decode(&[0; 41]),
+            data: b"nine byte".to_vec(),
+        };
+        let mut devices = devices();
+        devices.receive_call(Band::A, &call);
+        assert_eq!(devices.next_event(), None, "nothing is received yet");
+        devices.signal_processor(SignalProcessor::start);
+        assert_eq!(next(&mut devices), report, "the start");
+        assert!(devices.signal_processor.next_report().is_some(), "taken");
+        for _call in 0..2 {
+            devices.receive_call(Band::A, &call);
+        }
+        for expected in ["the first call", "the second call"] {
+            for (part, has_bytes) in [false, true, true, false].into_iter().enumerate() {
+                let (counts, event) = next(&mut devices).unwrap_or((0, Event::Played));
+                assert_eq!(event, Event::HeardPart, "part {part} of {expected}");
+                assert!(counts >= FRAME_COUNTS, "it takes its time");
+                assert_eq!(devices.hear().is_some(), has_bytes, "{expected}");
+                assert_eq!(next(&mut devices), report, "{expected}");
+                assert!(devices.signal_processor.next_report().is_some(), "taken");
+            }
+        }
+        assert_eq!(devices.next_event(), None, "nothing is left");
+    }
+
+    #[test]
+    fn a_band_hears_nothing_while_it_transmits() {
+        let call = DataCall {
+            header: DstarHeader::decode(&[0; 41]),
+            data: Vec::new(),
+        };
+        for (lines, listens) in [
+            (&b"E1465200000\rD88\r"[..], false),
+            (b"E4400000001\rD88\r", true),
+            (b"E1465200000\rD88\rD00\r", true),
+        ] {
+            let mut devices = devices();
+            devices.signal_processor(SignalProcessor::start);
+            assert!(devices.signal_processor.next_report().is_some(), "taken");
+            devices.receive_call(Band::A, &call);
+            assert_eq!(devices.receiving_band(), Some(Band::A), "it is called");
+            devices.tell_radio_board(lines);
+            let lines = lines.escape_ascii();
+            let band = listens.then_some(Band::A);
+            assert_eq!(devices.receiving_band(), band, "{lines}");
+            assert_eq!(devices.hear(), None, "the beginning has no bytes");
+            let is_told = devices.signal_processor.has_reports();
+            assert_eq!(is_told, listens, "{lines}: the beginning of the call");
+        }
     }
 
     #[test]
@@ -743,6 +905,20 @@ mod tests {
         assert_eq!(devices.next_message(), Some(message), "the message");
         assert!(devices.interrupted(), "the transfer has ended");
         Ok(())
+    }
+
+    #[test]
+    fn the_line_to_the_panel_has_the_speed_of_its_own_port() {
+        let mut devices = devices();
+        assert_eq!(devices.panel_byte_counts(), 0, "not set up");
+        for (port, low) in [(base::UART_2, 7), (base::UART_1, 10)] {
+            // `LCR` for eight bits, and `DLL`.
+            for (register, value) in [(0x0C, 0x03), (0x20, low)] {
+                let _starts = devices.write(port + register, 1, value);
+            }
+        }
+        // Ten bits, each sampled 16 times.
+        assert_eq!(devices.panel_byte_counts(), 1_600, "divided by 10");
     }
 
     #[test]
@@ -802,5 +978,17 @@ mod tests {
         assert!(!devices.interrupted(), "it was there");
         devices.set_supply(false);
         assert!(devices.interrupted(), "it goes");
+    }
+
+    #[test]
+    fn the_unit_notices_ptt() {
+        let mut devices = devices();
+        enable(&mut devices, Interrupt::Pins(0));
+        // A falling edge at pin 7 of bank 0 interrupts.
+        let _starts = devices.write(base::PINS + 0x2C, 4, 1 << 7);
+        devices.set_ptt(false);
+        assert!(!devices.interrupted(), "it was not held");
+        devices.set_ptt(true);
+        assert!(devices.interrupted(), "it is held");
     }
 }

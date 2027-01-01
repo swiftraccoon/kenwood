@@ -6,25 +6,27 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use kenwood_tmd750::protocol::mcp::regions;
+use kenwood_tmd750::radio::programming::PageReplacement;
 use kenwood_tmd750::radio::readiness::ControlHost;
 use kenwood_tmd750::settings::Difference;
-use kenwood_tmd750::tm_d750::Failure as CallFailure;
+use kenwood_tmd750::tm_d750::{Failure as CallFailure, Written};
 use kenwood_tmd750::transport::{
     Endpoint, Interface, KENWOOD_VID, SerialCandidate, TMD750_MAIN_PID,
 };
 use kenwood_tmd750::types::{
-    DvGatewayMode, Frequency, MemoryChannelAddress, Region, ResetKind, SelectableTncMode,
+    Address, BandControl, DvGatewayMode, Frequency, MemoryChannelAddress, Region, ResetKind,
+    SelectableTncMode,
 };
-use kenwood_tmd750::{Band, Change, Channels, MemoryPart, Setting, TmD750};
+use kenwood_tmd750::{Band, Change, Channels, Configuration, MemoryPart, Profile, Setting, TmD750};
 use kenwood_transport::{Transport, TransportError};
 use tmd750_emu::radio::{Direction, EmulatedHost, EmulatedRadio, Fault, Port};
 
-use crate::checks::lists;
-use crate::checks::one_call::{self, changed_in, regions_with};
-use crate::support::{
-    Failure, Findings, Numbered, PORTS_VANISH, TestResult, connect, differences, find_radio,
-    gps_receiver, packet, paired, read_memory, received, switch_on, write_memory,
+use super::support::{
+    Failure, Findings, Numbered, PORTS_VANISH, TestResult, change_settings, connect, differences,
+    find_radio, gps_receiver, packet, paired, read_memory, received, switch_on, write_memory,
 };
+use crate::checks::one_call::{self, LAST_MENU_ITEM, changed_in, regions_with};
+use crate::checks::{lists, programs, tasks};
 
 /// The name of the port that stands in for the one of the main unit.
 const MAIN_UNIT: &str = "main unit";
@@ -119,11 +121,17 @@ macro_rules! leaves_no_trace {
 
 leaves_no_trace! {
     a_call_is_dropped_anywhere,
+    a_damaged_file_is_restored,
+    a_file_for_the_card_is_complete,
+    a_long_call_turns_wlan_off,
+    a_profile_is_copied,
     a_profile_is_reset,
     a_radio_that_starts_is_waited_for,
     a_signal_stops_a_call,
     a_slow_display_does_not_end_a_call,
     settings_are_changed_in_direct_mode,
+    the_panel_takes_no_clock_setting_back,
+    wlan_is_turned_off_and_on,
 }
 
 #[tokio::test(start_paused = true)]
@@ -134,6 +142,55 @@ async fn every_part_is_put_back() -> TestResult {
     let mut findings = Findings::default();
     one_call::every_part_is_put_back(&mut radio, files.path(), &mut findings).await?;
     findings.conclude()
+}
+
+/// Another program has the radio transmit, which programming mode would not
+/// end. The call gives up, and leaves the radio as it is. In Direct Mode band B
+/// transmits like in any other mode.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_call_does_not_disturb_a_long_transmission() -> TestResult {
+    let files = tempfile::tempdir()?;
+    for (gateway, control, ptt) in [
+        ("Off", Band::A, Band::A),
+        ("Off", Band::A, Band::B),
+        ("Off", Band::B, Band::A),
+        ("Off", Band::B, Band::B),
+        ("Direct Mode", Band::A, Band::B),
+        ("Direct Mode", Band::B, Band::B),
+    ] {
+        let what = format!("DV Gateway {gateway}, control band {control}, PTT band {ptt}");
+        let backup = files.path().join(format!("{what}.d750"));
+        let emulated = switch_on()?;
+        change_settings(&emulated, [Setting::DvGatewayMode.to(gateway)?]).await?;
+        let mut radio = find_radio(&emulated).await?;
+        let mut other = connect(&emulated, Port::Bluetooth).await?;
+        other.set_band_control(BandControl { control, ptt }).await?;
+        other.transmit(ptt).await?;
+        let starts = emulated.starts()?;
+
+        let changes = [Setting::VoxGain.to("7")?, Setting::Beep.to("Off")?];
+        for (change, reason) in changes.iter().zip([
+            "VG answered N: the radio transmits, scans, does not show the band, or is in a mode \
+             that does not have this; nothing was changed",
+            "the radio goes on transmitting, so programming mode was not begun; nothing was \
+             changed; end the transmission and try again",
+        ]) {
+            let refused = radio.change_settings(&backup, [change.clone()]).await;
+            let refused = refused.err().ok_or("the radio transmits")?;
+            assert_eq!(refused.to_string(), reason, "{what}");
+            assert_eq!(refused.written(), Written::Nothing, "{what}: {refused}");
+        }
+        assert!(emulated.is_transmitting()?, "{what}: it goes on");
+        assert_eq!(emulated.starts()?, starts, "{what}: no programming mode");
+
+        other.receive().await?;
+        assert!(!emulated.is_transmitting()?, "{what}: it receives");
+        drop(other);
+        let report = radio.change_settings(&backup, changes).await?;
+        assert_eq!(report.changed().len(), 2, "{what}: {report}");
+    }
+    Ok(())
 }
 
 /// The next call waits for a radio that starts again because of what a program
@@ -199,6 +256,73 @@ async fn the_radio_becomes_a_modem_and_a_radio_again() -> TestResult {
     Ok(())
 }
 
+/// The firmware takes the control band and the PTT band from the memory when it
+/// starts.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn the_radio_becomes_a_modem_whatever_it_shows() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let emulated = switch_on()?;
+    let before = read_memory(&emulated).await?;
+    let mut radio = BothPorts::main_unit_of(&emulated).await?;
+    let mut findings = Findings::default();
+    one_call::the_radio_becomes_a_modem(&mut radio, files.path(), &mut findings).await?;
+    drop(radio);
+    let differences = differences(&before, &read_memory(&emulated).await?)?;
+    findings.holds(differences.is_empty(), format!("changed: {differences:?}"));
+    findings.conclude()
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn two_programs_use_the_radio() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let emulated = switch_on()?;
+    let mut radio = BothPorts::main_unit_of(&emulated).await?;
+    let mut other = find_radio(&emulated).await?;
+    let mut findings = Findings::default();
+    programs::two_programs_use_the_radio(&mut radio, &mut other, files.path(), &mut findings)
+        .await?;
+    findings.conclude()
+}
+
+/// Each program sends the lines once.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_line_of_another_program_changes_no_answer() -> TestResult {
+    let emulated = switch_on()?;
+    let mut main_unit = BothPorts::main_unit_of(&emulated).await?;
+    let mut panel = find_radio(&emulated).await?;
+    let mut findings = Findings::default();
+    programs::a_line_of_another_program_changes_no_answer(
+        &mut main_unit,
+        &mut panel,
+        &mut findings,
+    )
+    .await?;
+    programs::a_line_of_another_program_changes_no_answer(
+        &mut panel,
+        &mut main_unit,
+        &mut findings,
+    )
+    .await?;
+    findings.conclude()
+}
+
+/// The modem is at the panel's port.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn the_port_of_a_modem_is_named() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let emulated = switch_on()?;
+    let mut radio = BothPorts::main_unit_of(&emulated).await?;
+    let mut other = find_radio(&emulated).await?;
+    let mut findings = Findings::default();
+    programs::the_port_of_a_modem_is_named(&mut radio, &mut other, files.path(), &mut findings)
+        .await?;
+    findings.conclude()
+}
+
 /// Turn Terminal Mode on with the modem at the panel's port, use both ports,
 /// and turn it off.
 pub(crate) async fn use_terminal_mode<H: ControlHost>(radio: &mut TmD750<H>) -> TestResult {
@@ -239,31 +363,21 @@ pub(crate) async fn use_terminal_mode<H: ControlHost>(radio: &mut TmD750<H>) -> 
     Ok(())
 }
 
-/// Menu 982 names the port that gets the data of the receiver.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn the_position_is_read_at_the_other_port() -> TestResult {
     let files = tempfile::tempdir()?;
     let emulated = switch_on()?;
     let mut radio = BothPorts::main_unit_of(&emulated).await?;
-    let to_panel = Setting::GpsOutputInterface.to("USB (Panel)")?;
-    let _report = radio
-        .change_settings(files.path().join("before.d750"), [to_panel])
-        .await?;
+    let mut findings = Findings::default();
+    let there = Interface::PanelUsb;
     let fix = tokio::select! {
         ended = gps_receiver(&emulated) => return Err(format!("{ended:?}").into()),
-        fix = radio.read_position() => fix?.ok_or("no fix")?,
+        fix = tasks::position_from(there, &mut radio, files.path(), &mut findings) => fix?,
     };
+    let fix = fix.ok_or("no fix")?;
     assert_eq!(fix.position().to_string(), "48.117300, 11.516667");
-    let interface = radio.endpoint().interface();
-    assert_eq!(
-        interface,
-        Some(Interface::MainUnitUsb),
-        "commands go where they went"
-    );
-    let status = radio.read_status().await?;
-    assert!(!status.gps().pc_output, "the output is off again");
-    Ok(())
+    findings.conclude()
 }
 
 /// The radio sends the data of its receiver only for the time of a call, also
@@ -406,5 +520,86 @@ async fn a_reset_is_taken_back_with_its_backup() -> TestResult {
         let changed = changed_in(&filled, &restored, &regions_with(&LISTS))?;
         assert_eq!(changed, Vec::<String>::new(), "{kind}: as before");
     }
+    Ok(())
+}
+
+/// The radio starts with `0xFFFF` as the menu item that was selected last in
+/// `profiles`. No change of the library can have that number, so the pages are
+/// made here.
+async fn start_without_a_last_item(
+    emulated: &EmulatedRadio,
+    held: &Configuration,
+    profiles: impl IntoIterator<Item = Profile>,
+) -> TestResult {
+    let mut damaged = held.clone();
+    let mut pages = Vec::new();
+    for profile in profiles {
+        let start = LAST_MENU_ITEM.start() + profile.offset();
+        damaged
+            .bytes_mut(Region::new(start, start + 2)?)?
+            .fill(0xFF);
+        let page = regions::writable_page_for(Address::new(start)?).ok_or("no such page")?;
+        let (old, new) = (held.bytes(page.region())?, damaged.bytes(page.region())?);
+        pages.push(PageReplacement::new(page, old, new)?);
+    }
+    let _memory = write_memory(emulated, &pages).await?;
+    Ok(())
+}
+
+/// Why the library writes no `0xFFFF` as the menu item that was selected last:
+/// with it in the profile in use, a radio that starts does what the command for
+/// a partial reset does. In the other profiles the number does nothing.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_damaged_number_makes_a_partial_reset() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let everything = regions_with(&LISTS);
+    let mut memories = Vec::new();
+    for name in ["the command", "the number"] {
+        let emulated = switch_on()?;
+        let mut radio = find_radio(&emulated).await?;
+        let _report = radio
+            .change_memory_with(files.path().join(name), &LISTS, lists::fill)
+            .await?;
+        let filled = radio.read_memory(&everything).await?;
+        memories.push((emulated, radio, filled));
+    }
+    let [
+        (_emulated, by_command, before),
+        (emulated, by_number, filled),
+    ] = memories.as_mut_slice()
+    else {
+        return Err("two radios were filled".into());
+    };
+    assert_eq!(
+        changed_in(before, filled, &everything)?,
+        Vec::<String>::new(),
+        "two radios with the same memory"
+    );
+
+    let others = Profile::ALL.into_iter().skip(1);
+    start_without_a_last_item(emulated, filled, others).await?;
+    let untouched = by_number.read_memory(&everything).await?;
+    assert_eq!(
+        changed_in(filled, &untouched, &everything)?,
+        Vec::<String>::new(),
+        "PM Off is in use, and the number is in the others"
+    );
+
+    start_without_a_last_item(emulated, &untouched, [Profile::PmOff]).await?;
+    let after_the_number = by_number.read_memory(&everything).await?;
+    let held = files.path().join("held");
+    let _backup = by_command.reset(held, ResetKind::Partial).await?;
+    let after_the_command = by_command.read_memory(&everything).await?;
+    assert_ne!(
+        changed_in(filled, &after_the_number, &everything)?,
+        Vec::<String>::new(),
+        "the radio is reset"
+    );
+    assert_eq!(
+        changed_in(&after_the_command, &after_the_number, &everything)?,
+        Vec::<String>::new(),
+        "as after the command"
+    );
     Ok(())
 }

@@ -8,18 +8,19 @@ use std::time::Duration;
 use kenwood_tmd750::error::ProtocolError;
 use kenwood_tmd750::memory::aprs_messages::{AprsMessage, AprsMessages};
 use kenwood_tmd750::memory::aprs_stations::{AprsStation, AprsStations};
-use kenwood_tmd750::settings::{Difference, InvalidValue, Value};
+use kenwood_tmd750::settings::{Difference, InvalidValue, RestoreReport, Value};
 use kenwood_tmd750::types::{
-    Frequency, SelectableMode, SelectableTncMode, StepCount, StepDirection, StepSize, TuningMode,
+    Frequency, Region, SelectableMode, SelectableTncMode, StepCount, StepDirection, StepSize,
+    TuningMode,
 };
 use kenwood_tmd750::{Band, Change, Error, Setting, TmD750};
 use nmea_codec::RawSentence;
 use tmd750_emu::radio::{EmulatedRadio, Port};
 use tokio::time::{Instant, sleep};
 
-use crate::aprs_lists::{hear, listen, read_lists, transmitted};
-use crate::modes::check_ports;
-use crate::support::{
+use super::aprs_lists::{hear, listen, read, read_lists, transmitted, write};
+use super::modes::check_ports;
+use super::support::{
     Failure, Findings, TestResult, change_settings, connect, find_radio, paired, switch_off_and_on,
     switch_on,
 };
@@ -179,6 +180,85 @@ async fn a_digipeater_relays_what_its_menus_name() -> TestResult {
     Ok(())
 }
 
+/// The library takes only letters and digits as the alias of Menu 588, as the
+/// radio does. A hyphen in the memory ends the alias, and one with a comma is
+/// in no path, so neither of them makes two aliases.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_uitrace_alias_is_one_callsign() -> TestResult {
+    let alias = Region::new(0x5_09A1, 0x5_09A6)?;
+    for (stored, path, relayed) in [
+        (b"CA\0\0\0", "CA3-3", Some("N0CALL-7*,CA3-2")),
+        (b"CA-NY", "CA3-3", Some("N0CALL-7*,CA3-2")),
+        (b"CA-NY", "NY3-3", None),
+        (b"CA-1\0", "CA-1", None),
+        (b"CA,NY", "CA3-3", None),
+        (b"CA,NY", "NY3-3", None),
+    ] {
+        let emulated = radio_with([on(Setting::AprsUiTrace)?]).await?;
+        let before = read(&emulated, &[alias]).await?;
+        let mut after = before.clone();
+        after.bytes_mut(alias)?.copy_from_slice(stored);
+        write(&emulated, &before, &after).await?;
+        let packet = |path: &str| format!("CLUB>APRS,{path}:hello");
+        hear(&emulated, [packet(path).as_str()]).await?;
+        let expected: Vec<String> = relayed.map(packet).into_iter().collect();
+        let stored = String::from_utf8_lossy(stored);
+        assert_eq!(transmitted(&emulated)?, expected, "{stored:?}, {path}");
+    }
+    Ok(())
+}
+
+/// Menu 591, as its descriptions say. Here each station has the name of the
+/// address to which it sends.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_network_decides_which_stations_are_listed() -> TestResult {
+    let mut findings = Findings::default();
+    for (network, address, listed) in [
+        (
+            "APRS (APK103)",
+            "CLUB",
+            &["APRS", "APK103", "TEST", "SPCL"][..],
+        ),
+        ("Altnet", "CLUB", &["CLUB"]),
+        ("Altnet", "CLUB-1", &["CLUB-1"]),
+        ("Altnet", "TEST", &["TEST"]),
+    ] {
+        let emulated = radio_with([
+            Setting::AprsNetwork.to(network)?,
+            Setting::AprsAltnetAddress.to(address)?,
+        ])
+        .await?;
+        for name in ["APRS", "APK103", "CLUB", "CLUB-1", "CLUBS", "TEST", "SPCL"] {
+            let beacon = format!("{name}>{name}:!4903.50N/07201.75W-");
+            hear(&emulated, [beacon.as_str()]).await?;
+        }
+        let from_every_network = [
+            "MICE>T7SYWP:`(_fn\"Oj/",
+            "OTHER>OTHER::N0CALL-7 :hello",
+            "OTHER>OTHER::BLN1     :to all",
+        ];
+        hear(&emulated, from_every_network).await?;
+
+        let lists = read_lists(&emulated).await?;
+        let stations = AprsStations::read(&lists)?;
+        let found: Vec<String> = stations.iter().rev().map(AprsStation::name).collect();
+        let expected: Vec<&str> = listed.iter().copied().chain(["MICE"]).collect();
+        findings.holds(
+            found == expected,
+            format!("{network}, {address}: {found:?}"),
+        );
+        let messages = AprsMessages::read(&lists)?;
+        let found: Vec<String> = messages.iter().rev().map(AprsMessage::text).collect();
+        findings.holds(
+            found == ["hello", "to all"],
+            format!("{network}, {address}: {found:?}"),
+        );
+    }
+    findings.conclude()
+}
+
 /// Menu 551. A packet of two types is received while one of them is on.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
@@ -221,12 +301,15 @@ async fn a_packet_filter_leaves_out_its_type() -> TestResult {
 
 /// The memory, and so a file, holds what the keys APRS, BCON and OBJ have
 /// turned on. A radio with these settings sends its beacon and the object
-/// without anybody touching it, so a restore leaves them out.
+/// without anybody touching it. A restore leaves them as they are in the radio.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
-async fn a_restored_file_turns_on_nothing_that_transmits() -> TestResult {
+async fn a_restored_file_turns_nothing_on_or_off_that_transmits() -> TestResult {
     let files = tempfile::tempdir()?;
     let file = |name: &str| files.path().join(name);
+    let kept = |report: &RestoreReport| -> Vec<Setting> {
+        report.kept().iter().map(Difference::setting).collect()
+    };
     let keys = [
         Setting::TncMode,
         Setting::AprsBeaconTx,
@@ -247,20 +330,24 @@ async fn a_restored_file_turns_on_nothing_that_transmits() -> TestResult {
         on(Setting::AprsBeaconTx)?,
         on(Setting::AprsObjectTx)?,
     ];
-    let report = radio.change_settings(file("off"), pressed).await?;
+    let turned_on = radio.change_settings(file("off"), pressed).await?;
+    let _saved = radio.back_up(file("on")).await?;
+    let report = radio.restore(file("still on"), file("off")).await?;
+    assert_eq!(kept(&report), keys, "{report}");
+    assert_eq!(report.backup_file(), None, "nothing had to be written");
     sleep(half_a_minute).await;
     let sent = transmitted(&emulated)?;
     let (objects, beacons): (Vec<&String>, Vec<&String>) =
         sent.iter().partition(|packet| packet.contains(":;RACE "));
     assert!(!objects.is_empty() && !beacons.is_empty(), "{sent:?}");
 
-    let _saved = radio.back_up(file("on")).await?;
-    let _undone = radio.change_settings(file("on too"), report.undo()).await?;
+    let _undone = radio
+        .change_settings(file("on too"), turned_on.undo())
+        .await?;
     sleep(half_a_minute).await;
     let _before = transmitted(&emulated)?;
     let report = radio.restore(file("off again"), file("on")).await?;
-    let kept: Vec<Setting> = report.kept().iter().map(Difference::setting).collect();
-    assert_eq!(kept, keys, "{report}");
+    assert_eq!(kept(&report), keys, "{report}");
     sleep(half_a_minute).await;
     assert_eq!(transmitted(&emulated)?, [""; 0], "nothing is sent");
     let settings = radio.read_settings().await?;
@@ -515,7 +602,8 @@ async fn a_station_stands_until_it_reaches_the_moving_speed() -> TestResult {
         .await?;
         let first = vehicle.drive(before, 20).await?;
         findings.holds(!first.is_empty(), format!("{before}: {first:?}"));
-        let sent = vehicle.drive(speed, 240).await?;
+        // A station that stands waits for one minute, then for two.
+        let sent = vehicle.drive(speed, 300).await?;
         let is_longer = |(sent, next): (&u32, &u32)| next - sent > 90;
         let found = sent.iter().zip(sent.iter().skip(1)).any(is_longer);
         findings.holds(found == stands, format!("{before}, {speed}: {sent:?}"));

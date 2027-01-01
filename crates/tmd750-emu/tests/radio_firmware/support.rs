@@ -27,17 +27,16 @@ fn image() -> Result<&'static [u8], Failure> {
 }
 
 fn read_image() -> Result<Vec<u8>, Failure> {
-    let (path, expected) = match (
-        std::env::var_os("TMD750_V102_RELEASE"),
-        std::env::var_os("TMD750_V103_DECK"),
-    ) {
-        (Some(path), None) => (path, FirmwareVersion::V102),
-        (None, Some(path)) => (path, FirmwareVersion::V103),
-        _ => return Err("set exactly one of TMD750_V102_RELEASE and TMD750_V103_DECK".into()),
+    let variable = match crate::VERSION {
+        FirmwareVersion::V102 => "TMD750_V102_RELEASE",
+        FirmwareVersion::V103 => "TMD750_V103_DECK",
     };
+    let version = crate::VERSION;
+    let wanted = format!("{variable} has to name a file with firmware {version}");
+    let path = std::env::var_os(variable).ok_or(wanted.as_str())?;
     let file = FirmwareFile::open(path)?;
-    if file.version() != Some(expected) {
-        return Err(format!("expected {expected}, found {:?}", file.version()).into());
+    if file.version() != Some(version) {
+        return Err(wanted.into());
     }
     Ok(file.read_part(Part::Deck)?)
 }
@@ -255,9 +254,9 @@ macro_rules! run_on {
     ($radio:expr => $module:ident::{ $($check:ident),+ $(,)? }) => { $(
         #[tokio::test(start_paused = true)]
         #[ignore = "requires a TM-D750 deck image"]
-        async fn $check() -> $crate::support::TestResult {
+        async fn $check() -> $crate::checks::TestResult {
             let mut radio = $radio.await?;
-            let mut findings = $crate::support::Findings::default();
+            let mut findings = $crate::checks::Findings::default();
             $module::$check(&mut radio, &mut findings).await?;
             findings.conclude()
         }

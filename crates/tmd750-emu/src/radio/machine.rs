@@ -6,7 +6,8 @@
 //! the clock jumps to the next event.
 
 use dstar_gateway_core::{DstarHeader, ENCODED_LEN as HEADER_BYTES, VoiceFrame};
-use unicorn_engine::unicorn_const::{Arch, HookType, Mode, Permission, uc_error};
+use kenwood_tmd750::types::Band;
+use unicorn_engine::unicorn_const::{Arch, Mode, Permission, uc_error};
 use unicorn_engine::{ArmCpuModel, RegisterARM, Unicorn};
 
 use super::clock::{State, Step};
@@ -14,18 +15,16 @@ use super::devices::{DEVICES, DEVICES_BYTES, Devices, Event};
 use super::flash::FLASH_BYTES;
 use super::interrupts::Interrupt;
 use super::signal_processor::{
-    CALL_TO_SEND, COMMAND_WORD, Command, HEADER_TO_PLAY, INCOMING, OUTGOING, Order, Playback,
-    REPORT_COUNTS, REPORT_WORD, RING_BYTES, ROOM, SignalProcessor, VOICE_TO_PLAY,
+    CALL_TO_SEND, COMMAND_WORD, Command, DATA_TO_SEND, DataBlock, DataCall, HAS_DATA_TO_SEND,
+    HEADER_TO_PLAY, INCOMING, OUTGOING, Order, Playback, REPORT_COUNTS, REPORT_WORD, RING_BYTES,
+    ROOM, SentCall, SignalProcessor, TRANSMIT_MODE, VOICE_TO_PLAY, sent_header_counts,
 };
+use super::stand_ins::Transmission;
 use crate::error::{EmuError, Result};
 use crate::link::Message;
 
 /// The processor, which owns the memory and carries the devices along.
 type Processor<'a> = Unicorn<'a, Devices>;
-
-/// The program counters and values that write to an address range.
-#[cfg(test)]
-pub(super) type WatchedWrites = std::sync::Arc<std::sync::Mutex<Vec<(u64, i64)>>>;
 
 /// Where the program runs.
 const PROGRAM_MEMORY: u32 = 0xC000_0000;
@@ -315,6 +314,21 @@ impl Machine {
         self.devices_mut().set_supply(present);
     }
 
+    /// Press `[PTT]` on the microphone, or let it go.
+    pub(super) fn set_ptt(&mut self, is_down: bool) {
+        self.devices_mut().set_ptt(is_down);
+    }
+
+    /// Whether the unit has its transmitter on.
+    pub(super) fn is_transmitting(&self) -> bool {
+        self.devices().is_transmitting()
+    }
+
+    /// Take the transmissions that have begun since the last call.
+    pub(super) fn take_transmissions(&mut self) -> Vec<Transmission> {
+        self.devices_mut().take_transmissions()
+    }
+
     /// Let the flash take this long to erase a sector.
     pub(super) fn set_erase_counts(&mut self, counts: u64) {
         self.devices_mut().set_erase_counts(counts);
@@ -323,6 +337,11 @@ impl Machine {
     /// How many sectors of the flash the unit has erased.
     pub(super) fn erased_sectors(&self) -> u32 {
         self.devices().erased_sectors()
+    }
+
+    /// How long a byte takes on the line to the operation panel, in timer counts.
+    pub(super) fn panel_byte_counts(&self) -> u64 {
+        self.devices().panel_byte_counts()
     }
 
     /// Send a message to the unit.
@@ -341,97 +360,9 @@ impl Machine {
         self.devices_mut().receive_from_panel(bytes);
     }
 
-    /// Take bytes from the serial line to the operation panel.
-    pub(super) fn receive_from_panel(&mut self, bytes: Vec<u8>) {
-        self.devices_mut().receive_from_panel(bytes);
-    }
-
     /// The next message that the unit has sent.
     pub(super) fn next_message(&mut self) -> Option<Message> {
         self.devices_mut().next_message()
-    }
-
-    /// The next message that the unit has sent, with its bytes on the line.
-    pub(super) fn next_message_and_bytes(&mut self) -> Option<(Message, Vec<u8>)> {
-        self.devices_mut().next_message_and_bytes()
-    }
-
-    /// Read memory of the unit.
-    pub(super) fn read_memory(&self, address: u32, size: usize) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; size];
-        self.processor.mem_read(address.into(), &mut bytes)?;
-        Ok(bytes)
-    }
-
-    /// Record the program counters that write to an address range.
-    #[cfg(test)]
-    pub(super) fn watch_writes(
-        &mut self,
-        begin: u32,
-        end: u32,
-    ) -> Result<std::sync::Arc<std::sync::Mutex<Vec<u64>>>> {
-        let pcs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = std::sync::Arc::clone(&pcs);
-        let _hook = self.processor.add_mem_hook(
-            HookType::MEM_WRITE,
-            begin.into(),
-            end.into(),
-            move |processor, _memory, _address, _size, _value| {
-                if let Ok(pc) = processor.reg_read(RegisterARM::PC)
-                    && let Ok(mut pcs) = seen.lock()
-                {
-                    pcs.push(pc);
-                }
-                true
-            },
-        )?;
-        Ok(pcs)
-    }
-
-    /// Record the program counters that write to an address range, with the
-    /// values written.
-    #[cfg(test)]
-    pub(super) fn watch_writes_values(&mut self, begin: u32, end: u32) -> Result<WatchedWrites> {
-        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = std::sync::Arc::clone(&writes);
-        let _hook = self.processor.add_mem_hook(
-            HookType::MEM_WRITE,
-            begin.into(),
-            end.into(),
-            move |processor, _memory, _address, _size, value| {
-                if let Ok(pc) = processor.reg_read(RegisterARM::PC)
-                    && let Ok(mut writes) = seen.lock()
-                {
-                    writes.push((pc, value));
-                }
-                true
-            },
-        )?;
-        Ok(writes)
-    }
-
-    /// Record the program counters that read an address range.
-    pub(super) fn watch_reads(
-        &mut self,
-        begin: u32,
-        end: u32,
-    ) -> Result<std::sync::Arc<std::sync::Mutex<Vec<u64>>>> {
-        let pcs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = std::sync::Arc::clone(&pcs);
-        let _hook = self.processor.add_mem_hook(
-            HookType::MEM_READ,
-            begin.into(),
-            end.into(),
-            move |processor, _memory, _address, _size, _value| {
-                if let Ok(pc) = processor.reg_read(RegisterARM::PC)
-                    && let Ok(mut pcs) = seen.lock()
-                {
-                    pcs.push(pc);
-                }
-                true
-            },
-        )?;
-        Ok(pcs)
     }
 
     /// Let time pass until `until`, or until the unit has sent something.
@@ -471,16 +402,22 @@ impl Machine {
         while let Some(event) = self.devices_mut().take_due_event() {
             match event {
                 Event::SignalProcessorStarted => {
-                    self.processor
-                        .mem_write(ROOM.into(), &RING_BYTES.to_le_bytes())?;
+                    self.tell_room()?;
                     self.devices_mut().signal_processor(SignalProcessor::start);
                 }
                 Event::CommandTaken => self.take_command()?,
                 Event::ReportDue => self.report()?,
                 Event::ChannelFree => self.devices_mut().begin_transmission(),
-                Event::PacketSent => self.devices_mut().finish_packet(),
+                Event::PacketSent => {
+                    self.devices_mut().finish_packet();
+                    self.tell_room()?;
+                }
                 Event::CallPart => {
                     let part = self.devices_mut().continue_call();
+                    self.hand_over(part)?;
+                }
+                Event::HeardPart => {
+                    let part = self.devices_mut().hear();
                     self.hand_over(part)?;
                 }
                 Event::Played => {
@@ -525,11 +462,23 @@ impl Machine {
                     packet.extend(piece);
                 }
                 self.devices_mut().send_packet(packet);
+                self.tell_room()?;
             }
-            Some(Order::BeginCall) => {
-                let mut header = [0; HEADER_BYTES];
-                self.processor.mem_read(CALL_TO_SEND.into(), &mut header)?;
-                self.devices_mut().begin_call(DstarHeader::decode(&header));
+            Some(Order::Transmit) => {
+                let mut mode = [0];
+                self.processor.mem_read(TRANSMIT_MODE.into(), &mut mode)?;
+                let [mode] = mode;
+                if let Some(counts) = sent_header_counts(mode) {
+                    self.begin_call(counts)?;
+                } else {
+                    self.devices_mut()
+                        .signal_processor(SignalProcessor::drop_call);
+                }
+            }
+            Some(Order::SendData) => {
+                let data = self.data_to_send()?;
+                self.devices_mut()
+                    .signal_processor(|processor| processor.send_data(&data));
             }
             Some(Order::EndCall) => self
                 .devices_mut()
@@ -550,6 +499,41 @@ impl Machine {
             None => {}
         }
         Ok(())
+    }
+
+    /// Let the signal processor say how much room it has for packets to send.
+    fn tell_room(&mut self) -> Result<()> {
+        let room = self
+            .devices_mut()
+            .signal_processor(|processor| processor.room());
+        self.processor.mem_write(ROOM.into(), &room.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// Let the signal processor begin the D-STAR call that the unit gives it. The
+    /// header is out after this many counts.
+    fn begin_call(&mut self, header_counts: u64) -> Result<()> {
+        let mut header = [0; HEADER_BYTES];
+        self.processor.mem_read(CALL_TO_SEND.into(), &mut header)?;
+        let mut has_data = [0];
+        self.processor
+            .mem_read(HAS_DATA_TO_SEND.into(), &mut has_data)?;
+        let data = if has_data == [1] {
+            Some(self.data_to_send()?)
+        } else {
+            None
+        };
+        let header = DstarHeader::decode(&header);
+        self.devices_mut()
+            .begin_call(header, data.as_ref(), header_counts);
+        Ok(())
+    }
+
+    /// The data that the unit gives the signal processor for a D-STAR call.
+    fn data_to_send(&self) -> Result<DataBlock> {
+        let mut block = [0; size_of::<DataBlock>()];
+        self.processor.mem_read(DATA_TO_SEND.into(), &mut block)?;
+        Ok(block)
     }
 
     /// Give the unit the next report of the signal processor, unless it has not
@@ -604,6 +588,19 @@ impl Machine {
             .signal_processor(SignalProcessor::take_sent)
     }
 
+    /// Let a band receive a D-STAR call with data. Before the signal processor has
+    /// started, the call is lost.
+    pub(super) fn receive_data_call(&mut self, band: Band, call: &DataCall) {
+        self.devices_mut().receive_call(band, call);
+    }
+
+    /// Take the D-STAR calls that the signal processor has sent since the last
+    /// time.
+    pub(super) fn take_sent_calls(&mut self) -> Vec<SentCall> {
+        self.devices_mut()
+            .signal_processor(SignalProcessor::take_sent_calls)
+    }
+
     /// Interrupt the program, unless it has interrupts switched off.
     fn interrupt(&mut self) -> Result<()> {
         if self.processor.reg_read(RegisterARM::CPSR)? & IRQ_OFF == 0 {
@@ -653,11 +650,13 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::radio::signal_processor::HEARD_HEADER;
+    use crate::radio::signal_processor::{HEARD_HEADER, block_with};
     use crate::radio::time::{COUNTS_PER_MILLISECOND, COUNTS_PER_SECOND};
 
     /// UART 1, the line to the panel.
     const PANEL: u32 = 0x01D0_C000;
+    /// UART 0, the line to the radio-frequency board.
+    const RADIO_BOARD: u32 = 0x01C4_2000;
     /// `CHIPSIG`, with the signal for the signal processor.
     const CHIP_SIGNAL: (u32, u32) = (0x01C1_4174, 1 << 3);
     /// `MDCTL15`, with the release of the signal processor.
@@ -830,8 +829,12 @@ mod tests {
         assert_eq!(report, [0x80, 0x92, 1, 2, 2, 0], "the unit is told");
         let sent = machine.take_sent_packets();
         assert_eq!(sent, Vec::<Vec<u8>>::new(), "it is on the air");
+        let room = machine.processor.mem_read_as_vec(ROOM.into(), 2)?;
+        assert_eq!(room, (RING_BYTES - 6).to_le_bytes(), "it keeps its place");
         machine.run(167 * COUNTS_PER_MILLISECOND)?;
         assert_eq!(machine.take_sent_packets(), [b"across"], "it is out");
+        let room = machine.processor.mem_read_as_vec(ROOM.into(), 2)?;
+        assert_eq!(room, RING_BYTES.to_le_bytes(), "a whole ring again");
         Ok(())
     }
 
@@ -867,6 +870,86 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_memory_says_what_the_unit_transmits() -> Result<()> {
+        let mut machine = machine(&WAITING)?;
+        for byte in b"E1465200000\rD88\r" {
+            let _starts = machine.devices_mut().write(RADIO_BOARD, 4, (*byte).into());
+        }
+        let header = DstarHeader::decode(&[b'A'; HEADER_BYTES]);
+        let memory = &mut machine.processor;
+        memory.mem_write(CALL_TO_SEND.into(), &header.encode())?;
+        let order = |machine: &mut Machine, command: [u8; 5], data: &[u8]| {
+            let memory = &mut machine.processor;
+            memory.mem_write(DATA_TO_SEND.into(), &block_with(data.to_vec()))?;
+            memory.mem_write(COMMAND_WORD.into(), &command)?;
+            let (register, signal) = CHIP_SIGNAL;
+            let _starts = machine.devices_mut().write(register, 4, signal);
+            machine.run(machine.now() + 100 * COUNTS_PER_MILLISECOND)
+        };
+        let voice = SentCall { header, data: None };
+        let data = SentCall {
+            header,
+            data: Some(b"first, second".to_vec()),
+        };
+        for (mode, has_data, expected) in [
+            (0, 0, None),
+            (1, 1, None),
+            (2, 0, Some(&voice)),
+            (2, 1, Some(&data)),
+            (2, 2, Some(&voice)),
+            (3, 1, Some(&data)),
+            (4, 0, None),
+        ] {
+            let memory = &mut machine.processor;
+            memory.mem_write(TRANSMIT_MODE.into(), &[mode])?;
+            memory.mem_write(HAS_DATA_TO_SEND.into(), &[has_data])?;
+            order(&mut machine, [0x82, 0x04, 1, 1, 1], b"first, ")?;
+            order(&mut machine, [0x82, 0x20, 2, 0, 0], b"second")?;
+            order(&mut machine, [0x82, 0x22, 3, 0, 0], b"never")?;
+            let sent = machine.take_sent_calls();
+            let sent: Vec<_> = sent.iter().collect();
+            assert_eq!(sent, Vec::from_iter(expected), "mode {mode}, {has_data}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_call_that_a_band_receives_is_in_the_shared_memory() -> Result<()> {
+        let mut machine = machine(&WAITING)?;
+        let call = DataCall {
+            header: DstarHeader::decode(&[b'A'; HEADER_BYTES]),
+            data: b"some data".to_vec(),
+        };
+        machine
+            .devices_mut()
+            .signal_processor(SignalProcessor::start);
+        machine.run(COUNTS_PER_MILLISECOND)?;
+        machine.receive_data_call(Band::B, &call);
+        for expected in [
+            &[0x85, 0xA0, 2, 1, 0][..],
+            &[0x85, 0xA4, 3, 1, 0],
+            &[0x85, 0xA4, 4, 1, 1],
+            &[0x85, 0xA1, 5, 0],
+        ] {
+            // The unit takes the report before.
+            machine.processor.mem_write(REPORT_WORD.into(), &[0])?;
+            let next = machine.devices().next_event().unwrap_or_default();
+            machine.run(next + COUNTS_PER_MILLISECOND)?;
+            let report = machine
+                .processor
+                .mem_read_as_vec(REPORT_WORD.into(), expected.len())?;
+            assert_eq!(report, expected, "the next part");
+        }
+        let place = u64::from(HEARD_HEADER) + 0x400;
+        let header = machine.processor.mem_read_as_vec(place, HEADER_BYTES)?;
+        assert_eq!(header, call.header.encode(), "the header");
+        let place = place + u64::try_from(HEADER_BYTES).unwrap_or_default() + 20;
+        let data = machine.processor.mem_read_as_vec(place, 10)?;
+        assert_eq!(data, b"some data\0", "the data, behind a text");
+        Ok(())
+    }
+
+    #[test]
     fn a_program_that_cannot_go_on_stops_the_radio() {
         // The first instruction is one that no processor has.
         let undefined = run(&[0xE7F0_00F0]);
@@ -882,5 +965,25 @@ mod tests {
                 "{result:?} instead of {expected}"
             );
         }
+    }
+
+    #[test]
+    fn a_transmission_in_an_unknown_place_stops_the_radio() -> Result<()> {
+        let mut machine = machine(&WAITING)?;
+        let mut tell = |lines: &[u8]| {
+            for byte in lines {
+                let _starts = machine.devices_mut().write(RADIO_BOARD, 4, (*byte).into());
+            }
+            machine.run(machine.now() + COUNTS_PER_MILLISECOND)
+        };
+        tell(b"E1465200001\rD88\rD00\r")?;
+        for lines in [&b"E1465200002\rD88\r"[..], b""] {
+            let result = tell(lines);
+            assert!(
+                matches!(&result, Err(EmuError::RadioStopped { reason }) if reason.contains("1465200002")),
+                "{result:?}"
+            );
+        }
+        Ok(())
     }
 }

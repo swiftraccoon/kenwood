@@ -1,21 +1,19 @@
 //! The whole radio: the main unit, the operation panel, and the supply that
 //! the panel switches off and on when the main unit wants to start again.
 
-use std::time::{Duration, Instant};
-
-use kenwood_tmd750::types::{StepCount, StepDirection};
+use kenwood_tmd750::types::{Band, StepCount, StepDirection};
 
 use super::Port;
+use super::card::MemoryCard;
 use super::faults::{Direction, Fault, Passage};
 use super::machine::Machine;
-#[cfg(test)]
-use super::machine::WatchedWrites;
 use super::panel::{Knob, Panel};
+use super::signal_processor::{DataCall, SentCall};
+use super::stand_ins::Transmission;
 use super::storage::{Program, Storage};
 use super::time::{COUNTS_PER_MILLISECOND, COUNTS_PER_SECOND};
 use crate::error::{EmuError, Result};
 use crate::link::Message;
-use crate::panel_update::PanelLine;
 
 /// From power-up until the main unit answers a computer.
 const START_COUNTS: u64 = 4 * COUNTS_PER_SECOND;
@@ -31,9 +29,6 @@ pub(super) struct Unit {
     panel: Panel,
     /// The way of a computer's messages between the panel and the main unit.
     passage: Passage,
-    /// The serial line to the program of the operation panel, when the panel
-    /// stand-in does not answer the main unit itself.
-    line: Option<Box<dyn PanelLine + Send>>,
     /// How long the flash takes to erase a sector, in timer counts.
     erase_counts: u64,
     /// The sectors that were erased before the last start.
@@ -47,16 +42,6 @@ pub(super) struct Unit {
 impl Unit {
     /// Switch a radio on.
     pub(super) fn power_on(program: Program, storage: Storage) -> Result<Self> {
-        Self::power_on_with_line(program, storage, None)
-    }
-
-    /// Switch a radio on, with a serial line to the program of the operation
-    /// panel in place of the panel stand-in.
-    pub(super) fn power_on_with_line(
-        program: Program,
-        storage: Storage,
-        line: Option<Box<dyn PanelLine + Send>>,
-    ) -> Result<Self> {
         let Storage {
             mut flash,
             pictures,
@@ -67,7 +52,6 @@ impl Unit {
             program,
             panel: Panel::new(pictures),
             passage: Passage::default(),
-            line,
             erase_counts: 0,
             erased_sectors: 0,
             started_at: 0,
@@ -114,9 +98,6 @@ impl Unit {
     }
 
     fn run_both(&mut self, until: u64, port: Option<Port>) -> Result<()> {
-        if self.line.is_some() {
-            return self.run_with_line(until, port);
-        }
         while self.now() < until {
             if self.panel.takes_start_again() {
                 self.start_again()?;
@@ -150,7 +131,9 @@ impl Unit {
     fn take(&mut self, message: Message) {
         let now = self.now();
         if Panel::is_for_computer(&message) {
-            self.passage.send(Direction::ToComputer, message, now);
+            let byte_counts = self.machine.panel_byte_counts();
+            self.passage
+                .send(Direction::ToComputer, message, now, byte_counts);
         } else {
             self.panel.take(&message, now);
         }
@@ -168,49 +151,13 @@ impl Unit {
         }
     }
 
-    /// Let the main unit and the program of the operation panel run together.
-    fn run_with_line(&mut self, until: u64, port: Option<Port>) -> Result<()> {
-        while self.now() < until {
-            if self.panel.takes_start_again() {
-                self.start_again()?;
-                continue;
-            }
-            if let Some(line) = &mut self.line {
-                let bytes = line.receive(Instant::now())?;
-                if !bytes.is_empty() {
-                    self.machine.receive_from_panel(bytes);
-                }
-            }
-            let stop = self.next_arrival(until);
-            self.machine.run(stop - self.started_at)?;
-            let mut sent = false;
-            while let Some((message, bytes)) = self.machine.next_message_and_bytes() {
-                if let Some(line) = &mut self.line {
-                    line.send(&bytes)?;
-                    sent |= message.kind == 0x0010_0401;
-                }
-                self.take(message);
-            }
-            self.deliver();
-            if sent && let Some(line) = &mut self.line {
-                let deadline = Instant::now() + Duration::from_millis(10);
-                let bytes = line.receive(deadline)?;
-                if !bytes.is_empty() {
-                    self.machine.receive_from_panel(bytes);
-                }
-            }
-            if port.is_some_and(|port| self.panel.has_received(port)) {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     /// Send a computer's bytes to the main unit.
     pub(super) fn send(&mut self, port: Port, bytes: &[u8]) {
         let now = self.now();
+        let byte_counts = self.machine.panel_byte_counts();
         for message in Panel::from_computer(port, bytes) {
-            self.passage.send(Direction::ToRadio, message, now);
+            self.passage
+                .send(Direction::ToRadio, message, now, byte_counts);
         }
         self.deliver();
     }
@@ -248,9 +195,28 @@ impl Unit {
         self.machine.send(&Panel::dial(direction, clicks));
     }
 
-    /// Press a key of the panel, or let it go.
+    /// Press a key, or let it go.
     pub(super) fn press(&mut self, key: super::Key, is_down: bool) {
-        self.machine.send(&Panel::key(key, is_down));
+        match Panel::key(key, is_down) {
+            Some(message) => self.machine.send(&message),
+            None => self.machine.set_ptt(is_down),
+        }
+    }
+
+    /// Put a memory card into the slot of the panel, in place of one that is there.
+    pub(super) fn insert_card(&mut self, card: MemoryCard) {
+        for message in self.panel.card_slot().insert(card) {
+            self.machine.send(&message);
+        }
+    }
+
+    /// Take the memory card out of the slot.
+    pub(super) fn take_card(&mut self) -> Option<MemoryCard> {
+        let (card, reports) = self.panel.card_slot().take();
+        for message in reports {
+            self.machine.send(&message);
+        }
+        card
     }
 
     /// Let the GPS receiver report a sentence.
@@ -260,41 +226,14 @@ impl Unit {
         }
     }
 
-    /// Send a message from the panel to the main unit.
-    #[cfg(test)]
-    pub(super) fn send_message(&mut self, message: &Message) {
-        self.machine.send(message);
+    /// Whether the main unit has its transmitter on.
+    pub(super) fn is_transmitting(&self) -> bool {
+        self.machine.is_transmitting()
     }
 
-    /// Read memory of the main unit.
-    pub(super) fn read_memory(&self, address: u32, size: usize) -> Result<Vec<u8>> {
-        self.machine.read_memory(address, size)
-    }
-
-    /// Record the program counters that write to an address range.
-    #[cfg(test)]
-    pub(super) fn watch_writes(
-        &mut self,
-        begin: u32,
-        end: u32,
-    ) -> Result<std::sync::Arc<std::sync::Mutex<Vec<u64>>>> {
-        self.machine.watch_writes(begin, end)
-    }
-
-    /// Record the program counters that write to an address range, with the
-    /// values written.
-    #[cfg(test)]
-    pub(super) fn watch_writes_values(&mut self, begin: u32, end: u32) -> Result<WatchedWrites> {
-        self.machine.watch_writes_values(begin, end)
-    }
-
-    /// Record the program counters that read an address range.
-    pub(super) fn watch_reads(
-        &mut self,
-        begin: u32,
-        end: u32,
-    ) -> Result<std::sync::Arc<std::sync::Mutex<Vec<u64>>>> {
-        self.machine.watch_reads(begin, end)
+    /// Take the transmissions that have begun since the last call.
+    pub(super) fn take_transmissions(&mut self) -> Vec<Transmission> {
+        self.machine.take_transmissions()
     }
 
     /// Let the radio receive a packet.
@@ -308,6 +247,16 @@ impl Unit {
     /// Take the packets that the radio has sent since the last call.
     pub(super) fn take_sent_packets(&mut self) -> Vec<Vec<u8>> {
         self.machine.take_sent_packets()
+    }
+
+    /// Let a band receive a D-STAR call with data.
+    pub(super) fn receive_data_call(&mut self, band: Band, call: &DataCall) {
+        self.machine.receive_data_call(band, call);
+    }
+
+    /// Take the D-STAR calls that the radio has sent since the last time.
+    pub(super) fn take_sent_calls(&mut self) -> Vec<SentCall> {
+        self.machine.take_sent_calls()
     }
 
     /// Let the main unit run on by itself for a while.
@@ -335,7 +284,7 @@ impl Unit {
         self.machine = Machine::power_up(self.program.code(), flash)?;
         self.machine.set_erase_counts(self.erase_counts);
         self.passage.lose_messages();
-        self.panel.count_start();
+        self.panel.count_start(self.started_at);
         Ok(())
     }
 

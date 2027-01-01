@@ -46,17 +46,21 @@
   OMAP-L138 manuals do (SPRUH77 and SPRS586), and never use the address of a
   function or a variable of the firmware. The memory that the two processors
   share is their interface; `signal_processor.rs` alone knows its layout.
-- A stand-in does what the main unit waits for and nothing more. It takes its
-  time: the firmware behaves in another way when an answer is there at once,
-  which hides faults that a real radio has.
+- A stand-in does what the main unit waits for or stores, and nothing more. It
+  takes its time: the firmware behaves in another way when an answer is there at
+  once, which hides faults that a real radio has.
+- `radio/card.rs` gives the main unit every file as it is on the card, a damaged
+  one too. Never add a check there: `tests/radio_firmware/card.rs` finds out
+  what the main unit accepts.
 - Unit tests run a made-up program (`test_image.rs`), so they need no firmware
   and run everywhere. Keep firmware bytes out of the repository.
-- A `Storage` can hold callsigns and passwords, so never print one.
-- `tests/radio_firmware` compares `kenwood-tmd750` with the firmware, and its
-  `main.rs` says how to run it. Run it after a change to `radio`, to a command,
-  to a setting or to programming mode. When a test fails, find out whether the
-  library, the firmware or the emulator causes it before you change what the
-  test expects.
+- A `Storage` or a `MemoryCard` can hold callsigns and passwords, so never print
+  one.
+- `tests/radio_firmware` compares `kenwood-tmd750` with both versions of the
+  firmware, and its `mod.rs` says how to run it. Run it after a change to
+  `radio`, to a command, to a setting or to programming mode. When a test fails,
+  find out whether the library, the firmware or the emulator causes it before
+  you change what the test expects.
 - `tests/radio_firmware/dstar.rs` runs a station of `dstar-station` with a
   reflector on 127.0.0.1. It uses no other address. The packets between them
   need real time, which the clock of a test does not follow: every test there

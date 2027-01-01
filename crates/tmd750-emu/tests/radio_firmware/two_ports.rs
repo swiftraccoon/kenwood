@@ -1,6 +1,10 @@
 //! A program that sets the volume at one port, while another one uses the radio
 //! at the other port. The radio then carries out a command twice, puts it aside
 //! until the next one comes, or loses it.
+//!
+//! When the program sets the volume again before the radio has answered, about
+//! one of 700 changes from the other port silences the radio at every port. No
+//! reading does that, nor `RX`, nor a change after a single one of the volume.
 
 use std::time::Duration;
 
@@ -9,14 +13,16 @@ use kenwood_tmd750::types::{
     Address, AprsCallsign, Band, BeaconMethod, CurrentMemorySelector, Frequency,
     MemoryChannelAddress, SelectableMode, SelectableTncMode, SquelchLevel, TuningMode, VolumeLevel,
 };
-use kenwood_tmd750::{Error, Setting};
+use kenwood_tmd750::{Error, Radio, Setting};
 use kenwood_transport::{Transport, TransportError};
-use tmd750_emu::radio::{Connection, Direction, Fault, Port};
+use tmd750_emu::radio::{Connection, Direction, EmulatedRadio, Fault, Port};
 use tokio::time::sleep;
 
+use super::engine::{ON_BAND_A, SHORT, step_up, transmits};
+use super::support::{
+    Failure, Findings, TestResult, change_settings, connect, received, switch_on,
+};
 use crate::checks::tuning::fm;
-use crate::engine::{ON_BAND_A, SHORT, step_up, transmits};
-use crate::support::{Findings, TestResult, change_settings, connect, switch_on};
 
 /// Let the other program set the volume of band A so often, a millisecond
 /// apart. Return after this time.
@@ -31,59 +37,109 @@ async fn set_volume(other: &mut Connection, times: usize, wait: Duration) -> Tes
     Ok(())
 }
 
-/// Each change is made once, whenever it comes.
+/// A radio with a program at each of two ports.
+struct TwoPrograms {
+    radio: Radio<Connection>,
+    other: Connection,
+    channel: MemoryChannelAddress,
+    _emulated: EmulatedRadio,
+}
+
+impl TwoPrograms {
+    async fn start() -> Result<Self, Failure> {
+        let emulated = switch_on()?;
+        let other = emulated.connect(Port::Bluetooth).await?;
+        let mut radio = connect(&emulated, Port::PanelUsb).await?;
+        radio.set_band_control(ON_BAND_A).await?;
+        let channel = MemoryChannelAddress::regular(21)?;
+        let _kept = radio
+            .write_memory_channel(channel, fm(145_100_000)?)
+            .await?;
+        Ok(Self {
+            radio,
+            other,
+            channel,
+            _emulated: emulated,
+        })
+    }
+
+    /// Whether the radio does not answer the other program any more.
+    async fn is_silent(&mut self) -> Result<bool, Failure> {
+        let _volumes = received(&mut self.other).await?;
+        // The radio can put one line aside until the next one comes.
+        for _ in 0..2 {
+            self.other.write(b"ID\r").await?;
+            if !received(&mut self.other).await?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Send some commands, each so long after the other program has set the volume
+    /// so often. Returns the frequency after a step from this one, the channel
+    /// after its recall, and the squelch level.
+    async fn change_after_the_volume(
+        &mut self,
+        (times, wait): (usize, Duration),
+        level: SquelchLevel,
+        frequency: Frequency,
+    ) -> Result<(Frequency, Option<CurrentMemorySelector>, SquelchLevel), Failure> {
+        let Self { radio, other, .. } = self;
+        set_volume(other, times, wait).await?;
+        radio.set_squelch(Band::A, level).await?;
+        set_volume(other, times, wait).await?;
+        radio.set_frequency(Band::A, frequency).await?;
+        set_volume(other, times, wait).await?;
+        let stepped = step_up(radio).await?;
+        set_volume(other, times, wait).await?;
+        radio
+            .set_operating_mode(Band::A, SelectableMode::Nfm)
+            .await?;
+        set_volume(other, times, wait).await?;
+        radio.recall_channel(Band::A, self.channel).await?;
+        set_volume(other, times, wait).await?;
+        let current = radio.get_current_channel(Band::A).await?;
+        set_volume(other, times, wait).await?;
+        radio.set_tuning_mode(Band::A, TuningMode::Vfo).await?;
+        set_volume(other, times, wait).await?;
+        Ok((stepped, current, radio.get_squelch(Band::A).await?))
+    }
+}
+
+/// Each change is made once, whenever it comes. Only after several changes of
+/// the volume at once, the radio can fall silent for good, for the other
+/// program too.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_change_is_made_once_while_another_program_sets_the_volume() -> TestResult {
-    let emulated = switch_on()?;
-    let mut other = emulated.connect(Port::Bluetooth).await?;
-    let mut radio = connect(&emulated, Port::PanelUsb).await?;
-    radio.set_band_control(ON_BAND_A).await?;
-    let channel = MemoryChannelAddress::regular(21)?;
-    let _kept = radio
-        .write_memory_channel(channel, fm(145_100_000)?)
-        .await?;
     let mut findings = Findings::default();
+    let mut programs = TwoPrograms::start().await?;
+    let recalled = Some(CurrentMemorySelector::Address(programs.channel));
+    let mut silenced = 0;
     for (times, ms) in [1, 2]
         .into_iter()
         .flat_map(|n| (0..=18_u8).map(move |ms| (n, ms)))
     {
-        let wait = Duration::from_millis(ms.into());
-        let what = format!("{ms} ms after {times} changes of the volume");
-
-        set_volume(&mut other, times, wait).await?;
+        let volumes = (times, Duration::from_millis(ms.into()));
         let level = SquelchLevel::new(ms % 10)?;
-        let _done = findings.value(&what, radio.set_squelch(Band::A, level).await);
-
-        let frequency = Frequency::new(145_000_000 + 100_000 * u32::from(ms % 2))?;
-        set_volume(&mut other, times, wait).await?;
-        let _done = findings.value(&what, radio.set_frequency(Band::A, frequency).await);
-
-        set_volume(&mut other, times, wait).await?;
-        let stepped = step_up(&mut radio).await;
-        let next = Frequency::new(frequency.as_hz() + 5_000)?;
-        findings.equal(format!("{what}, a step"), stepped, &next);
-
-        set_volume(&mut other, times, wait).await?;
-        let mode = SelectableMode::Nfm;
-        let _done = findings.value(&what, radio.set_operating_mode(Band::A, mode).await);
-
-        set_volume(&mut other, times, wait).await?;
-        let _done = findings.value(&what, radio.recall_channel(Band::A, channel).await);
-        set_volume(&mut other, times, wait).await?;
-        let current = radio.get_current_channel(Band::A).await;
-        findings.equal(
-            &what,
-            current,
-            &Some(CurrentMemorySelector::Address(channel)),
-        );
-
-        set_volume(&mut other, times, wait).await?;
-        let mode = TuningMode::Vfo;
-        let _done = findings.value(&what, radio.set_tuning_mode(Band::A, mode).await);
-        set_volume(&mut other, times, wait).await?;
-        findings.equal(&what, radio.get_squelch(Band::A).await, &level);
+        let hz = 145_000_000 + 100_000 * u32::from(ms % 2);
+        let left = programs
+            .change_after_the_volume(volumes, level, Frequency::new(hz)?)
+            .await;
+        let has_failed = left.is_err();
+        if has_failed && times > 1 && programs.is_silent().await? {
+            silenced += 1;
+        } else {
+            let what = format!("{ms} ms after {times} changes of the volume");
+            let right = (Frequency::new(hz + 5_000)?, recalled, level);
+            findings.equal(what, left, &right);
+        }
+        if has_failed {
+            programs = TwoPrograms::start().await?;
+        }
     }
+    findings.holds(silenced < 3, format!("{silenced} radios fell silent"));
     findings.conclude()
 }
 

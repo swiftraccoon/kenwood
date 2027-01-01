@@ -13,7 +13,7 @@ use kenwood_tmd750::{Error, PcOutput, Radio, Setting, StatusEvent};
 use nmea_codec::{NmeaError, RawSentence, Sentence, Waypoint};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
-use crate::support::{
+use super::support::{
     Failure, Findings, TestResult, change_settings, connect, find_radio, packet, switch_on,
 };
 

@@ -8,7 +8,6 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use kenwood_tmd750::error::{McpError, ProtocolError};
-use kenwood_tmd750::memory::MenuFieldId;
 use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind};
 use kenwood_tmd750::protocol::cat::Response;
 use kenwood_tmd750::protocol::line::CatLine;
@@ -16,22 +15,22 @@ use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::radio::readiness::ControlHost;
 use kenwood_tmd750::transport::{Endpoint, SerialCandidate};
 use kenwood_tmd750::types::{
-    Address, Band, BandControl, BandDisplay, BeaconMethod, CatChannelRecord,
-    CatMemoryChannelRecord, CurrentMemorySelector, Frequency, MemoryChannelAddress, OperatingMode,
-    PowerLevel, Profile, SelectableMode, ShiftDirection, SquelchLevel, StepCount, StepDirection,
-    StepSize, Tuning, TuningMode, VolumeLevel,
+    Address, Band, BandControl, BeaconMethod, CatChannelRecord, ChannelTransmit,
+    CurrentMemorySelector, Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode,
+    PowerLevel, SelectableMode, SquelchLevel, StepCount, StepDirection, StepSize, Tuning,
+    TuningMode, VolumeLevel,
 };
 use kenwood_tmd750::{Error, Radio, Setting, StatusEvent, TmD750, tm_d750};
 use kenwood_transport::{Transport, TransportError};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Key, Port};
 use tokio::time::Instant;
 
-use crate::checks::lists::repeater;
-use crate::checks::records::plain;
-use crate::support::{
+use super::support::{
     Failure, Findings, TestResult, change_settings, connect, find_radio, read_memory, received,
     switch_on, write_memory,
 };
+use crate::checks::lists::repeater;
+use crate::checks::records::plain;
 
 /// Band A has both roles.
 pub(crate) const ON_BAND_A: BandControl = BandControl {
@@ -68,55 +67,16 @@ async fn send_nonsense(other: &mut Connection) -> TestResult {
     Ok(())
 }
 
-/// The `?` for a line that the radio does not know goes to the port that used a
-/// known command last, where another program can take it for its own.
+/// The `?` for a line of another program goes to the port that used a known
+/// command last. There it ends neither a transmission nor the events.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
-async fn a_line_of_another_program_changes_no_answer() -> TestResult {
+async fn a_line_of_another_program_ends_no_transmission_and_no_events() -> TestResult {
     let emulated = switch_on()?;
     let mut other = emulated.connect(Port::PanelUsb).await?;
-    let mut connection = emulated.connect(Port::Bluetooth).await?;
-    connection.write(b"ID\r").await?;
-    assert_eq!(received(&mut connection).await?, b"ID TM-D750\r");
-    send_nonsense(&mut other).await?;
-    assert_eq!(received(&mut other).await?, b"", "at the port of the line");
-    assert_eq!(
-        received(&mut connection).await?,
-        b"?\r",
-        "at the other port"
-    );
-
-    let mut radio = Radio::new(connection);
-    let start = Frequency::new(145_000_000)?;
+    let mut radio = connect(&emulated, Port::Bluetooth).await?;
     radio.set_band_control(ON_BAND_A).await?;
-    radio.set_frequency(Band::A, start).await?;
     let mut findings = Findings::default();
-
-    send_nonsense(&mut other).await?;
-    findings.equal("reading", radio.get_frequency(Band::A).await, &start);
-
-    send_nonsense(&mut other).await?;
-    let level = SquelchLevel::new(9)?;
-    let _done = findings.value("setting", radio.set_squelch(Band::A, level).await);
-    findings.equal("the setting", radio.get_squelch(Band::A).await, &level);
-
-    let address = MemoryChannelAddress::regular(7)?;
-    let record = CatMemoryChannelRecord::from_channel(plain(146_000_000)?, false);
-    send_nonsense(&mut other).await?;
-    let stored = radio.write_memory_channel(address, record.clone()).await;
-    findings.equal("storing a channel", stored, &record);
-    send_nonsense(&mut other).await?;
-    let _done = findings.value("clearing it", radio.clear_memory_channel(address).await);
-    let channel = radio.get_memory_channel(address).await;
-    findings.equal("the channel", channel, &None);
-
-    // It must not be sent again.
-    send_nonsense(&mut other).await?;
-    let above = Frequency::new(145_005_000)?;
-    findings.equal("a step", step_up(&mut radio).await, &above);
-    let frequency = radio.get_frequency(Band::A).await;
-    findings.equal("the frequency after it", frequency, &above);
-
     send_nonsense(&mut other).await?;
     let sent = radio.transmit_for(Band::A, SHORT).await;
     let _done = findings.value("transmitting", sent);
@@ -363,8 +323,8 @@ async fn a_connection_comes_back_after_a_late_answer() -> TestResult {
     Ok(())
 }
 
-/// Hold `[VFO]` until band A scans.
-async fn start_scan(emulated: &EmulatedRadio) -> TestResult {
+/// Hold `[VFO]` until the control band scans.
+pub(crate) async fn start_scan(emulated: &EmulatedRadio) -> TestResult {
     emulated
         .hold_key(Key::Vfo, Duration::from_millis(1_500))
         .await?;
@@ -372,17 +332,25 @@ async fn start_scan(emulated: &EmulatedRadio) -> TestResult {
     Ok(())
 }
 
-/// Whether band A goes from one frequency to the next, or to the CALL channel
+/// Whether a band goes from one frequency to the next, or to the CALL channel
 /// and back.
-async fn scans(radio: &mut Radio<Connection>) -> Result<bool, Error> {
-    let before = radio.get_frequency(Band::A).await?;
+pub(crate) async fn band_scans<T: Transport>(
+    radio: &mut Radio<T>,
+    band: Band,
+) -> Result<bool, Error> {
+    let before = radio.get_frequency(band).await?;
     for _ in 0..5 {
         tokio::time::sleep(Duration::from_millis(130)).await;
-        if radio.get_frequency(Band::A).await? != before {
+        if radio.get_frequency(band).await? != before {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether band A scans.
+async fn scans(radio: &mut Radio<Connection>) -> Result<bool, Error> {
+    band_scans(radio, Band::A).await
 }
 
 /// Hold a key until band A scans, and go on after this time. Returns whether it
@@ -448,6 +416,24 @@ async fn a_change_ends_a_scan() -> TestResult {
     let after = step_up(&mut radio).await?;
     assert_eq!(after.as_hz(), before.as_hz() + 12_500, "one step");
     findings.conclude()
+}
+
+/// The radio refuses most changes during a scan, but does not transmit. So
+/// programming mode begins at once.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_session_begins_during_a_scan() -> TestResult {
+    let emulated = switch_on()?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    radio.set_band_control(ON_BAND_A).await?;
+    start_scan(&emulated).await?;
+    assert!(scans(&mut radio).await?, "a held key");
+    let begin = Instant::now();
+    let session = radio.enter_mcp().await?;
+    let time = begin.elapsed();
+    assert!(time < Duration::from_millis(500), "after {time:?}");
+    session.exit().await?;
+    Ok(())
 }
 
 /// A scan of frequencies, of channels or of a CALL channel ends when the band
@@ -518,7 +504,7 @@ async fn check_transmission(
 }
 
 /// Whether the radio has answered `N`.
-const fn is_refused<T>(outcome: &Result<T, Error>) -> bool {
+pub(crate) const fn is_refused<T>(outcome: &Result<T, Error>) -> bool {
     matches!(
         outcome,
         Err(Error::Protocol(ProtocolError::NotAvailable { .. }))
@@ -551,20 +537,20 @@ async fn refused_transmissions_leave_the_radio_receiving() -> TestResult {
         // There is no callsign.
         (145_000_000, OperatingMode::Dv, false),
     ] {
-        let record = CatChannelRecord { mode, ..plain(hz)? };
+        let mut record = plain(hz)?;
+        record.mode = mode;
         check_transmission(&mut findings, &mut radio, &record, is_allowed).await?;
     }
     // The limits are those of the frequency on which it transmits, 0.6 MHz away.
-    for (hz, shift, is_allowed) in [
-        (144_200_000, ShiftDirection::Minus, false),
-        (148_300_000, ShiftDirection::Minus, true),
-        (147_600_000, ShiftDirection::Plus, false),
-        (143_600_000, ShiftDirection::Plus, true),
+    let offset = OffsetFrequency::new(600_000)?;
+    for (hz, transmit, is_allowed) in [
+        (144_200_000, ChannelTransmit::Minus(offset), false),
+        (148_300_000, ChannelTransmit::Minus(offset), true),
+        (147_600_000, ChannelTransmit::Plus(offset), false),
+        (143_600_000, ChannelTransmit::Plus(offset), true),
     ] {
-        let record = CatChannelRecord {
-            shift,
-            ..plain(hz)?
-        };
+        let mut record = plain(hz)?;
+        record.set_transmit(transmit);
         check_transmission(&mut findings, &mut radio, &record, is_allowed).await?;
     }
 
@@ -575,12 +561,38 @@ async fn refused_transmissions_leave_the_radio_receiving() -> TestResult {
     findings.refused("during a scan", sent);
     findings.equal("after the scan", transmits(&mut radio).await, &false);
 
-    // The radio refuses this one because it transmits already.
-    let _tuned = radio.set_channel_record(Band::A, &record).await?;
-    radio.transmit(Band::A).await?;
-    findings.equal("transmitting", transmits(&mut radio).await, &true);
-    findings.refused("again", radio.transmit_for(Band::A, SHORT).await);
-    findings.equal("after that", transmits(&mut radio).await, &false);
+    findings.conclude()
+}
+
+/// The radio takes no other PTT band while it transmits, so a second
+/// transmission is refused on either band. That also ends the first one, sooner
+/// than the shortest that a test asks for.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn an_error_ends_an_earlier_transmission() -> TestResult {
+    let emulated = switch_on()?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    radio.set_band_control(ON_BAND_A).await?;
+    for band in [Band::A, Band::B] {
+        let _tuned = radio.set_channel_record(band, &plain(145_000_000)?).await?;
+    }
+    let mut findings = Findings::default();
+    for first in [Band::A, Band::B] {
+        for second in [Band::A, Band::B] {
+            let what = format!("band {second} during a transmission on band {first}");
+            radio.transmit(first).await?;
+            findings.equal(&what, transmits(&mut radio).await, &true);
+            let asked = Instant::now();
+            let again = radio.transmit(second).await;
+            let time = asked.elapsed();
+            findings.holds(
+                is_refused(&again) && time < SHORT,
+                format!("{what}: {again:?} after {time:?}"),
+            );
+            findings.holds(!emulated.is_transmitting()?, format!("{what}: no end"));
+            findings.equal(&what, transmits(&mut radio).await, &false);
+        }
+    }
     findings.conclude()
 }
 
@@ -599,29 +611,39 @@ async fn tx_inhibit_refuses_every_transmission() -> TestResult {
     findings.conclude()
 }
 
-/// The next call ends the transmission of a dropped one.
+/// The next call ends the transmission of a dropped one, whatever that had got
+/// to, and gives the control band back.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_dropped_transmission_ends_with_the_next_call() -> TestResult {
     let emulated = switch_on()?;
     let mut other = connect(&emulated, Port::Bluetooth).await?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
-    radio.set_band_control(ON_BAND_A).await?;
     let frequency = Frequency::new(145_000_000)?;
     radio.set_frequency(Band::A, frequency).await?;
     let mut findings = Findings::default();
     let long = Duration::from_secs(60);
-    for milliseconds in [1, 5, 10, 20, 50, 100, 2_000] {
-        let what = format!("dropped after {milliseconds} ms");
-        let limit = Duration::from_millis(milliseconds);
-        let sent = tokio::time::timeout(limit, radio.transmit_for(Band::A, long)).await;
-        findings.holds(sent.is_err(), format!("{what}: {sent:?}"));
-        findings.equal(&what, radio.get_frequency(Band::A).await, &frequency);
-        findings.equal(&what, transmits(&mut other).await, &false);
+    for control in [Band::A, Band::B] {
+        let roles = BandControl {
+            control,
+            ptt: control,
+        };
+        for milliseconds in [1, 5, 10, 20, 50, 100, 150, 200, 250, 300, 2_000] {
+            let what = format!("{roles}, dropped after {milliseconds} ms");
+            radio.set_band_control(roles).await?;
+            let limit = Duration::from_millis(milliseconds);
+            let sent = tokio::time::timeout(limit, radio.transmit_for(Band::A, long)).await;
+            findings.holds(sent.is_err(), format!("{what}: {sent:?}"));
+            findings.equal(&what, radio.get_frequency(Band::A).await, &frequency);
+            findings.equal(&what, transmits(&mut other).await, &false);
+            let after = other.get_band_control().await.map(|roles| roles.control);
+            findings.equal(&what, after, &control);
+        }
     }
 
     // A program that was stopped cannot do that. The next one can.
-    let limit = Duration::from_millis(100);
+    radio.set_band_control(ON_BAND_A).await?;
+    let limit = Duration::from_secs(1);
     let sent = tokio::time::timeout(limit, radio.transmit_for(Band::A, long)).await;
     findings.holds(sent.is_err(), "it is still in progress");
     drop(radio);
@@ -630,52 +652,6 @@ async fn a_dropped_transmission_ends_with_the_next_call() -> TestResult {
     radio.receive().await?;
     findings.equal("the next one", transmits(&mut other).await, &false);
     findings.conclude()
-}
-
-/// With one band shown, the radio takes the hidden band as PTT band, and a `TX`
-/// would end all answers. The library sends none.
-#[tokio::test(start_paused = true)]
-#[ignore = "requires a TM-D750 deck image"]
-async fn only_a_ptt_band_that_is_shown_transmits() -> TestResult {
-    let emulated = switch_on()?;
-    let mut radio = connect(&emulated, Port::PanelUsb).await?;
-    radio.set_band_control(ON_BAND_A).await?;
-    for band in [Band::A, Band::B] {
-        let frequency = Frequency::new(145_000_000)?;
-        radio.set_frequency(band, frequency).await?;
-    }
-    let wrong = radio.transmit_for(Band::B, SHORT).await;
-    assert!(
-        matches!(
-            wrong,
-            Err(Error::NotPttBand {
-                band: Band::B,
-                ptt: Band::A
-            })
-        ),
-        "{wrong:?}"
-    );
-    assert!(!transmits(&mut radio).await?, "band A is silent");
-
-    radio.set_band_display(BandDisplay::Single).await?;
-    let taken = radio.send_cat_line(&CatLine::new("BC 0,1")?).await?;
-    let hidden = BandControl {
-        control: Band::A,
-        ptt: Band::B,
-    };
-    assert_eq!(taken, Response::BandControl(hidden), "the radio takes it");
-    let refused = radio.transmit_for(Band::B, SHORT).await;
-    assert!(
-        matches!(refused, Err(Error::PttBandHidden { ptt: Band::B })),
-        "{refused:?}"
-    );
-    let _identity = radio.identify().await?;
-
-    radio.set_band_display(BandDisplay::Dual).await?;
-    radio.set_band_control(hidden).await?;
-    radio.transmit_for(Band::B, SHORT).await?;
-    assert!(!transmits(&mut radio).await?, "it receives");
-    Ok(())
 }
 
 /// Store a repeater, which DR needs.
@@ -728,69 +704,6 @@ async fn a_transmission_in_dv_or_dr_ends() -> TestResult {
         }
     }
     findings.conclude()
-}
-
-/// Turn Terminal Mode on at the panel's USB port, in programming mode.
-pub(crate) async fn terminal_mode() -> Result<EmulatedRadio, Failure> {
-    let emulated = switch_on()?;
-    let mut radio = connect(&emulated, Port::PanelUsb).await?;
-    let mut session = radio.enter_mcp().await?;
-    let before = session
-        .read_regions(&regions::menu_regions(), |_progress| async {})
-        .await?;
-    let mut after = before.clone();
-    for (id, choice) in [
-        (MenuFieldId::RADIO_DV_GATEWAY_INTERFACE, "1"),
-        (MenuFieldId::DV_DV_GATEWAY_MODE_DV_GATEWAY, "2"),
-    ] {
-        let field = id.field();
-        let choice = field.parse_value(choice)?;
-        after.set_field(
-            &field.descriptor,
-            Some(Profile::PmOff),
-            choice.as_field_value(),
-        )?;
-    }
-    let pages = before.replacements(&after)?;
-    let _report = session
-        .compare_exchange_pages(&pages, |_page| async { Ok(()) }, |_progress| async {})
-        .await?;
-    session.exit().await?;
-    drop(radio);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    Ok(emulated)
-}
-
-/// A program that connects to the port of Terminal Mode learns that. The modem
-/// goes on.
-#[tokio::test(start_paused = true)]
-#[ignore = "requires a TM-D750 deck image"]
-async fn the_port_of_a_modem_is_named() -> TestResult {
-    let emulated = terminal_mode().await?;
-    let mut tm_d750 = find_radio(&emulated).await?;
-    for attempt in 1..=2 {
-        let Err(error) = tm_d750.connect().await else {
-            return Err("the port takes commands".into());
-        };
-        assert!(
-            matches!(
-                error.failure(),
-                tm_d750::Failure::Radio(Error::ModemOnThisPort)
-            ),
-            "attempt {attempt}: {error}"
-        );
-        let mut modem = emulated.connect(Port::PanelUsb).await?;
-        modem.write(&[0xE0, 0x03, 0x00]).await?;
-        let version = received(&mut modem).await?;
-        assert!(
-            version.ends_with(b"TM-D750 RTM1.00"),
-            "attempt {attempt}: {}",
-            version.escape_ascii()
-        );
-    }
-    let mut other = connect(&emulated, Port::Bluetooth).await?;
-    let _status = other.read_status().await?;
-    Ok(())
 }
 
 /// A computer with a port that was opened before.

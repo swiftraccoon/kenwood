@@ -7,10 +7,10 @@ use std::time::Duration;
 use kenwood_tmd750::Status;
 use tmd750_emu::radio::Port;
 
+use super::support::{Findings, TestResult, connect, run_on};
+use super::tuning::{radio_with_repeaters, with_repeaters};
 use crate::checks::random::{self, Call, Dice, settled, volumes};
 use crate::checks::steps::REPEATERS;
-use crate::support::{Findings, TestResult, connect, run_on};
-use crate::tuning::{radio_with_repeaters, with_repeaters};
 
 run_on!(radio_with_repeaters() => random::{
     each_call_changes_what_it_says,

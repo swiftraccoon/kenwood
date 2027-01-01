@@ -7,25 +7,28 @@ use kenwood_tmd750::memory::dr::{DrRoute, DrSelection};
 use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind, RepeaterMode};
 use kenwood_tmd750::memory::tx_history::LinkHistory;
 use kenwood_tmd750::memory::vfo::{StepSegment, VfoBand, VfoMemory};
-use kenwood_tmd750::memory::{CallBand, CallChannel, CallMode, ChannelEdit, MemoryGroup};
+use kenwood_tmd750::memory::{CallBand, CallChannel, CallMode, MemoryGroup};
 use kenwood_tmd750::protocol::mcp::regions;
+use kenwood_tmd750::settings::Settings;
 use kenwood_tmd750::types::{
-    Band, CatChannelRecord, CatMemoryChannelRecord, ChannelRepeater, ChannelTransmit,
-    CurrentMemorySelector, DstarCallsign, Frequency, MemoryChannelAddress, OffsetFrequency,
-    OperatingMode, PhysicalChannel, Profile, Region, SelectableMode, ShiftDirection, StepSize,
-    StoredCallsign, StoredChannel, TransmitSetting, TuningMode, UrCallsign, WeatherChannel,
+    Band, BandControl, CatChannelRecord, CatMemoryChannelRecord, CurrentMemorySelector,
+    DstarCallsign, Frequency, MemoryChannelAddress, OperatingMode, PhysicalChannel, Profile,
+    Region, SelectableMode, ShiftDirection, StepCount, StepDirection, StepSize, StoredCallsign,
+    StoredChannel, TransmitSetting, TuningMode, UrCallsign, WeatherChannel,
 };
 use kenwood_tmd750::{Channels, Configuration, Radio, Setting};
-use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
+use tmd750_emu::radio::{Connection, EmulatedRadio, Key, Port, Transmission};
 
+use super::card::{open, press};
+use super::lists::write;
+use super::support::{
+    Failure, Findings, TestResult, change_settings, connect, differences, find_radio, read_memory,
+    switch_on, write_memory,
+};
 use crate::checks::commands::BANDS;
 use crate::checks::lists::repeater;
-use crate::checks::records::plain;
-use crate::lists::write;
-use crate::support::{
-    Failure, Findings, TestResult, change_settings, connect, find_radio, read_memory, switch_on,
-    write_memory,
-};
+use crate::checks::records::{plain, with_fields};
+use crate::checks::values::values;
 
 /// What the library makes of a record that a command takes.
 fn stored(record: &CatChannelRecord) -> Result<StoredChannel, Failure> {
@@ -73,14 +76,16 @@ async fn enter(
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_channel_is_stored_as_the_command_stores_it() -> TestResult {
-    let mut split = plain(146_520_000)?;
-    split.transmit = TransmitSetting::Split(Frequency::new(146_540_000)?);
-    split.reverse = true;
+    let split = with_fields(
+        &plain(146_520_000)?,
+        TransmitSetting::Split(Frequency::new(146_540_000)?),
+        ShiftDirection::Simplex,
+        true,
+    )?;
     let mut digital = plain(145_670_000)?;
+    digital = with_fields(&digital, digital.transmit(), ShiftDirection::Minus, true)?;
     digital.mode = OperatingMode::Dv;
     digital.ur_call = UrCallsign::new("")?;
-    digital.shift = ShiftDirection::Minus;
-    digital.reverse = true;
     let mut airband = plain(118_008_330)?;
     airband.receive_step = StepSize::Hz8330;
     airband.mode = OperatingMode::Am;
@@ -138,77 +143,6 @@ async fn a_channel_is_stored_as_the_command_stores_it() -> TestResult {
     findings.conclude()
 }
 
-/// The radio uses a D-STAR channel with the repeaters that the library stored.
-#[tokio::test(start_paused = true)]
-#[ignore = "requires a TM-D750 deck image"]
-async fn d_star_channels_are_recalled_with_their_repeaters() -> TestResult {
-    let repeater = StoredCallsign::new("W1AW   B")?;
-    let other = StoredCallsign::new("W1AW   C")?;
-    let gateway = StoredCallsign::new("W1AW   G")?;
-    let kinds = [
-        ChannelRepeater::Direct,
-        ChannelRepeater::Repeater(repeater),
-        ChannelRepeater::IntraZone { repeater, other },
-        ChannelRepeater::Gateway { repeater, gateway },
-    ];
-
-    let emulated = switch_on()?;
-    let memory = read_memory(&emulated).await?;
-    let mut channels = Channels::read(&memory)?;
-    let mut addresses = Vec::new();
-    for mode in [OperatingMode::Dv, OperatingMode::Dr] {
-        for repeater in kinds {
-            // A channel in DR mode has a repeater.
-            if (mode, repeater) == (OperatingMode::Dr, ChannelRepeater::Direct) {
-                continue;
-            }
-            let address = MemoryChannelAddress::regular(40 + u16::try_from(addresses.len())?)?;
-            let edit = ChannelEdit {
-                source: Some(stored(&plain(442_100_000)?)?),
-                transmit: Some(ChannelTransmit::Plus(OffsetFrequency::new(5_000_000)?)),
-                mode: Some(mode),
-                ur_call: Some(UrCallsign::new("REF030CL")?),
-                repeater: Some(repeater),
-                ..ChannelEdit::default()
-            };
-            channels.edit(address, &edit)?;
-            addresses.push(address);
-        }
-    }
-    let _memory = write(&emulated, &memory, |memory| channels.store(memory)).await?;
-
-    let mut findings = Findings::default();
-    for pair in addresses.chunks(BANDS.len()) {
-        let mut radio = connect(&emulated, Port::PanelUsb).await?;
-        for (band, address) in BANDS.into_iter().zip(pair.iter().copied()) {
-            let entry = channels.entry(address)?;
-            let reported = entry.record().ok_or("it is stored")?.cat_record()?;
-            let command = radio.get_memory_channel(address).await;
-            let command = command.map(|record| record.map(|record| record.channel));
-            findings.equal(address, command, &Some(reported.clone()));
-            recall(&mut radio, band, address).await?;
-            findings.equal(address, radio.get_channel_record(band).await, &reported);
-        }
-        drop(radio);
-        let vfo = read_vfo(&emulated).await?;
-        for (band, address) in BANDS.into_iter().zip(pair.iter().copied()) {
-            let entry = channels.entry(address)?;
-            let in_use = vfo.in_use(band);
-            findings.holds(
-                entry.record() == Some(in_use),
-                format!("channel {address} on band {band}: {in_use:?}"),
-            );
-            let state = (vfo.tuning_mode(band), vfo.memory_channel(band));
-            let channel = Some(CurrentMemorySelector::Address(address));
-            findings.holds(
-                state == (TuningMode::Memory, channel),
-                format!("channel {address} on band {band}: {state:?}"),
-            );
-        }
-    }
-    findings.conclude()
-}
-
 /// The radio tunes to a changed APRS channel and a changed weather channel, and
 /// keeps the names of both, of a CALL channel and of the weather group.
 #[tokio::test(start_paused = true)]
@@ -229,10 +163,7 @@ async fn aprs_and_weather_channels_and_other_names_are_changed() -> TestResult {
     channels.set_call_channel_name(call, "Club".parse()?);
     let mut changed = memory.clone();
     channels.store(&mut changed)?;
-    // No command puts a band on the APRS channel, which has the slot 1101.
-    changed
-        .bytes_mut(Region::new(0x5_0150, 0x5_0154)?)?
-        .copy_from_slice(&[0x4D, 0x04, 0, 1]);
+    recall_aprs_channel(&mut changed, Band::A)?;
     let memory = write_memory(&emulated, &memory.replacements(&changed)?).await?;
     assert_eq!(Channels::read(&memory)?, channels, "after a start");
 
@@ -264,6 +195,90 @@ async fn aprs_and_weather_channels_and_other_names_are_changed() -> TestResult {
     findings.conclude()
 }
 
+/// Put a band on the APRS channel, which has the slot 1101. No command does so.
+fn recall_aprs_channel(memory: &mut Configuration, band: Band) -> TestResult {
+    let state = match band {
+        Band::A => 0x5_0150,
+        Band::B => 0x5_0160,
+    };
+    let state = memory.bytes_mut(Region::new(state, state + 4)?)?;
+    state.copy_from_slice(&[0x4D, 0x04, 0, 1]);
+    Ok(())
+}
+
+/// Switch on a radio, tune a band, and store that in the APRS channel with the
+/// key `[M.IN]`, which offers the channel 000. The one before it is the APRS
+/// channel.
+async fn store_in_aprs_channel_with_keys(
+    band: Band,
+    frequency: Frequency,
+) -> Result<EmulatedRadio, Failure> {
+    let emulated = switch_on()?;
+    change_settings(&emulated, [Setting::Pf1Key.to("M.IN")?]).await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let roles = BandControl {
+        control: band,
+        ptt: band,
+    };
+    radio.set_band_control(roles).await?;
+    let _tuned = radio
+        .set_channel_record(band, &plain(frequency.as_hz())?)
+        .await?;
+    drop(radio);
+    press(&emulated, Key::Ok).await?;
+    emulated.turn_dial(StepDirection::Down, StepCount::ONE)?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    press(&emulated, Key::Dial).await?;
+    Ok(emulated)
+}
+
+/// The library stores a frequency in the APRS channel as the radio does, and
+/// both bands receive on it.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn the_aprs_channel_is_stored_as_with_the_keys() -> TestResult {
+    let mut findings = Findings::default();
+    let new = Channels::read(&read_memory(&switch_on()?).await?)?;
+    for (band, hz) in [
+        (Band::A, 144_800_000),
+        (Band::A, 223_500_000),
+        (Band::B, 446_000_000),
+    ] {
+        let frequency = Frequency::new(hz)?;
+        let emulated = store_in_aprs_channel_with_keys(band, frequency).await?;
+        let memory = read_memory(&emulated).await?;
+        let mut channels = new.clone();
+        channels.set_aprs_channel(frequency, StepSize::Hz5000)?;
+        let stored = |channels: &Channels| -> Result<_, Failure> {
+            let entry = channels.entry(PhysicalChannel::APRS)?;
+            let record = entry.record().ok_or("the channel is stored")?;
+            Ok((
+                record.receive_frequency,
+                record.receive_step,
+                record.mode.mode(),
+                entry.flag().band(),
+            ))
+        };
+        let (by_key, own) = (stored(&Channels::read(&memory)?)?, stored(&channels)?);
+        findings.holds(by_key == own, format!("{by_key:?} not {own:?}"));
+
+        let mut changed = memory.clone();
+        channels.store(&mut changed)?;
+        for band in BANDS {
+            recall_aprs_channel(&mut changed, band)?;
+        }
+        let _memory = write_memory(&emulated, &memory.replacements(&changed)?).await?;
+        let mut radio = connect(&emulated, Port::PanelUsb).await?;
+        for band in BANDS {
+            let channel = radio.get_current_channel(band).await;
+            findings.equal(band, channel, &Some(CurrentMemorySelector::Aprs));
+            let tuned = radio.get_frequency(band).await;
+            findings.equal(band, tuned, &frequency);
+        }
+    }
+    findings.conclude()
+}
+
 /// The first frequency and the end of each range that band A receives.
 const RANGES_A: [(u32, u32); 4] = [
     (108_000_000, 136_000_000),
@@ -288,6 +303,39 @@ const fn ranges(band: Band) -> &'static [(u32, u32)] {
         Band::A => &RANGES_A,
         Band::B => &RANGES_B,
     }
+}
+
+/// Each band transmits where [`Band::transmits`] says, to the last step.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn each_band_transmits_where_the_library_says() -> TestResult {
+    let emulated = switch_on()?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let mut findings = Findings::default();
+    for band in BANDS {
+        for edge in [
+            144_000_000,
+            148_000_000,
+            222_000_000,
+            225_000_000,
+            430_000_000,
+            450_000_000,
+        ] {
+            for hz in [edge - 5_000, edge] {
+                let _tuned = radio.set_channel_record(band, &plain(hz)?).await?;
+                let _refusal = radio.transmit_for(band, Duration::from_millis(100)).await;
+                let sent = emulated.take_transmissions()?;
+                let frequency = Frequency::new(hz)?;
+                let is_right = if band.transmits(frequency) {
+                    sent == [Transmission { band, frequency }]
+                } else {
+                    sent.is_empty()
+                };
+                findings.holds(is_right, format!("band {band}, {frequency}: {sent:?}"));
+            }
+        }
+    }
+    findings.conclude()
 }
 
 /// A radio and the VFO memory that the library has read from it. Both are
@@ -371,8 +419,9 @@ async fn compare_entered_frequencies(band: Band, auto_offset: bool) -> TestResul
             (ShiftDirection::Minus, true),
         ] {
             for (start, end) in ranges(band) {
-                let mut record = plain(start + 1_000_000)?;
-                (record.mode, record.shift, record.reverse) = (mode, shift, reverse);
+                let plain = plain(start + 1_000_000)?;
+                let mut record = with_fields(&plain, plain.transmit(), shift, reverse)?;
+                record.mode = mode;
                 compared.set(band, &record).await?;
                 let first = start + 500_000;
                 for hz in (first..*end).step_by(1_370_000) {
@@ -866,7 +915,7 @@ async fn check_selections(
 }
 
 /// A copy of the profile in use has its settings and its frequencies, but keeps
-/// its own name.
+/// its own name and its Power-on Message.
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_copied_profile_is_used_like_the_first() -> TestResult {
@@ -879,7 +928,8 @@ async fn a_copied_profile_is_used_like_the_first() -> TestResult {
         control.set_frequency(band, frequency).await?;
     }
     drop(control);
-    let name = radio.read_setting(Setting::Profile3Name).await?;
+    let own = [Setting::Profile3Name, Setting::PowerOnMessage];
+    let before = radio.read_settings().await?;
     let _report = radio
         .change_memory(files.path().join("before.d750"), |memory| {
             memory.change_settings([
@@ -899,28 +949,108 @@ async fn a_copied_profile_is_used_like_the_first() -> TestResult {
 
     let settings = radio.read_settings().await?;
     assert_eq!(settings.active_profile(), Profile::Pm3, "the profile");
-    for setting in Setting::ALL
-        .iter()
-        .filter(|setting| setting.is_per_profile())
-    {
-        assert_eq!(
-            settings.get_in(*setting, Profile::Pm3),
-            settings.get_in(*setting, Profile::PmOff),
-            "{setting}"
-        );
+    for setting in Setting::ALL {
+        let present = settings.get_in(*setting, Profile::Pm3);
+        let expected = if own.contains(setting) {
+            before.get_in(*setting, Profile::Pm3)
+        } else if setting.is_per_profile() {
+            settings.get_in(*setting, Profile::PmOff)
+        } else {
+            continue;
+        };
+        assert_eq!(present, expected, "{setting}");
     }
-    assert_eq!(settings.get(Setting::Profile3Name), name, "its name");
     let mut control = radio.connect().await?;
     for (band, frequency) in BANDS.into_iter().zip(entered) {
         assert_eq!(control.get_frequency(band).await?, frequency, "band {band}");
     }
-    drop(control);
-    let memory = radio.read_memory(&regions::menu_regions()).await?;
-    for (from, to) in regions::profile_menu(Profile::PmOff)
-        .into_iter()
-        .zip(regions::profile_menu(Profile::Pm3))
-    {
-        assert_eq!(memory.bytes(from)?, memory.bytes(to)?, "{from:?}");
+    Ok(())
+}
+
+/// `PM.IN` at the radio stores the same bytes as a copy in the library,
+/// whatever the two profiles held before.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn the_radio_copies_a_profile_like_the_library() -> TestResult {
+    let emulated = switch_on()?;
+    let new = read_memory(&emulated).await?;
+    let mut memory = new.clone();
+    // Another value for each setting that takes one without a permission. Nobody
+    // can press `PM.IN` while the keys are locked.
+    let mut different = 0;
+    for setting in Setting::ALL.iter().copied() {
+        if !setting.is_per_profile() || setting == Setting::KeyLock {
+            continue;
+        }
+        let present = Settings::new(memory.clone())?;
+        let present = present.get_in(setting, Profile::PmOff);
+        for value in values(setting).into_iter().rev() {
+            let Ok(change) = setting.to(&value) else {
+                continue;
+            };
+            let mut next = memory.clone();
+            if present != value.as_str()
+                && next
+                    .change_settings([change.in_profile(Profile::PmOff)])
+                    .is_ok()
+            {
+                memory = next;
+                different += 1;
+                break;
+            }
+        }
+    }
+    assert!(different > 300, "only {different} settings are different");
+    memory.change_settings([
+        Setting::PowerOnMessage.to("MINE")?.in_profile(Profile::Pm1),
+        Setting::PmAutoStore.to("On")?.in_profile(Profile::Pm1),
+        Setting::KeyLock.to("On")?.in_profile(Profile::Pm1),
+    ])?;
+    let mut expected = write_memory(&emulated, &new.replacements(&memory)?).await?;
+    expected.copy_profile(Profile::PmOff, Profile::Pm1)?;
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // `PM.IN`, and there the key for PM1.
+    for key in [Key::Function, Key::Pm, Key::Tone] {
+        press(&emulated, key).await?;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let stored = read_memory(&emulated).await?;
+    assert_eq!(differences(&expected, &stored)?, [""; 0]);
+    Ok(())
+}
+
+/// By the User Manual no PM channel holds the microphone sensitivity (Menu
+/// 112). Each profile has its own, which the menu of the radio reads and
+/// changes.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn each_profile_has_a_microphone_sensitivity() -> TestResult {
+    let emulated = switch_on()?;
+    let sensitivity = Setting::MicSensitivity;
+    let mut expected = ["Medium"; 6];
+    for (profile, chosen, next) in [
+        (Profile::PmOff, "High", "Medium"),
+        (Profile::Pm1, "Medium", "Low"),
+    ] {
+        let place = usize::from(profile.index());
+        change_settings(
+            &emulated,
+            [
+                Setting::ActiveProfile.to(profile)?,
+                sensitivity.to(chosen)?.in_profile(profile),
+            ],
+        )
+        .await?;
+        open(&emulated, &[Key::Digit1, Key::Digit1, Key::Digit2]).await?;
+        emulated.turn_dial(StepDirection::Up, StepCount::ONE)?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        press(&emulated, Key::Dial).await?;
+        let settings = find_radio(&emulated).await?.read_settings().await?;
+        let found = Profile::ALL.map(|profile| settings.get_in(sensitivity, profile).to_string());
+        *expected.get_mut(place).ok_or("a profile")? = next;
+        assert_eq!(found, expected, "changed in {profile}");
     }
     Ok(())
 }
@@ -957,10 +1087,16 @@ async fn a_reset_profile_is_that_of_a_new_radio() -> TestResult {
     let mut radio = find_radio(&emulated).await?;
     let new = radio.read_memory(&regions::menu_regions()).await?;
     let mut findings = Findings::default();
+    // Auto PM Store is no setting of PM Off, so a reset leaves its byte there
+    // alone.
+    let kept = Region::new(0x5_1418, 0x5_1419)?;
     for profile in Profile::ALL {
         let mut reset = new.clone();
         for region in regions::profile_menu(profile) {
             reset.bytes_mut(region)?.fill(0x42);
+        }
+        if profile == Profile::PmOff {
+            reset.bytes_mut(kept)?.copy_from_slice(new.bytes(kept)?);
         }
         reset.reset_profile(profile)?;
         for ((address, held), (_, wanted)) in lasting(&reset, profile)?

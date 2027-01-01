@@ -1,6 +1,7 @@
-//! A serial port (UART) as the firmware's driver sees it. Bytes travel without
-//! delay: there is always room to send, and everything that has arrived can be
-//! read at once.
+//! A serial port (UART) as the firmware's driver sees it. There is always room
+//! to send, and everything that has arrived can be read at once.
+//! [`byte_counts`] says how long a byte takes on the line, for those who let it
+//! arrive.
 
 use std::collections::VecDeque;
 
@@ -10,8 +11,16 @@ mod register {
     pub(super) const DATA: u32 = 0x00;
     /// `IIR`: why the port interrupts.
     pub(super) const INTERRUPT_REASON: u32 = 0x08;
+    /// `LCR`: how the bits of a byte follow one another.
+    pub(super) const LINE_CONTROL: u32 = 0x0C;
     /// `LSR`: line status.
     pub(super) const LINE_STATUS: u32 = 0x14;
+    /// `DLL`: the lower byte of the divisor.
+    pub(super) const DIVISOR_LOW: u32 = 0x20;
+    /// `DLH`: the upper byte of the divisor.
+    pub(super) const DIVISOR_HIGH: u32 = 0x24;
+    /// `MDR`: how often a bit is sampled.
+    pub(super) const MODE: u32 = 0x34;
 }
 
 /// `IIR` when the port has a byte to read.
@@ -58,6 +67,25 @@ pub(super) fn sent(offset: u32, value: u32) -> Option<u8> {
     (offset == register::DATA).then(|| value.to_le_bytes()[0])
 }
 
+/// How long a byte takes on the line of UART 1 or 2, in timer counts.
+/// `register` gives what the firmware has written to the register at an offset.
+///
+/// Both ports have the same clock as the timers. Before the firmware has set
+/// the divisor, a byte takes no time.
+pub(super) fn byte_counts(register: impl Fn(u32) -> u32) -> u64 {
+    let byte = |offset| u64::from(register(offset) & 0xFF);
+    let control = byte(register::LINE_CONTROL);
+    let data_bits = 5 + (control & 3);
+    let stop_bits = 1 + (control >> 2 & 1);
+    let parity_bits = control >> 3 & 1;
+    let samples = match byte(register::MODE) & 1 {
+        0 => 16,
+        _ => 13,
+    };
+    let divisor = byte(register::DIVISOR_HIGH) << 8 | byte(register::DIVISOR_LOW);
+    (1 + data_bits + parity_bits + stop_bits) * samples * divisor
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +110,26 @@ mod tests {
     fn only_the_data_register_sends() {
         assert_eq!(sent(register::DATA, 0x41), Some(0x41), "a byte");
         assert_eq!(sent(0x04, 0x41), None, "the interrupt enable register");
+    }
+
+    #[test]
+    fn a_byte_takes_as_long_as_the_registers_say() {
+        // LCR, MDR, DLH and DLL, and the bits, samples and divisor in them.
+        for ([control, mode, high, low], [bits, samples, divisor], what) in [
+            ([0, 0, 0, 0], [7, 16, 0], "not set up"),
+            ([0x03, 0, 0, 1], [10, 16, 1], "eight bits"),
+            ([0x00, 0, 0, 1], [7, 16, 1], "five bits"),
+            ([0x1B, 0, 0, 10], [11, 16, 10], "with a parity bit"),
+            ([0x07, 1, 5, 0xCF], [11, 13, 1_487], "two stop bits"),
+        ] {
+            let counts = byte_counts(|offset| match offset {
+                register::LINE_CONTROL => control,
+                register::MODE => mode,
+                register::DIVISOR_HIGH => high,
+                register::DIVISOR_LOW => low,
+                _ => u32::MAX,
+            });
+            assert_eq!(counts, bits * samples * divisor, "{what}");
+        }
     }
 }

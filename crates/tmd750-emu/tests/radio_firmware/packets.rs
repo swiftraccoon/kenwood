@@ -6,7 +6,7 @@ use kenwood_transport::Transport;
 use kiss_tnc::{FEND, FESC, KissFrame};
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
-use crate::support::{Failure, TestResult, change_settings, packet, received, switch_on};
+use super::support::{Failure, TestResult, change_settings, packet, received, switch_on};
 
 /// Send a line, and take what the port sends within a fifth of a second.
 async fn ask(port: &mut Connection, line: &str) -> Result<Vec<u8>, Failure> {

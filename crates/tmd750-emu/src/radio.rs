@@ -11,27 +11,43 @@
 //! for and nothing more:
 //!
 //! - The operation panel keeps the clock and the start-up pictures, has a
-//!   tuning dial, a volume and a squelch knob for each band, and three keys,
-//!   and carries the bytes of its USB port and of Bluetooth. It answers the
-//!   main unit after one millisecond.
+//!   tuning dial, a volume and a squelch knob for each band, and its keys, and
+//!   carries the bytes of its USB port and of Bluetooth. Those take as long as
+//!   the serial line inside the radio needs for them, at the speed that the
+//!   main unit sets. It answers the main unit after one millisecond. In place
+//!   of a display,
+//!   [`take_display_texts`](EmulatedRadio::take_display_texts) gives out the
+//!   texts that the main unit has for it.
+//! - Its slot takes a [`MemoryCard`] with files that the menus of the main unit
+//!   import, and it stores those that they export.
 //! - Its GPS receiver reports the sentences that
 //!   [`receive_gps_sentence`](EmulatedRadio::receive_gps_sentence) gives it.
 //! - The radio-frequency board names itself and reports every transmit
-//!   frequency as locked.
+//!   frequency as locked. [`is_transmitting`](EmulatedRadio::is_transmitting)
+//!   says whether the main unit has turned a transmitter on, and
+//!   [`take_transmissions`](EmulatedRadio::take_transmissions) on which band
+//!   and frequency it did.
 //! - The signal processor receives the packets that
 //!   [`receive_packet`](EmulatedRadio::receive_packet) gives it, and sends
 //!   those of the main unit, which
 //!   [`take_sent_packets`](EmulatedRadio::take_sent_packets) gives out. It
 //!   finds the channel free at all times. While the radio transmits in DV or
-//!   DR, it hands over silence as the voice. A D-STAR call that a computer
-//!   sends in Terminal Mode is played without a sound, and the main unit gets
-//!   its header and its text. Every other command is taken, and nothing is done
-//!   with it.
+//!   DR, it hands over silence as the voice, and
+//!   [`take_sent_calls`](EmulatedRadio::take_sent_calls) gives out the calls. A
+//!   call can have data in place of voice, also one that
+//!   [`receive_data_call`](EmulatedRadio::receive_data_call) lets a band
+//!   receive: nine bytes of data take 20 ms, as the voice does. How long they
+//!   take in a real radio is not known. A D-STAR call that a computer sends in
+//!   Terminal Mode is played without a sound, and the main unit gets its
+//!   header, its text and its GPS data. Every other command is taken, and
+//!   nothing is done with it.
 //!
-//! There is no signal other than these packets, no microSD card, no sound and
-//! no display, and the USB port of the main unit is missing. An answer from
-//! this radio shows what the main unit's program does. It does not show what a
-//! real radio does with its other parts, and no real radio takes part.
+//! There is no signal other than these packets and calls, no sound and no
+//! picture, and the main unit has neither its USB port nor its own slot for a
+//! memory card.
+//! An answer from this radio shows what the main unit's program does. It does
+//! not show what a real radio does with its other parts, and no real radio
+//! takes part.
 //!
 //! # Time
 //!
@@ -64,26 +80,29 @@
 //! ```
 
 use std::fmt;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use kenwood_tmd750::types::{Band, SquelchLevel, StepCount, StepDirection, VolumeLevel};
 use tokio::time::Instant;
 
+pub use card::MemoryCard;
 pub use connection::Connection;
 pub use faults::{Direction, Fault};
 pub use host::EmulatedHost;
 pub use panel::Key;
+pub use signal_processor::{DataCall, SentCall};
+pub use stand_ins::Transmission;
 pub use storage::Storage;
 
 use crate::error::{EmuError, Result};
-use crate::panel_update::PanelLine;
 use panel::Knob;
 use storage::Program;
 use unit::Unit;
 
 mod calendar;
+mod card;
 mod clock;
 mod connection;
 mod devices;
@@ -185,56 +204,20 @@ impl EmulatedRadio {
     /// # Errors
     /// Returns the same errors as [`power_on`](Self::power_on).
     pub fn power_on_with(image: &[u8], storage: Storage) -> Result<Self> {
-        Self::power_on_with_line_and_storage(image, storage, None)
-    }
-
-    /// Switch on a factory-new radio with this firmware and a serial line to
-    /// the program of the operation panel, in place of the panel stand-in.
-    ///
-    /// # Errors
-    /// Returns the same errors as [`power_on`](Self::power_on).
-    pub fn power_on_with_panel_line(image: &[u8], line: Box<dyn PanelLine + Send>) -> Result<Self> {
-        Self::power_on_with_line_and_storage(image, Storage::new(), Some(line))
-    }
-
-    /// Switch on a radio with this firmware, with what a radio has stored
-    /// before, and with a serial line to the program of the operation panel.
-    ///
-    /// # Errors
-    /// Returns the same errors as [`power_on`](Self::power_on).
-    pub fn power_on_with_panel_line_and_storage(
-        image: &[u8],
-        storage: Storage,
-        line: Box<dyn PanelLine + Send>,
-    ) -> Result<Self> {
-        Self::power_on_with_line_and_storage(image, storage, Some(line))
-    }
-
-    fn power_on_with_line_and_storage(
-        image: &[u8],
-        storage: Storage,
-        line: Option<Box<dyn PanelLine + Send>>,
-    ) -> Result<Self> {
         let program = Program::from_image(image)?;
         let (tasks, work) = mpsc::channel::<Task>();
         let (tell, told) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("emulated TM-D750".to_owned())
-            .spawn(move || {
-                let unit = match line {
-                    Some(line) => Unit::power_on_with_line(program, storage, Some(line)),
-                    None => Unit::power_on(program, storage),
-                };
-                match unit {
-                    Ok(mut unit) => {
-                        let _told = tell.send(Ok(()));
-                        for task in work {
-                            task(&mut unit);
-                        }
+            .spawn(move || match Unit::power_on(program, storage) {
+                Ok(mut unit) => {
+                    let _told = tell.send(Ok(()));
+                    for task in work {
+                        task(&mut unit);
                     }
-                    Err(error) => {
-                        let _told = tell.send(Err(error));
-                    }
+                }
+                Err(error) => {
+                    let _told = tell.send(Err(error));
                 }
             })?;
         told.recv().unwrap_or_else(|_closed| Err(thread_ended()))?;
@@ -298,32 +281,6 @@ impl EmulatedRadio {
         self.with(move |unit| {
             unit.run(now, None)?;
             Ok(unit.panel().starts())
-        })
-    }
-
-    /// Read memory of the main unit.
-    ///
-    /// # Errors
-    /// Returns [`EmuError::RadioStopped`] when the radio does not run, and
-    /// [`EmuError::Unicorn`] when the processor cannot read the memory.
-    pub fn read_memory(&self, address: u32, size: usize) -> Result<Vec<u8>> {
-        let now = self.now();
-        self.with(move |unit| {
-            unit.run(now, None)?;
-            unit.read_memory(address, size)
-        })
-    }
-
-    /// Record the program counters that read an address range.
-    ///
-    /// # Errors
-    /// Returns [`EmuError::RadioStopped`] when the radio does not run, and
-    /// [`EmuError::Unicorn`] when the hook cannot be added.
-    pub fn watch_reads(&self, begin: u32, end: u32) -> Result<Arc<Mutex<Vec<u64>>>> {
-        let now = self.now();
-        self.with(move |unit| {
-            unit.run(now, None)?;
-            unit.watch_reads(begin, end)
         })
     }
 
@@ -403,10 +360,14 @@ impl EmulatedRadio {
         })
     }
 
-    /// Press a key of the panel, and let it go after `time`.
+    /// Press a key, and let it go after `time`.
     ///
-    /// A key that is pressed for a moment selects how the control band is tuned.
-    /// One that is held for more than a second starts a scan there.
+    /// `[CALL]`, `[VFO]` and `[MR]` select how the control band is tuned when
+    /// they are pressed for a moment. When one is held for more than a second, it
+    /// starts a scan there. In the menu, 50 ms are enough for a key, and 300 ms
+    /// before the next one.
+    ///
+    /// A key stays down when the call is dropped before its end.
     ///
     /// # Errors
     /// Returns [`EmuError::RadioStopped`] when the radio does not run.
@@ -422,6 +383,132 @@ impl EmulatedRadio {
             unit.run(now, None)?;
             unit.press(key, is_down);
             Ok(())
+        })
+    }
+
+    /// Take the texts that the main unit has given to the display since the
+    /// last call, in their order: the title of a menu or a list, its rows, each
+    /// line of a question or a note, and what is being entered. The last 1,000
+    /// are kept. What the display gets as a number or as a symbol is not among
+    /// them.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn take_display_texts(&self) -> Result<Vec<String>> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.panel().take_texts())
+        })
+    }
+
+    /// Put a memory card into the slot of the operation panel, in place of one that
+    /// is there. It stays in the slot when the main unit starts again.
+    ///
+    /// The main unit uses this slot while its setting `SD Card Slot` (Menu 850) is
+    /// `Operation Panel`. In a new radio it is `Main Unit`, and that slot is
+    /// empty here.
+    ///
+    /// This imports the settings, channels and lists of a file with Menu 810:
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use tmd750_emu::radio::{EmulatedRadio, Key, MemoryCard};
+    ///
+    /// # async fn import(
+    /// #     emulated: EmulatedRadio,
+    /// #     file: Vec<u8>,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut card = MemoryCard::new();
+    /// card.write("KENWOOD/TM-D750/SETTINGS/DATA/BACKUP.d750", file)?;
+    /// emulated.insert_card(card)?;
+    ///
+    /// let press = async |key| {
+    ///     emulated.hold_key(key, Duration::from_millis(50)).await?;
+    ///     tokio::time::sleep(Duration::from_millis(300)).await;
+    ///     Ok::<(), tmd750_emu::EmuError>(())
+    /// };
+    /// // The number of the menu, then the marked file.
+    /// for key in [Key::Menu, Key::Digit8, Key::Digit1, Key::Digit0, Key::Dial] {
+    ///     press(key).await?;
+    /// }
+    /// // The radio reads the file, waits for `[OK]`, and starts again. It never
+    /// // does that with a file that it refuses.
+    /// let starts = emulated.starts()?;
+    /// tokio::time::timeout(Duration::from_secs(60), async {
+    ///     while emulated.starts()? == starts {
+    ///         press(Key::Ok).await?;
+    ///     }
+    ///     Ok::<(), tmd750_emu::EmuError>(())
+    /// })
+    /// .await??;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn insert_card(&self, card: MemoryCard) -> Result<()> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.insert_card(card);
+            Ok(())
+        })
+    }
+
+    /// A copy of the memory card in the slot, with all that the main unit has
+    /// written so far.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn card(&self) -> Result<Option<MemoryCard>> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.panel().card_slot().card().cloned())
+        })
+    }
+
+    /// Take the memory card out of the slot.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn take_card(&self) -> Result<Option<MemoryCard>> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.take_card())
+        })
+    }
+
+    /// Whether the main unit has a transmitter of the radio-frequency board turned
+    /// on. It has none on during a call in Terminal Mode, which goes to the modem
+    /// alone.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn is_transmitting(&self) -> Result<bool> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.is_transmitting())
+        })
+    }
+
+    /// Take the transmissions that have begun since the last call: of voice,
+    /// packets and data, in their order. A new start of the main unit clears them.
+    ///
+    /// None is left out: when the main unit turns a transmitter on and has not
+    /// said on which band and frequency, the radio stops with an error.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn take_transmissions(&self) -> Result<Vec<Transmission>> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.take_transmissions())
         })
     }
 
@@ -453,6 +540,45 @@ impl EmulatedRadio {
         self.with(move |unit| {
             unit.run(now, None)?;
             Ok(unit.take_sent_packets())
+        })
+    }
+
+    /// Let a band receive a D-STAR call with data in place of voice. The main unit
+    /// passes the data on to the port of its setting `DV/DR` (Menu 985). Calls
+    /// that are given at once come one after the other. While the main unit is
+    /// starting, the call is lost.
+    ///
+    /// The signal is strong and has no noise as long as the call goes on, so the
+    /// main unit opens the squelch for it. A band that transmits itself hears
+    /// nothing, and when it misses a part of a call, it misses the rest, too.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn receive_data_call(&self, band: Band, call: DataCall) -> Result<()> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.receive_data_call(band, &call);
+            Ok(())
+        })
+    }
+
+    /// Take the D-STAR calls that the radio has sent since the last time, with
+    /// voice or with data in place of it. One is there as soon as it has ended or
+    /// was cut off, with the data that were on the air until then. A call to the
+    /// modem of a computer is not on the air, and not among them. A new start of
+    /// the main unit clears them.
+    ///
+    /// The header of a call takes 154 ms, and each frame 20 ms. One that is cut off
+    /// before the end of its header is left out.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn take_sent_calls(&self) -> Result<Vec<SentCall>> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.take_sent_calls())
         })
     }
 
@@ -544,7 +670,9 @@ impl EmulatedRadio {
     /// Switch the radio off, and take out what it keeps. As in a real radio,
     /// the main unit saves its changes when its supply goes.
     ///
-    /// Other handles and connections report that the radio has stopped.
+    /// A memory card is not part of that: [`take_card`](Self::take_card) gives it
+    /// back before. Other handles and connections report that the radio has
+    /// stopped.
     ///
     /// # Errors
     /// Returns [`EmuError::RadioStopped`] when the radio does not run.

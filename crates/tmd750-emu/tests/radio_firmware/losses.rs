@@ -1,5 +1,6 @@
 //! A session goes on when a message between the computer and the main unit is
-//! lost, damaged or late, and when the radio takes its time.
+//! lost, damaged or late, and when the radio takes its time. It ends at another
+//! port when the connection breaks.
 //!
 //! The main unit drops a message of which a byte is missing on the line inside
 //! the radio, and says nothing. These tests also change and remove single bytes
@@ -15,7 +16,7 @@ use kenwood_tmd750::protocol::mcp::{
 };
 use kenwood_tmd750::radio::programming::{McpSession, PageReplacement};
 use kenwood_tmd750::types::{
-    Address, CatMemoryChannelRecord, ChannelName, MemoryChannelAddress, Page, Region,
+    Address, CatMemoryChannelRecord, ChannelName, MemoryChannelAddress, Page,
 };
 use kenwood_tmd750::{Channels, Error, Radio};
 use kenwood_transport::Transport;
@@ -23,13 +24,14 @@ use tmd750_emu::radio::Direction::{self, ToComputer, ToRadio};
 use tmd750_emu::radio::{EmulatedRadio, Fault, Port};
 use tokio::time::{Instant, sleep};
 
-use crate::checks;
-use crate::checks::records::plain;
-use crate::kiss::SlowLine;
-use crate::support::{
+use super::kiss::SlowLine;
+use super::one_call::BothPorts;
+use super::support::{
     Failure, Findings, PORTS_VANISH, TestResult, connect, find_radio, read_memory, stored_regions,
     switch_off_and_on, switch_on, write, write_memory,
 };
+use crate::checks;
+use crate::checks::records::plain;
 
 /// The bytes of a page that one request writes.
 const HALF: usize = 128;
@@ -667,6 +669,28 @@ async fn a_session_survives_losses() -> TestResult {
     findings.conclude()
 }
 
+/// A connected radio has to pass this check, too. Here the connection breaks at
+/// each of the two ports, and the session ends at the other one.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_break_costs_one_call() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let emulated = switch_on()?;
+    let main_unit = BothPorts::main_unit_of(&emulated).await?;
+    let panel = find_radio(&emulated).await?;
+    let mut findings = Findings::default();
+    for (name, endpoint) in [
+        ("main unit", main_unit.endpoint()),
+        ("panel", panel.endpoint()),
+    ] {
+        let folder = files.path().join(name);
+        std::fs::create_dir(&folder)?;
+        let (host, endpoint) = (main_unit.host().clone(), endpoint.clone());
+        checks::losses::a_break_costs_one_call(host, endpoint, &folder, &mut findings).await?;
+    }
+    findings.conclude()
+}
+
 /// The main unit writes every change to a new place of its flash memory. When a
 /// block is full, it answers a write only after it has erased another block.
 #[tokio::test(start_paused = true)]
@@ -807,7 +831,7 @@ async fn a_session_begins_although_the_reply_is_lost_or_late() -> TestResult {
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
 async fn a_radio_that_does_not_enter_programming_mode_is_told() -> TestResult {
-    const START: Region = Region::const_new(0x4_F002, 0x4_F003);
+    const START: u32 = 0x4_F002;
 
     let emulated = switch_on()?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
@@ -822,12 +846,16 @@ async fn a_radio_that_does_not_enter_programming_mode_is_told() -> TestResult {
     drop(radio);
     sleep(PORTS_VANISH).await;
 
-    let memory = read_memory(&emulated).await?;
-    let mut special = memory.clone();
-    special.bytes_mut(START)?.copy_from_slice(&[1]);
+    // `Configuration::replacements` refuses this byte.
+    let page = page_at(START)?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
-    let _report = write(&mut session, &memory.replacements(&special)?).await?;
+    let held = session.read_page(page).await?;
+    let mut special = held.clone();
+    let place = Address::new(START)?.as_usize() - page.address().as_usize();
+    *special.get_mut(place).ok_or("outside the page")? = 1;
+    let change = PageReplacement::new(page, &held, &special)?;
+    let _report = write(&mut session, &[change]).await?;
     session.exit().await?;
     drop(radio);
     sleep(PORTS_VANISH).await;

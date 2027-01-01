@@ -119,6 +119,13 @@ pub enum EmuError {
         /// How many bytes the packet has.
         length: usize,
     },
+    /// No file on a memory card has this path.
+    #[cfg(feature = "unicorn")]
+    #[error("a file on a memory card cannot have the path {path:?}")]
+    InvalidCardPath {
+        /// The path.
+        path: String,
+    },
     /// Another connection has this port of an emulated radio.
     #[cfg(feature = "unicorn")]
     #[error("{port} is already open")]

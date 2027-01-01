@@ -19,7 +19,7 @@ use kenwood_tmd750::error::ProtocolError;
 use kenwood_tmd750::memory::gateway_destination::{GatewayDestination, GatewayDestinations};
 use kenwood_tmd750::memory::rx_history::RxHistory;
 use kenwood_tmd750::radio::readiness::ControlHost;
-use kenwood_tmd750::tm_d750::TerminalError;
+use kenwood_tmd750::tm_d750::RunError;
 use kenwood_tmd750::types::{DvGatewayMode, TncMode};
 use kenwood_tmd750::{Band, Error, Profile, Radio, Setting, TmD750};
 use kenwood_transport::{StreamAdapter, Transport};
@@ -29,13 +29,15 @@ use mmdvm::{AsyncModem, DstarConfiguration};
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
 
-use crate::aprs_settings::Vehicle;
-use crate::bluetooth::{Cable, Paired};
-use crate::lists;
-use crate::one_call::BothPorts;
-use crate::support::{
-    Failure, TestResult, change_settings, differences, read_memory, switch_off_and_on, switch_on,
+use super::aprs_settings::Vehicle;
+use super::bluetooth::{Cable, Paired};
+use super::lists;
+use super::one_call::BothPorts;
+use super::support::{
+    Failure, Findings, TestResult, change_settings, differences, read_memory, switch_off_and_on,
+    switch_on,
 };
+use crate::checks::dstar as checks;
 
 /// How long a test waits for one thing, by the clock of the radio.
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -51,7 +53,7 @@ const REFLECTOR: &str = "XRF000";
 /// to the next time that something waits for. So no time limit of the test ends
 /// one that hangs, and a packet between two sockets of this computer comes too
 /// late. Here the clock goes on in steps that take some real time.
-async fn in_time(test: impl Future<Output = TestResult>) -> TestResult {
+pub(crate) async fn in_time(test: impl Future<Output = TestResult>) -> TestResult {
     let began = Instant::now();
     let pace = tokio::spawn(async move {
         while began.elapsed() < LIMIT {
@@ -223,6 +225,21 @@ async fn listed<H: ControlHost>(radio: &mut TmD750<H>) -> Result<Vec<String>, Fa
         .iter()
         .map(|call| format!("{}: {}", call.my_callsign(), call.message()));
     Ok(lines.collect())
+}
+
+/// Menu 600, with the position in both forms that a D-STAR radio can send.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn calls_are_listed_with_their_positions() -> TestResult {
+    let test = async {
+        let files = tempfile::tempdir()?;
+        let mut radio = BothPorts::main_unit_of(&switch_on()?).await?;
+        let mut findings = Findings::default();
+        checks::calls_are_listed_with_their_positions(&mut radio, files.path(), &mut findings)
+            .await?;
+        findings.conclude()
+    };
+    in_time(Box::pin(test)).await
 }
 
 /// The link is made before the radio starts again, and lasts.
@@ -480,10 +497,7 @@ async fn a_lost_link_can_be_made_again() -> TestResult {
             Err("the program has failed".into())
         });
         let ended = run.await;
-        assert!(
-            matches!(&ended, Err(TerminalError::Program(_))),
-            "{ended:?}"
-        );
+        assert!(matches!(&ended, Err(RunError::Program(_))), "{ended:?}");
         assert_eq!(radio.read_status().await?.gateway(), DvGatewayMode::Off);
         Ok(())
     };
@@ -515,7 +529,7 @@ async fn a_radio_that_is_switched_off_keeps_the_mode() -> TestResult {
         assert!(
             matches!(
                 &error,
-                TerminalError::NotPutBack {
+                RunError::NotPutBack {
                     before: Some(_),
                     ..
                 }
@@ -585,7 +599,7 @@ async fn a_probe_leaves_no_trace() -> TestResult {
 }
 
 /// Start the modem of the radio, without a station.
-async fn start<T: Transport + Unpin + 'static>(
+pub(crate) async fn start<T: Transport + Unpin + 'static>(
     connection: T,
 ) -> Result<DstarModem<StreamAdapter<T>>, Failure> {
     let modem = AsyncModem::spawn(StreamAdapter::new(connection));
@@ -596,7 +610,7 @@ async fn start<T: Transport + Unpin + 'static>(
 }
 
 /// Wait for the next call of the radio, and return its header.
-async fn next_call<T: Transport + Unpin + 'static>(
+pub(crate) async fn next_call<T: Transport + Unpin + 'static>(
     modem: &mut DstarModem<StreamAdapter<T>>,
 ) -> Result<DstarHeader, Failure> {
     loop {
@@ -604,6 +618,41 @@ async fn next_call<T: Transport + Unpin + 'static>(
             return Ok(header);
         }
     }
+}
+
+/// The radio refuses every change during a call to the modem, like while it
+/// transmits, but no transmitter is on. So programming mode begins, and ends
+/// the call.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_session_begins_during_a_call_to_the_modem() -> TestResult {
+    let test = async {
+        let files = tempfile::tempdir()?;
+        let emulated = switch_on()?;
+        let callsign = Setting::DvGatewayMyCallsign1.to("K1ZZ")?;
+        change_settings(&emulated, [callsign]).await?;
+        let mut radio = BothPorts::main_unit_of(&emulated).await?;
+        let backup = files.path().join("before.d750");
+        let (modem, _report) = radio.start_terminal(backup).await?;
+        let mut modem = start(modem).await?;
+        let mut commands = radio.connect().await?;
+        commands.transmit(Band::A).await?;
+        let _header = timeout(PATIENCE, next_call(&mut modem)).await??;
+        let delay = commands.get_vox_delay().await?;
+        assert!(commands.set_vox_delay(delay).await.is_err(), "in the call");
+        assert!(!emulated.is_transmitting()?, "nothing is on the air");
+
+        let session = commands.enter_mcp().await?;
+        assert!(!emulated.is_transmitting()?, "in programming mode");
+        session.exit().await?;
+        drop((commands, modem));
+        let status = radio.read_status().await?;
+        assert_eq!(status.gateway(), DvGatewayMode::Terminal, "{status}");
+        let mut commands = radio.connect().await?;
+        commands.set_vox_delay(delay).await?;
+        Ok(())
+    };
+    in_time(Box::pin(test)).await
 }
 
 /// Menus 671 and 672 are stored, but not sent.

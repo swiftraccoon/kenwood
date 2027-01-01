@@ -66,13 +66,6 @@ impl Receiver {
 
     /// The next whole message. Bytes before its first mark are dropped.
     pub(super) fn next_message(&mut self) -> Option<Message> {
-        self.next_message_and_bytes()
-            .map(|(message, _bytes)| message)
-    }
-
-    /// The next whole message and the bytes on the line that carry it. Bytes
-    /// before its first mark are dropped.
-    pub(super) fn next_message_and_bytes(&mut self) -> Option<(Message, Vec<u8>)> {
         let start = self
             .bytes
             .windows(HEAD.len())
@@ -92,9 +85,8 @@ impl Receiver {
             kind: u32::from_le_bytes([k0, k1, k2, k3]),
             data: self.bytes.get(data_start..data_end)?.to_vec(),
         };
-        let bytes = self.bytes.get(start..end)?.to_vec();
         drop(self.bytes.drain(..end));
-        Some((message, bytes))
+        Some(message)
     }
 }
 

@@ -17,12 +17,11 @@ use kenwood_tmd750::types::{
 };
 use kenwood_tmd750::{Configuration, MemoryPart};
 use tmd750_emu::radio::{EmulatedRadio, Port};
+use tmd750_fw::release::FirmwareVersion;
 
+use super::support::{Failure, Findings, PORTS_VANISH, TestResult, connect, find_radio, switch_on};
 use crate::checks::lists::put;
-use crate::support::{Failure, Findings, TestResult, connect, find_radio, switch_on};
 
-/// From the end of a programming session until the ports have vanished.
-const PORTS_VANISH: Duration = Duration::from_secs(1);
 /// The radio has stored what a packet brought, and has answered it.
 const STORED: Duration = Duration::from_secs(3);
 
@@ -50,7 +49,7 @@ async fn listening_radio() -> Result<EmulatedRadio, Failure> {
     Ok(emulated)
 }
 
-/// Set the clock, which every start sets back, and turn on APRS mode.
+/// Set the clock, and turn on APRS mode.
 pub(crate) async fn listen(emulated: &EmulatedRadio) -> TestResult {
     let mut radio = connect(emulated, Port::PanelUsb).await?;
     radio.set_real_time_clock(clock(0)?).await?;
@@ -81,7 +80,10 @@ pub(crate) fn transmitted(emulated: &EmulatedRadio) -> Result<Vec<String>, Failu
 }
 
 /// Read these parts of the memory in a programming session of its own.
-async fn read(emulated: &EmulatedRadio, regions: &[Region]) -> Result<Configuration, Failure> {
+pub(crate) async fn read(
+    emulated: &EmulatedRadio,
+    regions: &[Region],
+) -> Result<Configuration, Failure> {
     let mut radio = connect(emulated, Port::PanelUsb).await?;
     let mut session = radio.enter_mcp().await?;
     let memory = session.read_regions(regions, |_progress| async {}).await?;
@@ -99,7 +101,7 @@ pub(crate) async fn read_lists(emulated: &EmulatedRadio) -> Result<Configuration
 
 /// Write what differs, check that the radio stores it like this, and let it
 /// listen again.
-async fn write(
+pub(crate) async fn write(
     emulated: &EmulatedRadio,
     before: &Configuration,
     after: &Configuration,
@@ -594,6 +596,147 @@ async fn a_stored_message_is_sent_only_when_the_radio_had_it() -> TestResult {
     Ok(())
 }
 
+/// Let a program add messages to `W1AW`, each with its text and its age in
+/// minutes, as the documentation of the module says.
+async fn send(emulated: &EmulatedRadio, messages: &[(&'static str, i64)]) -> TestResult {
+    let files = tempfile::tempdir()?;
+    let mut radio = find_radio(emulated).await?;
+    let now = radio.connect().await?.get_real_time_clock().await?;
+    let to = AprsCallsign::new("W1AW")?;
+    let messages = messages.to_vec();
+    let _report = radio
+        .change_memory_with(
+            files.path().join("before"),
+            &[MemoryPart::ReceivedLists],
+            move |memory| {
+                let mut list = AprsMessages::read(memory)?;
+                for (text, age) in messages {
+                    let written = RealTimeClock::from_unix_time(now.to_unix_time() - 60 * age)?;
+                    list.send(&to, text, written)?;
+                }
+                Ok(list.store(memory)?)
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// What the radio sends to `W1AW` within some minutes: each message with its
+/// number, and the second in which it came.
+async fn sent_within(
+    emulated: &EmulatedRadio,
+    minutes: u64,
+) -> Result<Vec<(u64, String)>, Failure> {
+    let start = tokio::time::Instant::now();
+    let mut sent = Vec::new();
+    while start.elapsed() < Duration::from_mins(minutes) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let second = start.elapsed().as_secs();
+        for packet in transmitted(emulated)? {
+            let message = packet.split_once("::W1AW     :");
+            let (_, text) = message.ok_or_else(|| format!("no message: {packet}"))?;
+            sent.push((second, text.trim_end_matches("<0x0d>").to_owned()));
+        }
+    }
+    Ok(sent)
+}
+
+/// What became of the messages that the radio has, the newest first.
+async fn read_states(emulated: &EmulatedRadio) -> Result<Vec<MessageState>, Failure> {
+    let memory = read_lists(emulated).await?;
+    listen(emulated).await?;
+    Ok(states(&AprsMessages::read(&memory)?))
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_new_message_is_sent_five_times_or_until_it_is_acknowledged() -> TestResult {
+    let emulated = listening_radio().await?;
+    send(&emulated, &[("hello", 0)]).await?;
+    let sent = sent_within(&emulated, 7).await?;
+    let texts: Vec<&str> = sent.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, ["hello{0"; 5]);
+    let seconds = sent.iter().map(|(second, _)| second);
+    let pauses: Vec<u64> = iter::zip(seconds.clone(), seconds.skip(1))
+        .map(|(sent, next)| next - sent)
+        .collect();
+    let is_a_minute = |pause: &u64| pause.abs_diff(60) <= 6;
+    assert!(pauses.iter().all(is_a_minute), "{pauses:?}");
+    assert_eq!(
+        read_states(&emulated).await?,
+        [MessageState::NotAcknowledged]
+    );
+
+    send(&emulated, &[("again", 0)]).await?;
+    hear(&emulated, ["W1AW>APRS::N0CALL-7 :ack1"]).await?;
+    let sent = sent_within(&emulated, 3).await?;
+    assert_eq!(sent, [(1, "again{1".to_owned())], "with the next number");
+    assert_eq!(
+        read_states(&emulated).await?,
+        [MessageState::Acknowledged, MessageState::NotAcknowledged]
+    );
+
+    send(&emulated, &[("?APRSP", 0)]).await?;
+    let sent = sent_within(&emulated, 3).await?;
+    assert_eq!(sent, [(1, "?APRSP".to_owned())], "once, without a number");
+    Ok(())
+}
+
+/// Firmware 1.02 soon stops when more than one message is waiting. The next one
+/// goes out when these are five minutes old.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn several_messages_are_waiting() -> TestResult {
+    let emulated = listening_radio().await?;
+    send(&emulated, &[("one", 0), ("two", 0), ("?APRSP", 0)]).await?;
+    let sent = sent_within(&emulated, 7).await?;
+    let times = ["one{0", "two{1", "?APRSP"]
+        .map(|text| sent.iter().filter(|(_, sent)| sent == text).count());
+    assert_eq!(
+        times == [5, 5, 1],
+        crate::VERSION != FirmwareVersion::V102,
+        "{sent:?}"
+    );
+
+    send(&emulated, &[("three", 0)]).await?;
+    let sent = sent_within(&emulated, 7).await?;
+    let texts: Vec<&str> = sent.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, ["three{2"; 5]);
+    let states = read_states(&emulated).await?;
+    assert_eq!(states, [MessageState::NotAcknowledged; 4]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_message_that_was_written_five_minutes_ago_is_not_sent() -> TestResult {
+    for (age, is_sent) in [(5, false), (4, true), (0, true), (-1, false)] {
+        let emulated = listening_radio().await?;
+        send(&emulated, &[("hello", age)]).await?;
+        let sent = sent_within(&emulated, 1).await?;
+        assert_eq!(!sent.is_empty(), is_sent, "{age} minutes: {sent:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_message_waits_for_aprs_mode() -> TestResult {
+    let emulated = listening_radio().await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    radio.set_tnc_mode(SelectableTncMode::Off, Band::A).await?;
+    drop(radio);
+    send(&emulated, &[("hello", 0)]).await?;
+    assert_eq!(sent_within(&emulated, 10).await?, [], "the TNC is off");
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    radio.set_tnc_mode(SelectableTncMode::Aprs, Band::A).await?;
+    drop(radio);
+    let sent = sent_within(&emulated, 6).await?;
+    let texts: Vec<&str> = sent.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, ["hello{0"; 5]);
+    Ok(())
+}
+
 /// A message that was being sent when the backup was made comes back with the
 /// other ones, but is not sent again. The radio goes on with its lists.
 #[tokio::test(start_paused = true)]
@@ -764,10 +907,20 @@ async fn a_new_entry_drops_the_oldest_of_a_full_list() -> TestResult {
     write(&emulated, &found, &unread).await?;
     hear(&emulated, ["NEW>APRS::N0CALL-7 :newer"]).await?;
     let found = read_lists(&emulated).await?;
+    let mut messages = AprsMessages::read(&unread)?;
     assert_eq!(
         AprsMessages::read(&found)?,
-        AprsMessages::read(&unread)?,
+        messages,
         "a new message is refused"
     );
+
+    assert!(messages.set_read(99, true), "the oldest one");
+    let mut read = found.clone();
+    messages.store(&mut read)?;
+    write(&emulated, &found, &read).await?;
+    hear(&emulated, ["NEW>APRS::N0CALL-7 :newer"]).await?;
+    let messages = AprsMessages::read(&read_lists(&emulated).await?)?;
+    let newest = messages.get(0).map(AprsMessage::text);
+    assert_eq!(newest.as_deref(), Some("newer"), "it is not refused now");
     Ok(())
 }

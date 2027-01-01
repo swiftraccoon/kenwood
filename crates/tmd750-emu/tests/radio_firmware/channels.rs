@@ -3,8 +3,8 @@
 use kenwood_tmd750::types::Band;
 use tmd750_emu::radio::Port;
 
+use super::support::{Findings, TestResult, connect, new_radio, read_memory, run_on, switch_on};
 use crate::checks::records;
-use crate::support::{Findings, TestResult, connect, new_radio, read_memory, run_on, switch_on};
 
 run_on!(new_radio() => records::{
     a_record_is_exact_after_every_other_range,

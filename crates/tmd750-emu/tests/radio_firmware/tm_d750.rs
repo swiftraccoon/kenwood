@@ -10,21 +10,22 @@ use kenwood_tmd750::memory::{
     AccessPoint, AccessPointList, AccessPointSecurity, ChannelEdit, MemoryGroup, PairedDeviceList,
 };
 use kenwood_tmd750::settings::{Difference, Settings};
+use kenwood_tmd750::transport::Interface;
 use kenwood_tmd750::types::{
     Band, CatMemoryChannelRecord, ChannelTone, ChannelTransmit, DstarCallsignEntry,
     DstarCallsignText, DstarSlot, Frequency, MemoryChannelAddress, OffsetFrequency, PowerLevel,
-    ResetKind, ShiftDirection, SquelchLevel, StoredChannel, ToneCode, ToneMode, VolumeLevel,
+    ResetKind, SquelchLevel, StoredChannel, ToneCode, ToneMode, VolumeLevel,
 };
 use kenwood_tmd750::{
     Channels, Configuration, LiveStatus, MemoryPart, Profile, Setting, StartupPicture, StatusEvent,
 };
 use tmd750_emu::radio::{Connection, Port};
 
-use crate::checks::records::plain;
-use crate::support::{
+use super::support::{
     Failure, TestResult, connect, differences, find_radio, read_memory, switch_off_and_on,
     switch_on,
 };
+use crate::checks::records::plain;
 
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a TM-D750 deck image"]
@@ -127,16 +128,17 @@ async fn a_channel_and_a_setting_are_changed_in_one_call() -> TestResult {
     let address = MemoryChannelAddress::regular(CHANNEL)?;
     let mut record = CatMemoryChannelRecord::from_channel(plain(146_940_000)?, true);
     let tone = ToneCode::from_decihertz(885).ok_or("88.5 Hz")?;
+    let minus = ChannelTransmit::Minus(OffsetFrequency::new(600_000)?);
     let edit = ChannelEdit {
         source: Some(StoredChannel::from_cat_record(&record)?),
-        transmit: Some(ChannelTransmit::Minus(OffsetFrequency::new(600_000)?)),
+        transmit: Some(minus),
         tone: Some(ChannelTone::Ctcss(tone)),
         scan_lockout: Some(true),
         name: Some("Club".parse()?),
         group: Some(MemoryGroup::new(17)?),
         ..ChannelEdit::default()
     };
-    record.channel.shift = ShiftDirection::Minus;
+    record.channel.set_transmit(minus);
     record.channel.tone_mode = ToneMode::Ctcss;
     record.channel.ctcss_code = tone;
     let quiet = Setting::Beep.to("Off")?;
@@ -202,7 +204,12 @@ async fn a_backup_with_the_networks_reads_the_last_one_after_a_restart() -> Test
     let emulated = switch_off_and_on(emulated)?;
     let mut radio = connect(&emulated, Port::PanelUsb).await?;
     let report = radio
-        .backup_mcp_with_parts_until_exit(&networks, || false, |_| async {})
+        .backup_mcp_with_parts_until_exit(
+            Some(Interface::PanelUsb),
+            &networks,
+            || false,
+            |_| async {},
+        )
         .await;
     assert!(
         report.has_complete_configuration(),

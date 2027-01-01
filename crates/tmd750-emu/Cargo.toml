@@ -63,9 +63,14 @@ tmd750-fw = { path = "../tmd750-fw", features = ["testing"] }
 # A clock that tests move, so that a session takes only its computing time.
 tokio = { version = "1.54.1", features = ["macros", "net", "rt", "sync", "test-util"] }
 
-# The library against the radio's own firmware, which the emulated radio runs.
+# The library against each version of the radio's own firmware, which the
+# emulated radio runs.
 [[test]]
-name = "radio_firmware"
+name = "radio_firmware_v102"
+required-features = ["unicorn"]
+
+[[test]]
+name = "radio_firmware_v103"
 required-features = ["unicorn"]
 
 [lints]

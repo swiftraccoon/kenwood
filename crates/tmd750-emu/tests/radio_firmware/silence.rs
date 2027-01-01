@@ -5,18 +5,20 @@
 use std::time::Duration;
 
 use kenwood_tmd750::types::{
-    Band, Frequency, MemoryChannelAddress, SelectableTncMode, StepCount, StepDirection, TuningMode,
+    Band, BandControl, BandDisplay, Frequency, MemoryChannelAddress, SelectableTncMode, StepCount,
+    StepDirection, TuningMode,
 };
 use kenwood_tmd750::{Error, Radio, Setting};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::{Connection, EmulatedRadio, Key, Port};
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::checks::tuning::fm;
-use crate::engine::ON_BAND_A;
-use crate::support::{
+use super::engine::ON_BAND_A;
+use super::settings::prepared_radio;
+use super::support::{
     Failure, Findings, TestResult, change_settings, connect, received, switch_off_and_on, switch_on,
 };
+use crate::checks::tuning::fm;
 
 /// The answer to `ID`.
 const ALIVE: &[u8] = b"ID TM-D750\r";
@@ -33,7 +35,7 @@ async fn ask(connection: &mut Connection, line: &str) -> Result<Vec<u8>, Failure
 }
 
 /// Send a line, and return the one that the radio answers.
-async fn answer(connection: &mut Connection, line: &str) -> Result<String, Failure> {
+pub(crate) async fn answer(connection: &mut Connection, line: &str) -> Result<String, Failure> {
     connection.write(format!("{line}\r").as_bytes()).await?;
     let mut answer = Vec::new();
     let mut buffer = [0; 256];
@@ -46,7 +48,7 @@ async fn answer(connection: &mut Connection, line: &str) -> Result<String, Failu
 }
 
 /// Check that the radio takes each line.
-async fn expect_echoes(connection: &mut Connection, lines: &[&str]) -> TestResult {
+pub(crate) async fn expect_echoes(connection: &mut Connection, lines: &[&str]) -> TestResult {
     for line in lines {
         let answer = ask(connection, line).await?.escape_ascii().to_string();
         assert_eq!(answer, format!("{line}\\r"), "the radio takes the line");
@@ -75,6 +77,44 @@ async fn to_erase_the_channel_of_a_hidden_band_ends_all_answers() -> TestResult 
     let emulated = switch_off_and_on(emulated)?;
     let mut usb = emulated.connect(Port::PanelUsb).await?;
     assert_eq!(ask(&mut usb, "ID").await?, ALIVE);
+    Ok(())
+}
+
+/// The PTT band is hidden, and the radio names the other one, on which it has
+/// sent a beacon since.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn to_transmit_on_a_hidden_band_ends_all_answers() -> TestResult {
+    for (shown, hidden) in [(0, 1), (1, 0)] {
+        let emulated = switch_on()?;
+        let changes = [
+            Setting::AprsMyCallsign.to("N0CALL-7")?,
+            Setting::MyPosition.to("My Position 1")?,
+            Setting::AprsBeaconMethod.to("Manual")?,
+        ];
+        change_settings(&emulated, changes).await?;
+        let mut usb = emulated.connect(Port::PanelUsb).await?;
+        let mut bluetooth = emulated.connect(Port::Bluetooth).await?;
+        let roles = [
+            format!("BC {hidden},{hidden}"),
+            format!("BC {shown},{hidden}"),
+        ];
+        let tnc = format!("TN 1,{shown}");
+        expect_echoes(&mut usb, &[&roles[0], &roles[1], &tnc, "BE"]).await?;
+        sleep(Duration::from_secs(3)).await;
+        expect_echoes(&mut usb, &["DL 1"]).await?;
+        let named = format!("BC {shown},{shown}\r");
+        assert_eq!(ask(&mut usb, "BC").await?, named.as_bytes(), "it is wrong");
+
+        assert_eq!(ask(&mut usb, "TX").await?, b"");
+        assert_eq!(ask(&mut usb, "ID").await?, b"");
+        assert_eq!(ask(&mut bluetooth, "ID").await?, b"");
+        drop((usb, bluetooth));
+
+        let emulated = switch_off_and_on(emulated)?;
+        let mut usb = emulated.connect(Port::PanelUsb).await?;
+        assert_eq!(ask(&mut usb, "ID").await?, ALIVE);
+    }
     Ok(())
 }
 
@@ -189,6 +229,41 @@ async fn a_click_of_the_dial_before_a_command_ends_all_answers() -> TestResult {
     Ok(())
 }
 
+/// In Direct Mode a call on band A goes to the network, to which this radio has
+/// no connection.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_call_of_direct_mode_without_a_connection_ends_all_answers() -> TestResult {
+    let emulated = switch_on()?;
+    let changes = [
+        Setting::DvGatewayMyCallsign1.to("K1ZZ")?,
+        Setting::DvGatewayMode.to("Direct Mode")?,
+    ];
+    change_settings(&emulated, changes).await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    radio.set_band_control(ON_BAND_A).await?;
+    let refused = radio.transmit(Band::A).await;
+    assert!(
+        matches!(refused, Err(Error::DirectModeNeedsPtt)),
+        "{refused:?}"
+    );
+    let _identity = radio.identify().await?;
+    drop(radio);
+
+    let mut usb = emulated.connect(Port::PanelUsb).await?;
+    let mut bluetooth = emulated.connect(Port::Bluetooth).await?;
+    assert_eq!(ask(&mut bluetooth, "ID").await?, ALIVE);
+    assert_eq!(ask(&mut usb, "TX").await?, b"");
+    assert_eq!(ask(&mut usb, "ID").await?, b"");
+    assert_eq!(ask(&mut bluetooth, "ID").await?, b"");
+    drop((usb, bluetooth));
+
+    let emulated = switch_off_and_on(emulated)?;
+    let mut usb = emulated.connect(Port::PanelUsb).await?;
+    assert_eq!(ask(&mut usb, "ID").await?, ALIVE);
+    Ok(())
+}
+
 /// Send a line, and after each answer the one that undoes it, with a growing
 /// pause between them. Returns how many times the radio has answered when it
 /// stops, and `None` when it still does after `rounds`.
@@ -239,6 +314,52 @@ async fn a_command_during_a_watch_of_band_b_can_end_all_answers() -> TestResult 
     Ok(())
 }
 
+/// The library makes band A the control band while the radio transmits. So it
+/// goes on answering with WX Alert or Priority Scan on.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn no_transmission_ends_the_answers_during_a_watch() -> TestResult {
+    let mut findings = Findings::default();
+    for setting in [Setting::WxAlert, Setting::PriorityScan] {
+        for display in [BandDisplay::Dual, BandDisplay::Single] {
+            let (emulated, _settings) = prepared_radio().await?;
+            change_settings(&emulated, [setting.to("On")?]).await?;
+            let mut radio = connect(&emulated, Port::PanelUsb).await?;
+            for (band, hz) in [(Band::A, 144_390_000), (Band::B, 440_500_000)] {
+                radio.set_frequency(band, Frequency::new(hz)?).await?;
+            }
+            let roles = BandControl {
+                control: Band::B,
+                ptt: Band::B,
+            };
+            radio.set_band_control(roles).await?;
+            radio.set_band_display(display).await?;
+            for round in 0..60 {
+                let is_dual = display == BandDisplay::Dual;
+                let band = if is_dual && round % 2 == 1 {
+                    Band::A
+                } else {
+                    Band::B
+                };
+                let what = format!("{setting}, {display}, round {round}, band {band}");
+                sleep(Duration::from_millis(round * 37 % 211)).await;
+                let time = Duration::from_millis(100);
+                let sent = radio.transmit_for(band, time).await;
+                if findings.value(&what, sent).is_none() {
+                    break;
+                }
+                let bands = emulated.take_transmissions()?;
+                let bands: Vec<_> = bands.iter().map(|sent| sent.band).collect();
+                findings.holds(bands == [band], format!("{what}: {bands:?}"));
+                let control = radio.get_band_control().await.map(|roles| roles.control);
+                findings.equal(&what, control, &Band::B);
+            }
+            findings.equal(setting, radio.get_band_display().await, &display);
+        }
+    }
+    findings.conclude()
+}
+
 /// A click up to 16 ms after a command does it as well, when it meets the radio
 /// at the wrong moment.
 #[tokio::test(start_paused = true)]
@@ -271,15 +392,16 @@ async fn a_click_of_the_dial_after_a_command_can_end_all_answers() -> TestResult
 /// What a program does while someone tunes the radio.
 #[derive(Debug, Clone, Copy)]
 enum Act {
-    Transmit,
+    Transmit(Band),
     StartAprs,
     Attenuate,
     EraseChannel,
 }
 
 impl Act {
-    const ALL: [Self; 4] = [
-        Self::Transmit,
+    const ALL: [Self; 5] = [
+        Self::Transmit(Band::A),
+        Self::Transmit(Band::B),
         Self::StartAprs,
         Self::Attenuate,
         Self::EraseChannel,
@@ -287,9 +409,9 @@ impl Act {
 
     async fn run(self, radio: &mut Radio<Connection>) -> TestResult {
         match self {
-            Self::Transmit => {
+            Self::Transmit(band) => {
                 let time = Duration::from_millis(100);
-                radio.transmit_for(Band::A, time).await?;
+                radio.transmit_for(band, time).await?;
             }
             Self::StartAprs => {
                 let mode = SelectableTncMode::Aprs;

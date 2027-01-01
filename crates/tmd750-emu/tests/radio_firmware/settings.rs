@@ -8,12 +8,12 @@ use kenwood_tmd750::types::{Market, MemoryChannelAddress};
 use kenwood_tmd750::{Channels, Profile, Setting};
 use tmd750_emu::radio::{EmulatedRadio, Port};
 
+use super::support::{
+    Failure, Findings, TestResult, connect, read_memory, switch_on, write_memory,
+};
 use crate::checks::records::plain;
 use crate::checks::rounds::{self, PROFILES_FOR_A_VALUE};
 use crate::checks::values::values;
-use crate::support::{
-    Failure, Findings, TestResult, connect, read_memory, switch_on, write_memory,
-};
 
 /// The tests share the rounds out, and run at the same time.
 const SHARES: usize = 8;

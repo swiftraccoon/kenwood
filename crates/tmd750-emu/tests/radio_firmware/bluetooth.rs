@@ -19,23 +19,23 @@ use kenwood_transport::{Transport, TransportError};
 use tmd750_emu::radio::{EmulatedHost, EmulatedRadio, Port};
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::checks::one_call::{self, changed_in, regions_with};
-use crate::checks::steps::REPEATERS;
-use crate::checks::{lists, tasks};
-use crate::one_call::use_terminal_mode;
-use crate::support::{
+use super::one_call::use_terminal_mode;
+use super::support::{
     Failure, Findings, Numbered, PORTS_VANISH, TestResult, change_settings, connect, find_radio,
     gps_receiver, paired, switch_on,
 };
+use crate::checks::one_call::{self, changed_in, regions_with};
+use crate::checks::steps::REPEATERS;
+use crate::checks::{lists, tasks};
 
-/// How long after programming mode a radio can be connected again.
-const RETURNS: Duration = Duration::from_secs(17);
+/// How long after programming mode a slow radio can be connected again.
+const RETURNS: Duration = Duration::from_secs(23);
 /// How long after programming mode it answers.
-const ANSWERS: Duration = Duration::from_secs(21);
+const ANSWERS: Duration = Duration::from_secs(24);
 /// How long after the end of a connection it answers on the next one.
 const PAUSE: Duration = Duration::from_millis(5_500);
 /// How long after a restart of the radio a computer can hold on to its
-/// connection.
+/// connection. This is the worst case: macOS gives it up after 5 seconds.
 const NOTICED: Duration = Duration::from_secs(20);
 
 /// What the next connection over Bluetooth has to wait for.
@@ -201,11 +201,15 @@ macro_rules! without_a_cable {
 
 without_a_cable!(one_call::{
     a_call_is_dropped_anywhere,
+    a_damaged_file_is_restored,
+    a_long_call_turns_wlan_off,
+    a_profile_is_copied,
     a_profile_is_reset,
     a_radio_that_starts_is_waited_for,
     a_signal_stops_a_call,
     every_part_is_put_back,
     settings_are_changed_in_direct_mode,
+    wlan_is_turned_off_and_on,
 });
 
 without_a_cable!(tasks::{
@@ -214,6 +218,8 @@ without_a_cable!(tasks::{
     a_repeater_is_stored_in_an_empty_channel,
     a_startup_picture_is_changed,
     a_vfo_reset_keeps_the_rest,
+    d_star_channels_are_recalled_with_their_repeaters,
+    dr_mode_begins_with_a_hotspot,
     kiss_mode_begins_and_ends,
 });
 

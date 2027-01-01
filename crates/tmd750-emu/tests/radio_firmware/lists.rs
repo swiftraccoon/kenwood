@@ -18,20 +18,20 @@ use kenwood_tmd750::memory::voice_message::{
 };
 use kenwood_tmd750::memory::{CallChannel, MemoryGroup};
 use kenwood_tmd750::types::{
-    Band, CatMemoryChannelRecord, ClockComponents, DstarCallsign, Frequency, MemoryChannelAddress,
-    OperatingMode, Place, Profile, RealTimeClock, Region, SelectableMode, ShiftDirection,
-    TransmitSetting, TuningMode,
+    Band, CatMemoryChannelRecord, ChannelTransmit, ClockComponents, DstarCallsign, Frequency,
+    MemoryChannelAddress, OperatingMode, Place, Profile, RealTimeClock, Region, SelectableMode,
+    ShiftDirection, TuningMode,
 };
 use kenwood_tmd750::{Channels, Configuration, Error, Setting};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::{EmulatedRadio, Port};
 
-use crate::checks::lists::{put, repeater, text};
-use crate::checks::records::plain;
-use crate::support::{
+use super::support::{
     Failure, Findings, TestResult, connect, differences, read_memory, received, switch_on,
     write_memory,
 };
+use crate::checks::lists::{put, repeater, text};
+use crate::checks::records::plain;
 
 /// Change the memory, and check that the radio stores it like this.
 pub(crate) async fn write<E: Into<Failure>>(
@@ -287,7 +287,7 @@ async fn callsigns_and_codes_are_stored_as_written() -> TestResult {
 /// store.
 fn set_channels(channels: &mut Channels) -> TestResult {
     let mut split = plain(440_000_000)?;
-    split.transmit = TransmitSetting::Split(Frequency::new(145_000_000)?);
+    split.set_transmit(ChannelTransmit::Split(Frequency::new(145_000_000)?));
     for (address, record, lockout) in [
         (
             MemoryChannelAddress::regular(1)?,
@@ -452,7 +452,7 @@ async fn stored_repeaters_are_used_in_dr_mode() -> TestResult {
             Frequency::new(145_250_000)?,
             "the first one"
         );
-        assert_eq!(record.shift, ShiftDirection::Minus, "its input is below");
+        assert_eq!(record.shift(), ShiftDirection::Minus, "its input is below");
         assert_eq!(record.mode, OperatingMode::Dr, "the mode");
         radio.set_tuning_mode(band, TuningMode::Vfo).await?;
         radio.set_operating_mode(band, SelectableMode::Dv).await?;

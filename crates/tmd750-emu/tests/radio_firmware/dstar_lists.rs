@@ -1,10 +1,11 @@
-//! The lists of D-STAR, the histories, and the file that the radio imports.
+//! The lists of D-STAR and the histories.
 
 use std::time::Duration;
 
-use kenwood_tmd750::file::{D750File, D750Layout, UnreadFill};
+use kenwood_tmd750::Configuration;
 use kenwood_tmd750::memory::StoredText;
 use kenwood_tmd750::memory::callsign_list::{CallsignEntry, CallsignList, CallsignListError};
+use kenwood_tmd750::memory::dr::{DrRoute, DrSelection, DrSquelch};
 use kenwood_tmd750::memory::repeater_list::{
     RepeaterFrequency, RepeaterList, RepeaterListError, RepeaterListKind, RepeaterMode,
     RepeaterOffset, RepeaterRecord, RepeaterShift, RepeaterSlot,
@@ -13,19 +14,17 @@ use kenwood_tmd750::memory::rx_history::{ReceivedCall, RxHistory};
 use kenwood_tmd750::memory::tx_history::{LinkHistory, TxHistory};
 use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::types::{
-    Band, DstarCallsign, Frequency, Region, ResetKind, ShiftDirection, StoredCallsign, TuningMode,
+    Band, CatChannelRecord, DigitalCode, DigitalSquelch, DstarCallsign, DstarCallsignEntry,
+    DstarCallsignText, Frequency, Profile, RealTimeClock, Region, ResetKind, ShiftDirection,
+    StoredCallsign, TuningMode,
 };
-use kenwood_tmd750::{Configuration, Profile, Setting};
 use kenwood_transport::Transport;
 use tmd750_emu::radio::{Connection, EmulatedRadio, Port};
 
-use crate::checks::lists::{position_of_a_call, put, received_call, repeater, sent_call};
-use crate::support::{
-    Failure, TestResult, change_settings, connect, switch_off_and_on, switch_on, write_memory,
+use super::support::{
+    Failure, PORTS_VANISH, TestResult, connect, switch_off_and_on, switch_on, write_memory,
 };
-
-/// From the end of a programming session until the ports have vanished.
-const PORTS_VANISH: Duration = Duration::from_secs(1);
+use crate::checks::lists::{position_of_a_call, put, received_call, repeater, sent_call};
 
 /// Read these parts of the memory in a programming session of its own.
 async fn read(emulated: &EmulatedRadio, regions: &[Region]) -> Result<Configuration, Failure> {
@@ -155,64 +154,6 @@ async fn exchange(port: &mut Connection, bytes: &[u8], last: u8) -> Result<Vec<u
     Ok(answer)
 }
 
-/// Put what the radio takes from a file into its memory, and let it start
-/// again, as an import does. The emulated radio has no memory card, so
-/// programming mode does it.
-async fn import(emulated: &EmulatedRadio, file: &D750File) -> TestResult {
-    let mut port = emulated.connect(Port::PanelUsb).await?;
-    let _entered = exchange(&mut port, b"0M PROGRAM\r", b'\r').await?;
-    for region in regions::card_import() {
-        let mut start = region.start();
-        while start < region.end() {
-            let end = region.end().min((start / 256 + 1) * 256);
-            let bytes = file.image_bytes().get(start as usize..end as usize);
-            let [_, high, middle, low] = start.to_be_bytes();
-            let [.., length] = (end - start).to_be_bytes();
-            let mut frame = vec![b'W', high, middle, low, length];
-            frame.extend(bytes.ok_or("the file ends before the page")?);
-            let answer = exchange(&mut port, &frame, 6).await?;
-            assert_eq!(answer, [6], "the page at {start:#x}");
-            start = end;
-        }
-    }
-    let _left = exchange(&mut port, b"E", 6).await?;
-    drop(port);
-    tokio::time::sleep(PORTS_VANISH).await;
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "requires a TM-D750 deck image"]
-async fn an_imported_file_resets_no_profile_and_a_whole_one_changes_nothing() -> TestResult {
-    let menus = regions::menu_regions();
-    let everything = [regions::menu_regions(), regions::card_import()].concat();
-    let changes = [
-        Setting::PowerOnMessage.to("PM OFF")?,
-        Setting::PowerOnMessage.to("ONE")?.in_profile(Profile::Pm1),
-        Setting::PowerOnMessage.to("FIVE")?.in_profile(Profile::Pm5),
-    ];
-    for fill in [UnreadFill::Erased, UnreadFill::Zero] {
-        let emulated = switch_on()?;
-        change_settings(&emulated, changes.clone()).await?;
-        let backup = read(&emulated, &menus).await?;
-        assert_ne!(backup.missing_for_import(), [], "a standard backup");
-        let file = D750File::from_configuration(&backup, D750Layout::Radio, fill)?;
-        import(&emulated, &file).await?;
-        let after = read(&emulated, &menus).await?;
-        let others = other_pages(&backup, &after);
-        assert_eq!(others, Vec::<String>::new(), "{fill:?}: the settings stay");
-
-        let whole = read(&emulated, &everything).await?;
-        assert_eq!(whole.missing_for_import(), [], "all that an import takes");
-        let file = D750File::from_configuration(&whole, D750Layout::Radio, fill)?;
-        import(&emulated, &file).await?;
-        let after = read(&emulated, &everything).await?;
-        let others = other_pages(&whole, &after);
-        assert_eq!(others, Vec::<String>::new(), "{fill:?}: nothing changes");
-    }
-    Ok(())
-}
-
 /// Where the radio stores the slot of the repeater that band A uses in DR mode.
 const REPEATER_IN_USE: u32 = 0x5_01B6;
 /// The same for the hotspot.
@@ -241,15 +182,15 @@ async fn change(
     write(emulated, &before, &memory).await
 }
 
-/// What band A is tuned to in DR mode. It is in VFO mode before and after this.
-async fn in_dr_mode(emulated: &EmulatedRadio) -> Result<(u32, ShiftDirection), Failure> {
+/// What band A has in DR mode. It is in VFO mode before and after this.
+async fn in_dr_mode(emulated: &EmulatedRadio) -> Result<CatChannelRecord, Failure> {
     let mut radio = connect(emulated, Port::PanelUsb).await?;
     radio
         .set_tuning_mode(Band::A, TuningMode::DStarRepeater)
         .await?;
     let record = radio.get_channel_record(Band::A).await?;
     radio.set_tuning_mode(Band::A, TuningMode::Vfo).await?;
-    Ok((record.receive_frequency.as_hz(), record.shift))
+    Ok(record)
 }
 
 /// What band A receives on in DR mode, at first and after each of three steps
@@ -302,12 +243,13 @@ async fn entries_from_the_constructors_are_kept_and_used_in_dr_mode() -> TestRes
     }
     // DR mode passes over the repeater that is not for D-STAR, but not over one
     // that is locked out.
-    let tuned = in_dr_mode(&emulated).await?;
-    assert_eq!(tuned, (145_670_000, ShiftDirection::Simplex));
+    let tuned = |record: CatChannelRecord| (record.receive_frequency.as_hz(), record.shift());
+    let found = tuned(in_dr_mode(&emulated).await?);
+    assert_eq!(found, (145_670_000, ShiftDirection::Simplex));
 
     let (emulated, _stored) = change(emulated, |memory| select(memory, second)).await?;
-    let tuned = in_dr_mode(&emulated).await?;
-    assert_eq!(tuned, (434_000_000, ShiftDirection::Simplex), "a hotspot");
+    let found = tuned(in_dr_mode(&emulated).await?);
+    assert_eq!(found, (434_000_000, ShiftDirection::Simplex), "a hotspot");
     Ok(())
 }
 
@@ -336,6 +278,200 @@ async fn dr_mode_keeps_its_repeater_when_others_come_go_and_move() -> TestResult
     let stepped = stepped_in_dr_mode(&emulated).await?;
     let expected = [444_150_000, 145_390_000, 146_970_000, 444_150_000];
     assert_eq!(stepped, expected, "from the same one in the new order");
+    Ok(())
+}
+
+/// Let band A call with this selection, at this minute of an hour. Gives RPT1,
+/// RPT2 and the destination of the call.
+async fn call(
+    emulated: EmulatedRadio,
+    selection: DrSelection,
+    minute: u8,
+) -> Result<(EmulatedRadio, [String; 3]), Failure> {
+    let (emulated, _stored) = change(emulated, |memory| {
+        Ok(selection.activate(memory, Profile::PmOff, Band::A)?)
+    })
+    .await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let time = RealTimeClock::from_wire_str(&format!("26122514{minute:02}00"))?;
+    radio.set_real_time_clock(time).await?;
+    let moment = Duration::from_millis(500);
+    radio.transmit_for(Band::A, moment).await?;
+    let calls = emulated.take_sent_calls()?;
+    let [call] = &calls[..] else {
+        return Err(format!("not one call: {calls:?}").into());
+    };
+    let header = &call.header;
+    let callsigns = [header.rpt1, header.rpt2, header.ur_call];
+    let callsigns = callsigns.map(|callsign| callsign.to_string().trim_end().to_owned());
+    Ok((emulated, callsigns))
+}
+
+/// A band in DR mode calls as `DrSelection` says. The TX history of the radio
+/// gives each call back, and so it can be made again.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_selection_decides_whom_dr_mode_calls() -> TestResult {
+    let mut repeaters = RepeaterList::new(RepeaterListKind::Repeater);
+    let first = repeaters.push(repeater("One", "W1AW   B", 145_250_000)?)?;
+    let second = repeaters.push(repeater("Two", "W1AW   C", 145_390_000)?)?;
+    let store = |memory: &mut Configuration| Ok(repeaters.store(memory)?);
+    let (mut emulated, _stored) = change(switch_on()?, store).await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let own = DstarCallsignText {
+        callsign: "N0CALL".into(),
+        memo: "D750".into(),
+    };
+    let own = DstarCallsignEntry::new(radio.get_dstar_slot().await?, own)?;
+    radio.set_dstar_callsign(&own).await?;
+    drop(radio);
+
+    let (one, two) = (DrSelection::new(first), DrSelection::new(second));
+    let link = two.through_gateway(StoredCallsign::new("REF030CL")?);
+    let other = StoredCallsign::new("W1AW   C")?;
+    let within_the_zone = DrSelection {
+        route: DrRoute::IntraZone(other),
+        ..one
+    };
+    let area = DstarCallsign::with_module("K1ZZ", 'A')?;
+    let elsewhere = one.through_gateway(StoredCallsign::gateway_cq(area)?);
+    for (selection, minute, expected) in [
+        (one, 0, ["W1AW   B", "W1AW   B", "CQCQCQ"]),
+        (link, 1, ["W1AW   C", "W1AW   G", "REF030CL"]),
+        (within_the_zone, 2, ["W1AW   B", "W1AW   C", "CQCQCQ"]),
+        (elsewhere, 3, ["W1AW   B", "W1AW   G", "/K1ZZ  A"]),
+    ] {
+        let called;
+        (emulated, called) = call(emulated, selection, minute).await?;
+        assert_eq!(called, expected, "{selection:?}");
+    }
+
+    let regions = [
+        regions::menu_regions(),
+        TxHistory::regions(),
+        RxHistory::regions(),
+    ];
+    let mut memory = read(&emulated, &regions.concat()).await?;
+    let history = TxHistory::read(&memory)?;
+    let sent = history
+        .iter()
+        .map(|call| DrSelection::from_sent_call(&memory, call))
+        .collect::<Result<Vec<_>, _>>()?;
+    // The history has RPT2, but not that it is a repeater of the same zone.
+    let direct = DrSelection {
+        route: DrRoute::DirectInput(other),
+        ..one
+    };
+    assert_eq!(sent, [elsewhere, direct, link, one], "the newest first");
+
+    put(&mut memory, 0x2_0000, &received_call(*b"K1ZZ    ", 1))?;
+    let history = RxHistory::read(&memory)?;
+    let reply = one.reply_to(history.get(0).ok_or("the received call")?);
+    for (selection, minute, expected) in [
+        (link, 4, ["W1AW   C", "W1AW   G", "REF030CL"]),
+        (direct, 5, ["W1AW   B", "W1AW   C", "CQCQCQ"]),
+        (reply, 6, ["W1AW   B", "W1AW   G", "K1ZZ"]),
+    ] {
+        let called;
+        (emulated, called) = call(emulated, selection, minute).await?;
+        assert_eq!(called, expected, "{selection:?}");
+    }
+    Ok(())
+}
+
+/// Two hotspots can have the same callsign, `DIRECT` for one. The TX history
+/// also has the frequency, which tells them apart.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn a_call_through_one_of_two_alike_hotspots_can_be_made_again() -> TestResult {
+    let mut hotspots = RepeaterList::new(RepeaterListKind::Hotspot);
+    let direct = |hz| -> Result<RepeaterRecord, Failure> {
+        let frequency = RepeaterFrequency::new(hz)?;
+        let mut record = RepeaterRecord::hotspot(DstarCallsign::DIRECT, frequency);
+        record.set_gateway(Some(DstarCallsign::DIRECT));
+        Ok(record)
+    };
+    let first = hotspots.push(direct(433_500_000)?)?;
+    let second = hotspots.push(direct(434_000_000)?)?;
+    let store = |memory: &mut Configuration| Ok(hotspots.store(memory)?);
+    let (mut emulated, _stored) = change(switch_on()?, store).await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let own = DstarCallsignText {
+        callsign: "N0CALL".into(),
+        memo: "D750".into(),
+    };
+    let own = DstarCallsignEntry::new(radio.get_dstar_slot().await?, own)?;
+    radio.set_dstar_callsign(&own).await?;
+    drop(radio);
+
+    for (minute, entry) in (0..).zip([second, first]) {
+        let link = DrSelection::new(entry).through_gateway(StoredCallsign::new("REF030CL")?);
+        let called;
+        (emulated, called) = call(emulated, link, minute).await?;
+        assert_eq!(called, ["DIRECT", "DIRECT", "REF030CL"], "{link:?}");
+        let regions = [regions::menu_regions(), TxHistory::regions()];
+        let memory = read(&emulated, &regions.concat()).await?;
+        let history = TxHistory::read(&memory)?;
+        let sent = history.newest().ok_or("the call")?;
+        assert_eq!(DrSelection::from_sent_call(&memory, sent)?, link);
+    }
+    Ok(())
+}
+
+/// The digital squelch of DR mode is another one than that of the VFO, and is
+/// changed alone, while the band is in DR mode as well.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires a TM-D750 deck image"]
+async fn the_digital_squelch_of_dr_mode_changes_nothing_else() -> TestResult {
+    let mut repeaters = RepeaterList::new(RepeaterListKind::Repeater);
+    let entry = repeaters.push(repeater("One", "W1AW   B", 145_250_000)?)?;
+    let link = DrSelection::new(entry).through_gateway(StoredCallsign::new("REF030CL")?);
+    let (profile, band) = (Profile::PmOff, Band::A);
+    let (emulated, _stored) = change(switch_on()?, |memory| {
+        repeaters.store(memory)?;
+        Ok(link.store(memory, profile, band)?)
+    })
+    .await?;
+    let before = in_dr_mode(&emulated).await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let vfo = radio.get_channel_record(band).await?;
+    drop(radio);
+
+    let code = DrSquelch {
+        kind: DigitalSquelch::Code,
+        code: DigitalCode::new(42)?,
+    };
+    let callsign = DrSquelch {
+        kind: DigitalSquelch::Callsign,
+        code: DigitalCode::new(7)?,
+    };
+    let (emulated, stored) =
+        change(emulated, |memory| Ok(code.store(memory, profile, band)?)).await?;
+    assert_eq!(DrSquelch::read(&stored, profile, band)?, code);
+    let mut expected = before;
+    (expected.digital_squelch, expected.digital_code) = (code.kind, code.code);
+    assert_eq!(in_dr_mode(&emulated).await?, expected);
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    assert_eq!(radio.get_channel_record(band).await?, vfo, "the VFO");
+    radio
+        .set_tuning_mode(band, TuningMode::DStarRepeater)
+        .await?;
+    drop(radio);
+
+    let (emulated, stored) = change(
+        emulated,
+        |memory| Ok(callsign.store(memory, profile, band)?),
+    )
+    .await?;
+    assert_eq!(DrSquelch::read(&stored, profile, band)?, callsign);
+    assert_eq!(DrSelection::read(&stored, profile, band)?, Some(link));
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let in_use = radio.get_channel_record(band).await?;
+    radio.set_tuning_mode(band, TuningMode::Vfo).await?;
+    drop(radio);
+    (expected.digital_squelch, expected.digital_code) = (callsign.kind, callsign.code);
+    assert_eq!(in_use, expected, "in DR mode at the change");
+    assert_eq!(in_dr_mode(&emulated).await?, expected, "and later");
     Ok(())
 }
 

@@ -1,5 +1,5 @@
-//! The way of the messages between a computer and the main unit, and what goes
-//! wrong with them.
+//! The way of the messages between a computer and the main unit, how long they
+//! take on the serial line inside the radio, and what goes wrong with them.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -164,9 +164,11 @@ impl Lane {
         self.faults.pop_front().map(|fault| fault.damage)
     }
 
-    /// Send a message at the time `now`.
-    fn send(&mut self, mut message: Message, now: u64) {
-        let mut due = now;
+    /// Send a message at the time `now`, on a line where a byte takes
+    /// `byte_counts`. It arrives with its last byte. The line takes one message
+    /// after the other.
+    fn send(&mut self, mut message: Message, now: u64, byte_counts: u64) {
+        let mut start = now;
         let mut lost_byte = None;
         let mut bytes = port_bytes(&message.data).to_vec();
         match self.strike(&bytes) {
@@ -187,11 +189,15 @@ impl Lane {
                 message.data = port_data(&bytes);
             }
             Some(Damage::LineByteLost(at)) => lost_byte = Some(at),
-            Some(Damage::Late(delay)) => due = now.saturating_add(counts(delay)),
+            Some(Damage::Late(delay)) => start = now.saturating_add(counts(delay)),
         }
         let before = self.messages.back().map_or(0, |(due, _arrival)| *due);
-        let arrival = Arrival { message, lost_byte };
-        self.messages.push_back((due.max(before), arrival));
+        let length = u64::try_from(bytes.len() + LINE_BYTES).unwrap_or(u64::MAX);
+        let due = start
+            .max(before)
+            .saturating_add(length.saturating_mul(byte_counts));
+        self.messages
+            .push_back((due, Arrival { message, lost_byte }));
     }
 }
 
@@ -220,10 +226,16 @@ impl Passage {
         self.to_radio.faults.len() + self.to_computer.faults.len()
     }
 
-    /// Send a message of a port at the time `now`. [`Self::arrival`] gives what
-    /// arrives of it.
-    pub(super) fn send(&mut self, direction: Direction, message: Message, now: u64) {
-        self.lane(direction).send(message, now);
+    /// Send a message of a port at the time `now`, on a line where a byte takes
+    /// `byte_counts`. [`Self::arrival`] gives what arrives of it.
+    pub(super) fn send(
+        &mut self,
+        direction: Direction,
+        message: Message,
+        now: u64,
+        byte_counts: u64,
+    ) {
+        self.lane(direction).send(message, now, byte_counts);
     }
 
     /// When the next message arrives, if one is on its way.
@@ -270,7 +282,7 @@ mod tests {
         messages: &[&[u8]],
     ) -> Vec<(Vec<u8>, Option<usize>)> {
         for bytes in messages {
-            passage.send(direction, message(bytes), 0);
+            passage.send(direction, message(bytes), 0, 0);
         }
         std::iter::from_fn(|| passage.arrival(direction, u64::MAX))
             .map(|arrival| {
@@ -330,8 +342,8 @@ mod tests {
         let mut passage = Passage::default();
         assert_eq!(passage.next_arrival(), None, "nothing on its way");
         passage.add_fault(Fault::late(ToComputer, DELAY));
-        passage.send(ToComputer, message(b"1"), 100);
-        passage.send(ToComputer, message(b"2"), 200);
+        passage.send(ToComputer, message(b"1"), 100, 0);
+        passage.send(ToComputer, message(b"2"), 200, 0);
         assert_eq!(passage.next_arrival(), Some(DUE), "the late one");
         assert_eq!(passage.arrival(ToComputer, DUE - 1), None, "not yet");
         let arrivals = [(); 3].map(|()| passage.arrival(ToComputer, DUE));
@@ -340,11 +352,38 @@ mod tests {
             [Some(message(b"1")), Some(message(b"2")), None],
             "in turn"
         );
-        passage.send(ToRadio, message(b"3"), 300);
+        passage.send(ToRadio, message(b"3"), 300, 0);
         assert_eq!(passage.next_arrival(), Some(300), "at once");
         passage.add_fault(Fault::lost(ToRadio));
         passage.lose_messages();
         assert_eq!(passage.next_arrival(), None, "lost at a new start");
         assert_eq!(passage.waiting_faults(), 1, "the fault stays");
+    }
+
+    #[test]
+    fn a_message_takes_its_time_on_the_line() {
+        const BYTE_COUNTS: u64 = 10;
+        // Three bytes, with the 24 around them.
+        const MESSAGE_COUNTS: u64 = 270;
+        const DELAY: Duration = Duration::from_millis(5);
+        const LATE: u64 = 1_000 + 5 * COUNTS_PER_MILLISECOND + MESSAGE_COUNTS;
+        let mut passage = Passage::default();
+        let mut dues = |direction, sent: &[u64]| {
+            for now in sent {
+                passage.send(direction, message(b"ID\r"), *now, BYTE_COUNTS);
+            }
+            let mut dues = Vec::new();
+            while let Some(due) = passage.next_arrival() {
+                assert_eq!(passage.arrival(direction, due - 1), None, "not yet");
+                assert!(passage.arrival(direction, due).is_some(), "now");
+                dues.push(due);
+            }
+            dues
+        };
+        assert_eq!(dues(ToRadio, &[100, 110, 700]), [370, 640, 970], "in turn");
+        assert_eq!(dues(ToComputer, &[300]), [570], "a line of its own");
+        passage.add_fault(Fault::late(ToRadio, DELAY));
+        passage.send(ToRadio, message(b"ID\r"), 1_000, BYTE_COUNTS);
+        assert_eq!(passage.next_arrival(), Some(LATE), "the delay comes before");
     }
 }
