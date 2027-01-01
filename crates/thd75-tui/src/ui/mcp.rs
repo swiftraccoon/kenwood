@@ -1,5 +1,7 @@
 //! The page that reads the memory and compares it with a backup.
 
+use std::time::{Duration, Instant};
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Style};
@@ -42,13 +44,20 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
             frame.render_widget(block, list_area);
 
             // `split` returns one area for each constraint.
-            if let [gauge_area, _] = *inner {
+            if let [gauge_area, text_area] = *inner {
                 let gauge = Gauge::default()
                     .block(Block::default().title(format!(" {label} ")))
                     .gauge_style(Style::default().fg(Color::Cyan))
                     .ratio(pct)
                     .label(format!("{}/{} ({:.0}%)", page, total, pct * 100.0));
                 frame.render_widget(gauge, gauge_area);
+                if matches!(app.mcp, McpState::Reading { .. }) {
+                    let text = format!(
+                        " {}\n The radio shows PROG MCP and takes no\n commands until then. [q] quits early.",
+                        time_left(app)
+                    );
+                    frame.render_widget(Paragraph::new(text), text_area);
+                }
             }
         }
         McpState::Loaded {
@@ -99,5 +108,24 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
     } else {
         let hint = " Start with --compare FILE to see how\n channels, groups and settings differ\n from a backup.";
         frame.render_widget(Paragraph::new(hint).block(detail_block), detail_area);
+    }
+}
+
+/// A sentence about the time that the reading of the memory still takes.
+fn time_left(app: &App) -> String {
+    app.mcp.time_left(Instant::now()).map_or_else(
+        || "By USB a minute, by Bluetooth nine.".to_owned(),
+        |time| format!("About {} more.", rounded(time)),
+    )
+}
+
+/// A time as somebody would say it: in steps of 5 seconds, and from two minutes
+/// on in minutes.
+fn rounded(time: Duration) -> String {
+    let seconds = time.as_secs();
+    if seconds < 120 {
+        format!("{} seconds", seconds.div_ceil(5).max(1) * 5)
+    } else {
+        format!("{} minutes", (seconds + 30) / 60)
     }
 }

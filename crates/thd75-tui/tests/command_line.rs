@@ -20,6 +20,8 @@ use kiss_link as _;
 use kiss_tnc as _;
 use nmea_codec as _;
 use ratatui as _;
+#[cfg(unix)]
+use rustix as _;
 use tokio as _;
 use tracing as _;
 

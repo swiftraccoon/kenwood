@@ -10,6 +10,10 @@
 //! - It sends only `ID` and `AE` until model, serial number and model code are
 //!   those of the lost radio. Then it turns auto-information on.
 //! - It never sends what ends a packet mode to a radio that it does not know.
+//! - It refuses commands meanwhile, so that none reaches the radio later.
+//!
+//! At every end it turns auto-information off, because the radio goes on with
+//! it after the connection is closed.
 
 use std::fmt;
 use std::future::Future;
@@ -20,6 +24,9 @@ use std::time::Duration;
 use ax25_codec::Ax25Address;
 use kenwood_thd75::protocol::Response;
 use kenwood_thd75::radio::LinkState;
+use kenwood_thd75::radio::programming::{
+    McpPageExchangeError, McpPageExchangeOperationError, McpStop,
+};
 use kenwood_thd75::transport::{
     EitherTransport, SerialEndpoint, SerialSelectionError, SerialTransport,
 };
@@ -28,8 +35,8 @@ use kenwood_thd75::types::{
     SerialInformation, TncDataBand,
 };
 use kenwood_thd75::{
-    CatMonitor, Error, FirmwareProfile, LinkDiagnosis, MonitorEvent, MonitorSubscription, Radio,
-    StateChange,
+    CatMonitor, Error, FirmwareProfile, LinkDiagnosis, MemoryImage, MonitorEvent,
+    MonitorSubscription, Radio, StateChange,
 };
 use kenwood_transport::{Transport, TransportError};
 use tokio::sync::{mpsc, watch};
@@ -37,8 +44,11 @@ use tokio::sync::{mpsc, watch};
 use crate::app::{BandState, Message, RadioState};
 use crate::editor::Action;
 use crate::event::{CommandRejection, RadioCommand};
+use crate::journal::ActionFailure;
+use ending::{ReportsOn, Stage, WorkerCompletion, leave};
 
 mod aprs_mode;
+pub(crate) mod ending;
 
 /// Time from one reading of all values to the next.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -53,8 +63,34 @@ pub(crate) enum McpFailure {
     /// The radio has another model or firmware. Nothing was written.
     Preflight(Arc<Error>),
     /// The page was not compared or not written.
-    Write(Arc<kenwood_thd75::radio::programming::McpPageExchangeError>),
+    Write(Arc<McpPageExchangeError>),
 }
+
+impl McpFailure {
+    /// Whether the memory of the radio may differ from the copy now.
+    pub(crate) fn outdates_copy(&self) -> bool {
+        match self {
+            Self::Read(_) | Self::Preflight(_) => false,
+            Self::Write(error) => outdates_copy(error),
+        }
+    }
+}
+
+/// Whether the memory of the radio may differ from the copy after this error: a
+/// page was perhaps written, or had other bytes than the copy.
+pub(crate) fn outdates_copy(error: &McpPageExchangeError) -> bool {
+    !error.possibly_written_pages().is_empty()
+        || matches!(
+            error,
+            McpPageExchangeError::Operation { operation, .. }
+                | McpPageExchangeError::OperationAndCleanup { operation, .. }
+                if matches!(
+                    **operation,
+                    McpPageExchangeOperationError::CompareMismatch { .. }
+                )
+        )
+}
+
 impl fmt::Display for McpFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -173,6 +209,8 @@ pub(crate) struct ConnectFailure {
     pub(crate) diagnosis: Option<LinkDiagnosis>,
     /// Why the connection could not be closed afterwards.
     pub(crate) release: Option<Error>,
+    /// Why the radio may still report changes.
+    reports: Option<ReportsOn>,
     retry: Option<Endpoint>,
 }
 impl ConnectFailure {
@@ -183,6 +221,7 @@ impl ConnectFailure {
             cause: ConnectionCause::Open(error),
             diagnosis: None,
             release: None,
+            reports: None,
             retry: None,
         }
     }
@@ -197,6 +236,9 @@ impl fmt::Display for ConnectFailure {
         if let Some(error) = &self.release {
             write!(formatter, "\nThe connection was not closed: {error}")?;
         }
+        if let Some(reports) = &self.reports {
+            write!(formatter, "\n{reports}")?;
+        }
         Ok(())
     }
 }
@@ -206,53 +248,30 @@ impl std::error::Error for ConnectFailure {
     }
 }
 
-/// How the task ended.
-#[derive(Debug, Default)]
-pub(crate) struct WorkerCompletion {
-    /// What failed at the end of APRS.
-    pub(crate) operations: Vec<Error>,
-    /// Why the connection could not be closed.
-    pub(crate) release: Option<Error>,
-    /// The task that opens a port panicked.
-    pub(crate) task: Option<tokio::task::JoinError>,
-    /// A port that failed to open and may still be in use.
-    pub(crate) open: Option<OpenFailure>,
-}
-impl WorkerCompletion {
-    /// Whether the radio takes commands again and the connection is closed.
-    pub(crate) const fn is_clean(&self) -> bool {
-        self.operations.is_empty()
-            && self.release.is_none()
-            && self.task.is_none()
-            && self.open.is_none()
-    }
-}
-/// One line for each failure, then one about the connection.
-impl fmt::Display for WorkerCompletion {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for error in &self.operations {
-            writeln!(formatter, "The last operation failed: {error}")?;
-        }
-        if let Some(error) = &self.task {
-            writeln!(formatter, "The search for the radio failed: {error}")?;
-        }
-        if let Some(error) = &self.open {
-            writeln!(formatter, "The port was not opened: {error}")?;
-        }
-        match &self.release {
-            Some(error) => write!(formatter, "The connection was not closed: {error}"),
-            None => formatter.write_str("The connection is closed."),
-        }
-    }
-}
-
 /// The running task.
 #[derive(Debug)]
 pub(crate) struct RadioWorker {
     stop: watch::Sender<bool>,
+    stage: watch::Receiver<Stage>,
     task: Option<tokio::task::JoinHandle<WorkerCompletion>>,
 }
 impl RadioWorker {
+    /// Start a task. It gets the wish to stop, and tells its stage.
+    pub(crate) fn spawn<Fut>(
+        task: impl FnOnce(watch::Receiver<bool>, watch::Sender<Stage>) -> Fut,
+    ) -> Self
+    where
+        Fut: Future<Output = WorkerCompletion> + Send + 'static,
+    {
+        let (stop, stopped) = watch::channel(false);
+        let (stage, current) = watch::channel(Stage::Commands);
+        Self {
+            stop,
+            stage: current,
+            task: Some(tokio::spawn(task(stopped, stage))),
+        }
+    }
+
     /// Whether the task has ended by itself.
     pub(crate) fn is_finished(&self) -> bool {
         self.task
@@ -265,7 +284,13 @@ impl RadioWorker {
         let _previous = self.stop.send_replace(true);
     }
 
-    /// Wait until the task has ended APRS and closed the connection.
+    /// What the radio may be doing.
+    pub(crate) fn stage(&self) -> Stage {
+        *self.stage.borrow()
+    }
+
+    /// Wait until the task has ended APRS, turned the reports off and closed the
+    /// connection.
     ///
     /// Drop this future and call again to go on waiting. A call after the end
     /// was reported returns an empty result.
@@ -277,6 +302,18 @@ impl RadioWorker {
         };
         self.task = None;
         result
+    }
+
+    /// Wait for the task no longer. The radio stays as it is.
+    pub(crate) fn give_up(&mut self) -> WorkerCompletion {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        WorkerCompletion {
+            stage: self.stage(),
+            reports: Some(ReportsOn::NotAsked),
+            ..WorkerCompletion::default()
+        }
     }
 }
 impl Drop for RadioWorker {
@@ -443,31 +480,37 @@ impl<T: Transport> ObservedRadio<T> {
     }
 }
 
-/// Check model and serial number, turn auto-information on and start the task.
-pub(crate) async fn spawn_with_transport(
-    path: String,
-    baud: NonZeroU32,
-    transport: EitherTransport,
-    tx: mpsc::UnboundedSender<Message>,
-    cmd_rx: mpsc::Receiver<RadioCommand>,
-) -> Result<(String, RadioWorker), Box<ConnectFailure>> {
-    let endpoint = Endpoint::from_transport(&path, baud, &transport);
+/// Check the model, read the serial number and turn auto-information on.
+/// Returns which radio it is.
+async fn connect<T: Transport>(
+    path: &str,
+    endpoint: &Endpoint,
+    transport: T,
+) -> Result<(SerialInformation, ObservedRadio<T>), Box<ConnectFailure>> {
     let ObservedRadio {
         mut radio,
         subscription,
     } = ObservedRadio::new(transport);
     if let Err(error) = radio.identify().await {
-        let diagnosis = radio.probe_silent_link().await;
-        let release = radio.disconnect().await.err();
-        return Err(Box::new(ConnectFailure {
-            message: format!(
+        let (message, diagnosis) = if matches!(error, Error::OtherModel { .. }) {
+            let message = format!("On {path} {error}. Choose another port with --port.");
+            (message, None)
+        } else {
+            let diagnosis = radio.probe_silent_link().await;
+            let message = format!(
                 "The radio does not answer as a TH-D75: {error}. {}",
                 diagnosis.guidance()
-            ),
+            );
+            (message, Some(diagnosis))
+        };
+        let release = radio.disconnect().await.err();
+        return Err(Box::new(ConnectFailure {
+            message,
             cause: ConnectionCause::Radio(error),
-            diagnosis: Some(diagnosis),
+            diagnosis,
             release,
-            retry: Some(endpoint),
+            reports: None,
+            retry: Some(endpoint.clone()),
         }));
     }
     let serial = match radio.get_serial_information().await {
@@ -478,44 +521,69 @@ pub(crate) async fn spawn_with_transport(
                 cause: ConnectionCause::Radio(error),
                 diagnosis: None,
                 release: radio.disconnect().await.err(),
-                retry: Some(endpoint),
+                reports: None,
+                retry: Some(endpoint.clone()),
             }));
         }
     };
     if let Err(error) = radio.set_auto_info(true).await {
+        // It can be on all the same.
+        let end = leave(radio, Stage::Commands, Vec::new()).await;
         return Err(Box::new(ConnectFailure {
             message: format!("The radio did not turn auto-information on: {error}"),
             cause: ConnectionCause::Radio(error),
             diagnosis: None,
-            release: radio.disconnect().await.err(),
-            retry: Some(endpoint),
+            release: end.release,
+            reports: end.reports,
+            retry: Some(endpoint.clone()),
         }));
     }
-    let (stop, stopped) = watch::channel(false);
-    let inputs = WorkerInputs {
-        endpoint,
+    Ok((
         serial,
-        tx,
-        commands: cmd_rx,
-        stop: stopped,
-    };
-    let task = tokio::spawn(run_radio(
         ObservedRadio {
             radio,
             subscription,
         },
-        inputs,
-        |endpoint, serial, tx, mut stop| async move {
-            reconnect(&endpoint, &serial, &tx, &mut stop).await
-        },
-    ));
-    Ok((
-        path,
-        RadioWorker {
-            stop,
-            task: Some(task),
-        },
     ))
+}
+
+/// Connect to the radio and start the task. Returns which radio it is.
+pub(crate) async fn spawn_with_transport(
+    path: &str,
+    baud: NonZeroU32,
+    transport: EitherTransport,
+    tx: mpsc::UnboundedSender<Message>,
+    cmd_rx: mpsc::Receiver<RadioCommand>,
+) -> Result<(SerialInformation, RadioWorker), Box<ConnectFailure>> {
+    let endpoint = Endpoint::from_transport(path, baud, &transport);
+    let (serial, observed) = connect(path, &endpoint, transport).await?;
+    let expected = serial.clone();
+    let worker = RadioWorker::spawn(|stop, stage| {
+        let inputs = WorkerInputs {
+            endpoint,
+            serial: expected,
+            tx,
+            commands: cmd_rx,
+            stop,
+            stage,
+        };
+        run_radio(
+            observed,
+            inputs,
+            |endpoint, serial, tx, mut stop| async move {
+                search(
+                    &endpoint,
+                    &serial,
+                    &tx,
+                    &mut stop,
+                    open_replacements,
+                    open_retry,
+                )
+                .await
+            },
+        )
+    });
+    Ok((serial, worker))
 }
 
 async fn stopped(stop: &mut watch::Receiver<bool>) {
@@ -531,7 +599,12 @@ struct WorkerInputs {
     tx: mpsc::UnboundedSender<Message>,
     commands: mpsc::Receiver<RadioCommand>,
     stop: watch::Receiver<bool>,
+    stage: watch::Sender<Stage>,
 }
+
+/// The radio that was lost, and its port. `None` if the program ends before it
+/// is found.
+type Found<T> = Result<Option<(String, ObservedRadio<T>)>, Box<WorkerCompletion>>;
 
 async fn run_radio<T, F, Fut>(
     observed: ObservedRadio<T>,
@@ -547,7 +620,7 @@ where
             watch::Receiver<bool>,
         ) -> Fut
         + Send,
-    Fut: Future<Output = Result<Option<ObservedRadio<T>>, Box<WorkerCompletion>>> + Send,
+    Fut: Future<Output = Found<T>> + Send,
 {
     let WorkerInputs {
         endpoint,
@@ -555,12 +628,13 @@ where
         tx,
         mut commands,
         mut stop,
+        stage,
     } = inputs;
     let ObservedRadio {
         mut radio,
         mut subscription,
     } = observed;
-    let mut completion = WorkerCompletion::default();
+    let mut operations = Vec::new();
     loop {
         let action = run_cat(
             subscription,
@@ -569,16 +643,21 @@ where
             &tx,
             &mut commands,
             &mut stop,
+            &stage,
         )
         .await;
         match action {
             CatExit::Stop => break,
             CatExit::Aprs { band, source } => {
+                let _previous = stage.send_replace(Stage::Kiss);
                 let (restored, errors) =
                     aprs_mode::run(radio, band, source, &tx, &mut commands, &mut stop).await;
                 radio = restored;
-                if *stop.borrow() || commands.is_closed() || tx.is_closed() {
-                    completion.operations = errors;
+                if !radio.cat_recovery_required() {
+                    let _previous = stage.send_replace(Stage::Commands);
+                }
+                if is_ended(&stop, &commands, &tx) {
+                    operations = errors;
                     break;
                 }
                 for error in errors {
@@ -591,24 +670,75 @@ where
             }
             CatExit::Reconnect(error) => {
                 let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error))));
+                if is_ended(&stop, &commands, &tx) {
+                    break;
+                }
             }
         }
         let _send = tx.send(Message::Disconnected);
+        let mut lost = WorkerCompletion {
+            stage: *stage.borrow(),
+            reports: Some(ReportsOn::RadioLost),
+            ..WorkerCompletion::default()
+        };
         if let Err(error) = radio.disconnect().await {
-            completion.release = Some(error);
-            return completion;
+            lost.release = Some(error);
+            return lost;
         }
-        match replace(endpoint.clone(), serial.clone(), tx.clone(), stop.clone()).await {
-            Ok(Some(replacement)) => {
-                radio = replacement.radio;
-                subscription = replacement.subscription;
+        let search = replace(endpoint.clone(), serial.clone(), tx.clone(), stop.clone());
+        match refuse_during(search, &mut commands, &tx).await {
+            Ok(Some((path, found))) => {
+                radio = found.radio;
+                subscription = found.subscription;
+                let _previous = stage.send_replace(Stage::Commands);
+                let _send = tx.send(Message::Reconnected(path));
             }
-            Ok(None) => return completion,
-            Err(failure) => return *failure,
+            Ok(None) => return lost,
+            Err(failure) => {
+                return WorkerCompletion {
+                    stage: lost.stage,
+                    reports: lost.reports,
+                    ..*failure
+                };
+            }
         }
     }
-    completion.release = radio.disconnect().await.err();
-    completion
+    let stage = *stage.borrow();
+    leave(radio, stage, operations).await
+}
+
+/// Whether the task has to end.
+fn is_ended(
+    stop: &watch::Receiver<bool>,
+    commands: &mpsc::Receiver<RadioCommand>,
+    tx: &mpsc::UnboundedSender<Message>,
+) -> bool {
+    *stop.borrow() || commands.is_closed() || tx.is_closed()
+}
+
+/// Wait for `search`, and refuse every command until then. It was meant for the
+/// radio as it was before.
+async fn refuse_during<R>(
+    search: impl Future<Output = R>,
+    commands: &mut mpsc::Receiver<RadioCommand>,
+    tx: &mpsc::UnboundedSender<Message>,
+) -> R {
+    let refuse = |command| {
+        let reason = CommandRejection::NoConnection;
+        let _send = tx.send(Message::CommandRejected { command, reason });
+    };
+    tokio::pin!(search);
+    let found = loop {
+        tokio::select! {
+            biased;
+            found = &mut search => break found,
+            Some(command) = commands.recv() => refuse(command),
+        }
+    };
+    while let Ok(command) = commands.try_recv() {
+        refuse(command);
+    }
+    found
 }
 
 enum CatExit {
@@ -627,8 +757,9 @@ async fn run_cat<T: Transport>(
     tx: &mpsc::UnboundedSender<Message>,
     commands: &mut mpsc::Receiver<RadioCommand>,
     stop: &mut watch::Receiver<bool>,
+    stage: &watch::Sender<Stage>,
 ) -> CatExit {
-    if *stop.borrow() || commands.is_closed() || tx.is_closed() {
+    if is_ended(stop, commands, tx) {
         return CatExit::Stop;
     }
     let (firmware_version, profile) = read_firmware_profile(radio).await;
@@ -659,7 +790,7 @@ async fn run_cat<T: Transport>(
             let _send = tx.send(Message::LinkHealth(current));
             health = Some(current);
         }
-        if *stop.borrow() || commands.is_closed() || tx.is_closed() {
+        if is_ended(stop, commands, tx) {
             return CatExit::Stop;
         }
         if reconnect_required_after_mcp(radio) {
@@ -695,16 +826,22 @@ async fn run_cat<T: Transport>(
         };
         subscription = monitor.pause();
         if let Some(command) = command {
-            if let Some(exit) =
-                dispatch_command(radio, &mut subscription, interface, tx, command).await
-            {
+            if command.uses_programming_mode() {
+                let _previous = stage.send_replace(Stage::Programming);
+            }
+            let exit =
+                dispatch_command(radio, &mut subscription, interface, tx, stop, command).await;
+            if !radio.cat_recovery_required() {
+                let _previous = stage.send_replace(Stage::Commands);
+            }
+            if let Some(exit) = exit {
                 return exit;
             }
         } else {
             match poll_once(radio, profile, subscription, tx).await {
-                Ok((state, paused)) => {
+                Ok((values, paused)) => {
                     subscription = paused;
-                    if tx.send(Message::RadioUpdate(state)).is_err() {
+                    if tx.send(Message::RadioUpdate(values)).is_err() {
                         return CatExit::Stop;
                     }
                 }
@@ -722,6 +859,7 @@ async fn dispatch_command<T: Transport>(
     subscription: &mut MonitorSubscription,
     interface: PcOutputInterface,
     tx: &mpsc::UnboundedSender<Message>,
+    stop: &mut watch::Receiver<bool>,
     command: RadioCommand,
 ) -> Option<CatExit> {
     if matches!(
@@ -739,9 +877,7 @@ async fn dispatch_command<T: Transport>(
         RadioCommand::EnterAprs { band, source } => return Some(CatExit::Aprs { band, source }),
         RadioCommand::Reviewed(action) => {
             if matches!(&*action, Action::Journal(review) if review.is_local()) {
-                let result = crate::journal::execute(radio, &action)
-                    .await
-                    .map_err(|error| error.to_string());
+                let result = crate::journal::execute(radio, &action).await;
                 let _send = tx.send(Message::Completed { action, result });
                 return None;
             }
@@ -754,15 +890,9 @@ async fn dispatch_command<T: Transport>(
             *subscription = radio.monitor().pause();
         }
         RadioCommand::ReadMemory => {
-            let progress = tx.clone();
-            match radio
-                .read_memory_image_with_progress(move |page, total| {
-                    let _send = progress.send(Message::McpProgress { page, total });
-                })
-                .await
-            {
-                Ok(bytes) => {
-                    let _send = tx.send(Message::McpReadComplete(bytes));
+            match read_memory(radio, tx, stop).await {
+                Ok(image) => {
+                    let _send = tx.send(Message::McpReadComplete(image));
                 }
                 Err(error) => {
                     let _send = tx.send(Message::McpError(McpFailure::Read(Arc::new(error))));
@@ -808,25 +938,48 @@ async fn dispatch_command<T: Transport>(
     None
 }
 
+/// Read the memory, and tell after each page how far it is.
+///
+/// When the program ends, this ends after the page, and the radio takes
+/// commands again.
+async fn read_memory<T: Transport>(
+    radio: &mut Radio<T>,
+    tx: &mpsc::UnboundedSender<Message>,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<MemoryImage, Error> {
+    let early_end = McpStop::default();
+    radio.set_mcp_stop(early_end.clone());
+    let read = radio.read_memory_image_with_progress(|page, total| {
+        let _send = tx.send(Message::McpProgress { page, total });
+    });
+    tokio::pin!(read);
+    tokio::select! {
+        biased;
+        result = &mut read => return result,
+        () = stopped(stop) => early_end.request(),
+    }
+    read.await
+}
+
 /// Do what was confirmed, with auto-information off, and turn it on again.
 /// Returns the result, and separately whether that last step worked.
 async fn reviewed<T: Transport>(
     radio: &mut Radio<T>,
     action: &Action,
-) -> (Result<String, String>, Result<(), Error>) {
+) -> (Result<String, ActionFailure>, Result<(), Error>) {
     if matches!(action, Action::Beacon(_)) {
         return (
-            Err("APRS has ended. Your position was not sent.".into()),
+            Err(ActionFailure::memory_untouched(
+                "APRS has ended. Your position was not sent.",
+            )),
             Ok(()),
         );
     }
     let result = match radio.disable_auto_info_after_monitor().await {
-        Ok(()) => crate::journal::execute(radio, action)
-            .await
-            .map_err(|error| error.to_string()),
-        Err(error) => Err(format!(
+        Ok(()) => crate::journal::execute(radio, action).await,
+        Err(error) => Err(ActionFailure::memory_untouched(format_args!(
             "Auto-information stayed on, so nothing was changed. {error}"
-        )),
+        ))),
     };
     let restore = if reconnect_required_after_mcp(radio) {
         Err(Error::CatRecoveryRequired)
@@ -927,12 +1080,18 @@ async fn qualify_replacement<T: Transport>(
     Ok(&identity == expected)
 }
 
-async fn reconnect(
+/// Search for the radio with this serial number, until it is found or the
+/// program ends. `find` names the ports to try, and `open` opens one.
+///
+/// Auto-information is on afterwards, unless the program ends.
+async fn search<T: Transport + 'static>(
     endpoint: &Endpoint,
     serial: &SerialInformation,
     tx: &mpsc::UnboundedSender<Message>,
     stop: &mut watch::Receiver<bool>,
-) -> Result<Option<ObservedRadio<EitherTransport>>, Box<WorkerCompletion>> {
+    find: impl Fn(Endpoint) -> Result<Vec<Endpoint>, OpenFailure> + Clone + Send + 'static,
+    open: impl Fn(Endpoint) -> Result<(String, T), OpenFailure> + Clone + Send + 'static,
+) -> Found<T> {
     loop {
         if *stop.borrow() || tx.is_closed() {
             return Ok(None);
@@ -940,8 +1099,8 @@ async fn reconnect(
         let _send = tx.send(Message::Status(
             "Searching for the radio with the same serial number.".to_owned(),
         ));
-        let endpoint = endpoint.clone();
-        let opened = tokio::task::spawn_blocking(move || open_replacements(endpoint)).await;
+        let (endpoint, find) = (endpoint.clone(), find.clone());
+        let opened = tokio::task::spawn_blocking(move || find(endpoint)).await;
         let candidates = match opened {
             Ok(Ok(candidates)) => candidates,
             Ok(Err(error)) => {
@@ -959,7 +1118,8 @@ async fn reconnect(
             if *stop.borrow() || tx.is_closed() {
                 return Ok(None);
             }
-            let opened = tokio::task::spawn_blocking(move || open_retry(candidate)).await;
+            let open = open.clone();
+            let opened = tokio::task::spawn_blocking(move || open(candidate)).await;
             let (path, transport) = match opened {
                 Ok(Ok(opened)) => opened,
                 Ok(Err(error)) => {
@@ -983,14 +1143,12 @@ async fn reconnect(
                 mut radio,
                 subscription,
             } = ObservedRadio::new(transport);
-            let qualification = if *stop.borrow() {
-                Ok(false)
-            } else {
-                qualify_replacement(&mut radio, serial).await
-            };
-            match qualification {
-                Ok(true) if !*stop.borrow() => {
-                    if let Err(error) = radio.set_auto_info(true).await {
+            match qualify_replacement(&mut radio, serial).await {
+                Ok(true) => {
+                    // At the end of the program the reports only have to go off.
+                    if !*stop.borrow()
+                        && let Err(error) = radio.set_auto_info(true).await
+                    {
                         let release = radio.disconnect().await.err();
                         if let Some(release) = release {
                             return Err(Box::new(WorkerCompletion {
@@ -1002,13 +1160,13 @@ async fn reconnect(
                         let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error))));
                         continue;
                     }
-                    let _send = tx.send(Message::Reconnected(path));
-                    return Ok(Some(ObservedRadio {
+                    let found = ObservedRadio {
                         radio,
                         subscription,
-                    }));
+                    };
+                    return Ok(Some((path, found)));
                 }
-                Ok(_) => {
+                Ok(false) => {
                     let _send = tx.send(Message::Status(
                         "Another radio answered. It is not used.".to_owned(),
                     ));
@@ -1106,6 +1264,7 @@ async fn poll_once<T: Transport>(
     }
     let mut state = RadioState {
         dstar_callsigns,
+        active_band: observation!(radio, radio.get_band()),
         battery_level: observation!(radio, radio.get_battery_level()),
         band_mode: observation!(radio, radio.get_band_mode()),
         bluetooth: observation!(radio, radio.get_bluetooth()),
@@ -1117,6 +1276,7 @@ async fn poll_once<T: Transport>(
         gps_sentences: observation!(radio, radio.get_gps_sentences()),
         tnc: observation!(radio, radio.get_tnc_mode()),
         beacon_mode: observation!(radio, radio.get_beacon_mode()),
+        packet_data_rate: observation!(radio, radio.get_packet_data_rate()),
         fine_step: observation!(radio, radio.get_fine_step()),
         filter_width_ssb: observation!(
             radio,
@@ -1132,6 +1292,7 @@ async fn poll_once<T: Transport>(
         ),
         aprs_callsign: observation!(radio, radio.get_aprs_callsign()).flatten(),
         dstar_slot: observation!(radio, radio.get_dstar_slot()),
+        fm_radio: observation!(radio, radio.get_fm_radio()),
         ..RadioState::default()
     };
     (state.gps_mode, state.dstar_gateway_mode) =
@@ -1234,6 +1395,7 @@ async fn poll_band<T: Transport>(
         power_level: observation!(radio, radio.get_power_level(band)),
         attenuator: observation!(radio, radio.get_attenuator(band)),
         step_size: observation!(radio, radio.get_step_size(band)),
+        tuning_mode: observation!(radio, radio.get_tuning_mode(band)),
         destination: observation!(radio, radio.get_frequency_full(band))
             .map(|channel| channel.ur_call),
         ..BandState::default()
@@ -1273,26 +1435,36 @@ async fn poll_collision_sensitive_state<T: Transport>(
 }
 
 #[cfg(test)]
-mod dashboard_tests;
+pub(crate) mod dashboard_tests;
+
+#[cfg(test)]
+pub(crate) mod ending_tests;
+
+#[cfg(test)]
+mod memory_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use kenwood_transport::MockTransport;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// A lost connection, which remembers what it could not send.
     #[derive(Debug)]
     struct CloseProbe {
         closes: Arc<AtomicUsize>,
-        writes: Arc<AtomicUsize>,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
         fail: bool,
     }
     impl Transport for CloseProbe {
-        fn write(&mut self, _bytes: &[u8]) -> impl Future<Output = Result<(), TransportError>> {
+        fn write(&mut self, bytes: &[u8]) -> impl Future<Output = Result<(), TransportError>> {
             std::future::poll_fn(move |_| {
-                let _previous = self.writes.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut writes) = self.writes.lock() {
+                    writes.push(bytes.to_vec());
+                }
                 std::task::Poll::Ready(Err(TransportError::Write(std::io::Error::other(
-                    "unexpected fixture write",
+                    "fixture write failure",
                 ))))
             })
         }
@@ -1325,13 +1497,14 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         for fail in [false, true] {
             let closes = Arc::new(AtomicUsize::new(0));
-            let writes = Arc::new(AtomicUsize::new(0));
+            let writes = Arc::new(Mutex::new(Vec::new()));
             let radio = ObservedRadio::new(CloseProbe {
                 closes: Arc::clone(&closes),
                 writes: Arc::clone(&writes),
                 fail,
             });
             let (_stop, stopped_rx) = watch::channel(true);
+            let (stage, _current) = watch::channel(Stage::Commands);
             let (messages, _receiver) = mpsc::unbounded_channel();
             let (commands, receiver) = mpsc::channel(1);
             commands.try_send(RadioCommand::FreqUp(Band::A))?;
@@ -1344,6 +1517,7 @@ mod tests {
                 tx: messages,
                 commands: receiver,
                 stop: stopped_rx,
+                stage,
             };
             let completion = run_radio(
                 radio,
@@ -1361,10 +1535,16 @@ mod tests {
                 1,
                 "worker did not complete exactly one close"
             );
+            let writes = writes.lock().map_err(|_poisoned| "a panic elsewhere")?;
             assert_eq!(
-                writes.load(Ordering::Acquire),
-                0,
-                "stopped worker started another CAT operation"
+                *writes,
+                [b"AI 0\r"],
+                "a stopped worker only turns the reports off"
+            );
+            drop(writes);
+            assert!(
+                matches!(completion.reports, Some(ReportsOn::Unconfirmed(_))),
+                "{completion}"
             );
             assert_eq!(
                 completion.release.is_some(),
@@ -1376,6 +1556,32 @@ mod tests {
                 "stopped worker attempted reconnect"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn another_model_is_named_and_not_asked_for_a_modem()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        let (messages, _receiver) = mpsc::unbounded_channel();
+        let (_commands, commands) = mpsc::channel(1);
+        let started = spawn_with_transport(
+            "some-port",
+            NonZeroU32::new(9600).ok_or("nonzero fixture baud")?,
+            EitherTransport::Mock(mock),
+            messages,
+            commands,
+        )
+        .await;
+        let Err(failure) = started else {
+            return Err("a session with another model began".into());
+        };
+        assert_eq!(
+            failure.to_string(),
+            "On some-port the radio is a TM-D750, not a TH-D75. Choose another port with --port."
+        );
+        assert_eq!(failure.diagnosis, None, "nothing else was asked");
         Ok(())
     }
 
@@ -1431,6 +1637,7 @@ mod tests {
         radio.set_auto_info(true).await?;
         let (messages, mut receiver) = mpsc::unbounded_channel();
         let (_stop, mut stopped_rx) = watch::channel(false);
+        let (stage, _current) = watch::channel(Stage::Commands);
         let (_commands, mut commands) = mpsc::channel(1);
         let exit = run_cat(
             subscription,
@@ -1439,13 +1646,14 @@ mod tests {
             &messages,
             &mut commands,
             &mut stopped_rx,
+            &stage,
         )
         .await;
         assert!(
             matches!(exit, CatExit::Reconnect(Error::Transport(_))),
             "idle disconnect ignored"
         );
-        let mut app = crate::app::App::with_cache_path(String::new(), None);
+        let mut app = crate::app::App::new(String::new(), None);
         while let Ok(message) = receiver.try_recv() {
             let _redraw = app.update(message);
         }
@@ -1470,6 +1678,7 @@ mod tests {
         mock.expect(b"PC 0\r", b"FQ 1,0430000000\rN\r");
         mock.expect(b"RA 0\r", b"N\r");
         mock.expect(b"SF 0\r", b"N\r");
+        mock.expect(b"VM 0\r", b"N\r");
         mock.expect(b"FO 0\r", b"N\r");
         mock.expect(b"FQ 1\r", b"BY 1,1\rFQ 1,0431500000\r");
         mock.expect(b"SQ 1\r", b"SQ 1,04\r");
@@ -1477,6 +1686,7 @@ mod tests {
         mock.expect(b"PC 1\r", b"N\r");
         mock.expect(b"RA 1\r", b"N\r");
         mock.expect(b"SF 1\r", b"MD 0,1\rN\r");
+        mock.expect(b"VM 1\r", b"N\r");
         mock.expect(b"FO 1\r", b"N\r");
         mock.expect(b"SM 1\r", b"SM 1,0003\r");
         let ObservedRadio {
@@ -1507,7 +1717,7 @@ mod tests {
             Some(kenwood_thd75::types::SMeterReading::new(3)?)
         );
         let (commands, mut receiver) = crate::event::command_channel(messages);
-        let mut app = crate::app::App::with_cache_path(String::new(), None);
+        let mut app = crate::app::App::new(String::new(), None);
         app.cmd_tx = Some(commands);
         app.focus = crate::app::Pane::BandB;
         assert!(app.update(Message::RadioUpdate(RadioState {
@@ -1580,6 +1790,7 @@ mod tests {
         let mut radio = Radio::new(mock);
         let (messages, mut receiver) = mpsc::unbounded_channel();
         let (_stop, mut stopped_rx) = watch::channel(false);
+        let (stage, _current) = watch::channel(Stage::Commands);
         let (_commands, mut commands) = mpsc::channel(1);
         let exit = run_cat(
             radio.monitor().pause(),
@@ -1588,13 +1799,14 @@ mod tests {
             &messages,
             &mut commands,
             &mut stopped_rx,
+            &stage,
         )
         .await;
         assert!(
             matches!(exit, CatExit::Reconnect(Error::Transport(_))),
             "idle read failure did not reconnect"
         );
-        let mut app = crate::app::App::with_cache_path(String::new(), None);
+        let mut app = crate::app::App::new(String::new(), None);
         app.state.band_b.busy = Some(false);
         let mut saw_reset = false;
         while let Ok(message) = receiver.try_recv() {
@@ -1638,6 +1850,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (messages, _receiver) = mpsc::unbounded_channel();
         let (stop, mut stopped_rx) = watch::channel(true);
+        let (stage, _current) = watch::channel(Stage::Commands);
         let (_commands, mut receiver) = mpsc::channel(1);
         let mut radio = Radio::new(MockTransport::new());
         assert!(
@@ -1648,7 +1861,8 @@ mod tests {
                     PcOutputInterface::Usb,
                     &messages,
                     &mut receiver,
-                    &mut stopped_rx
+                    &mut stopped_rx,
+                    &stage
                 )
                 .await,
                 CatExit::Stop
@@ -1665,7 +1879,8 @@ mod tests {
                     PcOutputInterface::Usb,
                     &messages,
                     &mut receiver,
-                    &mut stopped_rx
+                    &mut stopped_rx,
+                    &stage
                 )
                 .await,
                 CatExit::Stop
@@ -1726,17 +1941,12 @@ mod tests {
     #[tokio::test]
     async fn cancelled_shutdown_retains_join_until_the_connection_is_closed()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (stop, mut stopped_rx) = watch::channel(false);
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            stopped(&mut stopped_rx).await;
+        let mut worker = RadioWorker::spawn(|mut stop, _stage| async move {
+            stopped(&mut stop).await;
             let _closed = closed_rx.await;
             WorkerCompletion::default()
         });
-        let mut worker = RadioWorker {
-            stop,
-            task: Some(task),
-        };
         assert!(
             tokio::time::timeout(Duration::from_millis(10), worker.shutdown())
                 .await
@@ -1790,6 +2000,7 @@ mod tests {
             b"PC 0\r",
             b"RA 0\r",
             b"SF 0\r",
+            b"VM 0\r",
             b"FO 0\r",
         ] {
             mock.expect(command, b"N\r");
@@ -1805,6 +2016,7 @@ mod tests {
                 && band.power_level.is_none()
                 && band.attenuator.is_none()
                 && band.step_size.is_none()
+                && band.tuning_mode.is_none()
                 && band.destination.is_none(),
             "failed reads invented observations"
         );

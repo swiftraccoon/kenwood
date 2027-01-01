@@ -53,7 +53,12 @@ fn render_list(
             ChannelOrder::Name => "name",
             ChannelOrder::Group => "group",
         };
-        format!(" Channels by {order}{duplicates}{filter} ")
+        let old = if app.copy_may_be_old() {
+            " • may be old"
+        } else {
+            ""
+        };
+        format!(" Channels by {order}{old}{duplicates}{filter} ")
     };
 
     let block = Block::default()
@@ -131,6 +136,27 @@ fn signaling(channel: &StoredChannel) -> String {
     }
 }
 
+/// The repeater offset or the split of a channel. With reverse on, the offset
+/// counts the other way, so the transmit frequency follows.
+fn duplex(channel: &StoredChannel) -> String {
+    let label = match channel.transmit_value() {
+        ChannelTransmitValue::SplitTransmitFrequency(frequency) => format!("Split TX {frequency}"),
+        ChannelTransmitValue::RepeaterOffset(offset) => match channel.shift {
+            ShiftDirection::Simplex => "Simplex".to_owned(),
+            ShiftDirection::Plus => format!("+{offset}"),
+            ShiftDirection::Minus => format!("-{offset}"),
+            ShiftDirection::Minus7Point6MHz => "-7.600 MHz".to_owned(),
+        },
+    };
+    if !channel.reverse() || channel.split {
+        return label;
+    }
+    channel.transmit_frequency().map_or_else(
+        |_none| format!("{label} reversed, no TX frequency"),
+        |frequency| format!("{label} reversed, TX {frequency}"),
+    )
+}
+
 fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<&ChannelEntry>) {
     let block = Block::default()
         .title(" Detail ")
@@ -144,18 +170,6 @@ fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<
                 let Some(channel) = entry.programmed() else {
                     frame.render_widget(Paragraph::new(" Empty channel").block(block), area);
                     return;
-                };
-
-                let duplex_info = match channel.transmit_value() {
-                    ChannelTransmitValue::SplitTransmitFrequency(frequency) => {
-                        format!("Split TX {frequency}")
-                    }
-                    ChannelTransmitValue::RepeaterOffset(offset) => match channel.shift {
-                        ShiftDirection::Simplex => "Simplex".to_string(),
-                        ShiftDirection::Plus => format!("+{offset}"),
-                        ShiftDirection::Minus => format!("-{offset}"),
-                        ShiftDirection::Minus7Point6MHz => "-7.600 MHz".to_string(),
-                    },
                 };
 
                 let mut lines = vec![
@@ -187,7 +201,7 @@ fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<
                     ]),
                     Line::from(vec![
                         Span::styled("  Duplex:  ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(duplex_info, Style::default().fg(Color::Yellow)),
+                        Span::styled(duplex(channel), Style::default().fg(Color::Yellow)),
                     ]),
                     Line::from(vec![
                         Span::styled("  Mode:    ", Style::default().fg(Color::DarkGray)),
@@ -231,9 +245,29 @@ fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<
 
 #[cfg(test)]
 mod tests {
-    use kenwood_thd75::types::{CtcssCode, ToneCode};
+    use kenwood_thd75::types::{CtcssCode, Frequency, ToneCode};
 
     use super::*;
+
+    #[test]
+    fn duplex_shows_where_a_reversed_channel_transmits() -> Result<(), Box<dyn std::error::Error>> {
+        let output = Frequency::new(146_940_000);
+        let mut channel = StoredChannel::from_bytes(&[0; StoredChannel::BYTE_SIZE])?;
+        channel.receive_frequency = output;
+        channel.transmit_offset_or_frequency = Frequency::new(600_000);
+        for (shift, sign) in [(ShiftDirection::Minus, '-'), (ShiftDirection::Plus, '+')] {
+            channel.shift = shift;
+            let plain = format!("{sign}{}", Frequency::new(600_000));
+            assert_eq!(duplex(&channel), plain);
+            channel.set_reverse(true)?;
+            assert_eq!(duplex(&channel), format!("{plain} reversed, TX {output}"));
+            channel.set_reverse(false)?;
+        }
+        channel.split = true;
+        channel.transmit_offset_or_frequency = output;
+        assert_eq!(duplex(&channel), format!("Split TX {output}"));
+        Ok(())
+    }
 
     #[test]
     fn signaling_shows_the_tones_and_codes_in_use() -> Result<(), Box<dyn std::error::Error>> {

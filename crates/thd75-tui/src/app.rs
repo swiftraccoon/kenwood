@@ -1,7 +1,7 @@
 //! What the program knows, and what keys and messages change in it.
 
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use aprs::{AprsData, DirectMessageAddressee, MessageId, MessageText, StationEntry};
 use aprs_station::StationEvent;
@@ -16,47 +16,25 @@ use kenwood_thd75::types::{
     FrontPanelPfFunction, GpsSettings, Language, LinkedVolumeLevel, MicSensitivity, NmeaSentences,
     OperatingMode, PcOutputInterface, PowerLevel, RegularChannel, RepeaterCallKey, SMeterReading,
     ScanRestartDelay, ScanResumeMethod, SpeedDistanceUnit, SquelchLevel, SsbHighCut,
-    StoredFrontPanelPfAssignment, TemperatureUnit, TncDataBand, TransmitTimeout, VoiceAnnounceMode,
-    VoiceGuideSpeed, VoxDelay, VoxGain,
+    StoredFrontPanelPfAssignment, TemperatureUnit, TncDataBand, TncMode, TransmitTimeout,
+    VoiceAnnounceMode, VoiceGuideSpeed, VoxDelay, VoxGain,
 };
 
+use crate::cache::{CachedImage, StoredCopy};
 use crate::editor::{Action, Prompt, Sheet, Target, scroll};
+use crate::event::CommandRejection;
 use crate::help_text;
+use crate::journal::ActionFailure;
 use crate::settings_edit::SettingsEdit;
 
 /// Most stations in the list. The one that was heard longest ago goes first.
 const APRS_STATION_CAPACITY: usize = 256;
-/// Most sent messages in the list. The oldest goes first.
+/// Most messages in the list. The oldest goes first.
 const APRS_HISTORY_CAPACITY: usize = 128;
 /// Most bytes in a search or an APRS message that is being typed.
 const INPUT_CAPACITY: usize = 1024;
 /// What to do before a change when the copy of the memory may be wrong.
 const READ_AGAIN: &str = "Read the memory again with m, then r.";
-
-/// Where the copy of the radio's memory is kept: `thd75-tui/mcp.bin` in the
-/// cache directory of the user, `None` if the system names none.
-fn cache_path() -> Option<PathBuf> {
-    cache_dir().map(|base| base.join("thd75-tui").join("mcp.bin"))
-}
-
-/// The cache directory of the user: `~/Library/Caches` on macOS,
-/// `%LOCALAPPDATA%` on Windows, else `$XDG_CACHE_HOME` or `~/.cache`.
-fn cache_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-    }
-}
 
 /// A row of the two pages with settings, in the order of the radio's menus.
 ///
@@ -239,8 +217,6 @@ pub(crate) enum SettingRow {
     GpsEnabled,
     /// GPS PC output (CAT: GP).
     GpsPcOutput,
-    /// Auto-info notifications (CAT: AI).
-    AutoInfo,
     /// APRS My Callsign (CAT: CS, read-only in this UI).
     AprsCallsign,
     /// Own callsign of D-STAR in use (CAT: DS).
@@ -338,7 +314,6 @@ impl SettingRow {
         Self::BeaconMode,
         Self::GpsEnabled,
         Self::GpsPcOutput,
-        Self::AutoInfo,
         Self::AprsCallsign,
         Self::DstarSlot,
     ];
@@ -417,7 +392,6 @@ impl SettingRow {
             Self::BeaconMode => "Beacon Mode",
             Self::GpsEnabled => "GPS Enabled",
             Self::GpsPcOutput => "GPS PC Output",
-            Self::AutoInfo => "Auto Info",
             Self::AprsCallsign => "APRS My Callsign",
             Self::DstarSlot => "D-STAR Slot",
         }
@@ -493,12 +467,8 @@ impl SettingRow {
                 | Self::PowerB
                 | Self::OperatingModeA
                 | Self::OperatingModeB
-                | Self::ActiveBand
-                | Self::TuningModeA
-                | Self::TuningModeB
                 | Self::PacketDataRate
                 | Self::BeaconMode
-                | Self::DstarSlot
         )
     }
 
@@ -514,13 +484,13 @@ impl SettingRow {
             Self::ActiveBand => Some("change it at the radio or with band in thd75-repl"),
             Self::FmRadio => Some("change it at the radio or with fm in thd75-repl"),
             Self::DstarSlot => Some("change it with slot in thd75-repl"),
-            Self::AutoInfo => Some("it stays on while this program runs"),
             Self::AprsCallsign => Some("change it at the radio (Menu 500)"),
             _ => None,
         }
     }
 
-    /// Whether a command changes this setting, without writing to the memory.
+    /// Whether a command reads this setting. Then a command also changes it, if
+    /// the program can, and nothing is written to the memory.
     pub(crate) const fn is_cat(self) -> bool {
         matches!(
             self,
@@ -546,18 +516,18 @@ impl SettingRow {
                 | Self::ActiveBand
                 | Self::TuningModeA
                 | Self::TuningModeB
+                | Self::FmRadio
                 | Self::PacketDataRate
                 | Self::BeaconMode
                 | Self::GpsEnabled
                 | Self::GpsPcOutput
-                | Self::AutoInfo
                 | Self::AprsCallsign
                 | Self::DstarSlot
         )
     }
 }
 
-/// The settings on page `s`, which a command changes at once.
+/// The settings on page `s`, which commands read and change at once.
 pub(crate) fn cat_settings() -> Vec<SettingRow> {
     SettingRow::ALL
         .iter()
@@ -591,11 +561,17 @@ fn step_selection<T: Copy + PartialEq>(current: T, delta: i8, values: &[T]) -> O
     values.get(next_index).copied()
 }
 
-fn cycle_selection<T: Copy + PartialEq>(current: T, values: &[T]) -> Option<T> {
+/// The value before or after `current` in `values`, which go on at their other
+/// end. `None` if `values` does not have it.
+fn cycle_selection<T: Copy + PartialEq>(current: T, delta: i8, values: &[T]) -> Option<T> {
     let index = values.iter().position(|&value| value == current)?;
-    values
-        .get(index.saturating_add(1))
-        .or_else(|| values.first())
+    let (next, other_end) = if delta > 0 {
+        (index.checked_add(1), values.first())
+    } else {
+        (index.checked_sub(1), values.last())
+    };
+    next.and_then(|index| values.get(index))
+        .or(other_end)
         .copied()
 }
 
@@ -691,6 +667,8 @@ pub(crate) struct BandState {
     pub busy: Option<bool>,
     pub attenuator: Option<bool>,
     pub step_size: Option<kenwood_thd75::types::StepSize>,
+    /// VFO, memory channel, call channel or D-STAR repeater.
+    pub tuning_mode: Option<kenwood_thd75::types::TuningMode>,
     /// D-STAR destination (URCALL) in the channel record.
     pub destination: Option<kenwood_thd75::types::DstarCallsign>,
 }
@@ -700,6 +678,8 @@ pub(crate) struct BandState {
 pub(crate) struct RadioState {
     pub band_a: BandState,
     pub band_b: BandState,
+    /// The band that the keys of the radio change.
+    pub active_band: Option<kenwood_thd75::types::Band>,
     pub battery_level: Option<BatteryLevel>,
     pub band_mode: Option<BandMode>,
     pub bluetooth: Option<bool>,
@@ -717,6 +697,7 @@ pub(crate) struct RadioState {
     /// Transceiver or only GPS receiver (Menu 403).
     pub gps_mode: Option<kenwood_thd75::types::GpsRadioMode>,
     pub beacon_mode: Option<BeaconMode>,
+    pub packet_data_rate: Option<kenwood_thd75::types::PacketDataRate>,
     /// What the radio says about its TNC.
     pub tnc: Option<kenwood_thd75::types::TncState>,
     pub fine_step: Option<kenwood_thd75::types::FineStep>,
@@ -731,6 +712,17 @@ pub(crate) struct RadioState {
     pub dstar_slot: Option<kenwood_thd75::types::DstarSlot>,
     /// The own callsign for APRS (Menu 500).
     pub aprs_callsign: Option<kenwood_thd75::types::AprsCallsign>,
+    /// Whether the FM radio is on (Menu 700).
+    pub fm_radio: Option<bool>,
+}
+
+impl RadioState {
+    const fn band(&self, band: kenwood_thd75::types::Band) -> &BandState {
+        match band {
+            kenwood_thd75::types::Band::A => &self.band_a,
+            kenwood_thd75::types::Band::B => &self.band_b,
+        }
+    }
 }
 
 /// Whether this program uses the TNC of the radio for APRS.
@@ -753,20 +745,33 @@ pub(crate) struct PacketActivity {
     pub latest: Option<(Ax25Address, Instant)>,
 }
 
-/// A message that this program sends.
+/// An APRS message that this program received or sends.
 #[derive(Debug, Clone)]
-pub(crate) struct AprsMessageStatus {
-    /// The station that it is for.
-    pub addressee: DirectMessageAddressee,
-    /// Its text.
-    pub text: MessageText,
-    /// Its number, which the station repeats in its answer.
-    pub message_id: MessageId,
-    /// What has become of it.
-    pub state: AprsMessageState,
+pub(crate) struct ListedMessage {
+    /// The other station: who wrote it, or who it is for.
+    pub station: DirectMessageAddressee,
+    pub text: String,
+    /// When it came, or when it began to wait for its transmission.
+    pub since: Instant,
+    pub direction: Direction,
 }
 
-/// What has become of a message.
+/// Which way a message goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Direction {
+    /// It is for the own callsign.
+    Received,
+    /// This program sends it.
+    Sent {
+        /// Its number, which the station repeats in its answer. The numbers
+        /// begin at 1 each time that APRS starts.
+        id: MessageId,
+        /// What has become of it.
+        state: AprsMessageState,
+    },
+}
+
+/// What has become of a message that this program sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AprsMessageState {
     /// Not answered yet, perhaps not transmitted yet.
@@ -777,6 +782,16 @@ pub(crate) enum AprsMessageState {
     Rejected,
     /// Nobody answered the last repetition.
     Expired,
+    /// APRS ended before an answer came. It is not sent again.
+    Ended,
+}
+
+/// An APRS message that is being typed.
+#[derive(Debug, Clone)]
+pub(crate) struct Draft {
+    /// The station that was selected when the typing began.
+    pub addressee: DirectMessageAddressee,
+    pub text: String,
 }
 
 /// The copy of the radio's memory, and what the radio does with its memory.
@@ -788,14 +803,16 @@ pub(crate) enum McpState {
     Reading {
         page: u16,
         total: u16,
-        /// The copy that is shown meanwhile.
-        cached: Option<MemoryImage>,
+        /// The first page that came, and when.
+        start: Option<(u16, Instant)>,
+        /// The copy that is shown meanwhile, and its `requires_refresh`.
+        cached: Option<(MemoryImage, bool)>,
     },
     /// There is a copy.
     Loaded {
         image: MemoryImage,
-        /// Whether a write failed or the radio differs from the copy, so that
-        /// the memory must be read before the next change.
+        /// Whether the radio may have another memory than the copy, or a
+        /// reading failed. Then the memory must be read before the next change.
         requires_refresh: bool,
     },
     /// A setting is being written.
@@ -809,6 +826,36 @@ pub(crate) enum McpState {
     },
 }
 
+/// Pages from whose time the rest of a reading is estimated.
+const PACE_PAGES: u16 = 20;
+
+/// About the time from the last page until the radio takes commands again: it
+/// leaves programming mode, starts again, and is asked who it is.
+const LEAVE_PROGRAMMING: Duration = Duration::from_secs(10);
+
+impl McpState {
+    /// About how long the reading of the memory still takes, until the radio takes
+    /// commands again. `None` without a reading, and before some pages have come.
+    pub(crate) fn time_left(&self, now: Instant) -> Option<Duration> {
+        let Self::Reading {
+            page,
+            total,
+            start: Some((first, since)),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let done = page.saturating_sub(*first);
+        if done < PACE_PAGES {
+            return None;
+        }
+        let left = u32::from(total.saturating_sub(*page));
+        let elapsed = now.saturating_duration_since(*since);
+        Some(elapsed * left / u32::from(done) + LEAVE_PROGRAMMING)
+    }
+}
+
 /// Everything that can change what the program knows.
 #[derive(Debug)]
 pub(crate) enum Message {
@@ -816,10 +863,12 @@ pub(crate) enum Message {
     /// An operation that was confirmed with `Y` has ended.
     Completed {
         action: Box<Action>,
-        result: Result<String, String>,
+        result: Result<String, ActionFailure>,
     },
     /// Nothing happened for a moment.
     Tick,
+    /// The terminal has a new size.
+    Resized,
     Key(crossterm::event::KeyEvent),
     RadioUpdate(RadioState),
     /// The radio reported one change by itself.
@@ -843,7 +892,7 @@ pub(crate) enum Message {
     /// A command was not sent to the radio.
     CommandRejected {
         command: crate::event::RadioCommand,
-        reason: crate::event::CommandRejection,
+        reason: CommandRejection,
     },
     Disconnected,
     /// The same radio answers on this port.
@@ -852,7 +901,7 @@ pub(crate) enum Message {
         page: u16,
         total: u16,
     },
-    McpReadComplete(Vec<u8>),
+    McpReadComplete(MemoryImage),
     /// This setting was written and read back.
     McpSettingApplied(Box<SettingsEdit>),
     McpError(crate::radio_task::McpFailure),
@@ -860,6 +909,8 @@ pub(crate) enum Message {
     AprsStarted {
         band: TncDataBand,
         local: Ax25Address,
+        /// The band on which the radio did APRS by itself until then.
+        own_aprs: Option<TncDataBand>,
     },
     /// The radio takes commands again.
     AprsStopped,
@@ -886,8 +937,8 @@ pub(crate) enum Message {
     reason = "Independent view toggles and connection/quit flags accompany mutually exclusive panel and APRS mode enums."
 )]
 pub(crate) struct App {
-    /// Where the copy of the memory is kept on disk, `None` to keep none.
-    pub cache_path: Option<PathBuf>,
+    /// The copy of the memory on disk, `None` to keep none.
+    pub stored_copy: Option<StoredCopy>,
     pub connected: bool,
     pub offline: bool,
     pub link_health: Option<kenwood_thd75::LinkHealth>,
@@ -923,34 +974,70 @@ pub(crate) struct App {
     pub packet_activity: Option<PacketActivity>,
     /// The stations as the client reported them, the last heard first.
     pub aprs_stations: Vec<StationEntry>,
-    /// The sent messages, the oldest first.
-    pub aprs_messages: Vec<AprsMessageStatus>,
+    /// The received and the sent messages, the oldest first.
+    pub aprs_messages: Vec<ListedMessage>,
+    /// How many newer messages stand above the first one on the screen.
+    pub message_offset: usize,
     /// Selected row of the station list.
     pub aprs_station_index: usize,
+    /// Whether the list shows the stations around the selected one, because it
+    /// was selected with a key. Otherwise the list begins with the newest one.
+    pub stations_scrolled: bool,
     /// The message that is being typed.
-    pub aprs_compose: Option<String>,
+    pub aprs_draft: Option<Draft>,
+    /// The band on which the radio did APRS by itself, until this program used
+    /// its TNC and thereby turned that off.
+    own_aprs_off: Option<TncDataBand>,
     /// A prompt or a preview over the whole screen.
     pub sheet: Option<Sheet>,
     pub positions: crate::position::Positions,
     pub show_map: bool,
+    /// How many newer positions stand above the first one on the screen.
     pub history_offset: usize,
-    /// Whether the FM radio is on. Nothing reads it, so it stays `None`.
-    pub fm_radio_on: Option<bool>,
+}
+
+/// The offset that keeps the same entries on the screen after a new one came
+/// in front of `length - 1` others. A list that shows the newest entry goes on
+/// doing so.
+fn keep_place(offset: usize, length: usize) -> usize {
+    if offset == 0 {
+        0
+    } else {
+        offset.saturating_add(1).min(length.saturating_sub(1))
+    }
 }
 
 impl App {
     /// The copy of the memory, also while the radio reads or writes it.
     pub(crate) const fn confirmed_image(&self) -> Option<&MemoryImage> {
         match &self.mcp {
-            McpState::Loaded { image, .. } | McpState::Writing { image, .. } => Some(image),
-            McpState::Reading { cached, .. } => cached.as_ref(),
-            McpState::Idle => None,
+            McpState::Loaded { image, .. }
+            | McpState::Writing { image, .. }
+            | McpState::Reading {
+                cached: Some((image, _)),
+                ..
+            } => Some(image),
+            McpState::Reading { cached: None, .. } | McpState::Idle => None,
         }
+    }
+
+    /// Whether the memory must be read again before the next change.
+    pub(crate) const fn copy_may_be_old(&self) -> bool {
+        matches!(
+            self.mcp,
+            McpState::Loaded {
+                requires_refresh: true,
+                ..
+            } | McpState::Reading {
+                cached: Some((_, true)),
+                ..
+            }
+        )
     }
 
     /// Show the memory in a file, without a radio and without writing.
     pub(crate) fn offline(path: &Path, image: MemoryImage) -> Self {
-        let mut app = Self::with_cache_path(path.display().to_string(), None);
+        let mut app = Self::new(path.display().to_string(), None);
         app.offline = true;
         app.main_view = MainView::Channels;
         app.focus = Pane::Main;
@@ -964,15 +1051,15 @@ impl App {
     /// Never write the copy of the memory over the file of `--compare`, nor
     /// when it is not certain that these are two files.
     pub(crate) fn protect_backup(&mut self, backup: &Path) {
-        let Some(cache) = self.cache_path.as_ref() else {
+        let Some(copy) = &self.stored_copy else {
             return;
         };
-        let distinct = match cache.canonicalize() {
+        let distinct = match copy.path().canonicalize() {
             Ok(target) => backup.canonicalize().is_ok_and(|path| path != target),
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         };
         if !distinct {
-            self.cache_path = None;
+            self.stored_copy = None;
             self.status_message = Some(
                 "The file of --compare may be the stored copy. It is not written in this session."
                     .into(),
@@ -1035,17 +1122,23 @@ impl App {
             .map_or(0, |channels| channels.len())
     }
 
-    /// Begin with the copy of the memory from an earlier session, if there is
-    /// one.
-    pub(crate) fn new(port_path: String) -> Self {
-        Self::with_cache_path(port_path, cache_path().as_deref())
+    /// Do something that can change the list of channels. The same channel is
+    /// selected afterwards, or the first one if it is no longer in the list.
+    fn keep_selected_channel(&mut self, change: impl FnOnce(&mut Self)) {
+        let shown = |app: &Self| app.filtered_channels().unwrap_or_default();
+        let selected = shown(self).get(self.channel_list_index).copied();
+        change(self);
+        self.channel_list_index = shown(self)
+            .iter()
+            .position(|channel| Some(*channel) == selected)
+            .unwrap_or_default();
     }
 
-    /// Begin with the copy of the memory in the file `cache`. With `None` no
-    /// file is read or written.
-    pub(crate) fn with_cache_path(port_path: String, cache: Option<&Path>) -> Self {
-        let (mcp, status_message) = match cache.map_or(Ok(None), crate::cache::load) {
-            Ok(Some(crate::cache::CachedImage { image, age })) => {
+    /// Begin with the memory in `stored_copy`, if an earlier session with this
+    /// radio stored one. With `None` no file is read or written.
+    pub(crate) fn new(port_path: String, stored_copy: Option<StoredCopy>) -> Self {
+        let (mcp, status_message) = match stored_copy.as_ref().map_or(Ok(None), StoredCopy::load) {
+            Ok(Some(CachedImage { image, age })) => {
                 let msg = age.map_or_else(
                     || "The memory shown is a stored copy.".to_owned(),
                     |age| {
@@ -1055,7 +1148,7 @@ impl App {
                             60..1440 => format!("{} h", minutes / 60),
                             _ => format!("{} days", minutes / 1440),
                         };
-                        format!("The memory shown was read {age} ago.")
+                        format!("The memory shown is a copy stored {age} ago.")
                     },
                 );
                 (
@@ -1076,7 +1169,7 @@ impl App {
         };
 
         Self {
-            cache_path: cache.map(Path::to_path_buf),
+            stored_copy,
             connected: false,
             offline: false,
             link_health: None,
@@ -1104,13 +1197,15 @@ impl App {
             packet_activity: None,
             aprs_stations: Vec::new(),
             aprs_messages: Vec::new(),
+            message_offset: 0,
             aprs_station_index: 0,
-            aprs_compose: None,
+            stations_scrolled: false,
+            aprs_draft: None,
+            own_aprs_off: None,
             sheet: None,
             positions: crate::position::Positions::default(),
             show_map: false,
             history_offset: 0,
-            fm_radio_on: None,
         }
     }
 
@@ -1122,13 +1217,17 @@ impl App {
     pub(crate) fn update(&mut self, msg: Message) -> bool {
         match msg {
             Message::Tick => self.refresh_ages(Instant::now()),
+            Message::Resized => true,
             Message::Quit => {
                 self.should_quit = true;
                 true
             }
             Message::Key(key) => self.handle_key(key),
             Message::GpsFix(fix) => {
-                self.positions.observe(fix);
+                if self.positions.observe(fix) && self.main_view == MainView::Gps {
+                    self.history_offset =
+                        keep_place(self.history_offset, self.positions.local.len());
+                }
                 true
             }
             Message::Completed { action, result } => {
@@ -1154,6 +1253,9 @@ impl App {
                 true
             }
             Message::RadioUpdate(state) => {
+                if state.tnc.is_some_and(|tnc| tnc.mode == TncMode::Aprs) {
+                    self.own_aprs_off = None;
+                }
                 self.replace_observations(state);
                 self.last_poll = Some(Instant::now());
                 self.connected = true;
@@ -1202,12 +1304,13 @@ impl App {
                     let previous = std::mem::replace(&mut self.mcp, McpState::Idle);
                     self.mcp = match previous {
                         McpState::Reading {
-                            cached: Some(image),
+                            cached: Some((image, requires_refresh)),
                             ..
                         } => McpState::Loaded {
                             image,
-                            requires_refresh: true,
+                            requires_refresh,
                         },
+                        McpState::Reading { cached: None, .. } => McpState::Idle,
                         other => other,
                     };
                 }
@@ -1215,9 +1318,10 @@ impl App {
                 true
             }
             Message::Disconnected => {
-                self.clear_connection();
-                self.status_message =
-                    Some("The connection is lost. Searching for the radio.".into());
+                let unsent = self.clear_connection();
+                self.status_message = Some(format!(
+                    "The connection is lost. Searching for the radio.{unsent}"
+                ));
                 true
             }
             Message::Reconnected(path) => {
@@ -1240,41 +1344,26 @@ impl App {
                 } else if let McpState::Reading {
                     page: current_page,
                     total: current_total,
+                    start,
                     ..
                 } = &mut self.mcp
                 {
                     *current_page = page;
                     *current_total = total;
+                    let _first = start.get_or_insert_with(|| (page, Instant::now()));
                 }
                 true
             }
-            Message::McpReadComplete(data) => {
-                match MemoryImage::from_raw(data) {
-                    Ok(image) => {
-                        let cache = self.cache_image(&image);
-                        self.mcp = McpState::Loaded {
-                            image,
-                            requires_refresh: false,
-                        };
-                        self.status_message = Some(format!("Memory read. {cache}"));
-                        self.channel_list_index = 0;
-                        self.refresh_comparison();
-                    }
-                    Err(e) => {
-                        let previous = std::mem::replace(&mut self.mcp, McpState::Idle);
-                        if let McpState::Reading {
-                            cached: Some(image),
-                            ..
-                        } = previous
-                        {
-                            self.mcp = McpState::Loaded {
-                                image,
-                                requires_refresh: true,
-                            };
-                        }
-                        self.status_message = Some(format!("The memory cannot be shown: {e}"));
-                    }
-                }
+            Message::McpReadComplete(image) => {
+                let cache = self.cache_image(&image);
+                self.keep_selected_channel(|app| {
+                    app.mcp = McpState::Loaded {
+                        image,
+                        requires_refresh: false,
+                    };
+                });
+                self.status_message = Some(format!("Memory read. {cache}"));
+                self.refresh_comparison();
                 true
             }
             Message::McpSettingApplied(completed) => {
@@ -1298,38 +1387,54 @@ impl App {
                                 image,
                                 requires_refresh: true,
                             };
-                            self.status_message =
-                                Some(format!("Setting written, but {error}. {READ_AGAIN}"));
+                            self.status_message = Some(format!(
+                                "Setting written, but {error}. {}",
+                                self.outdate_copy()
+                            ));
                         }
                     },
                     other => {
                         self.mcp = other;
-                        self.status_message =
-                            Some(format!("Another setting was written. {READ_AGAIN}"));
+                        self.status_message = Some(format!(
+                            "Another setting was written. {}",
+                            self.outdate_copy()
+                        ));
                     }
                 }
                 true
             }
-            Message::McpError(err) => {
-                // The copy stays on the screen, but it must be read again
-                // before the next change.
+            Message::McpError(error) => {
                 let previous = std::mem::replace(&mut self.mcp, McpState::Idle);
                 self.mcp = match previous {
-                    McpState::Writing { image, .. }
-                    | McpState::Reading {
-                        cached: Some(image),
+                    McpState::Writing { image, .. } => McpState::Loaded {
+                        image,
+                        requires_refresh: false,
+                    },
+                    McpState::Reading {
+                        cached: Some((image, _)),
                         ..
                     } => McpState::Loaded {
                         image,
                         requires_refresh: true,
                     },
                     loaded @ McpState::Loaded { .. } => loaded,
-                    _ => McpState::Idle,
+                    McpState::Reading { cached: None, .. } | McpState::Idle => McpState::Idle,
                 };
-                self.status_message = Some(err.to_string());
+                self.status_message = Some(if error.outdates_copy() {
+                    format!("{error}. {}", self.outdate_copy())
+                } else if self.copy_may_be_old() {
+                    format!("{error}. {READ_AGAIN}")
+                } else {
+                    format!("{error}.")
+                });
                 true
             }
-            Message::AprsStarted { band, local } => {
+            Message::AprsStarted {
+                band,
+                local,
+                own_aprs,
+            } => {
+                self.own_aprs_off = own_aprs.or(self.own_aprs_off);
                 self.replace_observations(RadioState::default());
                 self.last_poll = None;
                 self.aprs_mode = AprsMode::Active;
@@ -1343,16 +1448,19 @@ impl App {
                 true
             }
             Message::AprsStopped => {
-                self.positions.observe(None);
+                let _moved = self.positions.observe(None);
                 self.sheet = None;
-                self.aprs_mode = AprsMode::Inactive;
-                self.status_message = Some("APRS has ended.".into());
+                let unsent = self.end_aprs();
+                let note = self
+                    .own_aprs_note()
+                    .map_or_else(String::new, |note| format!(" {note}"));
+                self.status_message = Some(format!("APRS has ended.{unsent}{note}"));
                 true
             }
             Message::AprsRecoveryFailed(error) => {
-                self.clear_connection();
+                let unsent = self.clear_connection();
                 self.status_message = Some(format!(
-                    "APRS is not active, and the radio may not take commands: {error}."
+                    "APRS is not active, and the radio may not take commands: {error}.{unsent}"
                 ));
                 true
             }
@@ -1368,57 +1476,65 @@ impl App {
                 text,
                 message_id,
             } => {
-                if self.aprs_messages.len() >= APRS_HISTORY_CAPACITY {
-                    let _oldest = self.aprs_messages.remove(0);
-                }
-                self.aprs_messages.push(AprsMessageStatus {
-                    addressee,
-                    text,
-                    message_id,
+                let direction = Direction::Sent {
+                    id: message_id,
                     state: AprsMessageState::Pending,
-                });
+                };
+                self.list_message(addressee, text.as_str(), direction);
                 true
             }
         }
     }
 
-    fn finish_review(&mut self, action: Action, result: Result<String, String>) {
+    fn finish_review(&mut self, action: Action, result: Result<String, ActionFailure>) {
         let verified = result.is_ok();
-        let mut lines = vec![match result {
-            Ok(message) => message,
-            Err(error) => format!("It failed: {error}"),
-        }];
-        if action.changes_memory() {
-            if let McpState::Loaded {
-                image,
-                requires_refresh,
-            } = &mut self.mcp
+        let (text, outdates_copy) = match result {
+            Ok(message) => (message, true),
+            Err(failure) => (format!("It failed: {failure}"), failure.outdates_copy),
+        };
+        let mut lines = vec![text];
+        if action.changes_memory() && outdates_copy {
+            let mut updated = None;
+            if verified
+                && let Action::Channels(plan) = action
+                && let McpState::Loaded { image, .. } = &self.mcp
             {
-                *requires_refresh = true;
-                if verified && let Action::Channels(plan) = action {
-                    let mut updated = image.clone();
-                    match plan.apply_to_image(&mut updated) {
-                        Ok(()) => {
-                            *image = updated;
-                            *requires_refresh = false;
-                        }
-                        Err(error) => lines.push(format!("The copy was not changed: {error}")),
-                    }
+                let mut copy = image.clone();
+                match plan.apply_to_image(&mut copy) {
+                    Ok(()) => updated = Some(copy),
+                    Err(error) => lines.push(format!("The copy was not changed: {error}")),
                 }
             }
-            match &self.mcp {
-                McpState::Loaded {
-                    image,
-                    requires_refresh: false,
-                } => {
-                    lines.push(self.cache_image(image));
-                    self.channel_list_index = 0;
-                    self.refresh_comparison();
-                }
-                _ => lines.push(READ_AGAIN.to_owned()),
+            if let Some(image) = updated {
+                lines.push(self.cache_image(&image));
+                self.keep_selected_channel(|app| {
+                    app.mcp = McpState::Loaded {
+                        image,
+                        requires_refresh: false,
+                    };
+                });
+                self.refresh_comparison();
+            } else {
+                lines.push(self.outdate_copy());
             }
         }
         self.sheet = Some(Sheet::report(lines));
+    }
+
+    /// Do what [`Self::update`] does, after the last picture. Returns what came of
+    /// a change or a reading, which the user cannot see any more.
+    pub(crate) fn update_unseen(&mut self, message: Message) -> Option<String> {
+        let is_reviewed = matches!(message, Message::Completed { .. });
+        let is_memory = matches!(
+            message,
+            Message::McpReadComplete(_) | Message::McpSettingApplied(_) | Message::McpError(_)
+        );
+        let _redraw = self.update(message);
+        match &self.sheet {
+            Some(Sheet::Review { lines, .. }) if is_reviewed => Some(lines.join(" ")),
+            _ if is_memory => self.status_message.clone(),
+            _ => None,
+        }
     }
 
     fn replace_observations(&mut self, mut state: RadioState) {
@@ -1427,16 +1543,52 @@ impl App {
         self.state = state;
     }
 
-    fn clear_connection(&mut self) {
-        self.positions.observe(None);
+    /// Forget what the radio has told, and end APRS, because the connection is
+    /// lost. Returns the text of [`Self::end_aprs`].
+    fn clear_connection(&mut self) -> String {
+        let _moved = self.positions.observe(None);
         if !matches!(self.sheet, Some(Sheet::Review { action: None, .. })) {
             self.sheet = None;
         }
         self.connected = false;
-        self.aprs_mode = AprsMode::Inactive;
         self.last_poll = None;
         self.link_health = None;
         self.state = RadioState::default();
+        self.end_aprs()
+    }
+
+    /// No message is sent, repeated or answered from now on. Returns a sentence
+    /// about the message that was being typed, or nothing.
+    fn end_aprs(&mut self) -> String {
+        self.aprs_mode = AprsMode::Inactive;
+        for message in &mut self.aprs_messages {
+            if let Direction::Sent { state, .. } = &mut message.direction
+                && *state == AprsMessageState::Pending
+            {
+                *state = AprsMessageState::Ended;
+            }
+        }
+        self.aprs_draft
+            .take()
+            .filter(|draft| !draft.text.is_empty())
+            .map_or_else(String::new, |draft| {
+                format!(" The message to {} was not sent.", draft.addressee)
+            })
+    }
+
+    /// What to do if the radio did APRS by itself before. This program does not
+    /// turn that on again, because the radio can transmit then.
+    pub(crate) fn own_aprs_note(&self) -> Option<String> {
+        let band = self.own_aprs_off?;
+        let letter = match band {
+            TncDataBand::A => 'a',
+            TncDataBand::B => 'b',
+        };
+        Some(format!(
+            "The radio did APRS by itself on {band} before, and that is off now. To turn it on \
+             again, use the radio, or thd75-repl with the command tnc aprs {letter}. The radio \
+             can then transmit by itself."
+        ))
     }
 
     /// Whether an age on the screen must be drawn again, once per second.
@@ -1523,9 +1675,8 @@ impl App {
         if let InputMode::Search(ref mut buf) = self.input_mode {
             match key.code {
                 KeyCode::Esc => {
-                    self.search_filter.clear();
                     self.input_mode = InputMode::Normal;
-                    self.channel_list_index = 0;
+                    self.keep_selected_channel(|app| app.search_filter.clear());
                 }
                 KeyCode::Enter => {
                     self.input_mode = InputMode::Normal;
@@ -1547,50 +1698,8 @@ impl App {
             return true;
         }
 
-        // An APRS message is being typed.
-        if let Some(ref mut buf) = self.aprs_compose {
-            match key.code {
-                KeyCode::Esc => {
-                    self.aprs_compose = None;
-                }
-                KeyCode::Enter => {
-                    let text = buf.clone();
-                    self.aprs_compose = None;
-                    if !text.is_empty()
-                        && let Some(station) = self.aprs_stations.get(self.aprs_station_index)
-                    {
-                        let callsign = station.address().to_string();
-                        let addressee = match DirectMessageAddressee::new(&callsign) {
-                            Ok(addressee) => addressee,
-                            Err(error) => {
-                                self.status_message =
-                                    Some(format!("Cannot message {callsign}: {error}"));
-                                return true;
-                            }
-                        };
-                        let text = match MessageText::new(&text) {
-                            Ok(text) => text,
-                            Err(error) => {
-                                self.status_message =
-                                    Some(format!("This cannot be an APRS message: {error}"));
-                                return true;
-                            }
-                        };
-                        let label = format!("Message to {addressee}");
-                        self.queue_radio_command(
-                            crate::event::RadioCommand::SendAprsMessage { addressee, text },
-                            &label,
-                        );
-                    }
-                }
-                KeyCode::Backspace => {
-                    let _ = buf.pop();
-                }
-                KeyCode::Char(c) if buf.len().saturating_add(c.len_utf8()) <= INPUT_CAPACITY => {
-                    buf.push(c);
-                }
-                _ => {}
-            }
+        if let Some(draft) = self.aprs_draft.take() {
+            self.aprs_draft = self.type_message(draft, key.code);
             return true;
         }
 
@@ -1711,19 +1820,20 @@ impl App {
                 true
             }
             KeyCode::PageDown | KeyCode::PageUp
-                if self.show_map && matches!(self.main_view, MainView::Gps | MainView::Aprs) =>
+                if matches!(
+                    (self.main_view, self.show_map),
+                    (MainView::Gps, true) | (MainView::Aprs, _)
+                ) =>
             {
-                let count = if self.main_view == MainView::Gps {
-                    self.positions.local.len()
-                } else {
-                    self.positions.stations.len()
+                let (offset, count) = match (self.main_view, self.show_map) {
+                    (MainView::Gps, _) => (&mut self.history_offset, self.positions.local.len()),
+                    (_, true) => (&mut self.history_offset, self.positions.stations.len()),
+                    (_, false) => (&mut self.message_offset, self.aprs_messages.len()),
                 };
-                self.history_offset = if key.code == KeyCode::PageDown {
-                    self.history_offset
-                        .saturating_add(1)
-                        .min(count.saturating_sub(1))
+                *offset = if key.code == KeyCode::PageDown {
+                    offset.saturating_add(1).min(count.saturating_sub(1))
                 } else {
-                    self.history_offset.saturating_sub(1)
+                    offset.saturating_sub(1)
                 };
                 true
             }
@@ -1758,17 +1868,19 @@ impl App {
             KeyCode::Char('o' | 'x')
                 if self.focus == Pane::Main && self.main_view == MainView::Channels =>
             {
-                if key.code == KeyCode::Char('o') {
-                    self.channel_query.order = match self.channel_query.order {
-                        ChannelOrder::Number => ChannelOrder::Frequency,
-                        ChannelOrder::Frequency => ChannelOrder::Name,
-                        ChannelOrder::Name => ChannelOrder::Group,
-                        ChannelOrder::Group => ChannelOrder::Number,
-                    };
-                } else {
-                    self.channel_query.duplicates_only = !self.channel_query.duplicates_only;
-                }
-                self.channel_list_index = 0;
+                self.keep_selected_channel(|app| {
+                    let query = &mut app.channel_query;
+                    if key.code == KeyCode::Char('o') {
+                        query.order = match query.order {
+                            ChannelOrder::Number => ChannelOrder::Frequency,
+                            ChannelOrder::Frequency => ChannelOrder::Name,
+                            ChannelOrder::Name => ChannelOrder::Group,
+                            ChannelOrder::Group => ChannelOrder::Number,
+                        };
+                    } else {
+                        query.duplicates_only = !query.duplicates_only;
+                    }
+                });
                 true
             }
             KeyCode::Char('/')
@@ -1799,14 +1911,7 @@ impl App {
             KeyCode::Char('j' | 'k') | KeyCode::Up | KeyCode::Down
                 if self.show_map && matches!(self.main_view, MainView::Gps | MainView::Aprs) =>
             {
-                self.aprs_station_index = if matches!(key.code, KeyCode::Char('j') | KeyCode::Down)
-                {
-                    self.aprs_station_index
-                        .saturating_add(1)
-                        .min(self.aprs_stations.len().saturating_sub(1))
-                } else {
-                    self.aprs_station_index.saturating_sub(1)
-                };
+                self.select_station(matches!(key.code, KeyCode::Char('j') | KeyCode::Down));
                 true
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -1827,11 +1932,7 @@ impl App {
                             self.settings_mcp_index =
                                 self.settings_mcp_index.saturating_add(1).min(max);
                         }
-                        MainView::Aprs => {
-                            let max = self.aprs_stations.len().saturating_sub(1);
-                            self.aprs_station_index =
-                                self.aprs_station_index.saturating_add(1).min(max);
-                        }
+                        MainView::Aprs => self.select_station(true),
                         MainView::Mcp => {
                             if let Some(diff) = &mut self.comparison {
                                 diff.selected = diff
@@ -1873,9 +1974,7 @@ impl App {
                         MainView::SettingsMcp => {
                             self.settings_mcp_index = self.settings_mcp_index.saturating_sub(1);
                         }
-                        MainView::Aprs => {
-                            self.aprs_station_index = self.aprs_station_index.saturating_sub(1);
-                        }
+                        MainView::Aprs => self.select_station(false),
                         MainView::Mcp => {
                             if let Some(diff) = &mut self.comparison {
                                 diff.selected = diff.selected.saturating_sub(1);
@@ -1952,28 +2051,13 @@ impl App {
                 true
             }
             KeyCode::Char('p') if matches!(self.focus, Pane::BandA | Pane::BandB) => {
-                let band = if self.focus == Pane::BandA {
-                    kenwood_thd75::types::Band::A
-                } else {
-                    kenwood_thd75::types::Band::B
-                };
-                let current = if self.focus == Pane::BandA {
-                    &self.state.band_a.power_level
-                } else {
-                    &self.state.band_b.power_level
-                };
-                let Some(current) = self.observed(*current) else {
-                    return true;
-                };
-                let next = match current {
-                    PowerLevel::High => PowerLevel::Medium,
-                    PowerLevel::Medium => PowerLevel::Low,
-                    PowerLevel::Low => PowerLevel::ExtraLow,
-                    PowerLevel::ExtraLow => PowerLevel::High,
-                };
-                self.queue_radio_command(
-                    crate::event::RadioCommand::SetPower { band, level: next },
-                    &format!("Band {band} power change to {next}"),
+                self.step_power(
+                    if self.focus == Pane::BandA {
+                        kenwood_thd75::types::Band::A
+                    } else {
+                        kenwood_thd75::types::Band::B
+                    },
+                    1,
                 );
                 true
             }
@@ -2032,21 +2116,30 @@ impl App {
                 true
             }
             KeyCode::Esc => {
-                if !self.search_filter.is_empty() {
-                    self.search_filter.clear();
-                    self.channel_list_index = 0;
-                    return true;
+                if self.search_filter.is_empty() {
+                    return self.status_message.take().is_some();
                 }
-                false
+                self.keep_selected_channel(|app| app.search_filter.clear());
+                true
             }
             KeyCode::Char('M')
                 if self.main_view == MainView::Aprs
                     && !self.show_map
                     && self.focus == Pane::Main
                     && self.aprs_mode == AprsMode::Active
-                    && !self.aprs_stations.is_empty() =>
+                    && let Some(station) = self.aprs_stations.get(self.aprs_station_index) =>
             {
-                self.aprs_compose = Some(String::new());
+                match DirectMessageAddressee::try_from(station.address()) {
+                    Ok(addressee) => {
+                        let text = String::new();
+                        self.aprs_draft = Some(Draft { addressee, text });
+                    }
+                    Err(error) => {
+                        let station = station.address();
+                        self.status_message =
+                            Some(format!("{station} cannot get a message: {error}"));
+                    }
+                }
                 true
             }
             KeyCode::Char('b')
@@ -2059,26 +2152,70 @@ impl App {
                 true
             }
             KeyCode::Char('r') if self.main_view == MainView::Mcp => {
-                if matches!(self.mcp, McpState::Idle | McpState::Loaded { .. })
-                    && let Some(tx) = &self.cmd_tx
-                    && tx.send(crate::event::RadioCommand::ReadMemory).is_ok()
-                {
-                    let previous = std::mem::replace(&mut self.mcp, McpState::Idle);
-                    let cached = match previous {
-                        McpState::Loaded { image, .. } => Some(image),
-                        _ => None,
-                    };
-                    self.mcp = McpState::Reading {
-                        page: 0,
-                        total: kenwood_thd75::protocol::programming::TOTAL_PAGES,
-                        cached,
-                    };
-                    self.status_message = Some("The memory will be read.".into());
+                if matches!(self.mcp, McpState::Idle | McpState::Loaded { .. }) {
+                    self.read_memory();
                 }
                 true
             }
             _ => false,
         }
+    }
+
+    /// Ask the radio task to read the memory.
+    fn read_memory(&mut self) {
+        if let Err(error) = self.send(crate::event::RadioCommand::ReadMemory) {
+            self.status_message = Some(format!("The memory is not read: {error}"));
+            return;
+        }
+        let previous = std::mem::replace(&mut self.mcp, McpState::Idle);
+        let cached = match previous {
+            McpState::Loaded {
+                image,
+                requires_refresh,
+            } => Some((image, requires_refresh)),
+            _ => None,
+        };
+        self.mcp = McpState::Reading {
+            page: 0,
+            total: kenwood_thd75::protocol::programming::TOTAL_PAGES,
+            start: None,
+            cached,
+        };
+        self.status_message = Some("The memory will be read.".into());
+    }
+
+    /// What a key makes of a message that is being typed, `None` when its line
+    /// closes. A message that cannot be sent stays in it.
+    fn type_message(&mut self, mut draft: Draft, key: crossterm::event::KeyCode) -> Option<Draft> {
+        use crossterm::event::KeyCode;
+        match key {
+            KeyCode::Esc => return None,
+            KeyCode::Enter if draft.text.is_empty() => return None,
+            KeyCode::Enter => {
+                let text = match MessageText::new(&draft.text) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        self.status_message =
+                            Some(format!("This cannot be an APRS message: {error}"));
+                        return Some(draft);
+                    }
+                };
+                let addressee = draft.addressee.clone();
+                let label = format!("Message to {addressee}");
+                let command = crate::event::RadioCommand::SendAprsMessage { addressee, text };
+                if self.offer_radio_command(command, &label) {
+                    return None;
+                }
+            }
+            KeyCode::Backspace => {
+                let _last = draft.text.pop();
+            }
+            KeyCode::Char(c) if draft.text.len() + c.len_utf8() <= INPUT_CAPACITY => {
+                draft.text.push(c);
+            }
+            _ => {}
+        }
+        Some(draft)
     }
 
     /// The line of the help about what is on the screen.
@@ -2101,33 +2238,101 @@ impl App {
 
     /// Store the copy of the memory on disk and say what came of it.
     fn cache_image(&self, image: &MemoryImage) -> String {
-        self.cache_path.as_ref().map_or_else(
+        self.stored_copy.as_ref().map_or_else(
             || "It is not stored on this computer.".to_owned(),
-            |path| match crate::cache::save(path, image) {
+            |copy| match copy.save(image) {
                 Ok(()) => "The copy on this computer is new.".to_owned(),
                 Err(error) => format!("It could not be stored on this computer: {error}"),
             },
         )
     }
 
+    /// Count the copy as old, because the radio may have another memory now. It
+    /// stays on the screen, but the next session does not begin with it. Returns
+    /// what the user has to do.
+    fn outdate_copy(&mut self) -> String {
+        if let McpState::Loaded {
+            requires_refresh: old,
+            ..
+        }
+        | McpState::Reading {
+            cached: Some((_, old)),
+            ..
+        } = &mut self.mcp
+        {
+            *old = true;
+        }
+        match self.stored_copy.as_ref().map_or(Ok(()), StoredCopy::remove) {
+            Ok(()) => READ_AGAIN.to_owned(),
+            Err(error) => {
+                format!("{READ_AGAIN} The next session begins with the old copy: {error}.")
+            }
+        }
+    }
+
     /// A change by one step needs the value that the radio has now.
     fn observed<T>(&mut self, value: Option<T>) -> Option<T> {
         if value.is_none() {
-            self.status_message =
-                Some("The radio has not told the present value. Nothing was changed.".into());
+            let reason = if self.connected {
+                "The radio has not told the present value."
+            } else {
+                "There is no connection to the radio."
+            };
+            self.status_message = Some(format!("{reason} Nothing was changed."));
         }
         value
     }
 
+    /// Ask for the next transmit power of a band, or the one before.
+    fn step_power(&mut self, band: kenwood_thd75::types::Band, delta: i8) {
+        let current = self.state.band(band).power_level;
+        if let Some(current) = self.observed(current)
+            && let Some(level) = cycle_selection(current, delta, &PowerLevel::ALL)
+        {
+            self.queue_radio_command(
+                crate::event::RadioCommand::SetPower { band, level },
+                &format!("Power {band} → {level}"),
+            );
+        }
+    }
+
+    /// Ask for the next mode of those that a band has, or the one before.
+    fn step_mode(&mut self, band: kenwood_thd75::types::Band, delta: i8) {
+        let current = self.state.band(band).mode;
+        if let Some(current) = self.observed(current)
+            && let Some(mode) = cycle_selection(current, delta, band.operating_modes())
+        {
+            self.queue_radio_command(
+                crate::event::RadioCommand::SetOperatingMode { band, mode },
+                &format!("Mode {band} → {mode}"),
+            );
+        }
+    }
+
+    /// Send a command to the radio task. Without a connection it is refused,
+    /// because it would change the radio long after the key.
+    fn send(&self, command: crate::event::RadioCommand) -> Result<(), CommandRejection> {
+        self.cmd_tx
+            .as_ref()
+            .filter(|_sender| self.connected)
+            .ok_or(CommandRejection::NoConnection)?
+            .send(command)
+    }
+
     /// Hand a command to the radio task. Whether the radio did it comes later.
     fn queue_radio_command(&mut self, command: crate::event::RadioCommand, label: &str) {
-        self.status_message = Some(self.cmd_tx.as_ref().map_or_else(
-            || format!("{label}: not sent (no connection)"),
-            |sender| match sender.send(command) {
-                Ok(()) => format!("{label}: waiting for the radio"),
-                Err(error) => format!("{label}: not sent ({error})"),
-            },
-        ));
+        let _accepted = self.offer_radio_command(command, label);
+    }
+
+    /// Do what [`Self::queue_radio_command`] does, and return whether the radio
+    /// task took the command.
+    fn offer_radio_command(&mut self, command: crate::event::RadioCommand, label: &str) -> bool {
+        let sent = self.send(command);
+        self.status_message = Some(match sent {
+            Ok(()) => format!("{label}: waiting for the radio"),
+            Err(error) => format!("{label}: not sent ({error})"),
+        });
+        sent.is_ok()
     }
 
     /// What must happen before a setting in the memory can be changed.
@@ -2152,13 +2357,9 @@ impl App {
             self.status_message = Some(format!("{label}: {}", self.memory_hint()));
             return;
         }
-        let Some(sender) = &self.cmd_tx else {
-            self.status_message = Some(format!("{label}: not sent (no connection)"));
-            return;
-        };
         let edit = Box::new(edit);
-        if let Err(error) = sender.send(crate::event::RadioCommand::ApplySetting(edit.clone())) {
-            self.status_message = Some(format!("{label}: not sent ({error})"));
+        let command = crate::event::RadioCommand::ApplySetting(edit.clone());
+        if !self.offer_radio_command(command, label) {
             return;
         }
         let previous = std::mem::replace(&mut self.mcp, McpState::Idle);
@@ -2169,7 +2370,6 @@ impl App {
                 page: 0,
                 total: 1,
             };
-            self.status_message = Some(format!("{label}: waiting for the radio"));
         } else {
             self.mcp = previous;
         }
@@ -2521,69 +2721,19 @@ impl App {
                     return;
                 }
                 SettingRow::PowerA => {
-                    let Some(current) = self.observed(self.state.band_a.power_level) else {
-                        return;
-                    };
-                    let Some(next) = cycle_selection(current, &PowerLevel::ALL) else {
-                        return;
-                    };
-                    self.queue_radio_command(
-                        crate::event::RadioCommand::SetPower {
-                            band: kenwood_thd75::types::Band::A,
-                            level: next,
-                        },
-                        &format!("Power A → {next}"),
-                    );
+                    self.step_power(kenwood_thd75::types::Band::A, delta);
                     return;
                 }
                 SettingRow::PowerB => {
-                    let Some(current) = self.observed(self.state.band_b.power_level) else {
-                        return;
-                    };
-                    let Some(next) = cycle_selection(current, &PowerLevel::ALL) else {
-                        return;
-                    };
-                    self.queue_radio_command(
-                        crate::event::RadioCommand::SetPower {
-                            band: kenwood_thd75::types::Band::B,
-                            level: next,
-                        },
-                        &format!("Power B → {next}"),
-                    );
+                    self.step_power(kenwood_thd75::types::Band::B, delta);
                     return;
                 }
                 SettingRow::OperatingModeA => {
-                    use kenwood_thd75::types::OperatingMode;
-                    let Some(current) = self.observed(self.state.band_a.mode) else {
-                        return;
-                    };
-                    let Some(next) = cycle_selection(current, &OperatingMode::ALL) else {
-                        return;
-                    };
-                    self.queue_radio_command(
-                        crate::event::RadioCommand::SetOperatingMode {
-                            band: kenwood_thd75::types::Band::A,
-                            mode: next,
-                        },
-                        &format!("Mode A → {next}"),
-                    );
+                    self.step_mode(kenwood_thd75::types::Band::A, delta);
                     return;
                 }
                 SettingRow::OperatingModeB => {
-                    use kenwood_thd75::types::OperatingMode;
-                    let Some(current) = self.observed(self.state.band_b.mode) else {
-                        return;
-                    };
-                    let Some(next) = cycle_selection(current, &OperatingMode::ALL) else {
-                        return;
-                    };
-                    self.queue_radio_command(
-                        crate::event::RadioCommand::SetOperatingMode {
-                            band: kenwood_thd75::types::Band::B,
-                            mode: next,
-                        },
-                        &format!("Mode B → {next}"),
-                    );
+                    self.step_mode(kenwood_thd75::types::Band::B, delta);
                     return;
                 }
                 SettingRow::PacketDataRate => {
@@ -3141,6 +3291,10 @@ impl App {
                 match data {
                     Ok(AprsData::Position(report)) => {
                         self.positions.record(source.clone(), report.position());
+                        if self.main_view == MainView::Aprs {
+                            self.history_offset =
+                                keep_place(self.history_offset, self.positions.stations.len());
+                        }
                     }
                     Ok(AprsData::PositionlessWeather(_)) => {
                         self.status_message = Some(format!("Weather report from {source}"));
@@ -3163,15 +3317,24 @@ impl App {
                     message.addressee(),
                     message.text()
                 ));
+                self.list_message(from, message.text(), Direction::Received);
             }
             StationEvent::MessageDelivered(id) => {
-                self.finish_message(&id, AprsMessageState::Delivered, "delivered");
+                self.finish_message(
+                    &id,
+                    AprsMessageState::Delivered,
+                    "acknowledged your message",
+                );
             }
             StationEvent::MessageRejected(id) => {
-                self.finish_message(&id, AprsMessageState::Rejected, "rejected");
+                self.finish_message(&id, AprsMessageState::Rejected, "rejected your message");
             }
             StationEvent::MessageGivenUp(id) => {
-                self.finish_message(&id, AprsMessageState::Expired, "expired");
+                self.finish_message(
+                    &id,
+                    AprsMessageState::Expired,
+                    "did not acknowledge your message. It is not sent again",
+                );
             }
             // The list shows the message as waiting until it is answered.
             StationEvent::MessageSent { .. }
@@ -3182,34 +3345,63 @@ impl App {
         }
     }
 
-    /// Show what has become of a message of this program.
-    fn finish_message(&mut self, id: &MessageId, state: AprsMessageState, word: &str) {
-        if let Some(message) = self
-            .aprs_messages
-            .iter_mut()
-            .find(|message| message.message_id == *id)
-        {
-            message.state = state;
+    /// Add a message to the list, and drop the oldest one if it is full.
+    fn list_message(&mut self, station: DirectMessageAddressee, text: &str, direction: Direction) {
+        if self.aprs_messages.len() >= APRS_HISTORY_CAPACITY {
+            let _oldest = self.aprs_messages.remove(0);
         }
-        self.status_message = Some(format!("Message {id} {word}"));
+        self.aprs_messages.push(ListedMessage {
+            station,
+            text: text.to_owned(),
+            since: Instant::now(),
+            direction,
+        });
+        self.message_offset = keep_place(self.message_offset, self.aprs_messages.len());
     }
 
-    /// Replace what is known about a station.
+    /// Show what its station made of a message of this session, which is the last
+    /// one with this number.
+    fn finish_message(&mut self, number: &MessageId, outcome: AprsMessageState, deed: &str) {
+        for message in self.aprs_messages.iter_mut().rev() {
+            if let Direction::Sent { id, state } = &mut message.direction
+                && id == number
+            {
+                *state = outcome;
+                self.status_message = Some(format!("{} {deed}.", message.station));
+                return;
+            }
+        }
+    }
+
+    /// Select the next station of the list, or the one before.
+    fn select_station(&mut self, next: bool) {
+        self.aprs_station_index = if next {
+            let last = self.aprs_stations.len().saturating_sub(1);
+            self.aprs_station_index.saturating_add(1).min(last)
+        } else {
+            self.aprs_station_index.saturating_sub(1)
+        };
+        self.stations_scrolled = self.aprs_station_index > 0;
+    }
+
+    /// Replace what is known about a station, and put the one that was heard
+    /// last first. The oldest are dropped. The same station stays selected.
     fn update_station(&mut self, station: StationEntry) {
+        let selected = self
+            .aprs_stations
+            .get(self.aprs_station_index)
+            .map(|selected| selected.address().clone());
         self.aprs_stations
             .retain(|known| known.address() != station.address());
         self.aprs_stations.push(station);
-        self.sort_aprs_stations();
-    }
-
-    /// Put the station that was heard last first, and drop the oldest ones.
-    fn sort_aprs_stations(&mut self) {
         self.aprs_stations
             .sort_by_key(|station| std::cmp::Reverse(station.last_heard()));
         self.aprs_stations.truncate(APRS_STATION_CAPACITY);
         self.aprs_station_index = self
-            .aprs_station_index
-            .min(self.aprs_stations.len().saturating_sub(1));
+            .aprs_stations
+            .iter()
+            .position(|station| Some(station.address()) == selected.as_ref())
+            .unwrap_or_else(|| self.aprs_stations.len().saturating_sub(1));
     }
 
     fn toggle_gps(&mut self) {
@@ -3265,6 +3457,9 @@ impl App {
 }
 
 #[cfg(test)]
+mod aprs_tests;
+
+#[cfg(test)]
 mod tests {
     use aprs::{
         AprsData, DirectMessageAddressee, MessageId, MessageText, StationEntry, StationList,
@@ -3278,8 +3473,8 @@ mod tests {
     use tokio::sync::mpsc::Receiver;
 
     use super::{
-        App, AprsMode, InputMode, MainView, McpState, MemoryImage, Message, Pane, RadioState,
-        SettingRow, cat_settings, next_linked_volume, next_pf_key,
+        App, AprsMode, Direction, InputMode, MainView, McpState, MemoryImage, Message, Pane,
+        RadioState, SettingRow, cat_settings, mcp_settings, next_linked_volume, next_pf_key,
     };
     use crate::event::{RadioCommand, command_channel};
     use crate::settings_edit::SettingsEdit;
@@ -3345,59 +3540,42 @@ mod tests {
         ))
     }
 
-    /// Failed reads and uncertain writes retain the last confirmed image.
     #[test]
-    fn mcp_error_preserves_a_loaded_image() -> TestResult {
-        let mut app = App::with_cache_path(String::new(), None);
-        let raw = vec![0u8; 500_480];
-        assert!(app.update(Message::McpReadComplete(raw)));
-        assert!(
-            matches!(app.mcp, McpState::Loaded { .. }),
-            "precondition: the image is loaded"
-        );
-
-        assert!(app.update(Message::McpError(mcp_failure())));
-        assert!(
-            matches!(app.mcp, McpState::Loaded { .. }),
-            "a failed MCP write must not destroy the cached image"
-        );
-
-        let image = MemoryImage::from_raw(vec![0; 500_480])?;
-        let edit = Box::new(
-            SettingsEdit::stage(&image, |writer| writer.set_key_beep(true))?
-                .ok_or("missing edit")?,
-        );
-        app.mcp = McpState::Writing {
-            page: 12,
-            total: 100,
-            image,
-            edit,
+    fn a_reading_that_was_refused_leaves_everything_as_it_was() -> TestResult {
+        let (mut app, mut commands) = command_app();
+        app.main_view = MainView::Mcp;
+        let mut refused_reading = |app: &mut App| -> TestResult {
+            press(app, KeyCode::Char('r'));
+            assert!(matches!(app.mcp, McpState::Reading { .. }), "no reading");
+            let command = commands.try_recv()?;
+            let reason = crate::event::CommandRejection::AprsActive;
+            assert!(app.update(Message::CommandRejected { command, reason }));
+            Ok(())
         };
-        assert!(app.update(Message::McpError(mcp_failure())));
-        assert!(
-            matches!(
-                app.mcp,
-                McpState::Loaded {
-                    requires_refresh: true,
-                    ..
-                }
-            ),
-            "a real in-flight write failure must restore the retained image"
-        );
-
-        // An error without a retained image leaves the browser idle.
-        let mut fresh = App::with_cache_path(String::new(), None);
-        assert!(fresh.update(Message::McpError(mcp_failure())));
-        assert!(
-            matches!(fresh.mcp, McpState::Idle),
-            "without a loaded image, an MCP error resets to Idle"
-        );
+        refused_reading(&mut app)?;
+        assert!(matches!(app.mcp, McpState::Idle), "{:?}", app.mcp);
+        for old in [false, true] {
+            app.mcp = McpState::Loaded {
+                image: MemoryImage::from_raw(vec![0; 500_480])?,
+                requires_refresh: old,
+            };
+            refused_reading(&mut app)?;
+            assert!(matches!(app.mcp, McpState::Loaded { .. }), "copy lost");
+            assert_eq!(app.copy_may_be_old(), old, "nothing was read");
+        }
         Ok(())
     }
 
     #[test]
+    fn a_failed_first_reading_leaves_no_copy() {
+        let mut app = App::new(String::new(), None);
+        assert!(app.update(Message::McpError(mcp_failure())));
+        assert!(matches!(app.mcp, McpState::Idle), "{:?}", app.mcp);
+    }
+
+    #[test]
     fn mcp_write_completion_restores_loaded_state_without_reconnect() -> TestResult {
-        let mut app = App::with_cache_path(String::new(), None);
+        let mut app = App::new(String::new(), None);
         app.connected = true;
         let image = MemoryImage::from_raw(vec![0; 500_480])?;
         let edit = Box::new(
@@ -3432,11 +3610,12 @@ mod tests {
     #[test]
     fn failed_replacement_read_retains_confirmed_snapshot() -> TestResult {
         let (mut app, mut commands) = command_app();
-        assert!(app.update(Message::McpReadComplete(vec![0x5A; 500_480])));
+        let image = MemoryImage::from_raw(vec![0x5A; 500_480])?;
+        assert!(app.update(Message::McpReadComplete(image)));
         app.main_view = MainView::Mcp;
         press(&mut app, KeyCode::Char('r'));
         assert!(matches!(commands.try_recv()?, RadioCommand::ReadMemory));
-        assert!(app.update(Message::McpReadComplete(vec![0; 3])));
+        assert!(app.update(Message::McpError(mcp_failure())));
         let McpState::Loaded {
             image,
             requires_refresh,
@@ -3446,6 +3625,8 @@ mod tests {
         };
         assert!(requires_refresh);
         assert_eq!(image.as_raw().first(), Some(&0x5A));
+        let message = app.status_message.ok_or("missing status message")?;
+        assert!(message.ends_with(super::READ_AGAIN), "{message}");
         Ok(())
     }
 
@@ -3456,7 +3637,7 @@ mod tests {
     #[test]
     fn radio_update_preserves_only_connect_metadata_and_clears_unavailable_observations()
     -> TestResult {
-        let mut app = App::with_cache_path(String::new(), None);
+        let mut app = App::new(String::new(), None);
         assert!(app.update(Message::RadioIdentity {
             firmware_version: Some(kenwood_thd75::FirmwareIdentity::new("1.03")?),
             radio_type: "TH-D75A".to_owned()
@@ -3491,7 +3672,7 @@ mod tests {
     /// the preservation above must not become a write-once latch.
     #[test]
     fn radio_update_overwrites_fields_the_poll_provides() -> TestResult {
-        let mut app = App::with_cache_path(String::new(), None);
+        let mut app = App::new(String::new(), None);
         for slot in [1, 2] {
             let slot = Some(kenwood_thd75::types::DstarSlot::new(slot)?);
             assert!(app.update(Message::RadioUpdate(RadioState {
@@ -3503,10 +3684,12 @@ mod tests {
         Ok(())
     }
 
-    fn command_app() -> (App, Receiver<RadioCommand>) {
+    /// A connected app and the commands that it sends.
+    pub(super) fn command_app() -> (App, Receiver<RadioCommand>) {
         let (feedback, _feedback_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tx, rx) = command_channel(feedback);
-        let mut app = App::with_cache_path(String::new(), None);
+        let mut app = App::new(String::new(), None);
+        app.connected = true;
         app.cmd_tx = Some(tx);
         (app, rx)
     }
@@ -3539,6 +3722,67 @@ mod tests {
             .ok_or("missing unavailable status")?;
         assert!(unavailable.contains("not sent"), "{unavailable}");
         assert!(unavailable.contains("no connection"), "{unavailable}");
+        Ok(())
+    }
+
+    /// A key for a radio that is lost must not change it when it is back.
+    #[test]
+    fn no_command_waits_for_a_lost_radio() -> TestResult {
+        let (mut app, mut commands) = command_app();
+        app.mcp = McpState::Loaded {
+            image: MemoryImage::from_raw(vec![0; 500_480])?,
+            requires_refresh: false,
+        };
+        assert!(app.update(Message::Disconnected), "the radio is lost");
+        let row = |rows: &[SettingRow], wanted| rows.iter().position(|row| *row == wanted);
+        app.settings_cat_index =
+            row(&cat_settings(), SettingRow::SquelchA).ok_or("no squelch on page s")?;
+        app.settings_mcp_index =
+            row(&mcp_settings(), SettingRow::KeyBeep).ok_or("no key beep on page S")?;
+        for (view, focus, key) in [
+            (MainView::Dashboard, Pane::BandA, KeyCode::Char('k')),
+            (MainView::Dashboard, Pane::BandB, KeyCode::Char('p')),
+            (MainView::SettingsCat, Pane::Main, KeyCode::Char('+')),
+            (MainView::SettingsMcp, Pane::Main, KeyCode::Enter),
+            (MainView::Gps, Pane::Main, KeyCode::Char('g')),
+            (MainView::Mcp, Pane::Main, KeyCode::Char('r')),
+        ] {
+            (app.main_view, app.focus) = (view, focus);
+            app.status_message = None;
+            press(&mut app, key);
+            let queued = commands.try_recv();
+            assert!(queued.is_err(), "{key:?} on {view:?}: {queued:?}");
+            let answer = app.status_message.clone().unwrap_or_default();
+            assert!(
+                answer.contains("no connection to the radio"),
+                "{key:?} on {view:?}: {answer}"
+            );
+            assert!(matches!(app.mcp, McpState::Loaded { .. }), "{:?}", app.mcp);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plus_and_minus_are_offered_only_where_they_change_something() -> TestResult {
+        let (mut app, _commands) = command_app();
+        app.focus = Pane::Main;
+        for (view, rows) in [
+            (MainView::SettingsCat, cat_settings()),
+            (MainView::SettingsMcp, mcp_settings()),
+        ] {
+            app.main_view = view;
+            for (index, row) in rows.iter().enumerate() {
+                app.mcp = McpState::Loaded {
+                    image: MemoryImage::from_raw(vec![0; 500_480])?,
+                    requires_refresh: false,
+                };
+                (app.settings_cat_index, app.settings_mcp_index) = (index, index);
+                press(&mut app, KeyCode::Char('+'));
+                let answer = app.status_message.clone().unwrap_or_default();
+                let refused = answer.contains("press Enter") || answer.contains("change it ");
+                assert_eq!(row.is_numeric(), !refused, "{row:?}: {answer}");
+            }
+        }
         Ok(())
     }
 
@@ -3635,7 +3879,7 @@ mod tests {
 
     #[test]
     fn aprs_display_history_and_station_rows_stay_bounded() -> TestResult {
-        let mut app = App::with_cache_path(String::new(), None);
+        let mut app = App::new(String::new(), None);
         for index in 0..=super::APRS_HISTORY_CAPACITY {
             assert!(app.update(Message::AprsMessageQueued {
                 addressee: DirectMessageAddressee::new("W1AW")?,
@@ -3644,11 +3888,10 @@ mod tests {
             }));
         }
         assert_eq!(app.aprs_messages.len(), 128);
-        assert_eq!(
-            app.aprs_messages
-                .first()
-                .map(|message| message.message_id.as_str()),
-            Some("1")
+        let oldest = app.aprs_messages.first().ok_or("no message")?;
+        assert!(
+            matches!(&oldest.direction, Direction::Sent { id, .. } if id.as_str() == "1"),
+            "{oldest:?}"
         );
         let now = std::time::Instant::now();
         for index in 0..=super::APRS_STATION_CAPACITY {
@@ -3672,7 +3915,7 @@ mod tests {
     /// reports "Reading page N/M" during a write).
     #[test]
     fn mcp_progress_does_not_downgrade_a_write_to_a_read() -> TestResult {
-        let mut app = App::with_cache_path(String::new(), None);
+        let mut app = App::new(String::new(), None);
         let image = MemoryImage::from_raw(vec![0; 500_480])?;
         let edit = Box::new(
             SettingsEdit::stage(&image, |writer| writer.set_key_beep(true))?
@@ -3695,10 +3938,11 @@ mod tests {
             app.mcp
         );
 
-        let mut reader = App::with_cache_path(String::new(), None);
+        let mut reader = App::new(String::new(), None);
         reader.mcp = McpState::Reading {
             page: 0,
             total: 100,
+            start: None,
             cached: None,
         };
         assert!(reader.update(Message::McpProgress {
@@ -3716,7 +3960,7 @@ mod tests {
     /// Connection-state messages drive the `connected` flag both ways.
     #[test]
     fn disconnect_and_reconnect_toggle_the_connected_flag() {
-        let mut app = App::with_cache_path(String::new(), None);
+        let mut app = App::new(String::new(), None);
         assert!(app.update(Message::RadioUpdate(RadioState::default())));
         assert!(app.connected);
 
@@ -3729,11 +3973,12 @@ mod tests {
 
     #[test]
     fn mode_recovery_failures_never_claim_that_cat_polling_resumed() -> TestResult {
-        let mut app = App::with_cache_path(String::new(), None);
+        let mut app = App::new(String::new(), None);
         app.connected = true;
         assert!(app.update(Message::AprsStarted {
             band: TncDataBand::A,
             local: Ax25Address::new("N0CALL", 9)?,
+            own_aprs: None,
         }));
         assert!(app.update(Message::AprsRecoveryFailed("identity proof failed".into())));
         assert_eq!(app.aprs_mode, AprsMode::Inactive);
@@ -3747,7 +3992,7 @@ mod tests {
     }
 
     /// A station that sent one status report.
-    fn heard(
+    pub(super) fn heard(
         callsign: &str,
         at: std::time::Instant,
     ) -> Result<StationEntry, Box<dyn std::error::Error>> {
@@ -3764,8 +4009,11 @@ mod tests {
 
     fn aprs_compose_app() -> Result<(App, Receiver<RadioCommand>), Box<dyn std::error::Error>> {
         let (mut app, rx) = command_app();
-        app.aprs_compose = Some(String::new());
+        app.main_view = MainView::Aprs;
+        app.focus = Pane::Main;
+        app.aprs_mode = AprsMode::Active;
         app.update_station(heard("W1AW", std::time::Instant::now())?);
+        press(&mut app, KeyCode::Char('M'));
         Ok((app, rx))
     }
 
@@ -3795,8 +4043,17 @@ mod tests {
             rx.try_recv().is_err(),
             "invalid text emitted a radio command"
         );
-        let status = app.status_message.ok_or("expected validation status")?;
+        let status = app.status_message.take().ok_or("expected a status")?;
         assert!(status.contains("cannot be an APRS message"), "{status}");
+        for _ in " telemetry delimiter |".chars() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        press(&mut app, KeyCode::Enter);
+        let sent = rx.try_recv()?;
+        assert!(
+            matches!(&sent, RadioCommand::SendAprsMessage { text, .. } if text.as_str() == "reserved"),
+            "the text could not be corrected: {sent:?}"
+        );
         Ok(())
     }
 
@@ -3824,6 +4081,66 @@ mod tests {
             message.contains(&VoxDelay::MAX.to_string()),
             "the status line must report the value actually sent: {message}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn plus_and_minus_step_through_the_powers_and_the_modes_of_a_band() -> TestResult {
+        use kenwood_thd75::types::{Band, OperatingMode as Mode, PowerLevel as Power};
+
+        let (mut app, mut commands) = command_app();
+        app.main_view = MainView::SettingsCat;
+        app.focus = Pane::Main;
+        let mut press_on = |app: &mut App, row, key| {
+            app.settings_cat_index = cat_settings()
+                .iter()
+                .position(|&candidate| candidate == row)
+                .ok_or("the page has no such row")?;
+            press(app, KeyCode::Char(key));
+            commands
+                .try_recv()
+                .map_err(Box::<dyn std::error::Error>::from)
+        };
+        for (key, from, to) in [
+            ('+', Power::High, Power::Medium),
+            ('+', Power::ExtraLow, Power::High),
+            ('-', Power::Medium, Power::High),
+            ('-', Power::High, Power::ExtraLow),
+        ] {
+            for (row, expected) in [(SettingRow::PowerA, Band::A), (SettingRow::PowerB, Band::B)] {
+                let level = |band| (band == expected).then_some(from);
+                app.state.band_a.power_level = level(Band::A);
+                app.state.band_b.power_level = level(Band::B);
+                let sent = press_on(&mut app, row, key)?;
+                assert!(
+                    matches!(sent, RadioCommand::SetPower { band, level }
+                        if band == expected && level == to),
+                    "{key} at {from} on Band {expected}: {sent:?}"
+                );
+            }
+        }
+        for (expected, key, from, to) in [
+            (Band::A, '+', Mode::Dv, Mode::Nfm),
+            (Band::A, '+', Mode::Dr, Mode::Fm),
+            (Band::A, '-', Mode::Nfm, Mode::Dv),
+            (Band::A, '-', Mode::Fm, Mode::Dr),
+            (Band::B, '+', Mode::Dv, Mode::Am),
+            (Band::B, '-', Mode::Fm, Mode::CwReverse),
+        ] {
+            let row = match expected {
+                Band::A => SettingRow::OperatingModeA,
+                Band::B => SettingRow::OperatingModeB,
+            };
+            let mode = |band| (band == expected).then_some(from);
+            app.state.band_a.mode = mode(Band::A);
+            app.state.band_b.mode = mode(Band::B);
+            let sent = press_on(&mut app, row, key)?;
+            assert!(
+                matches!(sent, RadioCommand::SetOperatingMode { band, mode }
+                    if band == expected && mode == to),
+                "{key} at {from} on Band {expected}: {sent:?}"
+            );
+        }
         Ok(())
     }
 
@@ -3931,7 +4248,7 @@ mod tests {
         Ok(())
     }
 
-    fn press(app: &mut App, code: KeyCode) {
+    pub(super) fn press(app: &mut App, code: KeyCode) {
         let _render = app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
@@ -3997,7 +4314,7 @@ mod tests {
         }
     }
 
-    fn type_str(app: &mut App, s: &str) {
+    pub(super) fn type_str(app: &mut App, s: &str) {
         for c in s.chars() {
             press(app, KeyCode::Char(c));
         }

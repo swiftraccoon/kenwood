@@ -1,6 +1,6 @@
 //! The own callsigns, the destinations and the DV Gateway mode of D-STAR.
 
-use kenwood_thd75::memory::dstar::{DstarAccess, DstarReadError};
+use kenwood_thd75::memory::dstar::{DstarAccess, DstarReadError, DstarRepeaterList};
 use kenwood_thd75::types::{DstarCallsign, DstarSlot};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -59,7 +59,8 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
     });
     lines.push(value_line(' ', "Menu 651", own));
     let repeaters = stored(app, |access| {
-        Ok(format!("{} repeaters", access.repeater_count()?))
+        let count = access.repeater_count(DstarRepeaterList::Repeaters)?;
+        Ok(format!("{count} repeaters"))
     });
     lines.push(value_line(' ', "Repeater list", repeaters));
     frame.render_widget(Paragraph::new(lines).block(block), list_area);

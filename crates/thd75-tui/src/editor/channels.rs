@@ -1,51 +1,15 @@
 //! The operations on channels and groups, and what their previews show.
 
-use std::fs::File;
-use std::io::Read as _;
-
 use kenwood_thd75::MemoryImage;
 use kenwood_thd75::memory::ChannelEntry;
-use kenwood_thd75::memory::channel_plan::{ChannelFields, ChannelPlan, unescape_word};
-use kenwood_thd75::memory::repeaterbook::{CsvLine, MatchStatus, RepeaterBook};
+use kenwood_thd75::memory::channel_plan::{ChannelOperation, ChannelPlan};
+use kenwood_thd75::memory::repeaterbook::{MatchStatus, RepeaterBook};
 use kenwood_thd75::types::{
-    ChannelDisplayName, CrossToneType, DigitalSquelchType, MemoryChannelBand, MemoryGroup,
-    RegularChannel, ShiftDirection, ToneMode,
+    CrossToneType, DigitalSquelchType, MemoryChannelBand, MemoryGroup, ShiftDirection, ToneMode,
 };
 
 use super::{Action, Failure, Sheet};
 use crate::journal::memory_pages;
-
-/// Read words such as `2=42`.
-fn pairs<T>(
-    items: &[&str],
-    convert: impl Fn(&str, &str) -> Result<T, Failure>,
-) -> Result<Vec<T>, Failure> {
-    if items.is_empty() {
-        return Err("At least one pair is missing, such as 2=42.".into());
-    }
-    items
-        .iter()
-        .map(|item| {
-            let (left, right) = item
-                .split_once('=')
-                .ok_or_else(|| format!("{item} is no pair such as 2=42."))?;
-            convert(left, right)
-        })
-        .collect()
-}
-
-/// Read a list of repeaters.
-fn book(path: &str) -> Result<RepeaterBook, Failure> {
-    const LIMIT: u64 = 8 * 1024 * 1024;
-    let mut contents = String::new();
-    let size = File::open(unescape_word(path))?
-        .take(LIMIT + 1)
-        .read_to_string(&mut contents)?;
-    if u64::try_from(size)? > LIMIT {
-        return Err("The list is larger than 8 MiB.".into());
-    }
-    Ok(RepeaterBook::parse(&contents)?)
-}
 
 /// Two lines for each repeater.
 fn rows(book: &RepeaterBook) -> Vec<String> {
@@ -111,95 +75,60 @@ fn compare(image: &MemoryImage, book: &RepeaterBook) -> Result<Vec<String>, Fail
     Ok(lines)
 }
 
+/// One line for each group.
+fn groups(image: &MemoryImage) -> Result<Vec<String>, Failure> {
+    let names = image.channels().group_names()?;
+    let channels = image.channels().all()?;
+    Ok(MemoryGroup::all()
+        .zip(names)
+        .map(|(group, name)| {
+            let count = channels
+                .iter()
+                .filter(|entry| entry.flag().group() == Some(group))
+                .count();
+            format!("Group {group}  channels {count}  {name}")
+        })
+        .collect())
+}
+
+/// The channels that share receive frequency and mode with another.
+fn duplicates(image: &MemoryImage) -> Result<Vec<String>, Failure> {
+    let sets = image.channels().duplicate_groups()?;
+    let mut lines = vec![format!(
+        "Sets of channels with the same frequency and mode: {}",
+        sets.len()
+    )];
+    for (set, number) in sets.iter().zip(1..) {
+        for entry in set {
+            if let Some(record) = entry.programmed() {
+                lines.push(format!(
+                    "Set {number}  {}  {}  {} Hz  {}",
+                    entry.number(),
+                    entry.name(),
+                    record.receive_frequency.as_hz(),
+                    record.mode
+                ));
+            }
+        }
+    }
+    Ok(lines)
+}
+
 /// What an operation shows, or would change in `image`.
-pub(super) fn preview(image: &MemoryImage, args: &[&str]) -> Result<Sheet, Failure> {
-    let plan = match args {
-        ["create", number, values @ ..] => {
-            ChannelFields::parse(values)?.create(image, number.parse()?)?
+pub(super) fn preview(image: &MemoryImage, words: &[&str]) -> Result<Sheet, Failure> {
+    let lines = match ChannelOperation::parse(words)? {
+        ChannelOperation::Show(channel) => {
+            let mut lines = Vec::new();
+            details(&mut lines, " ", &image.channels().get(channel)?);
+            lines
         }
-        ["edit", number, values @ ..] => {
-            ChannelFields::parse(values)?.edit(image, &[number.parse()?])?
-        }
-        ["bulk", items @ ..] => {
-            let split = items
-                .iter()
-                .position(|entry| entry.contains('='))
-                .ok_or("After the channels come settings, such as group=2.")?;
-            let (numbers, values) = items.split_at(split);
-            ChannelFields::parse(values)?.edit(image, &RegularChannel::parse_selection(numbers)?)?
-        }
-        ["delete", numbers @ ..] => {
-            ChannelPlan::delete_many(image, &RegularChannel::parse_selection(numbers)?)?
-        }
-        ["copy", from, to] => ChannelPlan::copy(image, from.parse()?, to.parse()?)?,
-        ["move", from, to] => ChannelPlan::reorder(image, &[(from.parse()?, to.parse()?)])?,
-        ["reorder", items @ ..] => ChannelPlan::reorder(
-            image,
-            &pairs(items, |from, to| Ok((from.parse()?, to.parse()?)))?,
-        )?,
-        ["sort", order, numbers @ ..] => ChannelPlan::sort(
-            image,
-            &RegularChannel::parse_selection(numbers)?,
-            order.parse()?,
-        )?,
-        ["resolve", "keep", keep, "remove", numbers @ ..] => {
-            let remove = RegularChannel::parse_selection(numbers)?;
-            ChannelPlan::resolve_duplicates(image, keep.parse()?, &remove)?
-        }
-        ["groups"] => {
-            let names = image.channels().group_names()?;
-            let channels = image.channels().all()?;
-            let lines = MemoryGroup::all()
-                .zip(names)
-                .map(|(group, name)| {
-                    let count = channels
-                        .iter()
-                        .filter(|entry| entry.flag().group() == Some(group))
-                        .count();
-                    format!("Group {group}  channels {count}  {name}")
-                })
-                .collect();
-            return Ok(Sheet::report(lines));
-        }
-        ["group", items @ ..] => {
-            let names = pairs(items, |group, name| {
-                Ok((
-                    group.parse()?,
-                    ChannelDisplayName::new(&unescape_word(name))?,
-                ))
-            })?;
-            ChannelPlan::rename_groups(image, &names)?
-        }
-        ["group-restore", path, groups @ ..] if !groups.is_empty() => {
-            let source = MemoryImage::open(unescape_word(path))?;
-            let selected = groups
-                .iter()
-                .map(|group| group.parse())
-                .collect::<Result<Vec<_>, _>>()?;
-            ChannelPlan::restore_groups(image, &source, &selected)?
-        }
-        ["restore", path, numbers @ ..] => {
-            let selected = RegularChannel::parse_selection(numbers)?;
-            let source = MemoryImage::open(unescape_word(path))?;
-            ChannelPlan::restore(image, &source, &selected)?
-        }
-        ["rows", path] => return Ok(Sheet::report(rows(&book(path)?))),
-        ["compare", path] => return Ok(Sheet::report(compare(image, &book(path)?)?)),
-        ["import", path, items @ ..] => {
-            let targets = pairs(items, |line, number| {
-                Ok((CsvLine::new(line.parse()?)?, number.parse()?))
-            })?;
-            book(path)?.import(image, &targets)?
-        }
-        ["correct", path, items @ ..] => {
-            let targets = pairs(items, |number, correction| {
-                Ok((number.parse()?, correction.parse()?))
-            })?;
-            book(path)?.correct(image, &targets)?
-        }
-        _ => return Err("This is no operation. See the examples.".into()),
+        ChannelOperation::Groups => groups(image)?,
+        ChannelOperation::Duplicates => duplicates(image)?,
+        ChannelOperation::Rows(list) => rows(&RepeaterBook::open(list)?),
+        ChannelOperation::Compare(list) => compare(image, &RepeaterBook::open(list)?)?,
+        ChannelOperation::Change(edit) => return describe(edit.plan(image)?),
     };
-    describe(plan)
+    Ok(Sheet::report(lines))
 }
 
 /// The preview of a change: each channel before (-) and after (+).
@@ -287,7 +216,7 @@ fn details(lines: &mut Vec<String>, sign: &str, entry: &ChannelEntry) {
             "{sign}   shift {shift}  {} {} Hz  reverse {}",
             if record.split { "tx" } else { "offset" },
             record.transmit_offset_or_frequency.as_hz(),
-            on_off(record.reverse)
+            on_off(record.reverse())
         ),
         format!(
             "{sign}   rx-step {} Hz  tx-step {} Hz  fine {}  fine-step {}",

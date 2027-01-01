@@ -61,6 +61,15 @@ impl Action {
         }
     }
 
+    /// Whether the radio leaves its normal mode for this and shows PROG MCP.
+    pub(crate) const fn uses_programming_mode(&self) -> bool {
+        match self {
+            Self::Channels(_) | Self::Tune(Tune::DvMcp(_)) => true,
+            Self::Journal(review) => !review.is_local(),
+            Self::Tune(Tune::Direct(..) | Tune::Steps(..)) | Self::Beacon(_) => false,
+        }
+    }
+
     fn ready(&self, app: &App) -> Result<(), Failure> {
         if !app.connected || app.offline {
             return Err("There is no connection to the radio.".into());

@@ -4,7 +4,10 @@
 //! journal each. `thd75-repl` uses the same files, so that either program can
 //! undo what the other one changed.
 
-use kenwood_thd75::recovery::{RecoveryJournal, RecoveryKind, RecoveryOutcome, RecoverySummary};
+use kenwood_thd75::memory::channel_plan::{ChannelPlan, ChannelProgramError};
+use kenwood_thd75::recovery::{
+    RecoveryError, RecoveryJournal, RecoveryKind, RecoveryOutcome, RecoverySummary,
+};
 use kenwood_thd75::{Radio, WritableMcpPage};
 use kenwood_transport::Transport;
 
@@ -17,6 +20,51 @@ const NO_CHANGE: &str = "There is no change to undo or accept.";
 /// The program ended between the comparison and the first write.
 const NOT_BEGUN: &str = "The change ended before anything was written. \
                          :accept channels removes its journal.";
+
+/// Why a confirmed action failed.
+#[derive(Debug)]
+pub(crate) struct ActionFailure {
+    text: String,
+    /// Whether the memory of the radio may differ from the copy now.
+    pub(crate) outdates_copy: bool,
+}
+
+impl std::fmt::Display for ActionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for ActionFailure {}
+
+impl ActionFailure {
+    /// The action did nothing to the memory of the radio.
+    pub(crate) fn memory_untouched(reason: impl std::fmt::Display) -> Self {
+        Self {
+            text: reason.to_string(),
+            outdates_copy: false,
+        }
+    }
+}
+
+impl From<Failure> for ActionFailure {
+    fn from(error: Failure) -> Self {
+        let outdates_copy = match error.downcast_ref() {
+            // Nothing was sent, or the radio was only asked who it is.
+            Some(
+                RecoveryError::Pending | RecoveryError::Channels(ChannelProgramError::Radio(_)),
+            ) => false,
+            Some(RecoveryError::Channels(ChannelProgramError::Exchange(failure))) => {
+                crate::radio_task::outdates_copy(failure.exchange())
+            }
+            _ => true,
+        };
+        Self {
+            text: error.to_string(),
+            outdates_copy,
+        }
+    }
+}
 
 /// The journal that a preview showed. If the file is another one by the time
 /// of `Y`, nothing is done.
@@ -147,34 +195,69 @@ pub(crate) fn review(target: Target, discard: bool) -> Result<Sheet, Failure> {
 pub(crate) async fn execute(
     radio: &mut Radio<impl Transport>,
     action: &Action,
-) -> Result<String, Failure> {
-    let receipt = match action {
-        Action::Journal(review) => return review.finish(radio).await,
+) -> Result<String, ActionFailure> {
+    match action {
         Action::Channels(plan) => {
-            let receipt = plan
-                .apply_journaled(radio, &journal(Target::Channels)?)
-                .await?;
-            return Ok(format!(
-                "Memory pages written and read back: {}. \
-                 :rollback undoes the change, :accept channels keeps it.",
-                receipt.written_pages().len()
-            ));
+            let journal = journal(Target::Channels).map_err(nothing_written)?;
+            write_channels(radio, plan, &journal).await
         }
-        Action::Tune(Tune::Steps(band, target)) => {
-            let reached = radio.step_tune(*band, *target).await?;
+        Action::Journal(review) => Ok(review.finish(radio).await?),
+        Action::Tune(tune) => Ok(change_frequency(radio, *tune).await?),
+        Action::Beacon(_) => Err(ActionFailure::memory_untouched(
+            "APRS is not active. Nothing was sent.",
+        )),
+    }
+}
+
+/// The memory of the radio is as it was, because of this error.
+fn nothing_written(error: impl std::fmt::Display) -> ActionFailure {
+    ActionFailure::memory_untouched(format_args!("{error}. Nothing was written."))
+}
+
+/// Write the channels of a plan, with this journal for the way back.
+pub(crate) async fn write_channels(
+    radio: &mut Radio<impl Transport>,
+    plan: &ChannelPlan,
+    journal: &RecoveryJournal,
+) -> Result<String, ActionFailure> {
+    let receipt = plan
+        .apply_journaled(radio, journal)
+        .await
+        .map_err(|error| {
+            // The library makes the file before the radio enters programming mode, and
+            // leaves it there if the memory may have changed.
+            if matches!(error, RecoveryError::Io(_)) && !journal.path().exists() {
+                nothing_written(error)
+            } else {
+                Failure::from(error).into()
+            }
+        })?;
+    Ok(format!(
+        "Memory pages written and read back: {}. \
+         :rollback undoes the change, :accept channels keeps it.",
+        receipt.written_pages().len()
+    ))
+}
+
+async fn change_frequency(
+    radio: &mut Radio<impl Transport>,
+    tune: Tune,
+) -> Result<String, Failure> {
+    let receipt = match tune {
+        Tune::Steps(band, target) => {
+            let reached = radio.step_tune(band, target).await?;
             return Ok(format!("Band {band} is on {reached}."));
         }
-        Action::Tune(Tune::Direct(band, target)) => {
+        Tune::Direct(band, target) => {
             radio
-                .direct_tune_journaled(*band, *target, &journal(Target::Tune)?)
+                .direct_tune_journaled(band, target, &journal(Target::Tune)?)
                 .await?
         }
-        Action::Tune(Tune::DvMcp(target)) => {
+        Tune::DvMcp(target) => {
             radio
-                .direct_tune_223_journaled(*target, &journal(Target::Tune)?)
+                .direct_tune_223_journaled(target, &journal(Target::Tune)?)
                 .await?
         }
-        Action::Beacon(_) => return Err("APRS is not active. Nothing was sent.".into()),
     };
     let band = receipt.band();
     let frequency = receipt.target();

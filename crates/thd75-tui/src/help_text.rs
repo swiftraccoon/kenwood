@@ -5,6 +5,8 @@
 
 use kenwood_thd75::memory::channel_plan::ChannelKey;
 
+use crate::wrap::wrap;
+
 /// Width of the column with the keys.
 pub(crate) const KEY_COLUMN: usize = 17;
 /// Widest text beside the keys. Such a line and a border fit into 80 columns.
@@ -87,15 +89,19 @@ const LIVE: [Section; 17] = [
             ),
             Keys("?", "Open this help at what is on the screen, or close it"),
             Keys("j k PgDn PgUp", "Scroll in the help and in a preview"),
-            Keys("Esc", "Close the help, a preview or a prompt"),
+            Keys(
+                "Esc",
+                "Close the help, a preview or a prompt, else remove the message \
+                 at the bottom",
+            ),
             Keys(":", "Change channels or undo a change: see Operations"),
             Keys("R", "Undo the last direct tuning. It asks first"),
             Keys("q", "Close the help or a preview, else end the program"),
             Keys("Ctrl-C", "End the program from anywhere"),
             Text(
                 "Before it ends, the program finishes what the radio is doing, \
-                 such as reading its memory. Commands that still wait are \
-                 dropped.",
+                 such as a change in its memory. Only the reading of the memory \
+                 ends early. Commands that still wait are dropped.",
             ),
         ],
     ),
@@ -237,6 +243,8 @@ const LIVE: [Section; 17] = [
                 "Take channels from a backup, .bin or .d75. A channel that is \
                  empty there is deleted",
             ),
+            Keys("show 42", "All settings of a channel"),
+            Keys("duplicates", "Channels with the same frequency and mode"),
             Keys("groups", "Names of the groups, and how full they are"),
             Keys("group 2=Home", "Name a group. 2= clears its name"),
             Keys("group-restore old.bin 2", "Take names from a backup"),
@@ -251,9 +259,11 @@ const LIVE: [Section; 17] = [
         &[
             Text(
                 "For create, edit and bulk, each once. Capital letters do not \
-                 matter. tx takes the place of shift and offset. In cross, the \
-                 first letter is what the radio sends and the second what \
-                 opens the squelch: d is dcs, t tone, c ctcss and o nothing.",
+                 matter. tx takes the place of shift and offset. Beside \
+                 reverse=on, hz, tx, shift and offset describe the channel \
+                 without reverse. In cross, the first letter is what the radio \
+                 sends and the second what opens the squelch: d is dcs, t tone, \
+                 c ctcss and o nothing.",
             ),
             Entry::ChannelKeys,
         ],
@@ -332,6 +342,14 @@ const LIVE: [Section; 17] = [
             ),
             Keys("b", "Show your position. Y transmits it once, for everyone"),
             Keys("z", "Map, or back to the stations"),
+            Keys("PgDn PgUp", "Older or newer messages"),
+            Keys("<- ->", "A message to your callsign, or one from you"),
+            Keys("[...]", "It waits for its transmission or for an answer"),
+            Keys("[ack] [rej]", "The station acknowledged it, or rejected it"),
+            Keys(
+                "[exp] [end]",
+                "Nobody answered it, or APRS ended before an answer came",
+            ),
             Text(
                 "It needs your callsign in the radio (Menu 500), and this \
                  connection in Menu 983: USB or Bluetooth. It does not start \
@@ -348,9 +366,8 @@ const LIVE: [Section; 17] = [
                  less than 10 seconds old. End APRS to get a new one.",
             ),
             Text(
-                "Behind a message stands ... while it waits, then ack, rej or \
-                 exp: acknowledged, rejected or expired. The page keeps 256 \
-                 stations and 128 messages.",
+                "The page keeps 256 stations and 128 messages until the program \
+                 ends.",
             ),
         ],
     ),
@@ -401,9 +418,16 @@ const LIVE: [Section; 17] = [
                 "j k",
                 "Next or previous difference to the file of --compare",
             ),
+            Keys(
+                "may be old",
+                "The radio has other settings than the copy, or a reading or a \
+                 write failed. Read the memory again before the next change",
+            ),
             Text(
-                "A copy stays on this computer for the next session. It holds \
-                 names, frequencies and callsigns.",
+                "A copy stays on this computer for the next session with this \
+                 radio, unless a write failed. It holds the serial number, \
+                 names, frequencies, callsigns and messages. On macOS and \
+                 Linux only you can read it.",
             ),
         ],
     ),
@@ -468,19 +492,4 @@ fn add_keys(lines: &mut Vec<HelpLine>, words: &'static str, text: &str) {
         lines.push(HelpLine::Keys(words, text));
         words = "";
     }
-}
-
-/// Break a text between words into lines of at most `width` characters.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
-        match lines.last_mut() {
-            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
-                line.push(' ');
-                line.push_str(word);
-            }
-            _ => lines.push(word.to_owned()),
-        }
-    }
-    lines
 }

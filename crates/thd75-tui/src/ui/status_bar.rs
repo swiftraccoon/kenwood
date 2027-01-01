@@ -1,27 +1,55 @@
-//! The last two lines: messages, keys and the numbers of the connection.
+//! The last lines: the message, keys, and the state and numbers of the
+//! connection.
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 
 use crate::app::{App, AprsMode, MainView};
+use crate::wrap::wrap;
 
-pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect) {
+/// The lines below a page: two, and more for a message that needs them. The
+/// message takes the place of one of the two.
+pub(super) fn lines(app: &App, width: u16) -> Vec<Line<'_>> {
+    let message = app
+        .status_message
+        .as_deref()
+        .map(|text| message_lines(text, width));
     if app.offline {
-        let help = app
-            .status_message
-            .as_deref()
-            .unwrap_or("[c] Channels  [S] Settings  [m] Comparison  [?] Help  [q] Quit");
-        let text = format!(" Offline • {}\n {help}", app.port_path.escape_default());
-        frame.render_widget(Paragraph::new(text), area);
-        return;
+        let mut lines = vec![Line::from(format!(
+            " Offline • {}",
+            app.port_path.escape_default()
+        ))];
+        lines.extend(message.unwrap_or_else(|| {
+            vec![Line::from(
+                " [c] Channels  [S] Settings  [m] Comparison  [?] Help  [q] Quit",
+            )]
+        }));
+        return lines;
     }
     if app.main_view == MainView::Dashboard {
-        home_controls(app, frame, area);
-        return;
+        let mut lines = message
+            .unwrap_or_else(|| vec![Line::from(" [1] Band A  [2] Band B  [Tab] Change focus")]);
+        lines.push(Line::styled(
+            " [c] Channels  [s] Settings  [g] GPS  [a] APRS  [m] Memory  [?] Help  [q] Quit",
+            Style::default().fg(Color::Cyan),
+        ));
+        return lines;
     }
+    let mut lines = vec![state_line(app)];
+    lines.extend(message.unwrap_or_else(|| vec![Line::from(health_text(app.link_health, "  "))]));
+    lines
+}
+
+/// A message, broken into lines that fit.
+fn message_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+    wrap(text, usize::from(width.saturating_sub(2)))
+        .into_iter()
+        .map(|line| Line::styled(format!(" {line}"), Style::default().fg(Color::Yellow)))
+        .collect()
+}
+
+/// The port, some values of the radio and the band that was selected last.
+fn state_line(app: &App) -> Line<'_> {
     let mut spans: Vec<Span<'_>> = Vec::new();
 
     if app.connected {
@@ -75,36 +103,11 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect) {
         Style::default().fg(Color::Cyan),
     ));
 
-    if let Some(ref msg) = app.status_message {
-        spans.push(Span::styled(
-            format!("{msg} "),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-
     spans.push(Span::styled(
         "[h]Home [?]Help ",
         Style::default().fg(Color::DarkGray),
     ));
-
-    let health = health_text(app.link_health, "  ");
-    frame.render_widget(
-        Paragraph::new(vec![Line::from(spans), Line::from(health)]),
-        area,
-    );
-}
-
-/// The two lines on the dashboard.
-fn home_controls(app: &App, frame: &mut Frame<'_>, area: Rect) {
-    let status = app.status_message.as_deref().map_or_else(
-        || Line::from(" [1] Band A  [2] Band B  [Tab] Change focus"),
-        |message| Line::styled(format!(" {message}"), Style::default().fg(Color::Yellow)),
-    );
-    let controls = Line::styled(
-        " [c] Channels  [s] Settings  [g] GPS  [a] APRS  [m] Memory  [?] Help  [q] Quit",
-        Style::default().fg(Color::Cyan),
-    );
-    frame.render_widget(Paragraph::new(vec![status, controls]), area);
+    Line::from(spans)
 }
 
 /// How many commands were sent, failed and how long they took. The help

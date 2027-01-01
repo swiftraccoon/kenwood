@@ -58,16 +58,18 @@ impl Positions {
     }
 
     /// Take over the last position of the radio's GPS. The map gets it if the
-    /// radio has moved.
-    pub(crate) fn observe(&mut self, fix: Option<LiveGpsFix>) {
+    /// radio has moved. Returns whether it has.
+    pub(crate) fn observe(&mut self, fix: Option<LiveGpsFix>) -> bool {
         self.fix = fix;
-        if let Some(fix) = self.fresh()
-            && let position = fix.fix().position()
-            && self
-                .local
-                .front()
-                .is_none_or(|last| last.position != position)
-        {
+        let Some(fix) = self.fresh() else {
+            return false;
+        };
+        let position = fix.fix().position();
+        let moved = self
+            .local
+            .front()
+            .is_none_or(|last| last.position != position);
+        if moved {
             let now = Instant::now();
             self.local.push_front(Location {
                 source: None,
@@ -76,6 +78,7 @@ impl Positions {
             });
             self.local.truncate(LOCAL_CAPACITY);
         }
+        moved
     }
 
     /// Add a position that a station has sent.

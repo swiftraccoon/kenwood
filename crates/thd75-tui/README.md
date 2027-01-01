@@ -52,7 +52,7 @@ is selected at the start: `k` and `j` change its frequency by one step.
 
 Opening a page changes nothing on the radio. `c` and `S` need a copy of its
 memory: press `m`, then `r`. This takes about a minute over USB and at least
-nine over Bluetooth. The next session shows the same copy until you read again.
+nine over Bluetooth. The next session with this radio begins with this copy.
 
 The program takes the radio on USB, or else the paired one, which it does not
 find on Windows. `--port` names another: `/dev/cu.usbmodem101`, `COM5`, on macOS
@@ -71,7 +71,10 @@ and Linux the Bluetooth address `00-11-22-33-44-55`, on Windows
 | `:` or `e`, an operation, `Y` | Memory channels and names of groups | `:rollback` |
 
 Before a change in the memory the program compares the radio with its copy, and
-writes nothing if they differ. Afterwards it reads back what it wrote.
+writes nothing if they differ. Afterwards it reads back what it wrote. If they
+differ or a write fails, the copy `may be old`: the program refuses other
+changes until you read the memory again, and does not keep this copy for the
+next session.
 
 You are responsible for every transmission. The program transmits a message
 after `M` and Enter on the APRS page, up to five times until it is acknowledged,
@@ -108,24 +111,25 @@ radio and a backup. The files are only read. To save a backup, take
 
 | File | Purpose | Place | Private data in it |
 |---|---|---|---|
-| `mcp.bin` | The copy of the memory | `~/Library/Caches/thd75-tui` on macOS, `thd75-tui` in `$XDG_CACHE_HOME` or `~/.cache` on Linux, `%LOCALAPPDATA%\thd75-tui` on Windows | Callsigns, messages, positions, all settings |
+| `mcp.bin` | The copy of the memory, for this program only | `~/Library/Caches/thd75-tui` on macOS, `thd75-tui` in `$XDG_CACHE_HOME` or `~/.cache` on Linux, `%LOCALAPPDATA%\thd75-tui` on Windows | Serial number, callsigns, messages, positions, all settings |
 | `channels.journal`, `tune.journal` | The old settings until you undo or accept a change, also for `thd75-repl` | `thd75` in the state directory | Serial number, parts of the memory |
 | `thd75-tui.log.` and the start time | The log of a session with `RUST_LOG=debug` in the environment | `~/Library/Logs/thd75-tui` on macOS, `thd75-tui` in the state directory on Linux, `%LOCALAPPDATA%\thd75-tui\logs` on Windows | Callsigns, messages, positions |
 
 The state directory is `$XDG_STATE_HOME` or `~/.local/state`, on Windows
-`%LOCALAPPDATA%`. On macOS and Linux only you can read the journals; the other
-files get the usual permissions. The program sends the files nowhere and never
-removes a log.
+`%LOCALAPPDATA%`. On macOS and Linux only you can read these files. The program
+sends them nowhere and never removes a log.
 
 ## Limits
 
-- The terminal needs 80 columns and 24 lines. Below about 150 columns, messages
-  at the bottom are cut off on all pages but the dashboard: press `h` to read
-  them.
+- The terminal needs 80 columns and 24 lines.
 - Changes in the memory work with firmware 1.03 of Kenwood and with the patched
   firmware `1.03.AZM`.
+- If you close the terminal or end the program with `kill`, it finishes what the
+  radio is doing, as after `q`. Only the reading of the memory ends early.
+  Windows leaves the program only a few seconds for that.
 - An error is printed after the screen is closed. The exit code is 0 after `q`,
-  1 after a failure and 2 for a wrong command line.
+  1 after a failure, 2 for a wrong command line, and 129, 130 or 143 after the
+  signals `SIGHUP`, `SIGINT` and `SIGTERM`.
 
 Part of the [kenwood workspace](https://github.com/swiftraccoon/kenwood).
 License: GPL-2.0-or-later.

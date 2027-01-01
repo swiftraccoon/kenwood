@@ -2,11 +2,13 @@
 
 use super::*;
 use crate::app::{MainView, Message, Pane};
+use crate::cache::tests::stored_copy;
 use crate::event::command_channel;
 use crate::help_text::HelpLine;
+use crate::journal::ActionFailure;
 use crossterm::event::{KeyEvent, KeyModifiers};
 use kenwood_thd75::memory::ChannelEntry;
-use kenwood_thd75::memory::channel_plan::ChannelKey;
+use kenwood_thd75::memory::channel_plan::{ChannelKey, ChannelOperation};
 use kenwood_thd75::protocol::programming::TOTAL_SIZE;
 use kenwood_thd75::{MemoryImage, RegularChannel};
 use ratatui::Terminal;
@@ -21,7 +23,7 @@ fn fixture() -> Result<(App, mpsc::Receiver<RadioCommand>), Failure> {
     for slot in RegularChannel::all() {
         image.channels_mut().set(&ChannelEntry::empty(slot))?;
     }
-    let mut app = App::with_cache_path("script".into(), None);
+    let mut app = App::new("script".into(), None);
     let (messages, _received) = mpsc::unbounded_channel();
     let (sender, commands) = command_channel(messages);
     app.cmd_tx = Some(sender);
@@ -160,6 +162,9 @@ fn malformed_selections_and_tuning_never_offer_a_write() -> TestResult {
 #[test]
 fn channel_confirmation_updates_only_after_success_and_blocks_after_failure() -> TestResult {
     let (mut app, mut rx) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let stored_copy = stored_copy(directory.path(), "SYN00001")?;
+    app.stored_copy = Some(stored_copy.clone());
     let number = RegularChannel::new(42)?;
     let operation = ":create 42 band=vhf hz=145240000 name=Club%20West shift=minus offset=600000";
     type_line(&mut app, operation);
@@ -187,6 +192,8 @@ fn channel_confirmation_updates_only_after_success_and_blocks_after_failure() ->
         action,
         result: Ok("verified".into())
     }));
+    let stored = stored_copy.load()?.ok_or("nothing was stored")?.image;
+    assert_eq!(stored.channels().name(number)?.as_str(), "Club West");
     assert_eq!(
         app.confirmed_image()
             .ok_or("missing image")?
@@ -202,10 +209,30 @@ fn channel_confirmation_updates_only_after_success_and_blocks_after_failure() ->
     let RadioCommand::Reviewed(action) = rx.try_recv()? else {
         return Err("expected edit".into());
     };
+    let refused = ActionFailure::memory_untouched("journal pending");
     assert!(app.update(Message::Completed {
         action,
-        result: Err("page mismatch".into())
+        result: Err(refused)
     }));
+    assert!(
+        !screen(&app)?.contains("Read the memory again") && stored_copy.load()?.is_some(),
+        "the copy counts as old although nothing was written"
+    );
+    key(&mut app, KeyCode::Esc);
+    type_line(&mut app, "e name=Wrong");
+    key(&mut app, KeyCode::Char('Y'));
+    let RadioCommand::Reviewed(action) = rx.try_recv()? else {
+        return Err("the copy is still right, so another edit is possible".into());
+    };
+    let unknown: Failure = "page mismatch".into();
+    assert!(app.update(Message::Completed {
+        action,
+        result: Err(unknown.into())
+    }));
+    assert!(
+        stored_copy.load()?.is_none(),
+        "the next session gets the old copy"
+    );
     assert_eq!(
         app.confirmed_image()
             .ok_or("missing image")?
@@ -222,6 +249,66 @@ fn channel_confirmation_updates_only_after_success_and_blocks_after_failure() ->
         screen(&app)?.contains("Read the memory again"),
         "the screen does not say what to do"
     );
+    Ok(())
+}
+
+/// Enter tunes the selected channel, so another one never takes its place.
+#[test]
+fn the_selected_channel_stays_when_the_list_changes() -> TestResult {
+    let (mut app, mut rx) = fixture()?;
+    apply(&mut app, "create 42 band=vhf hz=145240000 name=West")?;
+    apply(&mut app, "create 50 band=vhf hz=145125000 name=East")?;
+    app.main_view = MainView::Channels;
+    app.focus = Pane::Main;
+    let selected = |app: &App| -> Result<Option<u16>, Failure> {
+        let shown = app.filtered_channels()?;
+        let channel = shown.get(app.channel_list_index);
+        Ok(channel.map(|channel| channel.as_raw()))
+    };
+    key(&mut app, KeyCode::Char('j'));
+    assert_eq!(selected(&app)?, Some(50), "the second one");
+    key(&mut app, KeyCode::Char('o'));
+    assert_eq!(selected(&app)?, Some(50), "it comes first by frequency");
+
+    type_line(&mut app, ":create 60 band=vhf hz=144500000 name=New");
+    key(&mut app, KeyCode::Char('Y'));
+    let RadioCommand::Reviewed(action) = rx.try_recv()? else {
+        return Err("expected plan".into());
+    };
+    let result = Ok("verified".into());
+    assert!(app.update(Message::Completed { action, result }), "created");
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(selected(&app)?, Some(50), "60 stands before it now");
+
+    let mut image = app.confirmed_image().ok_or("missing image")?.clone();
+    let plan = plan(&app, "create 7 band=vhf hz=144100000 name=First")?;
+    plan.apply_to_image(&mut image)?;
+    assert!(app.update(Message::McpReadComplete(image)), "a new reading");
+    assert_eq!(selected(&app)?, Some(50), "7 stands before it now");
+    for letter in "/East".chars() {
+        key(&mut app, KeyCode::Char(letter));
+    }
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(selected(&app)?, Some(50), "it matches the search");
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(selected(&app)?, Some(50), "the search is over");
+    key(&mut app, KeyCode::Enter);
+    let recall = rx.try_recv()?;
+    assert!(
+        matches!(recall, RadioCommand::TuneChannel { channel, .. } if channel.as_raw() == 50),
+        "{recall:?}"
+    );
+    assert!(app.update(Message::Disconnected), "the radio is lost");
+    key(&mut app, KeyCode::Enter);
+    assert!(rx.try_recv().is_err(), "the recall waits for the radio");
+    let answer = app.status_message.clone().unwrap_or_default();
+    assert!(answer.contains("no connection to the radio"), "{answer}");
+
+    apply(&mut app, "delete 50")?;
+    let image = app.confirmed_image().ok_or("missing image")?.clone();
+    key(&mut app, KeyCode::Char('j'));
+    assert!(app.update(Message::McpReadComplete(image)), "without 50");
+    assert!(selected(&app)?.is_some(), "one that is there");
     Ok(())
 }
 
@@ -340,28 +427,10 @@ fn the_prompt_and_the_help_name_every_channel_key() -> TestResult {
 }
 
 #[test]
-fn the_help_explains_the_operations_of_the_prompt() -> TestResult {
-    let operations = [
-        "create",
-        "edit",
-        "bulk",
-        "copy",
-        "move",
-        "reorder",
-        "sort",
-        "delete",
-        "resolve",
-        "restore",
-        "groups",
-        "group",
-        "group-restore",
-        "rows",
-        "compare",
-        "import",
-        "correct",
-    ];
+fn the_prompt_and_the_help_show_every_operation() -> TestResult {
+    let first_word = |words: &'static str| words.split(' ').next().unwrap_or_default();
     let undo = ["journals", "rollback", "restore-tune", "accept"];
-    let (app, _rx) = fixture()?;
+    let operations = ChannelOperation::EXAMPLES.map(first_word);
     let (prompt, help) = (prompt_words()?, help_words());
     for operation in operations.into_iter().chain(undo) {
         assert!(
@@ -370,15 +439,37 @@ fn the_help_explains_the_operations_of_the_prompt() -> TestResult {
         );
         let example = help
             .iter()
-            .find(|words| words.split(' ').next() == Some(operation))
+            .find(|words| first_word(words) == operation)
             .ok_or_else(|| format!("the help lacks {operation}"))?;
-        // The others read the journals of the user.
-        if operations.contains(&operation)
-            && let Err(error) = preview(&app, Prompt::Channels, example)
-        {
-            let error = error.to_string();
-            assert!(!error.contains("no operation"), "{example}: {error}");
+        if !undo.contains(&operation) {
+            let words: Vec<_> = example.split(' ').collect();
+            let result = ChannelOperation::parse(&words);
+            assert!(result.is_ok(), "{example}: {result:?}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_channel_and_its_duplicates_are_shown_without_a_change() -> TestResult {
+    let (mut app, _rx) = fixture()?;
+    apply(&mut app, "create 7 band=vhf hz=145125000 name=West")?;
+    apply(&mut app, "copy 7 8")?;
+    apply(&mut app, "create 9 band=vhf hz=145250000 name=East")?;
+    for (operation, shown, hidden) in [
+        ("show 9", "  9  \"East\"  145250000 Hz  FM", "West"),
+        ("duplicates", "Set 1  8  West  145125000 Hz  FM", "East"),
+    ] {
+        let Sheet::Review {
+            action: None,
+            lines,
+            ..
+        } = preview(&app, Prompt::Channels, operation)?
+        else {
+            return Err(format!("{operation} offers a change").into());
+        };
+        assert!(lines.iter().any(|line| line == shown), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains(hidden)), "{lines:?}");
     }
     Ok(())
 }

@@ -108,7 +108,7 @@ mod tests {
             ("g", help_text::GPS),
             ("m", help_text::MEMORY),
         ] {
-            let mut app = App::with_cache_path("script".into(), None);
+            let mut app = App::new("script".into(), None);
             press(&mut app, keys);
             press(&mut app, "?");
             let rows = screen(&app)?;
@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn its_end_can_be_reached_and_q_closes_only_the_help() -> TestResult {
-        let mut app = App::with_cache_path("script".into(), None);
+        let mut app = App::new("script".into(), None);
         press(&mut app, "?");
         let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
         let _redraw = app.update(Message::Key(end));
@@ -155,7 +155,7 @@ mod tests {
             if let HelpLine::Keys(key, _) = line
                 && !key.is_empty()
             {
-                let mut app = App::with_cache_path("script".into(), None);
+                let mut app = App::new("script".into(), None);
                 press(&mut app, key);
                 assert!(!pages.contains(&app.main_view), "{key} opens no new page");
                 pages.push(app.main_view);

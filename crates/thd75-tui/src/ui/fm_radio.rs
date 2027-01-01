@@ -15,7 +15,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
         .borders(Borders::ALL)
         .border_style(super::border_style(app, Pane::Main));
 
-    let (status_text, status_color) = match app.fm_radio_on {
+    let (status_text, status_color) = match app.state.fm_radio {
         Some(true) => ("On", Color::Green),
         Some(false) => ("Off", Color::DarkGray),
         None => ("Unavailable", Color::DarkGray),

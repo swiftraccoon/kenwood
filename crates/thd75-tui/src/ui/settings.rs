@@ -74,6 +74,8 @@ pub(crate) fn render_mcp(app: &App, frame: &mut Frame<'_>, list_area: Rect, deta
         app.settings_mcp_index,
         if app.offline {
             " Settings in the file "
+        } else if app.copy_may_be_old() {
+            " Settings in memory • may be old "
         } else {
             " Settings in memory   [Enter] [+] [-] "
         },
@@ -540,13 +542,12 @@ fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
             || ("Unavailable".into(), Color::DarkGray),
             |settings| bool_span(settings.pc_output()),
         ),
-        SettingRow::ActiveBand
-        | SettingRow::TuningModeA
-        | SettingRow::TuningModeB
-        | SettingRow::PacketDataRate
-        | SettingRow::AutoInfo => unavailable(),
+        SettingRow::ActiveBand => observed_span(app.state.active_band),
+        SettingRow::TuningModeA => observed_span(app.state.band_a.tuning_mode),
+        SettingRow::TuningModeB => observed_span(app.state.band_b.tuning_mode),
+        SettingRow::PacketDataRate => observed_span(app.state.packet_data_rate),
         SettingRow::DstarSlot => observed_span(app.state.dstar_slot),
-        SettingRow::FmRadio => observed_bool(app.fm_radio_on),
+        SettingRow::FmRadio => observed_bool(app.state.fm_radio),
         SettingRow::AprsCallsign => app
             .state
             .aprs_callsign

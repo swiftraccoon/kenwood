@@ -7,12 +7,20 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use cli_console::logging::{Log, Logging, environment_filter};
-use cli_console::{Exit, Stream, aprintln};
+use cli_console::signals::EndSignals;
+use cli_console::{Exit, Signal, Stream, aeprintln, aprintln};
+use kenwood_thd75::types::SerialInformation;
 use kenwood_thd75::{LinkDiagnosis, MemoryImage};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use tokio::sync::mpsc;
 
 use crate::app::App;
+use crate::cache::StoredCopy;
+use crate::event::{EventHandler, RadioCommand};
+use crate::radio_task::{ConnectFailure, ConnectionRequest, RadioWorker, spawn_with_transport};
+use crate::session::{Ended, Failure, RunFailure};
+use crate::terminal::TerminalSession;
 
 mod app;
 mod backup;
@@ -21,17 +29,18 @@ mod editor;
 mod event;
 mod help_text;
 mod journal;
+#[cfg(unix)]
+mod keyboard;
 mod position;
 mod radio_task;
+mod session;
 mod settings_edit;
 mod terminal;
 mod ui;
+mod wrap;
 
 /// Most bytes in the line that ends with Enter after Menu 650 was changed.
 const GUIDANCE_INPUT_CAPACITY: u64 = 1024;
-
-/// Why the program ends without a result.
-type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// Printed below the options.
 const AFTER_HELP: &str = "\
@@ -81,54 +90,6 @@ struct Cli {
     compare: Option<PathBuf>,
 }
 
-/// How a session ended.
-#[derive(Debug)]
-enum RunOutcome {
-    Quit,
-    ConnectFailed(Box<radio_task::ConnectFailure>),
-}
-
-/// Everything that failed until the end of a session. No failure hides
-/// another one.
-#[derive(Debug, Default)]
-struct RunFailure {
-    operation: Option<Failure>,
-    keyboard: Option<event::KeyboardPanicked>,
-    radio: Option<radio_task::WorkerCompletion>,
-    join: Option<tokio::task::JoinError>,
-    terminal: Vec<terminal::TerminalError>,
-}
-impl RunFailure {
-    fn is_empty(&self) -> bool {
-        self.operation.is_none()
-            && self.keyboard.is_none()
-            && self.radio.is_none()
-            && self.join.is_none()
-            && self.terminal.is_empty()
-    }
-}
-/// One line for each part that failed.
-impl std::fmt::Display for RunFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut lines = Vec::new();
-        if let Some(error) = &self.operation {
-            lines.push(format!("The screen failed: {error}"));
-        }
-        if let Some(error) = &self.keyboard {
-            lines.push(error.to_string());
-        }
-        if let Some(error) = &self.radio {
-            lines.push(error.to_string());
-        }
-        if let Some(error) = &self.join {
-            lines.push(format!("The connection to the radio failed: {error}"));
-        }
-        lines.extend(self.terminal.iter().map(ToString::to_string));
-        formatter.write_str(&lines.join("\n"))
-    }
-}
-impl std::error::Error for RunFailure {}
-
 /// Write the events that `RUST_LOG` selects to a new file, never to the
 /// terminal, where they would destroy the screen.
 fn start_log() -> Log {
@@ -145,38 +106,127 @@ fn main() -> Exit {
     cli_console::run(|cli: Cli| run(&cli))
 }
 
-fn run(cli: &Cli) -> Result<(), Failure> {
+fn run(cli: &Cli) -> Result<Exit, Failure> {
     let _log = start_log();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let mut retry = None;
+    let result = runtime.block_on(run_app(cli));
+    // A port that is still being opened, or a line that nobody ends with Enter,
+    // does not hold the end up.
+    runtime.shutdown_background();
+    result
+}
+
+/// Connect to the radio, or open the file, and show it.
+async fn run_app(cli: &Cli) -> Result<Exit, Failure> {
+    // From here on no signal ends the program before the radio is ready for that.
+    let mut received = EndSignals::with_hangup()?;
+    let signals = &mut async || received.recv().await;
+    let comparison = cli.compare.as_ref().map(MemoryImage::open).transpose()?;
+    if let Some(path) = &cli.offline {
+        let (events, _commands) = EventHandler::new();
+        let app = App::offline(path, MemoryImage::open(path)?);
+        return show(app, events, None, comparison, signals).await;
+    }
+    let mut request = ConnectionRequest::Discover {
+        port: cli.port.clone(),
+        baud: cli.baud,
+    };
     loop {
-        match runtime.block_on(run_app(cli, retry.take()))? {
-            RunOutcome::Quit => return Ok(()),
-            RunOutcome::ConnectFailed(mut failure) => {
-                if cli.exit_terminal_mode
-                    && failure.diagnosis == Some(LinkDiagnosis::MmdvmMode)
-                    && failure.release.is_none()
-                    && guide_terminal_mode_exit(&failure.message, &mut io::stdin().lock())?
-                {
-                    retry = failure.take_retry_endpoint();
-                    if retry.is_some() {
-                        continue;
-                    }
+        let (events, commands) = EventHandler::new();
+        let mut failure = match connect(request, cli.baud, &events, commands, signals).await? {
+            Connection::Open {
+                path,
+                radio,
+                worker,
+            } => {
+                let mut app = App::new(path, StoredCopy::for_user(radio));
+                if let Some(backup) = &cli.compare {
+                    app.protect_backup(backup);
                 }
-                return Err(failure);
+                app.connected = true;
+                app.cmd_tx = Some(events.command_sender());
+                return show(app, events, Some(worker), comparison, signals).await;
             }
+            Connection::Stopped(signal) => return Ok(ended_by(signal)),
+            Connection::Failed(failure) => failure,
+        };
+        if let Some(signal) = session::waiting(signals).await {
+            aeprintln!("Error: {failure}");
+            return Ok(ended_by(signal));
         }
+        if !cli.exit_terminal_mode
+            || failure.diagnosis != Some(LinkDiagnosis::MmdvmMode)
+            || failure.release.is_some()
+        {
+            return Err(failure);
+        }
+        aprintln!("{}", failure.message);
+        aprintln!("Set DV Gateway (Menu 650) to Off at the radio, then press Enter.");
+        cli_console::check()?;
+        let enter = tokio::task::spawn_blocking(|| read_enter(&mut io::stdin().lock()));
+        let is_ready = tokio::select! {
+            biased;
+            signal = signals() => return Ok(ended_by(signal)),
+            enter = enter => enter??,
+        };
+        request = match failure.take_retry_endpoint() {
+            Some(endpoint) if is_ready => ConnectionRequest::Retained(endpoint),
+            _ => return Err(failure),
+        };
     }
 }
 
-/// Ask the user to change Menu 650. Returns whether to connect again: only
-/// after a complete line, and not at the end of the input.
-fn guide_terminal_mode_exit(message: &str, input: &mut impl BufRead) -> io::Result<bool> {
-    aprintln!("{message}");
-    aprintln!("Set DV Gateway (Menu 650) to Off at the radio, then press Enter.");
-    cli_console::check().map_err(io::Error::other)?;
+/// What came of an attempt to connect.
+enum Connection {
+    /// The radio answers on this port, and the task has the connection.
+    Open {
+        path: String,
+        radio: SerialInformation,
+        worker: RadioWorker,
+    },
+    Failed(Box<ConnectFailure>),
+    /// The signal came before the radio was asked anything.
+    Stopped(Signal),
+}
+
+/// Open the connection and start the radio task. A signal stops only the first
+/// step. After that it waits until the radio has answered.
+async fn connect(
+    request: ConnectionRequest,
+    baud: NonZeroU32,
+    events: &EventHandler,
+    commands: mpsc::Receiver<RadioCommand>,
+    signals: &mut impl AsyncFnMut() -> Signal,
+) -> Result<Connection, Failure> {
+    let opening = tokio::task::spawn_blocking(move || request.open());
+    let opened = tokio::select! {
+        biased;
+        signal = signals() => return Ok(Connection::Stopped(signal)),
+        opened = opening => opened?,
+    };
+    let (path, transport) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            let failure = ConnectFailure::generic(error);
+            return Ok(Connection::Failed(Box::new(failure)));
+        }
+    };
+    let started = spawn_with_transport(&path, baud, transport, events.sender(), commands).await;
+    Ok(match started {
+        Ok((radio, worker)) => Connection::Open {
+            path,
+            radio,
+            worker,
+        },
+        Err(failure) => Connection::Failed(failure),
+    })
+}
+
+/// Wait for Enter. Returns whether the line was complete, which it is not at
+/// the end of the input.
+fn read_enter(input: &mut impl BufRead) -> io::Result<bool> {
     let mut line = Vec::new();
     let _bytes = io::Read::take(input, GUIDANCE_INPUT_CAPACITY + 1).read_until(b'\n', &mut line)?;
     if u64::try_from(line.len()).map_err(io::Error::other)? > GUIDANCE_INPUT_CAPACITY {
@@ -188,120 +238,75 @@ fn guide_terminal_mode_exit(message: &str, input: &mut impl BufRead) -> io::Resu
     Ok(line.last() == Some(&b'\n'))
 }
 
-fn apply_ui_message(app: &mut App, message: app::Message) -> io::Result<bool> {
-    match message {
-        app::Message::TerminalFailure(error) => Err(error),
-        message => Ok(app.update(message)),
-    }
-}
-
-async fn run_app(cli: &Cli, retry: Option<radio_task::Endpoint>) -> Result<RunOutcome, Failure> {
-    let comparison = cli.compare.as_ref().map(MemoryImage::open).transpose()?;
-    let (events, commands) = event::EventHandler::new();
-    if let Some(path) = &cli.offline {
-        let app = App::offline(path, MemoryImage::open(path)?);
-        return Ok(run_dashboard(app, events, None, comparison).await?);
-    }
-    let request = retry.map_or_else(
-        || radio_task::ConnectionRequest::Discover {
-            port: cli.port.clone(),
-            baud: cli.baud,
-        },
-        radio_task::ConnectionRequest::Retained,
-    );
-    let baud = cli.baud;
-    let (path, transport) = match tokio::task::spawn_blocking(move || request.open()).await {
-        Ok(Ok(transport)) => transport,
-        Ok(Err(error)) => {
-            return Ok(RunOutcome::ConnectFailed(Box::new(
-                radio_task::ConnectFailure::generic(error),
-            )));
-        }
-        Err(error) => {
-            return Err(Box::new(RunFailure {
-                join: Some(error),
-                ..RunFailure::default()
-            }));
-        }
-    };
-    let (path, worker) =
-        match radio_task::spawn_with_transport(path, baud, transport, events.sender(), commands)
-            .await
-        {
-            Ok(connected) => connected,
-            Err(error) => return Ok(RunOutcome::ConnectFailed(error)),
-        };
-    let mut app = App::new(path);
-    if let Some(backup) = &cli.compare {
-        app.protect_backup(backup);
-    }
-    app.connected = true;
-    app.cmd_tx = Some(events.command_sender());
-    Ok(run_dashboard(app, events, Some(worker), comparison).await?)
-}
-
-async fn run_dashboard(
+/// Show a session on the terminal, put the terminal back, and print what the
+/// user has to know then.
+async fn show(
     mut app: App,
-    mut events: event::EventHandler,
-    worker: Option<radio_task::RadioWorker>,
+    mut events: EventHandler,
+    worker: Option<RadioWorker>,
     comparison: Option<MemoryImage>,
-) -> Result<RunOutcome, Box<RunFailure>> {
+    signals: &mut impl AsyncFnMut() -> Signal,
+) -> Result<Exit, Failure> {
     if let Some(backup) = comparison {
         app.compare(backup);
     }
-    let mut failure = RunFailure::default();
-    let mut session = terminal::TerminalSession::default();
-    match session.enter() {
-        Ok(()) => {
-            let result = async {
-                let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-                events.start_input()?;
-                let _frame = terminal.draw(|frame| ui::render(&app, frame))?;
-                loop {
-                    let redraw = apply_ui_message(&mut app, events.next().await)?;
-                    if app.should_quit
-                        || worker
-                            .as_ref()
-                            .is_some_and(radio_task::RadioWorker::is_finished)
-                    {
-                        break;
-                    }
-                    if redraw {
-                        let _frame = terminal.draw(|frame| ui::render(&app, frame))?;
-                    }
-                }
-                Ok::<(), io::Error>(())
+    let has_radio = worker.is_some();
+    let mut screen = TerminalSession::default();
+    let open = |events: &mut EventHandler| open_screen(&mut screen, events);
+    let mut ended = session::run(&mut app, &mut events, worker, open, signals).await;
+    ended.failure.keyboard = events.stop_input().await.err();
+    ended.failure.terminal.extend(screen.restore());
+    conclude(ended, has_radio)
+}
+
+/// Prepare the terminal and begin to read its keys.
+fn open_screen(
+    screen: &mut TerminalSession,
+    events: &mut EventHandler,
+) -> Result<Terminal<CrosstermBackend<io::Stdout>>, RunFailure> {
+    screen.enter().map_err(|terminal| RunFailure {
+        terminal,
+        ..RunFailure::default()
+    })?;
+    Terminal::new(CrosstermBackend::new(io::stdout()))
+        .and_then(|terminal| events.start_input().map(|()| terminal))
+        .map_err(|error| RunFailure {
+            screen: Some(error.into()),
+            ..RunFailure::default()
+        })
+}
+
+/// Print what the closed screen cannot show any more.
+fn conclude(ended: Ended, has_radio: bool) -> Result<Exit, Failure> {
+    for note in &ended.notes {
+        aprintln!("{note}");
+    }
+    let is_clean = ended.failure.is_empty();
+    match ended.signal {
+        None if is_clean => Ok(Exit::Success),
+        None => Err(ended.failure.into()),
+        Some(signal) => {
+            if !is_clean {
+                aeprintln!("Error: {}", ended.failure);
+            } else if has_radio {
+                aprintln!("The radio takes commands, and its reports are off.");
             }
-            .await;
-            failure.operation = result.err().map(|error| -> Failure { Box::new(error) });
-        }
-        Err(errors) => failure.terminal = errors,
-    }
-    if let Some(worker) = &worker {
-        worker.request_stop();
-    }
-    failure.keyboard = events.shutdown().err();
-    if let Some(mut worker) = worker {
-        match worker.shutdown().await {
-            Ok(completion) if !completion.is_clean() => failure.radio = Some(completion),
-            Ok(_) => {}
-            Err(error) => failure.join = Some(error),
+            Ok(ended_by(signal))
         }
     }
-    failure.terminal.extend(session.restore());
-    if failure.is_empty() {
-        Ok(RunOutcome::Quit)
-    } else {
-        Err(Box::new(failure))
-    }
+}
+
+/// Say why the program ends without a key, and return its exit code.
+fn ended_by(signal: Signal) -> Exit {
+    aprintln!("Ended by a signal: {signal}.");
+    Exit::Signal(signal)
 }
 
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use tempfile as _;
 
-    use super::{Cli, apply_ui_message, guide_terminal_mode_exit};
+    use super::{Cli, read_enter};
 
     #[test]
     fn readme_commands_parse() -> Result<(), String> {
@@ -332,32 +337,13 @@ mod tests {
     }
 
     #[test]
-    fn terminal_input_failure_is_a_session_error() -> Result<(), Box<dyn std::error::Error>> {
-        let mut app = crate::app::App::with_cache_path(String::new(), None);
-        let result = apply_ui_message(
-            &mut app,
-            crate::app::Message::TerminalFailure(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "keyboard detached",
-            )),
-        );
-        let Err(error) = result else {
-            return Err("terminal failure became successful quit".into());
-        };
-        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-        assert!(error.to_string().contains("keyboard detached"));
-        Ok(())
-    }
-    #[test]
     fn zero_baud_and_eof_cannot_start_a_connection_retry() -> Result<(), Box<dyn std::error::Error>>
     {
         assert!(
             Cli::try_parse_from(["thd75-tui", "--baud", "0"]).is_err(),
             "zero baud passed CLI validation"
         );
-        let guide = |input: &[u8]| {
-            guide_terminal_mode_exit("Terminal mode", &mut std::io::Cursor::new(input))
-        };
+        let guide = |input: &[u8]| read_enter(&mut std::io::Cursor::new(input));
         assert!(!guide(b"")?, "EOF requested another connection");
         assert!(guide(b"\n")?, "a complete line must allow a retry");
         assert!(!guide(b"unfinished")?, "partial EOF line authorized retry");

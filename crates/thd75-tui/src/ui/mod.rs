@@ -1,7 +1,8 @@
-//! What is on the screen: the two bands, a page and the last two lines.
+//! What is on the screen: the two bands, a page and the last lines.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::widgets::Paragraph;
 
 use crate::app::{App, MainView, Pane};
 
@@ -10,6 +11,7 @@ mod band;
 mod channels;
 mod dashboard;
 mod dstar;
+pub(crate) mod ending;
 mod fm_radio;
 mod gps;
 mod help;
@@ -29,12 +31,13 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>) {
         help::render(frame, app.offline, offset);
         return;
     }
+    let status = status_bar::lines(app, frame.area().width);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(if app.offline { 0 } else { 6 }),
-            Constraint::Min(8),    // Main content row
-            Constraint::Length(2), // Connection and CAT health
+            Constraint::Min(8),
+            Constraint::Length(u16::try_from(status.len()).unwrap_or(u16::MAX)),
         ])
         .split(frame.area());
     // `split` returns one area for each constraint, so the patterns match.
@@ -92,7 +95,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>) {
         }
     }
 
-    status_bar::render(app, frame, status_area);
+    frame.render_widget(Paragraph::new(status), status_area);
 }
 
 fn border_style(app: &App, pane: Pane) -> ratatui::style::Style {
@@ -126,6 +129,95 @@ mod tests {
             .iter()
             .map(Cell::symbol)
             .collect())
+    }
+
+    /// The text of a terminal with 80 columns and 24 lines, whose lines are
+    /// joined by a space.
+    fn small_screen(app: &App) -> Result<String, Box<dyn std::error::Error>> {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        let _frame = terminal.draw(|frame| render(app, frame))?;
+        let rows = terminal.backend().buffer().content().chunks(80);
+        Ok(rows
+            .map(|row| row.iter().map(Cell::symbol).collect::<String>())
+            .map(|row| row.trim().to_owned())
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+
+    #[test]
+    fn a_long_message_is_complete_on_every_page_of_a_small_terminal() -> TestResult {
+        use crate::app::Message;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use kenwood_thd75::MemoryImage;
+        use kenwood_thd75::protocol::programming::TOTAL_SIZE;
+
+        let message = "The setting may be written: programming mode stopped in the middle of an \
+                       exchange, and the connection was closed; switch the radio off and on, \
+                       then connect again. Read the memory again with m, then r.";
+        for (keys, page) in [
+            ("h", "[q] Quit"),
+            ("c", "Channels by number"),
+            ("s", "Settings at once"),
+            ("S", "Settings in memory"),
+            ("a", "What APRS does"),
+            ("az", "position"),
+            ("d", "Own callsigns"),
+            ("g", "GPS Settings"),
+            ("m", "Memory of the radio"),
+            ("F", "Control it at the radio"),
+        ] {
+            let mut app = App::new("/dev/cu.usbmodem101".to_owned(), None);
+            for key in keys.chars() {
+                let key = KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE);
+                let _redraw = app.update(Message::Key(key));
+            }
+            app.status_message = Some(message.to_owned());
+            let shown = small_screen(&app)?;
+            assert!(shown.contains(message), "{keys} cuts the message: {shown}");
+            assert!(shown.contains(page), "{keys} opens another page: {shown}");
+            let _redraw = app.update(Message::Key(KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+            )));
+            assert_eq!(app.status_message, None, "Esc leaves the message on {keys}");
+        }
+        let image = MemoryImage::from_raw(vec![0; TOTAL_SIZE])?;
+        let mut offline = App::offline("backup.bin".as_ref(), image);
+        offline.status_message = Some(message.to_owned());
+        let shown = small_screen(&offline)?;
+        assert!(shown.contains(message), "a file cuts the message: {shown}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_channels_and_settings_say_when_the_copy_may_be_old() -> TestResult {
+        use crate::app::McpState;
+        use kenwood_thd75::MemoryImage;
+        use kenwood_thd75::protocol::programming::TOTAL_SIZE;
+
+        let image = MemoryImage::from_raw(vec![0; TOTAL_SIZE])?;
+        let mut app = App::new("script".to_owned(), None);
+        for old in [false, true] {
+            let loaded = McpState::Loaded {
+                image: image.clone(),
+                requires_refresh: old,
+            };
+            let reading = McpState::Reading {
+                page: 1,
+                total: 1955,
+                start: None,
+                cached: Some((image.clone(), old)),
+            };
+            for state in [loaded, reading] {
+                app.mcp = state;
+                for view in [MainView::Channels, MainView::SettingsMcp] {
+                    app.main_view = view;
+                    let shown = small_screen(&app)?;
+                    assert_eq!(shown.contains("• may be old"), old, "{view:?}: {shown}");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -168,7 +260,7 @@ mod tests {
             .set_group_name(group, &ChannelDisplayName::new("Club")?)?;
         let mut app = App::offline(std::path::Path::new("fixture.bin"), image);
         assert!(
-            app.cache_path.is_none() && app.cmd_tx.is_none(),
+            app.stored_copy.is_none() && app.cmd_tx.is_none(),
             "offline opened a writable path"
         );
         let press = |app: &mut App, key| {
@@ -215,9 +307,9 @@ mod tests {
             app.confirmed_image().is_some(),
             "offline read replaced the snapshot"
         );
-        let mut live = App::with_cache_path(String::new(), None);
+        let mut live = App::new(String::new(), None);
         live.compare(backup.clone());
-        assert!(live.update(Message::McpReadComplete(backup.as_raw().to_vec())));
+        assert!(live.update(Message::McpReadComplete(backup)));
         assert!(
             screen(&live)?.contains("Channels, groups and settings are the same."),
             "comparison stayed stale"
@@ -228,7 +320,7 @@ mod tests {
     #[test]
     fn cat_health_is_per_connection_and_reports_missing_latency() -> TestResult {
         use crate::app::Message;
-        let mut app = App::with_cache_path("fixture".to_owned(), None);
+        let mut app = App::new("fixture".to_owned(), None);
         let health = kenwood_thd75::LinkHealth {
             exchanges: 27,
             errors: 3,
@@ -268,7 +360,7 @@ mod tests {
 
     #[test]
     fn unavailable_observations_remain_distinct_from_observed_off_and_zero() -> TestResult {
-        let mut app = App::with_cache_path("fixture".to_owned(), None);
+        let mut app = App::new("fixture".to_owned(), None);
         app.main_view = MainView::SettingsCat;
         let unknown = screen(&app)?;
         for missing in [

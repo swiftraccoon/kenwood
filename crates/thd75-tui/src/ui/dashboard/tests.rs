@@ -39,7 +39,7 @@ fn press(app: &mut App, key: char) {
 }
 
 fn fixture() -> Result<App, Box<dyn std::error::Error>> {
-    let mut app = App::with_cache_path("usb-1".into(), None);
+    let mut app = App::new("usb-1".into(), None);
     let sample = RadioState {
         band_a: BandState {
             frequency: Some(Frequency::new(144_987_500)),
@@ -82,7 +82,7 @@ fn fixture() -> Result<App, Box<dyn std::error::Error>> {
 
 #[test]
 fn the_readme_shows_the_dashboard() -> TestResult {
-    let mut app = App::with_cache_path("/dev/cu.usbmodem101".into(), None);
+    let mut app = App::new("/dev/cu.usbmodem101".into(), None);
     let _redraw = app.update(Message::RadioUpdate(RadioState {
         band_a: BandState {
             frequency: Some(Frequency::new(144_390_000)),
@@ -212,6 +212,7 @@ fn packet_activity_distinguishes_current_previous_and_never_started() -> TestRes
     let begin = || Message::AprsStarted {
         band: TncDataBand::B,
         local: own.clone(),
+        own_aprs: None,
     };
     // One that says nothing in the format of APRS counts, too.
     let received = StationEvent::PacketReceived {

@@ -7,7 +7,7 @@ use aprs::{AprsFrameHeader, StationEntry};
 use aprs_station::{AprsStation, StationConfig, StationEvent};
 use ax25_codec::{Ax25Address, DigipeaterPath};
 use kenwood_thd75::radio::live_gps::LiveGpsFix;
-use kenwood_thd75::types::TncDataBand;
+use kenwood_thd75::types::{TncDataBand, TncMode};
 use kenwood_thd75::{Error, KissSession, Radio};
 use kenwood_transport::Transport;
 use kiss_link::{DataRate, KissLinkError, KissSettings};
@@ -17,6 +17,7 @@ use super::stopped;
 use crate::app::Message;
 use crate::editor::Action;
 use crate::event::{CommandRejection, RadioCommand};
+use crate::journal::ActionFailure;
 
 /// The program that the packets name: the registered name of the TH-D75, which
 /// sends them.
@@ -72,17 +73,17 @@ pub(super) async fn run<T: Transport + 'static>(
         data_rate: Some(DataRate::Bps1200),
         ..KissSettings::default()
     };
+    let before = kiss.tnc_before();
+    let _send = tx.send(Message::GpsFix(fix));
+    let _send = tx.send(Message::AprsStarted {
+        band,
+        local: source.clone(),
+        own_aprs: (before.mode == TncMode::Aprs).then_some(before.data_band),
+    });
     let configured = kiss.configure(&speed).await;
-    let mut station = AprsStation::new(kiss, station_of(source.clone()));
+    let mut station = AprsStation::new(kiss, station_of(source));
     let result = match configured {
-        Ok(()) => {
-            let _send = tx.send(Message::GpsFix(fix));
-            let _send = tx.send(Message::AprsStarted {
-                band,
-                local: source,
-            });
-            serve(&mut station, band, fix, tx, commands, stop).await
-        }
+        Ok(()) => serve(&mut station, band, fix, tx, commands, stop).await,
         Err(error) => Err(error),
     };
     let mut errors: Vec<Error> = result.err().into_iter().map(Error::from).collect();
@@ -129,8 +130,10 @@ async fn serve<T: Transport + 'static>(
                         Action::Beacon(beacon) => beacon
                             .send(station, band, fix)
                             .await
-                            .map_err(|error| error.to_string()),
-                        _ => Err(CommandRejection::AprsActive.to_string()),
+                            .map_err(ActionFailure::memory_untouched),
+                        _ => Err(ActionFailure::memory_untouched(
+                            CommandRejection::AprsActive,
+                        )),
                     };
                     Message::Completed { action, result }
                 }

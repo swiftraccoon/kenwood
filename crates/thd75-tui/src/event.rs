@@ -15,6 +15,10 @@ use crate::settings_edit::SettingsEdit;
 /// Longest time until the keyboard thread sees that it has to end.
 const TICK_RATE: Duration = Duration::from_millis(16);
 
+/// Time to wait for that. After Alt-`[`, with which other keys begin,
+/// `crossterm` waits for the rest of such a key, and the thread does not end.
+const INPUT_STOP_LIMIT: Duration = Duration::from_millis(500);
+
 /// Most commands that wait while the radio does something.
 const COMMAND_CAPACITY: usize = 32;
 
@@ -104,6 +108,8 @@ pub(crate) enum CommandRejection {
     AprsActive,
     /// The command is for APRS, which is not active.
     AprsEnded,
+    /// The radio is lost, and the program searches for it.
+    NoConnection,
 }
 impl std::fmt::Display for CommandRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -112,6 +118,7 @@ impl std::fmt::Display for CommandRejection {
             Self::Closed => "the connection is closed",
             Self::AprsActive => "APRS is active, end it first",
             Self::AprsEnded => "APRS is not active",
+            Self::NoConnection => "there is no connection to the radio",
         })
     }
 }
@@ -140,6 +147,17 @@ impl CommandSender {
                     .send(Message::CommandRejected { command, reason });
                 Err(reason)
             }
+        }
+    }
+}
+
+impl RadioCommand {
+    /// Whether the radio leaves its normal mode for this and shows PROG MCP.
+    pub(crate) fn uses_programming_mode(&self) -> bool {
+        match self {
+            Self::ReadMemory | Self::ApplySetting(_) => true,
+            Self::Reviewed(action) => action.uses_programming_mode(),
+            _ => false,
         }
     }
 }
@@ -189,13 +207,20 @@ impl EventHandler {
                 "the keyboard is read already, or no longer",
             ));
         }
+        #[cfg(unix)]
+        let poll = {
+            let keyboard = crate::keyboard::Keyboard::open()?;
+            move |timeout| keyboard.poll(timeout, event::poll)
+        };
+        #[cfg(not(unix))]
+        let poll = event::poll;
         let input_tx = self.tx.clone();
         let thread_stop = Arc::clone(&self.input_stop);
         self.input_thread = Some(
             std::thread::Builder::new()
                 .name("tui-keyboard".to_owned())
                 .spawn(move || {
-                    read_input(&thread_stop, &input_tx, event::poll, event::read);
+                    read_input(&thread_stop, &input_tx, poll, event::read);
                 })?,
         );
         Ok(())
@@ -227,14 +252,35 @@ impl EventHandler {
         }
     }
 
-    /// Stop reading the keyboard, and wait for its thread.
-    pub(crate) fn shutdown(&mut self) -> Result<(), KeyboardPanicked> {
-        self.input_stop.store(true, Ordering::Release);
-        self.rx.close();
-        if let Some(thread) = self.input_thread.take() {
-            thread.join().map_err(|_panic| KeyboardPanicked)?;
+    /// A message that is there already. Keys are left out.
+    pub(crate) fn next_result(&mut self) -> Option<Message> {
+        loop {
+            match self.rx.try_recv().ok()? {
+                Message::Key(_) => {}
+                message => return Some(message),
+            }
         }
-        Ok(())
+    }
+
+    /// Stop reading the keyboard, and wait for its thread.
+    ///
+    /// A thread that does not end in half a second is left to itself, because it
+    /// waits for the rest of a key. It ends with the process.
+    pub(crate) async fn stop_input(&mut self) -> Result<(), KeyboardPanicked> {
+        self.input_stop.store(true, Ordering::Release);
+        let Some(thread) = self.input_thread.take() else {
+            return Ok(());
+        };
+        let end = async {
+            while !thread.is_finished() {
+                tokio::time::sleep(TICK_RATE).await;
+            }
+        };
+        if tokio::time::timeout(INPUT_STOP_LIMIT, end).await.is_err() {
+            tracing::warn!("the keyboard thread goes on, because a key is not complete");
+            return Ok(());
+        }
+        thread.join().map_err(|_panic| KeyboardPanicked)
     }
 }
 
@@ -266,17 +312,17 @@ fn read_input(
             Ok(true) => read(),
             Err(error) => Err(error),
         };
-        match result {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                if sender.send(Message::Key(key)).is_err() {
-                    return;
-                }
-            }
-            Ok(_) => {}
+        let message = match result {
+            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => Message::Key(key),
+            Ok(Event::Resize(..)) => Message::Resized,
+            Ok(_) => continue,
             Err(error) => {
                 let _send = sender.send(Message::TerminalFailure(error));
                 return;
             }
+        };
+        if sender.send(message).is_err() {
+            return;
         }
     }
 }
@@ -288,8 +334,8 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use super::{CommandRejection, EventHandler, RadioCommand, command_channel, read_input};
-    use crate::app::Message;
+    use super::{CommandRejection, Event, EventHandler, RadioCommand, command_channel, read_input};
+    use crate::app::{App, Message};
 
     #[test]
     fn queue_capacity_and_closed_receiver_preserve_rejected_requests()
@@ -396,7 +442,28 @@ mod tests {
     }
 
     #[test]
-    fn explicit_input_shutdown_joins_the_reader() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_new_window_size_draws_the_screen_again() -> Result<(), Box<dyn std::error::Error>> {
+        let stop = AtomicBool::new(false);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        read_input(
+            &stop,
+            &sender,
+            |_timeout| Ok(true),
+            || {
+                stop.store(true, Ordering::Release);
+                Ok(Event::Resize(100, 40))
+            },
+        );
+        let mut app = App::new(String::new(), None);
+        assert!(
+            app.update(receiver.try_recv()?),
+            "the screen keeps the picture of the old size"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopping_the_input_waits_for_the_reader() -> Result<(), Box<dyn std::error::Error>> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (cmd_tx, _cmd_rx) = command_channel(tx.clone());
         let input_stop = Arc::new(AtomicBool::new(false));
@@ -417,7 +484,7 @@ mod tests {
             input_stop,
             input_thread: Some(input_thread),
         };
-        events.shutdown()?;
+        events.stop_input().await?;
         assert!(
             completed.load(Ordering::Acquire),
             "input task was not joined"
