@@ -15,7 +15,7 @@ use std::num::NonZeroU32;
 
 use aprs_station::{AprsStation, StationConfig, StationEvent};
 use kenwood_transport::SerialTransport;
-use kenwood_transport::serial::{CloseMode, FlowControl, LineState, SerialOptions};
+use kenwood_transport::serial::{FlowControl, LineState, SerialOptions};
 use kiss_link::KissLink;
 
 #[tokio::main]
@@ -25,7 +25,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         flow_control: FlowControl::Hardware,
         dtr: LineState::Assert,
         rts: LineState::Assert,
-        close_mode: CloseMode::Shutdown,
     })?;
     let mut station = AprsStation::new(KissLink::new(port), StationConfig::default());
     loop {

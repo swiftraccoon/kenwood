@@ -1385,6 +1385,7 @@ mod inner {
             107 => Some(BluetoothOpenStage::RfcommDeadline),
             108 => Some(BluetoothOpenStage::RfcommEndpoint),
             109 => Some(BluetoothOpenStage::StartupDeadline),
+            110 => Some(BluetoothOpenStage::ConnectDeadline),
             _ => None,
         }
     }
@@ -1805,11 +1806,29 @@ mod inner {
         }
 
         #[test]
+        fn native_open_connects_first_and_ends_with_the_link() -> TestResult {
+            assert_native_cleanup_fixture("link-changes-v1")
+        }
+
+        #[test]
         fn native_open_failure_preserves_stage_and_independent_cleanup_after_reap() -> TestResult {
             use crate::error::{BluetoothCloseFailure, BluetoothOpenStage};
-            for (mode, expected_exit) in [
-                ("open-failure-cleanup-v1", 89),
-                ("open-failure-clean-v1", 107),
+            for (mode, expected_exit, expected_stage) in [
+                (
+                    "open-failure-cleanup-v1",
+                    89,
+                    BluetoothOpenStage::RfcommDeadline,
+                ),
+                (
+                    "open-failure-clean-v1",
+                    107,
+                    BluetoothOpenStage::RfcommDeadline,
+                ),
+                (
+                    "open-failure-unreachable-v1",
+                    110,
+                    BluetoothOpenStage::ConnectDeadline,
+                ),
             ] {
                 let (mut child, stdin, mut stdout, liveness) = spawn_native_test_helper(mode)?;
                 drop(stdin);
@@ -1827,19 +1846,20 @@ mod inner {
                         matches!(
                             result,
                             Err(TransportError::BluetoothOpenWithCleanup {
-                                stage: BluetoothOpenStage::RfcommDeadline,
+                                stage,
                                 cleanup: BluetoothCloseFailure::ChannelUnconfirmed,
-                            })
+                            }) if stage == expected_stage
                         ),
                         "original opening stage was lost: {result:?}"
                     );
                 } else {
-                    assert!(matches!(
-                        result,
-                        Err(TransportError::BluetoothOpen {
-                            stage: BluetoothOpenStage::RfcommDeadline,
-                        })
-                    ));
+                    assert!(
+                        matches!(
+                            result,
+                            Err(TransportError::BluetoothOpen { stage }) if stage == expected_stage
+                        ),
+                        "original opening stage was lost: {result:?}"
+                    );
                 }
             }
             Ok(())
@@ -1976,6 +1996,7 @@ mod inner {
                 (107, BluetoothOpenStage::RfcommDeadline),
                 (108, BluetoothOpenStage::RfcommEndpoint),
                 (109, BluetoothOpenStage::StartupDeadline),
+                (110, BluetoothOpenStage::ConnectDeadline),
             ] {
                 let error = helper_exit_error(ExitStatus::from_raw(code << 8));
                 assert!(
@@ -1990,6 +2011,10 @@ mod inner {
             assert_eq!(
                 BluetoothOpenStage::RfcommDeadline.to_string(),
                 "RFCOMM opening deadline"
+            );
+            assert_eq!(
+                helper_exit_error(ExitStatus::from_raw(110 << 8)).to_string(),
+                "Bluetooth open failed during the connection attempt: the device did not answer"
             );
         }
 
@@ -2574,7 +2599,7 @@ mod inner {
                 );
             }
             let native = include_str!("bluetooth_mac.m");
-            assert!(native.contains("sdp_phase_failure([device isConnected], resolve_serial_port"));
+            assert!(native.contains("sdp_phase_failure([device isConnected], sdp->state"));
             assert!(native.contains("g_pending_sdp = sdp"));
             assert!(native.contains("atomic_compare_exchange_strong(&state"));
             assert!(native.contains("matches != 1"));
@@ -2609,7 +2634,13 @@ mod inner {
             assert!(!shim.contains("paired-v"));
             assert!(shim.contains("parent_liveness_watchdog"));
             assert!(shim.contains("pre_ready"));
-            assert!(shim.contains("monotonic_seconds() + 20.0"));
+            // Listing the devices takes a part of the 20 seconds.
+            let deadline = shim.find("double open_deadline = monotonic_seconds() + 20.0;");
+            let listing = shim.find("[IOBluetoothDevice pairedDevices]");
+            assert!(matches!(
+                (deadline, listing),
+                (Some(deadline), Some(listing)) if deadline < listing
+            ));
             assert!(shim.contains("[ctx->channel writeSync:bytes"));
             assert!(!shim.contains("[ctx->channel writeAsync:"));
             assert!(!shim.contains("sleep:NO]"));

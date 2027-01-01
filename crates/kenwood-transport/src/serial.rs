@@ -5,11 +5,18 @@
 //! is connected to one.
 
 use std::num::NonZeroU32;
+use std::time::Duration;
+use std::{io, thread};
 
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
 use tokio_serial::{DataBits, Parity, SerialPort, SerialPortBuilder, SerialStream, StopBits};
 
 use crate::{Transport, TransportError};
+
+/// How long [`Transport::close`] waits until the device has taken the last
+/// bytes.
+const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 /// How the two sides stop each other while one of them is busy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,15 +60,6 @@ impl LineState {
     }
 }
 
-/// What [`Transport::close`] does before it closes a port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseMode {
-    /// Flush the port.
-    Shutdown,
-    /// Nothing.
-    Drop,
-}
-
 /// The settings of a serial port. There are always 8 data bits, no parity and 1
 /// stop bit.
 ///
@@ -76,8 +74,6 @@ pub struct SerialOptions {
     pub dtr: LineState,
     /// The line RTS, set after the port was opened.
     pub rts: LineState,
-    /// What happens before the port is closed.
-    pub close_mode: CloseMode,
 }
 
 impl SerialOptions {
@@ -99,20 +95,28 @@ impl SerialOptions {
 
 /// An open serial port, which no other program can open meanwhile.
 ///
-/// A write is finished when the port has taken all bytes and was flushed. An
-/// empty write only flushes. None of the operations has a deadline.
+/// A write is finished when the operating system has taken all bytes. It sends
+/// them on by itself, so a device that takes nothing is noticed only by its
+/// missing answer. An empty write does nothing. Reading and writing have no
+/// deadline, but a time limit around them ends them.
 ///
-/// [`close`](Transport::close) closes the port even if its future is dropped or
-/// it returns an error. After that, reading and writing return
-/// [`TransportError::Disconnected`], and closing again succeeds. The transport
-/// cannot reopen the port: open a new one, and find out again which device
-/// answers.
+/// [`close`](Transport::close) first waits until the device has taken
+/// everything that was written. After 5 seconds it returns
+/// [`TransportError::Disconnected`] with
+/// [`TimedOut`](std::io::ErrorKind::TimedOut) instead, and the port is closed
+/// as soon as the device takes the rest or is unplugged. A dropped `close`
+/// closes the port in the same way. Dropping the transport does not wait, so
+/// the last bytes can be lost.
+///
+/// After closing, reading and writing return [`TransportError::Disconnected`],
+/// and closing again succeeds. The transport cannot reopen the port: open a new
+/// one, and find out again which device answers.
 ///
 /// At the level `trace` of `tracing`, all bytes that pass the port are logged.
 ///
 /// ```no_run
 /// use std::num::NonZeroU32;
-/// use kenwood_transport::serial::{CloseMode, FlowControl, LineState, SerialOptions};
+/// use kenwood_transport::serial::{FlowControl, LineState, SerialOptions};
 /// use kenwood_transport::{SerialTransport, Transport};
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -121,7 +125,6 @@ impl SerialOptions {
 ///     flow_control: FlowControl::Hardware,
 ///     dtr: LineState::Assert,
 ///     rts: LineState::Assert,
-///     close_mode: CloseMode::Shutdown,
 /// })?;
 /// port.write(b"PING\r").await?;
 /// port.close().await?;
@@ -136,8 +139,6 @@ pub struct SerialTransport {
     path: String,
     /// The baud rate that the port accepted last.
     baud: NonZeroU32,
-    /// What happens before the port is closed.
-    close_mode: CloseMode,
 }
 
 impl SerialTransport {
@@ -161,7 +162,7 @@ impl SerialTransport {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(open_error(
                 path,
-                std::io::Error::other("no tokio runtime is active on this thread"),
+                io::Error::other("no tokio runtime is active on this thread"),
             ));
         }
         tracing::info!(path, ?options, "serial open requested");
@@ -177,7 +178,6 @@ impl SerialTransport {
             port: Some(port),
             path: path.to_owned(),
             baud: options.baud,
-            close_mode: options.close_mode,
         })
     }
 
@@ -189,7 +189,12 @@ impl SerialTransport {
 impl Transport for SerialTransport {
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         tracing::trace!(path = %self.path, raw = ?data, "serial write requested");
-        write_flushed(self.port_mut()?, data).await?;
+        // Never flush here: that blocks the thread until the device has taken
+        // everything, and no time limit of the caller could end it.
+        self.port_mut()?
+            .write_all(data)
+            .await
+            .map_err(TransportError::Write)?;
         tracing::debug!(path = %self.path, bytes = data.len(), "serial write completed");
         Ok(())
     }
@@ -209,7 +214,7 @@ impl Transport for SerialTransport {
 
     async fn close(&mut self) -> Result<(), TransportError> {
         tracing::info!(path = %self.path, "serial close requested");
-        close_port(&mut self.port, self.close_mode).await?;
+        close_port(&mut self.port, CLOSE_LIMIT).await?;
         tracing::info!(path = %self.path, "serial close completed");
         Ok(())
     }
@@ -254,37 +259,47 @@ fn apply_modem_lines<E>(
     Ok(())
 }
 
-async fn write_flushed<P: AsyncWrite + Unpin>(
-    port: &mut P,
-    data: &[u8],
-) -> Result<(), TransportError> {
-    port.write_all(data).await.map_err(TransportError::Write)?;
-    port.flush().await.map_err(TransportError::Write)
-}
-
-async fn close_port<P: AsyncWrite + Unpin>(
+/// Flush the port and close it.
+///
+/// Without the flush, macOS throws away what the device has not taken yet. The
+/// flush blocks its thread until the device has taken everything, so it gets
+/// one of its own, which also closes the port.
+async fn close_port<P: io::Write + Send + 'static>(
     slot: &mut Option<P>,
-    mode: CloseMode,
+    limit: Duration,
 ) -> Result<(), TransportError> {
     let Some(mut port) = slot.take() else {
         return Ok(());
     };
-    if mode == CloseMode::Shutdown {
-        port.shutdown()
-            .await
-            .map_err(TransportError::Disconnected)?;
-    }
-    Ok(())
+    let (sender, receiver) = oneshot::channel();
+    let _thread = thread::Builder::new()
+        .name("serial-close".to_owned())
+        .spawn(move || {
+            let flushed = port.flush();
+            drop(port);
+            // After the limit nobody waits for it.
+            drop(sender.send(flushed));
+        })
+        .map_err(TransportError::Disconnected)?;
+    let flushed = match tokio::time::timeout(limit, receiver).await {
+        Ok(Ok(flushed)) => flushed,
+        Ok(Err(_panicked)) => Err(io::Error::other("the port could not be flushed")),
+        Err(_elapsed) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the device does not take the last bytes",
+        )),
+    };
+    flushed.map_err(TransportError::Disconnected)
 }
 
 fn closed_error() -> TransportError {
-    TransportError::Disconnected(std::io::Error::new(
-        std::io::ErrorKind::NotConnected,
+    TransportError::Disconnected(io::Error::new(
+        io::ErrorKind::NotConnected,
         "serial endpoint is closed",
     ))
 }
 
-fn open_error(path: &str, source: impl Into<std::io::Error>) -> TransportError {
+fn open_error(path: &str, source: impl Into<io::Error>) -> TransportError {
     TransportError::Open {
         path: path.to_owned(),
         source: source.into(),
@@ -293,11 +308,9 @@ fn open_error(path: &str, source: impl Into<std::io::Error>) -> TransportError {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::future::Future;
-    use std::pin::Pin;
-    use std::rc::Rc;
-    use std::task::{Context, Poll};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::task::Poll;
 
     use super::*;
 
@@ -311,7 +324,16 @@ mod tests {
             flow_control: FlowControl::None,
             dtr: LineState::Preserve,
             rts: LineState::Preserve,
-            close_mode: CloseMode::Shutdown,
+        }
+    }
+
+    /// A transport over one end of a pseudo-terminal.
+    #[cfg(unix)]
+    fn over(port: SerialStream) -> SerialTransport {
+        SerialTransport {
+            port: Some(port),
+            path: "owned-test-pty".to_owned(),
+            baud: TEST_BAUD,
         }
     }
 
@@ -362,7 +384,7 @@ mod tests {
                 let mut actual = Vec::new();
                 apply_modem_lines(options, |line, state| {
                     actual.push((line, state));
-                    Ok::<(), std::io::Error>(())
+                    Ok::<(), io::Error>(())
                 })?;
                 let mut expected = Vec::new();
                 for (line, state) in [(ModemLine::Dtr, dtr), (ModemLine::Rts, rts)] {
@@ -388,26 +410,23 @@ mod tests {
         let mut calls = Vec::new();
         let result = apply_modem_lines(options, |line, state| {
             calls.push((line, state));
-            Err(std::io::ErrorKind::PermissionDenied)
+            Err(io::ErrorKind::PermissionDenied)
         });
-        assert_eq!(result, Err(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(result, Err(io::ErrorKind::PermissionDenied));
         assert_eq!(calls, [(ModemLine::Dtr, true)]);
     }
 
     #[test]
     fn serial_errors_preserve_kind_path_and_description() -> TestResult {
         for (serial_kind, expected_kind) in [
+            (tokio_serial::ErrorKind::NoDevice, io::ErrorKind::NotFound),
             (
-                tokio_serial::ErrorKind::NoDevice,
-                std::io::ErrorKind::NotFound,
-            ),
-            (
-                tokio_serial::ErrorKind::Io(std::io::ErrorKind::PermissionDenied),
-                std::io::ErrorKind::PermissionDenied,
+                tokio_serial::ErrorKind::Io(io::ErrorKind::PermissionDenied),
+                io::ErrorKind::PermissionDenied,
             ),
             (
                 tokio_serial::ErrorKind::InvalidInput,
-                std::io::ErrorKind::InvalidInput,
+                io::ErrorKind::InvalidInput,
             ),
         ] {
             let error = open_error(
@@ -435,190 +454,122 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    /// What a [`Port`] tells the test.
+    #[derive(Debug, PartialEq, Eq)]
     enum Event {
-        Write(Vec<u8>),
-        Flush,
-        Shutdown,
-        Drop,
+        Flushed,
+        Closed,
     }
 
-    #[derive(Clone, Copy)]
-    enum Completion {
-        Success,
-        Failed,
-        Pending,
+    enum Flush {
+        Works,
+        Fails,
+        /// Until the test drops the other end.
+        Blocks(Receiver<()>),
     }
 
-    impl Completion {
-        fn poll(self) -> Poll<std::io::Result<()>> {
-            match self {
-                Self::Success => Poll::Ready(Ok(())),
-                Self::Failed => Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "scripted failure",
-                ))),
-                Self::Pending => Poll::Pending,
+    struct Port {
+        events: Sender<Event>,
+        flush: Flush,
+    }
+
+    impl Port {
+        fn new(flush: Flush) -> (Self, Receiver<Event>) {
+            let (events, received) = channel();
+            (Self { events, flush }, received)
+        }
+    }
+
+    impl io::Write for Port {
+        fn write(&mut self, _data: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            drop(self.events.send(Event::Flushed));
+            match &self.flush {
+                Flush::Works => Ok(()),
+                Flush::Fails => Err(io::ErrorKind::BrokenPipe.into()),
+                Flush::Blocks(end) => {
+                    let _ended = end.recv();
+                    Ok(())
+                }
             }
         }
     }
 
-    struct Writer {
-        events: Rc<RefCell<Vec<Event>>>,
-        write: Completion,
-        flush: Completion,
-        shutdown: Completion,
-    }
-
-    impl Writer {
-        fn new(events: &Rc<RefCell<Vec<Event>>>) -> Self {
-            Self {
-                events: Rc::clone(events),
-                write: Completion::Success,
-                flush: Completion::Success,
-                shutdown: Completion::Success,
-            }
-        }
-    }
-
-    impl AsyncWrite for Writer {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buffer: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            let count = buffer.len().min(2);
-            let Some(bytes) = buffer.get(..count) else {
-                return Poll::Ready(Err(std::io::Error::other("invalid test write range")));
-            };
-            self.events.borrow_mut().push(Event::Write(bytes.to_vec()));
-            self.write.poll().map(|result| result.map(|()| count))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            self.events.borrow_mut().push(Event::Flush);
-            self.flush.poll()
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            self.events.borrow_mut().push(Event::Shutdown);
-            self.shutdown.poll()
-        }
-    }
-
-    impl Drop for Writer {
+    impl Drop for Port {
         fn drop(&mut self) {
-            self.events.borrow_mut().push(Event::Drop);
+            drop(self.events.send(Event::Closed));
         }
     }
 
     #[tokio::test]
-    async fn writes_complete_only_after_all_partial_writes_and_flush() -> TestResult {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let mut writer = Writer::new(&events);
-        write_flushed(&mut writer, b"abcde").await?;
+    async fn closing_flushes_first_and_closes_once() -> TestResult {
+        let (port, events) = Port::new(Flush::Works);
+        let mut slot = Some(port);
+        close_port(&mut slot, CLOSE_LIMIT).await?;
+        assert!(slot.is_none());
+        close_port(&mut slot, CLOSE_LIMIT).await?;
         assert_eq!(
-            *events.borrow(),
-            [
-                Event::Write(b"ab".to_vec()),
-                Event::Write(b"cd".to_vec()),
-                Event::Write(b"e".to_vec()),
-                Event::Flush
-            ]
+            events.try_iter().collect::<Vec<_>>(),
+            [Event::Flushed, Event::Closed]
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn flush_failure_retains_the_write_error_kind() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let mut writer = Writer::new(&events);
-        writer.flush = Completion::Failed;
-        let result = write_flushed(&mut writer, b"ab").await;
+    async fn a_failed_flush_is_an_error_and_the_port_is_closed() {
+        let (port, events) = Port::new(Flush::Fails);
+        let mut slot = Some(port);
+        let result = close_port(&mut slot, CLOSE_LIMIT).await;
         assert!(
-            matches!(result, Err(TransportError::Write(error)) if error.kind() == std::io::ErrorKind::BrokenPipe)
-        );
-        assert_eq!(
-            *events.borrow(),
-            [Event::Write(b"ab".to_vec()), Event::Flush]
-        );
-    }
-
-    #[tokio::test]
-    async fn write_failure_retains_its_kind_and_never_flushes() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let mut writer = Writer::new(&events);
-        writer.write = Completion::Failed;
-        let result = write_flushed(&mut writer, b"ab").await;
-        assert!(
-            matches!(result, Err(TransportError::Write(error)) if error.kind() == std::io::ErrorKind::BrokenPipe)
-        );
-        assert_eq!(*events.borrow(), [Event::Write(b"ab".to_vec())]);
-    }
-
-    #[tokio::test]
-    async fn canceling_a_pending_flush_never_completes_or_retries_a_write() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let mut writer = Writer::new(&events);
-        writer.flush = Completion::Pending;
-        let mut pending = Box::pin(write_flushed(&mut writer, b"ab"));
-        std::future::poll_fn(|cx| {
-            assert!(pending.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        drop(pending);
-        assert_eq!(
-            *events.borrow(),
-            [Event::Write(b"ab".to_vec()), Event::Flush]
-        );
-    }
-
-    #[tokio::test]
-    async fn close_modes_release_once_and_shutdown_failures_leave_no_owner() -> TestResult {
-        for mode in [CloseMode::Shutdown, CloseMode::Drop] {
-            let events = Rc::new(RefCell::new(Vec::new()));
-            let mut slot = Some(Writer::new(&events));
-            close_port(&mut slot, mode).await?;
-            close_port(&mut slot, mode).await?;
-            assert!(slot.is_none());
-            let expected = if mode == CloseMode::Shutdown {
-                vec![Event::Shutdown, Event::Drop]
-            } else {
-                vec![Event::Drop]
-            };
-            assert_eq!(*events.borrow(), expected);
-        }
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let mut writer = Writer::new(&events);
-        writer.shutdown = Completion::Failed;
-        let mut slot = Some(writer);
-        let result = close_port(&mut slot, CloseMode::Shutdown).await;
-        assert!(
-            matches!(result, Err(TransportError::Disconnected(error)) if error.kind() == std::io::ErrorKind::BrokenPipe)
+            matches!(&result, Err(TransportError::Disconnected(error)) if error.kind() == io::ErrorKind::BrokenPipe),
+            "{result:?}"
         );
         assert!(slot.is_none());
-        assert_eq!(*events.borrow(), [Event::Shutdown, Event::Drop]);
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [Event::Flushed, Event::Closed]
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_does_not_wait_for_ever_for_a_device_that_takes_nothing() -> TestResult {
+        let (device, end) = channel();
+        let (port, events) = Port::new(Flush::Blocks(end));
+        let mut slot = Some(port);
+        let result = close_port(&mut slot, Duration::from_millis(10)).await;
+        assert!(
+            matches!(&result, Err(TransportError::Disconnected(error)) if error.kind() == io::ErrorKind::TimedOut),
+            "{result:?}"
+        );
+        assert!(slot.is_none());
+        // Now the device takes the bytes.
+        drop(device);
+        for expected in [Event::Flushed, Event::Closed] {
+            assert_eq!(events.recv_timeout(CLOSE_LIMIT)?, expected);
+        }
         Ok(())
     }
 
     #[tokio::test]
-    async fn canceling_shutdown_releases_the_descriptor_and_leaves_closed_state() -> TestResult {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let mut writer = Writer::new(&events);
-        writer.shutdown = Completion::Pending;
-        let mut slot = Some(writer);
-        let mut pending = Box::pin(close_port(&mut slot, CloseMode::Shutdown));
+    async fn a_dropped_close_still_closes_the_port() -> TestResult {
+        let (device, end) = channel();
+        let (port, events) = Port::new(Flush::Blocks(end));
+        let mut slot = Some(port);
+        let mut closing = Box::pin(close_port(&mut slot, CLOSE_LIMIT));
         std::future::poll_fn(|cx| {
-            assert!(pending.as_mut().poll(cx).is_pending());
+            assert!(closing.as_mut().poll(cx).is_pending());
             Poll::Ready(())
         })
         .await;
-        drop(pending);
+        drop(closing);
         assert!(slot.is_none());
-        assert_eq!(*events.borrow(), [Event::Shutdown, Event::Drop]);
-        close_port(&mut slot, CloseMode::Shutdown).await?;
-        assert_eq!(*events.borrow(), [Event::Shutdown, Event::Drop]);
+        drop(device);
+        for expected in [Event::Flushed, Event::Closed] {
+            assert_eq!(events.recv_timeout(CLOSE_LIMIT)?, expected);
+        }
         Ok(())
     }
 
@@ -628,7 +579,6 @@ mod tests {
             port: None,
             path: "synthetic-endpoint".to_owned(),
             baud: TEST_BAUD,
-            close_mode: CloseMode::Shutdown,
         };
         let mut buffer = [0; 8];
         for result in [
@@ -637,7 +587,7 @@ mod tests {
             transport.set_baud_rate(TEST_BAUD),
         ] {
             assert!(
-                matches!(result, Err(TransportError::Disconnected(error)) if error.kind() == std::io::ErrorKind::NotConnected)
+                matches!(result, Err(TransportError::Disconnected(error)) if error.kind() == io::ErrorKind::NotConnected)
             );
         }
         transport.close().await?;
@@ -649,29 +599,76 @@ mod tests {
         Ok(())
     }
 
+    /// Nobody reads the other side of the terminal, as if the device had stopped.
+    /// The thread of the test must not wait for the port, because that could take
+    /// for ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_that_takes_nothing_does_not_block_the_program() -> TestResult {
+        async fn ask_without_an_answer() -> Result<(), String> {
+            let (_device, port) = SerialStream::pair().map_err(|error| error.to_string())?;
+            let mut transport = over(port);
+            let mut answer = [0; 8];
+            let exchange = async {
+                transport.write(b"ID\r").await?;
+                transport.read(&mut answer).await
+            };
+            let limit = Duration::from_millis(20);
+            match tokio::time::timeout(limit, exchange).await {
+                Err(_elapsed) => Ok(()),
+                Ok(answered) => Err(format!("nobody answers: {answered:?}")),
+            }
+        }
+
+        let (sender, ended) = channel();
+        let _thread = thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| runtime.block_on(ask_without_an_answer()));
+            drop(sender.send(result));
+        });
+        ended
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_blocked| "the port blocks the thread")??;
+        Ok(())
+    }
+
+    /// Without a flush, macOS throws away what the other side has not read yet. So
+    /// that side reads only when the port would have been closed long ago. It has a
+    /// thread of its own, in case the port blocks this one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn closing_loses_none_of_the_last_bytes() -> TestResult {
+        let (mut device, port) = SerialStream::pair()?;
+        let mut transport = over(port);
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut taken = [0; 1];
+            device.read_exact(&mut taken).await.map(|_count| taken)
+        });
+        transport.write(b"E").await?;
+        transport.close().await?;
+        assert_eq!(late.await??, *b"E");
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn pseudo_terminal_exchanges_bytes_after_read_cancellation() -> TestResult {
         let (port, mut peer) = SerialStream::pair()?;
-        let mut transport = SerialTransport {
-            port: Some(port),
-            path: "owned-test-pty".to_owned(),
-            baud: TEST_BAUD,
-            close_mode: CloseMode::Shutdown,
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut transport = over(port);
+        tokio::time::timeout(Duration::from_secs(2), async {
             transport.write(b"abc").await?;
             let mut received = [0; 3];
             let received_count = peer.read_exact(&mut received).await?;
             assert_eq!(received_count, received.len());
             assert_eq!(received, *b"abc");
             assert!(
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(1),
-                    transport.read(&mut received),
-                )
-                .await
-                .is_err(),
+                tokio::time::timeout(Duration::from_millis(1), transport.read(&mut received),)
+                    .await
+                    .is_err(),
                 "PTY read completed without a peer reply"
             );
             peer.write_all(b"xyz").await?;

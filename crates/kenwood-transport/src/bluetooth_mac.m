@@ -66,6 +66,7 @@ enum {
     BT_HELPER_EXIT_RFCOMM_DEADLINE = 107,
     BT_HELPER_EXIT_RFCOMM_ENDPOINT = 108,
     BT_HELPER_EXIT_STARTUP_DEADLINE = 109,
+    BT_HELPER_EXIT_CONNECT_DEADLINE = 110,
 };
 
 // Opt-in shim tracing. Set KENWOOD_BT_TRACE=1 on the parent. The helper
@@ -247,6 +248,16 @@ static BOOL process_startup_events(double deadline,
     return runtime->now() < deadline;
 }
 
+// Process events for up to 50 ms. Returns NO when the deadline has passed, and
+// processes none then.
+static BOOL process_open_events(double deadline,
+                                const NativeOpenRuntime *runtime) {
+    double remaining = deadline - runtime->now();
+    if (remaining <= 0.0) return NO;
+    runtime->pump(remaining < 0.05 ? remaining : 0.05);
+    return YES;
+}
+
 static void *parent_liveness_watchdog(void *argument) {
     int fd = (int)(intptr_t)argument;
     uint8_t byte;
@@ -337,6 +348,13 @@ static int start_parent_liveness_watchdog(int fd) {
 }
 @end
 
+// Whether nothing of the channel is open any more. A channel ends with its
+// link, and macOS calls the delegate then only if the channel was open.
+static BOOL channel_has_ended(const RfcommContext *ctx) {
+    return !ctx->channel || ctx->close_observed ||
+        (ctx->device && ![ctx->device isConnected]);
+}
+
 static BOOL destroy_rfcomm_context_with_pump(RfcommContext *ctx,
                                             SInt32 (*pump)(double seconds)) {
     if (!ctx) return YES;
@@ -348,14 +366,14 @@ static BOOL destroy_rfcomm_context_with_pump(RfcommContext *ctx,
     pthread_mutex_lock(&g_context_mutex);
     ctx->output_fd = -1;
     pthread_mutex_unlock(&g_context_mutex);
-    BOOL close_completed = !ctx->channel || ctx->close_observed;
+    BOOL close_completed = channel_has_ended(ctx);
     if (!close_completed) {
         bt_trace("RFCOMM close begin");
         [ctx->channel closeChannel];
-        for (int attempt = 0; attempt < 50 && !ctx->close_observed; attempt++) {
+        for (int attempt = 0; attempt < 50 && !channel_has_ended(ctx); attempt++) {
             pump(0.01);
         }
-        close_completed = ctx->close_observed;
+        close_completed = channel_has_ended(ctx);
         bt_trace("RFCOMM close end state=%d confirmed=%d", ctx->state, close_completed);
     }
 
@@ -396,13 +414,10 @@ static RfcommContext *fail_open(RfcommContext *ctx, int stage, int *failure,
     return NULL;
 }
 
-static int sdp_phase_failure(BOOL connected, BOOL requires_callback,
-                             int callback_state, BOOL expired) {
-    if (requires_callback && callback_state < 0) return BT_HELPER_EXIT_SDP_COMPLETION;
+static int sdp_phase_failure(BOOL connected, int callback_state, BOOL expired) {
+    if (callback_state < 0) return BT_HELPER_EXIT_SDP_COMPLETION;
     if (expired) return BT_HELPER_EXIT_SDP_DEADLINE;
-    if (!connected || (requires_callback && callback_state != 1)) {
-        return BT_HELPER_EXIT_SDP_COMPLETION;
-    }
+    if (!connected || callback_state != 1) return BT_HELPER_EXIT_SDP_COMPLETION;
     return 0;
 }
 
@@ -416,14 +431,12 @@ static int rfcomm_phase_failure(int state, BOOL closed, BOOL expired,
 }
 
 static int test_open_stage_classification(void) {
-    // A connected device or cached service list alone does not complete a
-    // callback-required query.
-    if (sdp_phase_failure(YES, YES, 0, YES) != BT_HELPER_EXIT_SDP_DEADLINE) return 99;
-    if (sdp_phase_failure(NO, NO, 0, YES) != BT_HELPER_EXIT_SDP_DEADLINE) return 99;
-    if (sdp_phase_failure(YES, YES, -1, NO) != BT_HELPER_EXIT_SDP_COMPLETION) return 99;
-    if (sdp_phase_failure(NO, YES, 1, NO) != BT_HELPER_EXIT_SDP_COMPLETION) return 99;
-    if (sdp_phase_failure(YES, YES, 1, NO) != 0) return 99;
-    if (sdp_phase_failure(YES, NO, 0, NO) != 0) return 99;
+    // A connected device or cached service list alone does not complete a query.
+    if (sdp_phase_failure(YES, 0, YES) != BT_HELPER_EXIT_SDP_DEADLINE) return 99;
+    if (sdp_phase_failure(YES, 0, NO) != BT_HELPER_EXIT_SDP_COMPLETION) return 99;
+    if (sdp_phase_failure(YES, -1, NO) != BT_HELPER_EXIT_SDP_COMPLETION) return 99;
+    if (sdp_phase_failure(NO, 1, NO) != BT_HELPER_EXIT_SDP_COMPLETION) return 99;
+    if (sdp_phase_failure(YES, 1, NO) != 0) return 99;
     if (rfcomm_phase_failure(0, NO, YES, YES) != BT_HELPER_EXIT_RFCOMM_DEADLINE) return 99;
     if (rfcomm_phase_failure(-1, NO, NO, YES) != BT_HELPER_EXIT_RFCOMM_COMPLETION) return 99;
     if (rfcomm_phase_failure(0, YES, NO, YES) != BT_HELPER_EXIT_RFCOMM_COMPLETION) return 99;
@@ -613,6 +626,9 @@ static RfcommContext *open_rfcomm(const char *device_identifier,
                                   uint8_t rfcomm_channel,
                                   BOOL resolve_serial_port,
                                   int *failure) {
+    // The time for listing the paired devices counts, too, because the parent's
+    // deadline has begun already. In a sandboxed app that can take seconds.
+    double open_deadline = monotonic_seconds() + 20.0;
     @autoreleasepool {
         *failure = 71;
         NSString *identifier = [NSString
@@ -657,8 +673,53 @@ static RfcommContext *open_rfcomm(const char *device_identifier,
         if (!device) return NULL;
 
         return open_selected_device(device, rfcomm_channel, resolve_serial_port,
-            failure, monotonic_seconds() + 20.0, &kNativeOpenRuntime);
+            failure, open_deadline, &kNativeOpenRuntime);
     }
+}
+
+// Connect the device, with a query for its services that has no target. macOS
+// calls no target for a device that was not connected when the query began. Nor
+// does it report that it has given up a device that does not answer, which can
+// happen after 16 seconds. It ignores a query while it still tries, and tries
+// again with the next one. So this asks once a second until the deadline.
+static int connect_device(IOBluetoothDevice *device, double deadline,
+                          const NativeOpenRuntime *runtime) {
+    double asked = runtime->now();
+    IOReturn result = [device performSDPQuery:nil];
+    bt_trace("connect start status=0x%08x connected=%d",
+             (unsigned)result, [device isConnected]);
+    if (result != kIOReturnSuccess) return BT_HELPER_EXIT_SDP_START;
+    while (![device isConnected]) {
+        if (!process_open_events(deadline, runtime)) {
+            return BT_HELPER_EXIT_CONNECT_DEADLINE;
+        }
+        if (runtime->now() - asked >= 1.0 && ![device isConnected]) {
+            asked = runtime->now();
+            // The first query decides whether the device can be asked at all.
+            (void)[device performSDPQuery:nil];
+        }
+    }
+    return 0;
+}
+
+// Ask a connected device for its services. The callback of this query must
+// report success before any service record is used.
+static int query_services(IOBluetoothDevice *device, double deadline,
+                          const NativeOpenRuntime *runtime) {
+    SdpQueryDelegate *sdp = [[SdpQueryDelegate alloc] init];
+    if (!sdp) return BT_HELPER_EXIT_CONTEXT_ALLOCATION;
+    sdp->device = device;
+    sdp->state = 0;
+    g_pending_sdp = sdp;
+    IOReturn result = [device performSDPQuery:sdp];
+    bt_trace("SDP start status=0x%08x connected=%d",
+             (unsigned)result, [device isConnected]);
+    if (result != kIOReturnSuccess) return BT_HELPER_EXIT_SDP_START;
+    while (sdp->state == 0 && [device isConnected]) {
+        if (!process_open_events(deadline, runtime)) break;
+    }
+    return sdp_phase_failure([device isConnected], sdp->state,
+                             runtime->now() >= deadline);
 }
 
 static RfcommContext *open_selected_device(IOBluetoothDevice *device,
@@ -682,42 +743,27 @@ static RfcommContext *open_selected_device(IOBluetoothDevice *device,
 
         // A connected baseband is valid and may be shared by other Bluetooth
         // profiles. Never tear it down as an RFCOMM cleanup step.
-        // With a fixed channel, the SDP query has no target and only wakes the
-        // baseband. For the Serial Port service, the callback of this query
-        // must report success before any service record is used.
-        // Startup processing, both branches and RFCOMM opening share one
-        // native deadline.
-        SdpQueryDelegate *sdp = resolve_serial_port ? [[SdpQueryDelegate alloc] init] : nil;
-        if (resolve_serial_port && !sdp) {
-            return fail_open(ctx, BT_HELPER_EXIT_CONTEXT_ALLOCATION, failure, runtime);
-        }
-        if (sdp) {
-            sdp->device = device;
-            sdp->state = 0;
-            g_pending_sdp = sdp;
-        }
+        // Startup processing, connecting, the query and RFCOMM opening share
+        // one native deadline.
         if (runtime->now() >= open_deadline) {
             return fail_open(ctx, BT_HELPER_EXIT_STARTUP_DEADLINE, failure, runtime);
         }
-        IOReturn query_result = [device performSDPQuery:sdp];
-        bt_trace("SDP start status=0x%08x connected=%d",
-                 (unsigned)query_result, [device isConnected]);
-        if (query_result != kIOReturnSuccess) {
-            return fail_open(ctx, BT_HELPER_EXIT_SDP_START, failure, runtime);
-        }
-        while (resolve_serial_port ? sdp->state == 0 : ![device isConnected]) {
-            double remaining = open_deadline - runtime->now();
-            if (remaining <= 0.0) break;
-            runtime->pump(remaining < 0.05 ? remaining : 0.05);
-        }
-        int sdp_failure = sdp_phase_failure([device isConnected], resolve_serial_port,
-            sdp ? sdp->state : 0, runtime->now() >= open_deadline);
-        if (sdp_failure != 0) {
-            bt_trace("SDP failed stage=%d connected=%d", sdp_failure, [device isConnected]);
-            return fail_open(ctx, sdp_failure, failure, runtime);
+        // For a fixed channel, a query without a target also wakes the baseband
+        // of a device that is connected already.
+        if (!resolve_serial_port || ![device isConnected]) {
+            int connect_failure = connect_device(device, open_deadline, runtime);
+            if (connect_failure != 0) {
+                bt_trace("connect failed stage=%d", connect_failure);
+                return fail_open(ctx, connect_failure, failure, runtime);
+            }
         }
 
         if (resolve_serial_port) {
+            int sdp_failure = query_services(device, open_deadline, runtime);
+            if (sdp_failure != 0) {
+                bt_trace("SDP failed stage=%d connected=%d", sdp_failure, [device isConnected]);
+                return fail_open(ctx, sdp_failure, failure, runtime);
+            }
             NSUInteger matches = 0;
             for (IOBluetoothSDPServiceRecord *record in device.services) {
                 if (![record matchesUUID16:0x1101]) continue;
@@ -750,16 +796,18 @@ static RfcommContext *open_selected_device(IOBluetoothDevice *device,
             return fail_open(ctx, BT_HELPER_EXIT_RFCOMM_START, failure, runtime);
         }
 
-        while (ctx->state == 0) {
-            double remaining = open_deadline - runtime->now();
-            if (remaining <= 0.0) break;
-            runtime->pump(remaining < 0.05 ? remaining : 0.05);
+        // A device that has restarted can still count as connected. macOS then
+        // notices the loss of the link while it opens the channel, and never
+        // calls the delegate.
+        while (ctx->state == 0 && !ctx->close_observed && [device isConnected]) {
+            if (!process_open_events(open_deadline, runtime)) break;
         }
         int rfcomm_failure = rfcomm_phase_failure(ctx->state, ctx->close_observed,
             runtime->now() >= open_deadline,
             ctx->channel && [ctx->channel getChannelID] == rfcomm_channel);
         if (rfcomm_failure != 0) {
-            bt_trace("RFCOMM open failed stage=%d state=%d", rfcomm_failure, ctx->state);
+            bt_trace("RFCOMM open failed stage=%d state=%d connected=%d",
+                     rfcomm_failure, ctx->state, [device isConnected]);
             return fail_open(ctx, rfcomm_failure, failure, runtime);
         }
 
@@ -783,7 +831,7 @@ static int write_all(int fd, const uint8_t *bytes, size_t length) {
 
 static int report_failed_open(int failure) {
     if (failure >= BT_HELPER_EXIT_CONTEXT_ALLOCATION &&
-        failure <= BT_HELPER_EXIT_STARTUP_DEADLINE) {
+        failure <= BT_HELPER_EXIT_CONNECT_DEADLINE) {
         const uint8_t record[] = {
             (uint8_t)failure, g_unconfirmed_close ? 1 : 0,
         };
@@ -943,6 +991,7 @@ static int run_control_helper(const char *mode) {
 // No-radio lifecycle probes. The exact helper sentinel is still required, so
 // an ambient test-mode variable alone has no effect.
 #include "bluetooth_startup_tests.m"
+#include "bluetooth_link_tests.m"
 #include "bluetooth_open_failure_tests.m"
 
 static int run_test_helper(const char *mode) {
@@ -951,6 +1000,9 @@ static int run_test_helper(const char *mode) {
     }
     if (strcmp(mode, "open-failure-clean-v1") == 0) {
         return test_open_failure_cleanup(YES);
+    }
+    if (strcmp(mode, "open-failure-unreachable-v1") == 0) {
+        return test_unreachable_device();
     }
     if (write_all(STDOUT_FILENO, kReadyMagic, sizeof(kReadyMagic) - 1) != 0) {
         return 79;
@@ -1010,6 +1062,9 @@ static int run_test_helper(const char *mode) {
     }
     if (strcmp(mode, "startup-progress-v1") == 0) {
         return test_startup_progress();
+    }
+    if (strcmp(mode, "link-changes-v1") == 0) {
+        return test_link_changes();
     }
     return 82;
 }

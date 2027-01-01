@@ -17,7 +17,7 @@ use std::num::NonZeroU32;
 
 use ax25_codec::Ax25Packet;
 use kenwood_transport::SerialTransport;
-use kenwood_transport::serial::{CloseMode, FlowControl, LineState, SerialOptions};
+use kenwood_transport::serial::{FlowControl, LineState, SerialOptions};
 use kiss_link::{KissLink, Received};
 
 #[tokio::main]
@@ -27,7 +27,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         flow_control: FlowControl::Hardware,
         dtr: LineState::Assert,
         rts: LineState::Assert,
-        close_mode: CloseMode::Shutdown,
     })?;
     let mut link = KissLink::new(port);
 

@@ -328,7 +328,7 @@ mod tests {
 
     /// Whoever waits for something else at the same time drops a read again and
     /// again.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_dropped_read_loses_nothing() -> TestResult {
         let mut device = MockTransport::new();
         device.queue_read_delayed(b"PONG", Duration::from_millis(30));

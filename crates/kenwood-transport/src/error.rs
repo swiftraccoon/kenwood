@@ -29,22 +29,28 @@ impl std::fmt::Display for BluetoothParameterKind {
 /// share one deadline of 20 seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BluetoothOpenStage {
-    /// The deadline passed before the services of the device were asked for.
+    /// The deadline passed before connecting began.
     StartupDeadline,
     /// The helper had no memory for the connection.
     ContextAllocation,
-    /// macOS refused to ask the device for its services.
+    /// macOS refused to connect the device or to ask it for its services.
     SdpStart,
-    /// Asking for the services failed, or the device was not connected after it.
+    /// The device did not answer before the deadline. It can be switched off, out
+    /// of range or still starting, or its Bluetooth can be off.
+    ConnectDeadline,
+    /// Asking for the services failed, or the connection ended meanwhile.
     SdpCompletion,
-    /// The deadline passed before the services were known.
+    /// The device was connected, but the deadline passed before the channel was
+    /// asked for.
     SdpDeadline,
     /// The device does not have exactly one Serial Port service, or that service
     /// has no channel from 1 to 30.
     ServiceResolution,
     /// macOS refused to open the channel.
     RfcommStart,
-    /// Opening the channel failed, or the channel closed again at once.
+    /// Opening the channel failed, the channel closed again at once, or the
+    /// connection ended meanwhile. The last can happen to a device that has
+    /// restarted: macOS can still call it connected.
     RfcommCompletion,
     /// The deadline passed before the channel was open.
     RfcommDeadline,
@@ -58,6 +64,7 @@ impl std::fmt::Display for BluetoothOpenStage {
             Self::StartupDeadline => "native startup event-processing deadline",
             Self::ContextAllocation => "native context allocation",
             Self::SdpStart => "SDP request dispatch",
+            Self::ConnectDeadline => "the connection attempt: the device did not answer",
             Self::SdpCompletion => "SDP completion",
             Self::SdpDeadline => "SDP completion deadline",
             Self::ServiceResolution => "SDP Serial Port service resolution",

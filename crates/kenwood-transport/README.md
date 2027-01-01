@@ -73,7 +73,7 @@ or silence. The same `ask` works with every connection of this table:
 # #[cfg(feature = "serial")]
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 use std::num::NonZeroU32;
-use kenwood_transport::serial::{CloseMode, FlowControl, LineState, SerialOptions};
+use kenwood_transport::serial::{FlowControl, LineState, SerialOptions};
 use kenwood_transport::{SerialTransport, Transport};
 
 let options = SerialOptions {
@@ -81,7 +81,6 @@ let options = SerialOptions {
     flow_control: FlowControl::None,
     dtr: LineState::Preserve,
     rts: LineState::Preserve,
-    close_mode: CloseMode::Shutdown,
 };
 let mut port = SerialTransport::open("/dev/cu.usbmodem101", options)?;
 port.write(b"PING\r").await?;

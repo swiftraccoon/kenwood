@@ -22,6 +22,10 @@ cargo nextest run -p kenwood-transport --no-default-features --features native-b
   corrupts every stream.
 - A finished write means what the documentation of its type says, and nothing
   more. Never describe it as delivery, or as a command that was accepted.
+- A write never flushes a serial port: on macOS and Linux that blocks the thread
+  until the device has taken everything, so no time limit works. `close` flushes
+  in a thread of its own, because macOS throws away what is left when a port is
+  closed.
 - `Lent` passes every method of `Transport` on. Add a new method there, too, or
   its default hides the one of the connection.
 - Unsafe code is only in the macOS module `inner` of `src/bluetooth.rs`, for the
@@ -35,9 +39,13 @@ cargo nextest run -p kenwood-transport --no-default-features --features native-b
 - Every place that starts the helper calls `bt_helper_link_anchor()`. Without a
   reference from Rust, the linker can leave out the constructor, and the child
   then runs the `main` of the consumer.
-- `src/bluetooth_startup_tests.m` and `src/bluetooth_open_failure_tests.m` are
-  included into the shim and run in the helper under
-  `KENWOOD_BT_HELPER_TEST_MODE`. They never call `IOBluetooth`.
+- `src/bluetooth_startup_tests.m`, `src/bluetooth_link_tests.m` and
+  `src/bluetooth_open_failure_tests.m` are included into the shim and run in the
+  helper under `KENWOOD_BT_HELPER_TEST_MODE`. They never call `IOBluetooth`.
+- An opening gets no callback on macOS when the link is lost or the device does
+  not answer: only `isConnected` tells. So every wait of an opening looks at it,
+  too. macOS does not confirm the closing of a channel that was not open yet
+  then, so the shim takes one on a lost link for closed.
 - Check Bluetooth on macOS and on Linux; the two backends share only the types
   of `src/bluetooth/types.rs`. Other platforms compile these types alone, and so
   does every build without `native-bluetooth`: a model crate names a paired

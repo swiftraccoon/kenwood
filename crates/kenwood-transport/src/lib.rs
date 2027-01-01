@@ -118,7 +118,8 @@ pub trait Transport: Send + Sync {
     ///
     /// This sends no command, so the device stays in its mode. Call it after a
     /// failed read or write too, and keep both errors: they tell different things.
-    /// Dropping a transport closes the connection as well but reports nothing.
+    /// Dropping a transport closes the connection as well but reports nothing, and
+    /// the bytes that were written last can be lost.
     ///
     /// # Cancellation
     ///
@@ -128,10 +129,10 @@ pub trait Transport: Send + Sync {
     ///
     /// # Errors
     ///
-    /// A serial port returns [`TransportError::Disconnected`] if it cannot be
-    /// flushed. Bluetooth on macOS returns [`TransportError::BluetoothClose`]
-    /// unless the channel is known to be closed. The transport is unusable after an
-    /// error too.
+    /// A serial port returns [`TransportError::Disconnected`] if the device did not
+    /// take the last bytes. Bluetooth on macOS returns
+    /// [`TransportError::BluetoothClose`] unless the channel is known to be closed.
+    /// The transport is unusable after an error too.
     fn close(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// Change the baud rate.
